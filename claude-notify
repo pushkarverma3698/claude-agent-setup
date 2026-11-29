@@ -13,6 +13,9 @@
 # Installed to /usr/local/bin by setup-claude-routines; keys come from /etc/claude-notify.env
 # (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID; mode 0640 root:claude-agent). Never fails the caller: exit 0
 # always, "sent" on stdout when Telegram answered ok, the reason on stderr otherwise.
+# Every message is also appended as one JSON line to $TELEGRAM_LOG_DIR/notify-<user>.jsonl (default /var/log/telegram;
+# skipped when that folder is missing): sender, where it ran, full text, sent or not. `telegram-log` reads it.
+# CLAUDE_NOTIFY_SRC names the sender (claude-routine sets routine:<name>); else "session" inside Claude, else the caller.
 
 # & first so the entities it adds are not re-escaped. bash 5.2 reads an & in a ${s//x/&y} replacement as the matched
 # text (patsub_replacement), which turned "<" into "<lt;"; the shopt is absent before 5.2, hence the || true.
@@ -78,6 +81,36 @@ if row: rows.append(row)
 if rows: print(json.dumps({"inline_keyboard": rows}, separators=(",", ":"), ensure_ascii=False), end="")
 ' "$1"
 }
+# notify_log <text file> <html 0|1> <buttons file> <parts> <sent> <error> <src>: one JSON line per message; best effort,
+# prints nothing. 2026-11-30: no message text was kept anywhere, so problems reported on Telegram never reached a tracker.
+notify_log() {
+  local d="${TELEGRAM_LOG_DIR:-/var/log/telegram}"
+  [ -d "$d" ] && [ -w "$d" ] || return 0
+  python3 -c '
+import sys, os, json, subprocess, datetime
+f, tf, html, bf, parts, sent, err, src = sys.argv[1:9]
+def git(*a):
+    try: return subprocess.run(["git", *a], capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception: return ""
+buttons = []
+if bf and os.path.isfile(bf):
+    for ln in open(bf, encoding="utf-8", errors="replace").read().split("\n"):
+        if "|" in ln:
+            label, url = ln.rsplit("|", 1); buttons.append([label.strip(), url.strip()])
+top = git("rev-parse", "--show-toplevel")
+rec = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "src": src,
+       "user": os.environ.get("USER", ""), "session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "cwd": os.getcwd(),
+       "repo": os.path.basename(top), "branch": git("branch", "--show-current") if top else "", "html": html == "1",
+       "buttons": buttons, "text": open(tf, encoding="utf-8", errors="replace").read(), "parts": int(parts), "sent": int(sent)}
+if err: rec["error"] = err[:300]
+try:
+    if os.path.getsize(f) > int(os.environ.get("TELEGRAM_LOG_MAX_BYTES") or 5242880): os.replace(f, f + ".1")
+except OSError: pass
+fd = os.open(f, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+try: os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+finally: os.close(fd)
+' "$d/notify-$(id -un).jsonl" "$@" >/dev/null 2>&1 || true
+}
 [ -n "${CLAUDE_NOTIFY_LIB:-}" ] && return 0 2>/dev/null
 
 html=0; buttons_file=""
@@ -88,7 +121,7 @@ while [ $# -gt 0 ]; do
     --escape) shift; notify_escape "${*:-$(cat)}"; exit 0 ;;
     --) shift; break ;;
     # A session probing usage sent "--help" to the founder's Telegram (2026-11-27): print the header, send nothing.
-    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --*) echo "claude-notify: unknown option $1 (nothing sent; see claude-notify --help)" >&2; exit 0 ;;
     *) break ;;
   esac
@@ -101,11 +134,19 @@ if [ $# -gt 0 ]; then text="$*"; else text=$(cat); fi
 # A literal \n is a line break: dontAsk sessions are refused multi-line commands, so they send one line.
 text=${text//\\n/$'\n'}
 [ -n "$text" ] || { echo "claude-notify: empty message" >&2; exit 0; }
-[ -r "$ENV_FILE" ] || { echo "claude-notify: cannot read $ENV_FILE" >&2; exit 0; }
+parts=0 sent=0 err=""
+src=${CLAUDE_NOTIFY_SRC:-}
+[ -n "$src" ] || { [ -n "${CLAUDECODE:-}" ] && src=session; }
+[ -n "$src" ] || src=$(ps -o comm= -p "$PPID" 2>/dev/null | tr -d ' ') || true
+logged() { # log the message, then exit 0: every path past this point ends here
+  local tf; tf=$(mktemp 2>/dev/null) && printf '%s' "$text" >"$tf" && notify_log "$tf" "$html" "$buttons_file" "$parts" "$sent" "$err" "${src:-shell}"
+  rm -f "${tf:-}"; exit 0
+}
+[ -r "$ENV_FILE" ] || { err="cannot read $ENV_FILE"; echo "claude-notify: $err" >&2; logged; }
 
 key() { grep -m1 "^$1=" "$ENV_FILE" | cut -d= -f2- | tr -d "\"'\r"; }
 token=$(key TELEGRAM_BOT_TOKEN); chat=$(key TELEGRAM_CHAT_ID)
-[ -n "$token" ] && [ -n "$chat" ] || { echo "claude-notify: token or chat id missing in $ENV_FILE" >&2; exit 0; }
+[ -n "$token" ] && [ -n "$chat" ] || { err="token or chat id missing in $ENV_FILE"; echo "claude-notify: $err" >&2; logged; }
 
 # Telegram caps a message at 4096 characters. Plain mode keeps the old behaviour (3900-character parts);
 # HTML mode splits at line breaks, never inside a tag, and puts the buttons on the last part.
@@ -123,8 +164,12 @@ send() { # send <text> [reply_markup]
     args=("${args[@]/parse_mode=HTML/parse_mode=}")
     out=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" | curl -sS --max-time 20 -K - "${args[@]}" 2>&1) || true
   fi
-  if [[ "$out" == *'"ok":true'* ]]; then echo sent; [ -n "${CLAUDE_NOTIFY_VERBOSE:-}" ] && echo "$out"
-  else echo "claude-notify: Telegram refused or unreachable: ${out//$token/***}" | cut -c1-300 >&2; fi
+  parts=$((parts+1))
+  if [[ "$out" == *'"ok":true'* ]]; then sent=$((sent+1)); echo sent; [ -n "${CLAUDE_NOTIFY_VERBOSE:-}" ] && echo "$out"
+  else
+    [ -n "$err" ] || err=$(printf '%s' "${out//$token/***}" | tr '\n' ' ' | cut -c1-300)
+    echo "claude-notify: Telegram refused or unreachable: ${out//$token/***}" | cut -c1-300 >&2
+  fi
 }
 if [ "$html" = 1 ]; then
   dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
@@ -134,7 +179,8 @@ if [ "$html" = 1 ]; then
     if [ "$(basename "$f")" = "$last" ]; then send "$(cat "$f")" "$markup"; else send "$(cat "$f")" ""; fi
   done
 else
-  while [ ${#text} -gt 3900 ]; do send "${text:0:3900}" ""; text=${text:3900}; done
-  send "$text" "$markup"
+  rest=$text   # $text stays whole for the log
+  while [ ${#rest} -gt 3900 ]; do send "${rest:0:3900}" ""; rest=${rest:3900}; done
+  send "$rest" "$markup"
 fi
-exit 0
+logged

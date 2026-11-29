@@ -24,7 +24,7 @@ label_of() { local v="LABEL_${1//-/_}"; echo "${!v:-$1}"; }
 # marker, and the last line is "You need to: …" or "Nothing needed from you". title_of gives the routine a plain name.
 title_of() { local v="TITLE_${1//-/_}"; echo "${!v:-$1}"; }
 # 2026-10-27u format: line 1 marker (✅ ⏳ ⚠️ ❌) + plain result, line 2 "You need to: …" or "Nothing needed from you.", then ≤3 "• " bullets.
-notify() { local r; r=$(/usr/local/bin/claude-notify "$1" 2>&1) || true; logger -t claude-routine "notify ${name:-?}: ${r:-no answer from claude-notify}" 2>/dev/null || true; } # journal gets "sent" or the Bot API error (2026-10-27)
+notify() { local r; r=$(CLAUDE_NOTIFY_SRC="runner:${name:-?}" /usr/local/bin/claude-notify "$1" 2>&1) || true; logger -t claude-routine "notify ${name:-?}: ${r:-no answer from claude-notify}" 2>/dev/null || true; } # journal gets "sent" or the Bot API error (2026-10-27)
 now_ist() { TZ=${NOTIFY_TZ:-UTC} date '+%H:%M'; }
 # One lock per routine, so two starts of the same routine do not replace each other's run.
 L=/home/claude-agent/.cache/claude-routine; mkdir -p "$L"
@@ -205,7 +205,7 @@ if [ "$MODE" = print ]; then
   rc=0; out=$(timeout 600 "$claude" -p "$@" -- "$(cat "$prompt")" </dev/null 2>"$err") || rc=$?
   if [ $rc -eq 0 ] && [ -n "${out//[[:space:]]/}" ] && [[ "${out,,}" != *"hit your"*limit* ]]; then
     printf '%s\n' "$out"
-    printf '%s' "$out" | /usr/local/bin/claude-notify
+    printf '%s' "$out" | CLAUDE_NOTIFY_SRC="routine:$name" /usr/local/bin/claude-notify
     exit 0
   fi
   detail=$(printf '%s %s' "$out" "$(cat "$err")" | tr '\n' ' ' | cut -c1-200)

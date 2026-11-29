@@ -6,7 +6,10 @@
   tracker add "<title>" [--notes TXT] [--dry-run]   queue a new task (a new row)
   tracker unblock T-NNN [--note TXT]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
+  tracker list [--open] [--json]   every row: id | status | title | notes; read it before `add` so nothing is filed twice
   tracker set T-NNN --field COL --value TXT   one cell (not the id, Status, Holder, Environment, Run or Updated)
+  tracker note T-NNN "<text>" [--label L]   append `L <date>: text` (default Note) to the row's notes; new evidence for a filed task
+  tracker projects [--json]   every project conf with a tracker: name | code repo | base | tracker file (no --project)
   tracker park|cancel T-NNN --note TXT   his call to stop a task (not Blocked: `next` skips it) | reopen T-NNN [--note TXT]
   every command takes --project NAME (or $TRACKER_PROJECT) or --conf PATH.
 
@@ -838,6 +841,51 @@ def cmd_show(cfg, a):
     print(json.dumps(d, indent=1) if a.json else "\n".join(card_lines(cfg, t, a.task, d)))
 
 
+def cmd_list(cfg, a):
+    """Every row, one line each, so a writer can check a task is not already filed (telegram-triage, 2026-11-30)."""
+    t = fetch(cfg)[1]
+    ncol = notes_col(t, "", "")
+    out = []
+    for rec in sorted(t.rows(), key=t.order):
+        d = summary(t, rec)
+        if a.open and d["status"] in ("Done", "Cancelled"):
+            continue
+        d["notes"] = t.get(rec, ncol) if ncol else ""
+        out.append(d)
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return
+    for d in out:
+        note = " ".join(d["notes"].split())
+        print(f"{d['task']} | {d['status']} | {d['title']}" + (f" | {note[:160]}" + ("..." if len(note) > 160 else "") if note else ""))
+    print(f"{len(out)} rows" + (" (open only)" if a.open else ""))
+
+
+def cmd_projects(a):
+    """Each conf that names a tracker, first dir wins on a name clash, so a triage can map a repo to its project
+    (telegram-triage, 2026-11-30). A routine conf with no TRACKER_REPO (the triage itself) is not a project."""
+    seen, out = set(), []
+    for d in conf_dirs():
+        for f in sorted(os.listdir(d)):
+            name = f[:-5]
+            if not f.endswith(".conf") or name in seen:
+                continue
+            v = bash_vars(os.path.join(d, f), ["TRACKER_REPO", "TRACKER_PATH", "CODE_REPO", "WORK_BASE", "PAUSED"])
+            if not v.get("TRACKER_REPO") or not v.get("CODE_REPO"):
+                continue
+            seen.add(name)
+            out.append({"project": name, "code_repo": v["CODE_REPO"], "base": v.get("WORK_BASE", ""),
+                        "tracker": f"{v['TRACKER_REPO']}/{v.get('TRACKER_PATH', '')}", "paused": v.get("PAUSED") == "1"})
+    if not out:
+        raise Fail(2, f"no project confs in {conf_dirs() or 'any config dir (set TRACKER_CONF_DIR)'}")
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return 0
+    for o in out:
+        print(f"{o['project']} | {o['code_repo']} | {o['base']} | {o['tracker']}" + (" | paused" if o["paused"] else ""))
+    return 0
+
+
 def holder_cmd(cfg, a, label, edit, allow_unheld=False, touch=True):
     """A holder-only write: the claim is looked up and the row's Holder re-checked inside the compare-and-swap."""
     pre = find_claim(cfg, a.task)[0]
@@ -1110,6 +1158,25 @@ def cmd_set(cfg, a):
     print(f"set {a.task} {col}" if changed else f"{a.task} {col} unchanged")
 
 
+def cmd_note(cfg, a):
+    """`<label> <date>: <text>` appended to the row's notes, inside the compare-and-swap: new evidence for a task already filed
+    (telegram-triage, 2026-11-30), without a read-then-overwrite that loses a write made in between. A line already there is skipped."""
+    text = " ".join((a.text or "").split())
+    if not text:
+        raise Fail(2, "tracker note needs the text")
+    label = " ".join((a.label or "Note").split())
+
+    def fn(t):
+        rec = need_row(t, a.task)
+        col = notes_col(t, text, "or use tracker set")
+        if f": {text}" in t.get(rec, col):
+            return False, False
+        append_note(t, rec, label, text)
+        return True, True
+    added = mutate(cfg, f"tracker: note {a.task} ({identity(cfg)[2]})", fn)[0]
+    print(f"noted {a.task}" if added else f"{a.task} already has that note")
+
+
 def cmd_check(args):
     gd = git_dir(os.getcwd())
     claim = gd and read_claim(gd)
@@ -1149,21 +1216,28 @@ def main(argv=None):
     add("check").add_argument("task", nargs="?")
     n = add("add")
     n.add_argument("title"), n.add_argument("--notes"), n.add_argument("--dry-run", action="store_true")
+    li = add("list")
+    li.add_argument("--open", action="store_true"), li.add_argument("--json", action="store_true")
     w = add("show")
     w.add_argument("task"), w.add_argument("--json", action="store_true")
     u = add("unblock")
     u.add_argument("task"), u.add_argument("--note")
     s = add("set")
     s.add_argument("task"), s.add_argument("--field", required=True), s.add_argument("--value", required=True)
+    nt = add("note")
+    nt.add_argument("task"), nt.add_argument("text"), nt.add_argument("--label")
     for name in ("park", "cancel"):
         x = add(name)
         x.add_argument("task"), x.add_argument("--note", required=True)
     o = add("reopen")
     o.add_argument("task"), o.add_argument("--note")
+    add("projects").add_argument("--json", action="store_true")
     try:
         args = p.parse_args(argv)
         if args.cmd == "check":
             return cmd_check(args)
+        if args.cmd == "projects":
+            return cmd_projects(args)
         cfg = load_conf(args)
         globals()["cmd_" + args.cmd](cfg, args)
         return 0

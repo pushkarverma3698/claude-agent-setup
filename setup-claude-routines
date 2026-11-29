@@ -81,6 +81,10 @@ HOST="$AGENT_RULES_HOST"
 OVERLAY="${AGENT_OVERLAY_DIR:-}"
 DEFS="${ROUTINE_CONF_DIR:-${OVERLAY:+$OVERLAY/claude-routines}}"
 [ -n "$DEFS" ] && [ -d "$DEFS" ] || { echo "setup-claude-routines: no routine folder: set AGENT_OVERLAY_DIR or ROUTINE_CONF_DIR" >&2; exit 64; }
+# Installed bytes = merged bytes: refuse a stale or unmerged checkout of this repo, the definitions or the overlay.
+fresh_or_die "$HERE" claude-notify routine-verdict routine-policy setup-claude-routines lib routines
+fresh_or_die "$DEFS" .
+[ -z "$OVERLAY" ] || [ ! -d "$OVERLAY/routines" ] || fresh_or_die "$OVERLAY" routines
 
 # check_goal <name> <goal> <mode> <prompt-file>: /goal needs a turn cap, a --bg session, and fits 4000 characters with the prompt.
 check_goal() {
@@ -175,6 +179,11 @@ put_stdin() { # put_stdin <mode> <dest>, content on stdin
   local tmp; tmp=$(mktemp); cat >"$tmp"; put "$1" "$2" "$tmp"; rm -f "$tmp"
 }
 r="$STAGE/routines"
+# The Telegram send log (claude-notify as each user, the jobs bot as its own user) that telegram-log reads:
+# group users holds claude-agent and the bot's user, setgid keeps that group on new files, files are 0640.
+tl=/var/log/telegram
+[ -d "$tl" ] || { mkdir -p "$tl"; echo "  made $tl"; }
+[ "$(stat -c '%a %U:%G' "$tl" 2>/dev/null)" = "2770 root:users" ] || { chown root:users "$tl"; chmod 2770 "$tl"; echo "  set $tl to 2770 root:users"; }
 put 755 /usr/local/bin/claude-notify "$STAGE/claude-notify"
 put 755 /usr/local/bin/routine-verdict "$STAGE/routine-verdict"
 for f in "$r"/bin/*; do

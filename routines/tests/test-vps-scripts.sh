@@ -25,6 +25,7 @@ case "$cmd" in
     sed -e "s#/usr/local/bin#$ROOT/usr/local/bin#g" -e "s#/etc/systemd/system#$ROOT/etc/systemd/system#g" \
         -e "s#/etc/claude-routines#$ROOT/etc/claude-routines#g" -e "s#/home/claude-agent#$ROOT/home/claude-agent#g" \
         -e "s#/var/lib/systemd#$ROOT/var/lib/systemd#g" -e "s#/etc/needrestart#$ROOT/etc/needrestart#g" \
+        -e "s#/var/log/telegram#$ROOT/var/log/telegram#g" \
         -e 's#"${rearm\[@\]}"#${rearm[@]+"${rearm[@]}"}#' |   # bash 3.2 (macOS) trips on an empty array under set -u; the VPS has bash 5
      eval "${cmd#sudo -n }" ;;
   *) cat >/dev/null ;;
@@ -47,7 +48,7 @@ printf 'AGENT_RULES_HOST=fake\n' >"$T/env"
 run() {
   mkdir -p "$T/home/.claude/hooks"
   # HOME is a temp dir: routine-policy --install writes under ~/.claude/hooks
-  HOME="$T/home" PATH="$T/bin:$PATH" ROOT="$R" CALLS="$T/calls.log" AGENT_SETUP_ENV="$T/env" ROUTINE_CONF_DIR="$T/defs" \
+  HOME="$T/home" PATH="$T/bin:$PATH" ROOT="$R" ROUTINES_ALLOW_UNMERGED=1 CALLS="$T/calls.log" AGENT_SETUP_ENV="$T/env" ROUTINE_CONF_DIR="$T/defs" \
     bash "$REPO/setup-claude-routines" >"$T/out" 2>&1; echo "$?"
 }
 mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
@@ -105,4 +106,24 @@ files=$(for f in $bins; do echo "$REPO/routines/bin/$f"; done; for f in $units; 
 ! grep -lniE 'oplify|founderos|bachelor|bh-verify|applyqa' $files >/dev/null && ok "no private names in the seven scripts or nine units" || bad "private name in: $(grep -lniE 'oplify|founderos|bachelor|bh-verify|applyqa' $files)"
 grep -q -- '--permission-mode $mode' "$REPO/routines/bin/claude-remote-serve" && grep -q 'REMOTE_PERMISSION_MODE:-bypassPermissions' "$REPO/routines/bin/claude-remote-serve" && ok "phone sessions spawn in bypassPermissions" || bad "remote-control permission mode not passed"
 grep -q 'HOST_LABEL' "$REPO/routines/bin/claude-remote-serve" && grep -q 'REVIEW_KEEP' "$REPO/routines/bin/claude-clutter-clean" && ok "host label and keep-list are read from routines.env" || bad "routines.env keys missing"
+# fresh_or_die: a checkout that differs from origin's default branch (origin/HEAD, here "trunk") is refused with exit 65
+G="$T/guard"; mkdir -p "$G"; git -C "$G" init -q --bare origin.git
+gc() { git -C "$1" -c user.email=t@t -c user.name=t "${@:2}"; }
+git -C "$G" clone -q origin.git wc 2>/dev/null; w="$G/wc"
+mkdir -p "$w/claude-routines" && echo a >"$w/claude-routines/x.conf"
+gc "$w" add -A && gc "$w" commit -qm init && gc "$w" push -q origin HEAD:trunk 2>/dev/null
+git -C "$w" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+grc() { ( . "$REPO/lib/agent-env.sh"; fresh_or_die "$@" ) >"$T/g.out" 2>&1; echo "$?"; }
+[ "$(grc "$w/claude-routines" .)" = 0 ] && ok "guard: a checkout equal to origin/HEAD passes" || bad "guard refused a clean checkout: $(cat "$T/g.out")"
+echo b >"$w/claude-routines/x.conf"
+[ "$(grc "$w/claude-routines" .)" = 65 ] && grep -q 'x.conf' "$T/g.out" && ok "guard: an uncommitted change is refused and named" || bad "guard let an edited file through"
+git -C "$w" checkout -q -- . && echo n >"$w/claude-routines/new.conf"
+[ "$(grc "$w/claude-routines" .)" = 65 ] && grep -q 'new.conf' "$T/g.out" && ok "guard: an untracked file is refused" || bad "guard let an untracked file through"
+rm "$w/claude-routines/new.conf"
+git clone -q "$G/origin.git" "$G/other" 2>/dev/null && git -C "$G/other" checkout -q trunk 2>/dev/null
+echo c >"$G/other/claude-routines/x.conf" && gc "$G/other" commit -qam newer && gc "$G/other" push -q origin HEAD:trunk 2>/dev/null
+[ "$(grc "$w/claude-routines" .)" = 65 ] && grep -q 'origin/trunk' "$T/g.out" && ok "guard: a checkout behind origin/HEAD is refused" || bad "guard let a stale checkout through: $(cat "$T/g.out")"
+[ "$(ROUTINES_ALLOW_UNMERGED=1 grc "$w/claude-routines" .)" = 0 ] && ok "guard: ROUTINES_ALLOW_UNMERGED=1 installs a branch on purpose" || bad "guard ignored ROUTINES_ALLOW_UNMERGED"
+[ "$(grc "$T/defs" .)" = 0 ] && ok "guard: a folder outside git is skipped" || bad "guard refused a non-git folder"
+[ -d "$R/var/log/telegram" ] && ok "telegram log folder made" || bad "no /var/log/telegram"
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }
