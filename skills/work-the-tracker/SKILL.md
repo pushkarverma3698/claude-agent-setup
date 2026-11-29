@@ -1,6 +1,6 @@
 ---
 name: work-the-tracker
-description: Use when told "work the tracker" (phone, laptop or a scheduled routine), or asked to pick up the next task from a project's task tracker. Runs `tracker next`, claims one task, builds it to a reviewed PR, and records progress in the tracker so no two sessions work the same task. Also use when he gives an idea to queue ("idea: ... for BH", "add task: ... to oplify", "later: ...", "remember to build ..."): `tracker add` puts it in that project's tracker. And when he answers a blocked task ("T-160: take it over", "T-143: restore boosts and credits"): `tracker unblock`.
+description: Use when told "work the tracker" (phone, laptop or a scheduled routine), or asked to pick up the next task from a project's task tracker. Runs `tracker next`, claims one task, builds it to a reviewed PR, and records progress in the tracker so no two sessions work the same task. Also use when he gives an idea to queue ("idea: ... for BH", "add task: ... to oplify", "later: ...", "remember to build ..."): `tracker add` puts it in that project's tracker. And when he answers a blocked task ("T-160: take it over", "T-143: restore boosts and credits"): `tracker unblock`. And when he parks, cancels, reopens or edits one ("park T-303", "cancel T-210", "reopen T-155"): `tracker park|cancel|reopen|set`.
 ---
 
 # Work the tracker
@@ -61,9 +61,19 @@ A task with nothing about what done looks like is filed Blocked, and so is one w
 
 ## Answering a blocked task
 
-Triggers: he replies to a "Needs you" item with a task id and an answer ("T-160: take it over", "T-303: park it", "T-143: restore boosts and credits").
+Triggers: he replies to a "Needs you" item with a task id and an answer ("T-160: take it over", "T-143: restore boosts and credits"). "Park it", "later" or "drop it" is not an answer: see the next section.
 
 1. `tracker unblock --conf /etc/claude-routines/<name>.conf T-160 --note "<his answer>"`. The answer lands in the notes column as `Answer <date>: …` for the next builder. A row with a branch becomes a leftover, so the next build resumes that branch first.
 2. Reply in one line with what it printed.
 
 A block whose reason is plainly gone (the work it waited on is merged or saved) may be unblocked without asking; say so in the reply.
+
+## Parking, cancelling, reopening or editing a task
+
+Triggers: "park T-303", "T-303: later", "cancel T-210", "drop it", "reopen T-155", "T-155 broke again", "change T-404's next step to …".
+
+- `tracker park T-303 --note "<his reason>"`: he wants it later. `tracker cancel T-210 --note "<his reason>"`: he does not want it. Both clear the holder, keep the branch, and `next` skips the row without listing it as Blocked. Neither is Done, so a task that depends on it keeps waiting.
+- `tracker reopen T-155 [--note "<what he said>"]`: a Parked, Cancelled or Done task comes back. With a branch it is a leftover (resumed first); without one it is Not started. Reopening a Done task clears its Branch and PR, so the next build starts fresh.
+- `tracker set T-404 --field "Next step" --value "<text>"`: one cell of any column except the id, Status and the lease columns (Holder, Environment, Run, Updated). Status changes only through a command.
+
+Park or cancel only on his word; a task you cannot build is `tracker block`. Reply in one line with what it printed.
