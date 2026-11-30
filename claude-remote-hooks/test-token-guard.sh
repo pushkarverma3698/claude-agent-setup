@@ -135,7 +135,8 @@ run allow "$(b "ci-run 84 > /tmp/ci-run-84.log 2>&1")" "ci-run itself runs"
 mkdir -p "$T/bin"; cat >"$T/bin/gh" <<'GH'
 #!/bin/bash
 [ "$2" = view ] && grep -q -- '--json body' <<<"$*" && { printf '%b\n' "${FAKE_BODY-Closes T-1\n$REST}"; exit 0; }
-[ "$2" = view ] && { echo "https://github.com/acme/task-api/pull/$3 $FAKE_BASE abc1234def5678"; exit 0; }
+[ "$2" = view ] && grep -q -- '--json headRefName' <<<"$*" && { echo "${FAKE_HEAD-feat/t1-x}"; exit 0; }
+[ "$2" = view ] && { echo "https://github.com/${FAKE_REPO-acme/task-api}/pull/$3 $FAKE_BASE abc1234def5678"; exit 0; }
 [ "$1" = api ] && grep -q '/compare/' <<<"$*" && { echo "$FAKE_CMP"; exit 0; }
 [ "$1" = api ] && { grep -q 'commits/abc1234def5678/status' <<<"$*" && echo "${FAKE_CI-success}"; exit 0; }
 echo "MERGED $3"
@@ -180,6 +181,33 @@ lap allow beta "gh pr merge 12 -R someone/scripts --squash" "other repos untouch
 lap deny  beta "gh pr merge -R $BH --squash" "merge of the current branch's PR checked too"
 w=$(printf '%s' "$(b "gh pr merge --squash -R $BH")" | python3 "$H" | jq -r .hookSpecificOutput.updatedInput.command)
 grep -q 'gh pr view  -R' <<<"$w" && ! grep -q 'view --squash' <<<"$w" && echo "ok   VPS wrapper reads the current branch's PR, not '--squash'" || { echo "FAIL no-number merge wrapper: $w"; fail=1; }
+# 2026-11-30: the ship skill has the session promote beta -> main, but every merge into a later base was refused.
+# A promotion merges there only from a chore/promote-* head, with --merge and --match-head-commit <full sha>.
+SO=solo-co/solo; SHA=0123456789abcdef0123456789abcdef01234567; PM="--merge --match-head-commit $SHA"
+FAKE_HEAD=chore/promote-x lap allow main "gh pr merge 9 -R $SO $PM" "promotion merge into main allowed"
+FAKE_HEAD=chore/promote-x lap allow main "gh pr merge 9 -R $SO -m --match-head-commit=$SHA --delete-branch" "promotion merge with -m and --match-head-commit= allowed"
+FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $SO --squash --match-head-commit $SHA" "promotion squash into main refused"
+FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $SO --merge" "promotion merge without --match-head-commit refused"
+FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $SO --merge --match-head-commit ${SHA:0:7}" "promotion merge pinned to a short sha refused"
+FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $SO $PM --admin" "promotion merge with --admin refused"
+FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $SO $PM --auto" "promotion merge with --auto refused"
+FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $SO $PM && gh pr merge 10 -R $SO --squash" "each merge's own flags are read: a second squash into main refused"
+FAKE_HEAD=feat/t1-x lap deny main "gh pr merge 9 -R $SO $PM" "non-promotion head into main refused even with promotion flags"
+FAKE_HEAD= lap deny main "gh pr merge 9 -R $SO $PM" "unknown head into main refused"
+FAKE_HEAD=feat/t1-x lap allow beta "gh pr merge 9 -R $SO --squash" "task merge into the first base unchanged"
+o=$(printf '%s' "$(b "gh pr merge 9 -R $SO --merge")" | FAKE_BASE=main FAKE_HEAD=chore/promote-x PATH="$T/bin:$PATH" python3 "$H" --pr-only 2>&1 >/dev/null)
+grep -q -- "--merge --match-head-commit <full head sha>" <<<"$o" && echo "ok   msg   promotion refusal names the flags" || { echo "FAIL promotion msg: $o"; fail=1; }
+vp() { # vp <expect: merged|refused> <head> <base> <merge command> <label>: the VPS wrapper at run time
+  w=$(printf '%s' "$(b "$4")" | python3 "$H" | jq -r .hookSpecificOutput.updatedInput.command)
+  o=$(FAKE_REPO=$SO FAKE_HEAD=$2 FAKE_BASE=$3 PATH="$T/bin:$PATH" bash -c "$w" 2>&1); r=$?
+  case "$1" in merged) [ $r -eq 0 ] && grep -q "MERGED 9" <<<"$o" ;; refused) [ $r -ne 0 ] && ! grep -q MERGED <<<"$o" && grep -q 'merge refused' <<<"$o" ;; esac \
+    && echo "ok   VPS $1  $5" || { echo "FAIL VPS $1  $5 (rc=$r $o)"; fail=1; }
+}
+vp merged  chore/promote-x main "gh pr merge 9 -R $SO $PM" "promotion merge into main runs"
+vp refused feat/t1-x       main "gh pr merge 9 -R $SO $PM" "non-promotion head into main refused at run time"
+vp refused chore/promote-x main "gh pr merge 9 -R $SO --squash" "promotion squash into main refused at run time"
+vp refused chore/promote-x main "gh pr merge 9 -R $SO --merge" "promotion merge without a pinned sha refused at run time"
+vp merged  feat/t1-x       beta "gh pr merge 9 -R $SO $PM" "promotion flags into the first base still merge"
 # claim before push (2026-10-29: T-247 built twice): a task-repo feat/t<id>-* push needs the branch on GitHub already
 G="$T/gh/acme/task-api.git"; mkdir -p "$G"; git init -q --bare "$G"
 git init -q "$T/tr" && git -C "$T/tr" remote add origin "$G" && git -C "$T/tr" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
