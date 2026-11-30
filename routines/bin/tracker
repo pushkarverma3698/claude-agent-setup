@@ -696,7 +696,7 @@ def cmd_next(cfg, a):
         try:
             run_notify(cfg, f"DEFAULT TAKEN {cfg['PROJECT']} (no reply in 48h, it can be undone)\n"
                        + "\n".join(f"{i} - {title}: {d}" for i, title, d in taken)
-                       + "\nWrong? Reply with the id and what you want instead.")
+                       + "\nWrong? Say so in the Claude app: the id and what you want instead.")
         except Fail as e:
             log(str(e))
     old = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
@@ -1332,7 +1332,7 @@ def cmd_needs(a):
     else:
         print("\n".join(x for _, x in out) or "nothing waits")
     if a.send and out and notify:
-        run_notify(notify, f"NEEDS YOU: {len(out)} waiting, oldest first. Reply `<project> T-n: ok` to take the default, or your answer.\n\n"
+        run_notify(notify, f"NEEDS YOU: {len(out)} waiting, oldest first. Answer in the Claude app: `<project> T-n: ok` takes the default, or your own answer.\n\n"
                    + "\n\n".join(x for _, x in out))
 
 
