@@ -129,6 +129,19 @@ def promotion_refusal(repo, n, base, head, args):
     return None
 
 
+# A sync (main -> beta) brings a later base back into the merge base after a promotion. Its body names no task, so
+# it skips the task-line body check, under the same flags as a promotion (2026-11-30: FounderOS #1392 was refused
+# for a missing `Closes T-NNN`, so a person had to merge it).
+def sync_refusal(repo, n, head, args):
+    """None for a sync this guard lets skip the body check; a reason when the head is a later base with the wrong
+    flags; False when the PR is no sync (the body check applies)."""
+    if head not in PR_BASES[repo][1:]:
+        return False
+    if not promotion_sha(args):
+        return f"merge refused: sync PR {n or '(current branch)'} from {head} merges only with {PROMOTION_FLAGS}."
+    return None
+
+
 def check_merge_now(cmd, cwd):
     """The laptop's merge guard (--pr-only): read the PR's base before the command runs. No rewrite, so
     the laptop's permission prompts still see the command. Fails closed in a guarded repo."""
@@ -158,7 +171,17 @@ def check_merge_now(cmd, cwd):
                  f"`{PR_BASES[repo][0]}`.")
         # a promotion carries tasks that already passed this check on their own PRs, and a promotion body names no
         # single task (2026-11-30: FounderOS #1394 had the right flags and was refused for a missing `Closes T-NNN`)
-        if repo in TASK_LINE_REPOS and base not in PR_BASES[repo][1:]:
+        sync = False
+        if repo in TASK_LINE_REPOS and base == PR_BASES[repo][0]:
+            try:
+                head = subprocess.run(args + ["--json", "headRefName", "-q", ".headRefName"], **run).stdout.strip()
+            except Exception:
+                head = ""  # allow-failopen: an unknown head is no sync, so the body check applies
+            why = sync_refusal(repo, n, head, margs)
+            if why:
+                deny(why)
+            sync = why is None
+        if repo in TASK_LINE_REPOS and base not in PR_BASES[repo][1:] and not sync:
             try:
                 body = subprocess.run(["gh", "pr", "view", out[0], "--json", "body", "-q", ".body"], **run).stdout
             except Exception:
@@ -204,9 +227,12 @@ def guard_merge(cmd, cwd, hook_file):
     # the body check is the hook's body_missing(), so the wrapper and the laptop apply the same rule
     me = f"{shlex.quote(sys.executable)} {shlex.quote(hook_file)}"
     # a later base skips the body check (a promotion; anything else there is already refused by the base check)
-    body = lambda n: (f"{later}) ;; " if later else "") + "".join(
-        f'*/{r}/pull/*) gh pr view {n}{rflag} --json body -q .body | {me} --check-body {r} {n} >&2 || _ok=0 ;; '
-        for r in TASK_LINE_REPOS)
+    # and a sync (head = a later base, promotion flags) skips it too
+    chk = lambda n, r: f'gh pr view {n}{rflag} --json body -q .body | {me} --check-body {r} {n} >&2 || _ok=0'
+    synced = lambda n, r: (f'_p=$(gh pr view {n}{rflag} --json headRefName -q .headRefName); case "$_p" in '
+                           f'{"|".join(PR_BASES[r][1:])}) ;; *) {chk(n, r)} ;; esac') if PR_BASES[r][1:] else chk(n, r)
+    body = lambda n, a: (f"{later}) ;; " if later else "") + "".join(
+        f'*/{r}/pull/*) {synced(n, r) if promotion_sha(a) else chk(n, r)} ;; ' for r in TASK_LINE_REPOS)
     status = lambda n: "".join(
         f'*/{r}/pull/*) _r=${{_b#https://github.com/}}; '
         f'_c=$(gh api "repos/${{_r%%/pull/*}}/commits/$_h/status" -q \'{status_q(c)}\'); [ "$_c" = success ] || '
@@ -219,6 +245,6 @@ def guard_merge(cmd, cwd, hook_file):
         f'case "$_b" in {ok}) ;; {promo(n, a)}{guarded}|"") _ok=0; echo "token-guard: merge refused: PR {n} targets '
         f'${{_b##* }}; merge only into the repo\'s merge base (the first base in routine-policy.json)" >&2 ;; esac; '
         f'case "$_b" in {status(n)}esac; '
-        f'case "$_b" in {body(n)}esac; '
+        f'case "$_b" in {body(n, a)}esac; '
         for n, a in calls)
     return f"_ok=1; {checks}[ \"$_ok\" = 1 ] && {{ {cmd}\n}}"
