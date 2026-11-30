@@ -1,0 +1,13 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# Merges non-draft PRs whose checks are all green, in the AUTOMERGE repos of routines.env (routines/bin/pr-automerge).
+[Unit]
+Description=Merge finished PRs on green CI (AUTOMERGE repos)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/pr-automerge
+TimeoutStartSec=15min

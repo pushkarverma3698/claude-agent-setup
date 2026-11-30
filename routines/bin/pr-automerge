@@ -1,0 +1,116 @@
+#!/bin/bash
+# pr-automerge [--dry-run]   (hourly, pr-automerge.timer)
+# Merges finished PRs so nobody has to press the button. Opt-in per repo: AUTOMERGE in /etc/claude-routines/routines.env,
+# space-separated `owner/repo` entries; `owner/repo:promote` also merges promotions into the repo's later bases.
+# The bases come from the token guard's routine-policy.json (bases[0] = integration branch, later ones = promotion
+# targets), so this script and the guard read one rule set. A PR merges only when ALL of these hold:
+#   - open, not a draft, not from a fork, no `hold` or `do-not-merge` label
+#   - mergeStateStatus CLEAN (BEHIND, DIRTY, BLOCKED, UNSTABLE: skipped; the author updates the branch)
+#   - every check run and commit status on the head commit finished green (success, skipped, neutral), at least one,
+#     and the policy's `status` context (a local CI runner) among them when the repo has one
+#   - into bases[0]: the guard's body check passes (`token-guard.py --check-body`). Squash, or --merge when the head is
+#     a later base (the main -> beta sync PR, which a squash would strand)
+#   - into a later base: the repo carries `:promote`, the head is chore/promote-*, and it merges with
+#     `--merge --match-head-commit <sha>`: the same flags the guard demands of a session (never --squash, --auto, --admin)
+# Each merge pins --match-head-commit to the sha whose checks were read, so a push after the read fails the merge.
+# One Telegram per run lists what merged; a green PR refused for its body is sent once per head sha.
+# --dry-run prints each decision and merges, sends and writes nothing.
+# 2026-11-30: finished PRs waited for the founder to merge them (the promotion skill opened them as drafts, the guard
+# refused promotion merges until claude-agent-setup#58, and nothing merged on a schedule).
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+set -uo pipefail
+[ -n "${AUTOMERGE_NO_SUDO:-}" ] || [ "$(id -un)" = claude-agent ] || exec sudo -n -u claude-agent -H "$0" "$@"
+dry=0; [ "${1:-}" = --dry-run ] && dry=1
+ENVF=${AUTOMERGE_ENV:-/etc/claude-routines/routines.env}
+POLICY=${AUTOMERGE_POLICY:-/opt/agent-rules/hooks/routine-policy.json}
+GUARD=${AUTOMERGE_GUARD:-/opt/agent-rules/hooks/token-guard.py}
+S=${AUTOMERGE_STATE_DIR:-/home/claude-agent/.cache/pr-automerge}
+PAUSE_S=${AUTOMERGE_UNKNOWN_WAIT:-5}
+[ $dry = 1 ] || mkdir -p "$S"
+rc=0; merged=()
+
+say() { echo "pr-automerge: $*"; }
+[ -n "${AUTOMERGE+x}" ] || { [ ! -f "$ENVF" ] || AUTOMERGE=$(set +u; source "$ENVF" >/dev/null 2>&1; echo "${AUTOMERGE:-}"); }
+[ -n "${AUTOMERGE:-}" ] || { say "nothing to do: no AUTOMERGE repos in $ENVF"; exit 0; }
+[ -r "$POLICY" ] || { say "no policy file $POLICY: merging nothing" >&2; exit 1; }
+
+notify_once() { # notify_once <marker> <text>
+  [ ! -e "$S/$1" ] || return 0
+  if [ $dry = 1 ]; then say "would notify ($1): $2"; return 0; fi
+  if [[ "$(claude-notify "$2" 2>&1)" == *sent* ]]; then : >"$S/$1"; else say "notify failed ($1); next run" >&2; fi
+}
+
+# checks_green <rollup json> <required status context or ''>: exit 0 when every check is done and green
+checks_green() {
+  jq -e --arg need "$2" '
+    def ok: if .__typename == "StatusContext" then .state == "SUCCESS"
+            else .status == "COMPLETED" and (.conclusion | IN("SUCCESS", "SKIPPED", "NEUTRAL")) end;
+    length > 0 and all(.[]; ok)
+    and ($need == "" or any(.[]; .__typename == "StatusContext" and .context == $need and .state == "SUCCESS"))' <<<"$1" >/dev/null
+}
+
+# decide <repo> <promote 0|1> <pr json> <bases json> <need status> <squash ok 0|1>: prints "merge <flags>" or "skip <why>"
+decide() {
+  local repo=$1 promote=$2 pr=$3 bases=$4 need=$5 squash=$6 n base head sha state
+  n=$(jq -r .number <<<"$pr"); base=$(jq -r .baseRefName <<<"$pr"); head=$(jq -r .headRefName <<<"$pr")
+  sha=$(jq -r .headRefOid <<<"$pr"); state=$(jq -r .mergeStateStatus <<<"$pr")
+  [ "$(jq -r .isDraft <<<"$pr")" = false ] || { echo "skip draft"; return; }
+  [ "$(jq -r .isCrossRepository <<<"$pr")" = false ] || { echo "skip from a fork"; return; }
+  jq -e '[.labels[]?.name] | any(IN("hold", "do-not-merge"))' <<<"$pr" >/dev/null && { echo "skip held by label"; return; }
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "skip no head sha"; return; }
+  local first; first=$(jq -r '.[0]' <<<"$bases")
+  local later=0; jq -e --arg b "$base" '.[1:] | index($b)' <<<"$bases" >/dev/null && later=1
+  if [ "$base" != "$first" ] && [ $later = 0 ]; then echo "skip base $base is not in the policy"; return; fi
+  [ "$state" = CLEAN ] || { echo "skip merge state $state"; return; }
+  checks_green "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$need" || { echo "skip checks not all green"; return; }
+  if [ $later = 1 ]; then
+    [ "$promote" = 1 ] || { echo "skip promotion into $base is not opted in (owner/repo:promote)"; return; }
+    [[ "$head" == chore/promote-* ]] || { echo "skip only a chore/promote-* head merges into $base"; return; }
+    echo "merge --merge --match-head-commit $sha"; return
+  fi
+  if jq -e --arg h "$head" '.[1:] | index($h)' <<<"$bases" >/dev/null; then   # main -> beta sync: keep main's commits
+    echo "merge --merge --match-head-commit $sha"; return
+  fi
+  local why; why=$(jq -r '.body // ""' <<<"$pr" | python3 "$GUARD" --check-body "$repo" "$n" 2>&1) \
+    || { echo "body ${why:-token-guard refused the body}"; return; }
+  if [ "$squash" = 1 ]; then echo "merge --squash --match-head-commit $sha"; else echo "merge --merge --match-head-commit $sha"; fi
+}
+
+FIELDS=number,title,isDraft,isCrossRepository,labels,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,body,url
+for entry in $AUTOMERGE; do
+  repo=${entry%%:*}; promote=0; [ "$entry" = "$repo:promote" ] && promote=1
+  bases=$(jq -c --arg r "$repo" '.repos[$r].bases // empty' "$POLICY" 2>/dev/null)
+  [ -n "$bases" ] || { say "skip $repo: not in $POLICY"; continue; }
+  need=$(jq -r --arg r "$repo" '.repos[$r].status // ""' "$POLICY")
+  squash=$(gh api "repos/$repo" --jq 'if .allow_squash_merge then 1 else 0 end' 2>/dev/null) || { say "skip $repo: gh api failed" >&2; rc=1; continue; }
+  prs=$(gh pr list -R "$repo" --state open --limit 100 --json number 2>/dev/null) || { say "skip $repo: gh pr list failed" >&2; rc=1; continue; }
+  for n in $(jq -r '.[].number' <<<"$prs"); do
+    pr=$(gh pr view "$n" -R "$repo" --json "$FIELDS" 2>/dev/null) || { say "$repo#$n: gh pr view failed" >&2; rc=1; continue; }
+    if [ "$(jq -r .mergeStateStatus <<<"$pr")" = UNKNOWN ]; then   # GitHub computes it lazily; the first read starts it
+      sleep "$PAUSE_S"; pr=$(gh pr view "$n" -R "$repo" --json "$FIELDS" 2>/dev/null) || continue
+    fi
+    d=$(decide "$repo" "$promote" "$pr" "$bases" "$need" "$squash")
+    case "$d" in
+      skip\ *) say "$repo#$n: ${d#skip }" ;;
+      body\ *) say "$repo#$n: green but ${d#body }"
+               notify_once "body-${repo//\//_}-$n-$(jq -r .headRefOid <<<"$pr")" \
+                 "Auto-merge held $repo#$n: checks are green but the PR body fails the guard's check. ${d#body token-guard: }" ;;
+      merge\ *)
+        flags=${d#merge }
+        if [ $dry = 1 ]; then say "$repo#$n: would gh pr merge $flags"; continue; fi
+        # shellcheck disable=SC2086 # flags are this script's own words
+        if out=$(gh pr merge "$n" -R "$repo" $flags 2>&1); then
+          say "$repo#$n: merged ($flags)"
+          merged+=("$repo#$n $(jq -r '.baseRefName + " <- " + .headRefName' <<<"$pr"): $(jq -r .title <<<"$pr")")
+        else
+          say "$repo#$n: merge failed: $out" >&2; rc=1
+        fi ;;
+    esac
+  done
+done
+
+if [ ${#merged[@]} -gt 0 ]; then
+  msg="Auto-merged ${#merged[@]} PR(s) on green CI:"; for m in "${merged[@]}"; do msg+=$'\n'"- $m"; done
+  claude-notify "$msg" >/dev/null 2>&1 || true
+fi
+exit $rc
