@@ -218,6 +218,16 @@ FAKE_BODY='## What changed' FAKE_HEAD=feat/t1-x lap deny beta "gh pr merge 9 -R 
 FAKE_BODY='## What changed' VR=$ST vp merged  chore/promote-x main "gh pr merge 9 -R $ST $PM" "task-line promotion merge runs at run time"
 FAKE_BODY='## What changed' VR=$ST vp refused feat/t1-x       beta "gh pr merge 9 -R $ST --squash" "task-line merge without a task line refused at run time"
 FAKE_BODY='## What changed' VR=$ST vp refused feat/t1-x       main "gh pr merge 9 -R $ST $PM" "task-line non-promotion head into main refused at run time"
+# a sync (main -> beta) after a promotion names no task either (2026-11-30: FounderOS #1392)
+FAKE_BODY='## What changed' FAKE_HEAD=main lap allow beta "gh pr merge 9 -R $ST $PM" "task-line sync from main needs no task line"
+FAKE_BODY='## What changed' FAKE_HEAD=main lap deny  beta "gh pr merge 9 -R $ST --squash" "task-line sync squash refused"
+FAKE_BODY='## What changed' FAKE_HEAD=main lap deny  beta "gh pr merge 9 -R $ST --merge" "task-line sync without a pinned sha refused"
+FAKE_BODY='## What changed' FAKE_HEAD=feat/t1-x lap deny beta "gh pr merge 9 -R $ST $PM" "promotion flags do not excuse a task PR's body"
+o=$(printf '%s' "$(b "gh pr merge 9 -R $ST --squash")" | FAKE_BASE=beta FAKE_HEAD=main FAKE_BODY=x PATH="$T/bin:$PATH" python3 "$H" --pr-only 2>&1 >/dev/null)
+grep -q "sync PR 9 from main merges only with" <<<"$o" && echo "ok   msg   sync refusal names the flags" || { echo "FAIL sync msg: $o"; fail=1; }
+FAKE_BODY='## What changed' VR=$ST vp merged  main      beta "gh pr merge 9 -R $ST $PM" "task-line sync merges at run time"
+FAKE_BODY='## What changed' VR=$ST vp refused main      beta "gh pr merge 9 -R $ST --squash" "task-line sync squash without a task line refused at run time"
+FAKE_BODY='## What changed' VR=$ST vp refused feat/t1-x beta "gh pr merge 9 -R $ST $PM" "promotion flags do not excuse a task PR's body at run time"
 # claim before push (2026-10-29: T-247 built twice): a task-repo feat/t<id>-* push needs the branch on GitHub already
 G="$T/gh/acme/task-api.git"; mkdir -p "$G"; git init -q --bare "$G"
 git init -q "$T/tr" && git -C "$T/tr" remote add origin "$G" && git -C "$T/tr" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
