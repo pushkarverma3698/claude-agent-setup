@@ -30,5 +30,6 @@ jobs:
       - run: bash routines/tests/test-claude-bgd.sh
       - run: python3 routines/ready/test_routine_config.py
       - run: bash routines/tests/test-routine-sweep.sh
+      - run: bash routines/tests/test-pr-automerge.sh
       - run: bash routines/tests/test-vps-scripts.sh
       - run: bash routines/tests/test-heavy-slot.sh

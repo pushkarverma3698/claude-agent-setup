@@ -1,0 +1,113 @@
+#!/bin/bash
+# Runs routines/bin/pr-automerge against a fake gh, token guard and claude-notify on PATH. No network, no tokens.
+# Usage: bash routines/tests/test-pr-automerge.sh
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AM="$HERE/../bin/pr-automerge"
+T=$(mktemp -d); trap 'rm -r -- "$T"' EXIT
+fails=0
+ok()  { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fails=$((fails+1)); }
+mkdir -p "$T/bin"
+
+# gh: `api repos/<r>` prints $FAKE/squash (1 by default); `pr list` lists $FAKE/prs/<n>.json; `pr view <n>` prints it;
+# `pr merge` logs its args to $FAKE/merged.
+cat >"$T/bin/gh" <<'EOS'
+#!/bin/bash
+case "$1 $2" in
+  "api repos/"*) cat "$FAKE/squash" 2>/dev/null || echo 1 ;;
+  "pr list") ls "$FAKE/prs" | sed 's/\.json$//' | jq -R '{number: tonumber}' | jq -s . ;;
+  "pr view") cat "$FAKE/prs/$3.json" ;;
+  "pr merge") shift 2; echo "$*" >>"$FAKE/merged" ;;
+  *) echo "fake gh: $*" >&2; exit 2 ;;
+esac
+EOS
+cat >"$T/bin/claude-notify" <<'EOS'
+#!/bin/bash
+printf '%s\n----\n' "$1" >>"$FAKE/notify"; echo sent
+EOS
+# The guard's body check: refuses a body without "What changed".
+cat >"$T/guard.py" <<'EOS'
+import sys
+if sys.argv[1] == "--check-body" and "What changed" not in sys.stdin.read():
+    print(f"token-guard: merge refused: PR {sys.argv[3]} body lacks: What changed."); sys.exit(1)
+EOS
+chmod +x "$T/bin/"*
+cat >"$T/policy.json" <<'EOS'
+{"repos": {"acme/app": {"bases": ["beta", "main"]}, "acme/ci": {"bases": ["dev"], "status": "local-ci"}}}
+EOS
+
+SHA=0123456789abcdef0123456789abcdef01234567
+GREEN='[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"SKIPPED"}]'
+fresh() { FAKE="$T/$1"; export FAKE; mkdir -p "$FAKE/prs"; }
+# pr <n> [jq overrides]: writes a green, clean, non-draft feature PR into beta, then applies the overrides
+pr() {
+  jq -n --argjson n "$1" --arg sha "$SHA" --argjson checks "$GREEN" '{number: $n, title: "feat \($n)", isDraft: false,
+    isCrossRepository: false, labels: [], baseRefName: "beta", headRefName: "feat/t\($n)-x", headRefOid: $sha,
+    mergeStateStatus: "CLEAN", statusCheckRollup: $checks, body: "## What changed\nx", url: "u"}' | jq "${2:-.}" >"$FAKE/prs/$1.json"
+}
+run() { # run <AUTOMERGE> [args]: output in $FAKE/out, exit code in $RC
+  PATH="$T/bin:$PATH" AUTOMERGE_NO_SUDO=1 AUTOMERGE="$1" AUTOMERGE_POLICY="$T/policy.json" AUTOMERGE_GUARD="$T/guard.py" \
+    AUTOMERGE_STATE_DIR="$FAKE/state" AUTOMERGE_UNKNOWN_WAIT=0 bash "$AM" "${@:2}" >"$FAKE/out" 2>&1; RC=$?
+}
+merged() { grep -c "^$1 " "$FAKE/merged" 2>/dev/null || echo 0; }
+
+fresh feature; pr 1; run acme/app
+[ "$(cat "$FAKE/merged")" = "1 -R acme/app --squash --match-head-commit $SHA" ] && ok "green feature PR squash-merges, head pinned" || bad "feature: $(cat "$FAKE/merged" 2>/dev/null) | $(cat "$FAKE/out")"
+grep -q 'acme/app#1 beta <- feat/t1-x: feat 1' "$FAKE/notify" && ok "one Telegram lists the merge" || bad "notify: $(cat "$FAKE/notify" 2>/dev/null)"
+[ $RC = 0 ] && ok "exit 0" || bad "exit $RC"
+
+fresh nomerge
+pr 2 '.isDraft = true'
+pr 3 '.statusCheckRollup[0].status = "IN_PROGRESS" | .statusCheckRollup[0].conclusion = null'
+pr 4 '.statusCheckRollup[0].conclusion = "FAILURE"'
+pr 5 '.statusCheckRollup = []'
+pr 6 '.mergeStateStatus = "BEHIND"'
+pr 7 '.labels = [{"name": "hold"}]'
+pr 8 '.baseRefName = "main"'
+pr 9 '.baseRefName = "release"'
+pr 10 '.isCrossRepository = true'
+pr 11 '.statusCheckRollup += [{"__typename":"StatusContext","context":"x","state":"PENDING"}]'
+run acme/app:promote
+[ ! -f "$FAKE/merged" ] && ok "draft, running, failed, no checks, behind, held, non-promotion into main, unknown base, fork, pending status: none merge" || bad "merged: $(cat "$FAKE/merged")"
+for w in "2: draft" "3: checks not all green" "4: checks not all green" "5: checks not all green" "6: merge state BEHIND" \
+         "7: held by label" "8: only a chore/promote-\* head" "9: base release is not in the policy" "10: from a fork" "11: checks not all green"; do
+  grep -q "acme/app#$w" "$FAKE/out" && ok "says #$w" || bad "missing reason #$w: $(cat "$FAKE/out")"
+done
+[ ! -f "$FAKE/notify" ] && ok "no Telegram when nothing merged" || bad "notify: $(cat "$FAKE/notify")"
+
+fresh promote; pr 20 '.baseRefName = "main" | .headRefName = "chore/promote-2026-11-30" | .body = ""'
+run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "not opted in" "$FAKE/out" && ok "promotion without :promote stays" || bad "no-promote: $(cat "$FAKE/out")"
+run acme/app:promote
+[ "$(cat "$FAKE/merged")" = "20 -R acme/app --merge --match-head-commit $SHA" ] && ok "promotion with :promote: --merge pinned, no body check" || bad "promote: $(cat "$FAKE/merged" 2>/dev/null) | $(cat "$FAKE/out")"
+
+fresh sync; pr 21 '.headRefName = "main" | .body = "Automated by sync-beta"'
+run acme/app
+[ "$(cat "$FAKE/merged")" = "21 -R acme/app --merge --match-head-commit $SHA" ] && ok "main -> beta sync merges with --merge, no body check" || bad "sync: $(cat "$FAKE/merged" 2>/dev/null) | $(cat "$FAKE/out")"
+
+fresh body; pr 22 '.body = "no sections"'
+run acme/app; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "body the guard refuses: not merged" || bad "body merged"
+[ "$(grep -c 'Auto-merge held acme/app#22' "$FAKE/notify" 2>/dev/null)" = 1 ] && ok "held body sent once per head sha" || bad "body notify: $(cat "$FAKE/notify" 2>/dev/null)"
+
+fresh status; pr 23 '.baseRefName = "dev"'
+run acme/ci
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "required status context missing: not merged" || bad "status missing: $(cat "$FAKE/out")"
+pr 23 '.baseRefName = "dev" | .statusCheckRollup += [{"__typename":"StatusContext","context":"local-ci","state":"SUCCESS"}]'
+run acme/ci
+[ "$(merged 23)" = 1 ] && ok "required status context green: merged" || bad "status ok: $(cat "$FAKE/out")"
+
+fresh nosquash; pr 24; echo 0 >"$FAKE/squash"; run acme/app
+[ "$(cat "$FAKE/merged")" = "24 -R acme/app --merge --match-head-commit $SHA" ] && ok "repo without squash merges with --merge" || bad "nosquash: $(cat "$FAKE/merged" 2>/dev/null)"
+
+fresh dry; pr 25; run acme/app --dry-run
+[ ! -f "$FAKE/merged" ] && [ ! -d "$FAKE/state" ] && grep -q "would gh pr merge --squash" "$FAKE/out" && ok "--dry-run merges and writes nothing" || bad "dry: $(cat "$FAKE/out")"
+
+fresh unlisted; pr 26; run other/repo
+[ ! -f "$FAKE/merged" ] && grep -q "skip other/repo: not in" "$FAKE/out" && ok "repo missing from the policy: skipped" || bad "unlisted: $(cat "$FAKE/out")"
+
+fresh none; run ""
+[ $RC = 0 ] && grep -q "no AUTOMERGE repos" "$FAKE/out" && ok "no AUTOMERGE: exit 0, nothing done" || bad "none: $RC $(cat "$FAKE/out")"
+
+echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }
