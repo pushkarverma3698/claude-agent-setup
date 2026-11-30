@@ -4,11 +4,11 @@
   tracker sync | next [--json] | claim T-NNN [--slug s] [--worktree P] | beat T-NNN [--status S] [--pr N] [--next TXT]
   tracker block T-NNN "<question>" --needs founder|stakeholder --default "<what happens with no answer>" --reversible|--why REASON
   tracker needs [--send]   every Blocked row of every project (or --project), oldest first, with its age and default | done T-NNN --pr N | release T-NNN | check [T-NNN] | migrate
-  tracker add "<title>" [--notes TXT] [--dry-run]   queue a new task (a new row)
+  tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--dry-run]   queue a new task (a new row)
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
-  tracker list [--open] [--json]   every row: id | status | title | notes; read it before `add` so nothing is filed twice
-  tracker set T-NNN --field COL --value TXT   one cell (not the id, Status, Holder, Environment, Run or Updated)
+  tracker list [--open] [--type T] [--json]   every row: id | status | type | title | notes; read it before `add` so nothing is filed twice
+  tracker set T-NNN --field COL --value TXT   one cell (not the id, Status, Holder, Environment, Run or Updated); Type takes only TYPES
   tracker note T-NNN "<text>" [--label L]   append `L <date>: text` (default Note) to the row's notes; new evidence for a filed task
   tracker projects [--json]   every project conf with a tracker: name | code repo | base | tracker file (no --project)
   tracker park|cancel T-NNN --note TXT   his call to stop a task (not Blocked: `next` skips it) | reopen T-NNN [--note TXT]
@@ -28,12 +28,16 @@ is filled and does not wait on an unanswered decision; `add` files a vague task 
 (2026-11-15 audit: 6 of 12 ad-hoc BH rows were built from a title alone and ended Blocked mid-build).
 `block` states what happens with no answer (Default). One that can be undone (--reversible) is taken by `next` 48 h after it was
 Asked; one that needs --why (money, secret, send, personal, data, access) waits for the person and never fires on its own.
+Every row carries a Type (TYPES) so the builder knows which process to follow (work-the-tracker maps each one); `add` refuses a
+task without one and adds the Type column to a file that lacks it. `next` prints `TYPE <t>` for the pick (`unset` on an old row).
 Exit codes: 0 ok, 2 usage/config/API error, 3 held by someone else, 4 leftover first, 5 not the holder, 6 at builder cap.
 """
 import argparse, base64, csv, datetime as dt, io, json, math, os, random, re, secrets, shlex, shutil, socket, subprocess, sys, time
 import urllib.parse
 
 AGENT_COLS = ["Holder", "Environment", "Run", "Branch", "PR", "Blocker", "Next step", "Updated"]
+TYPE_COL = "Type"  # what kind of work a row is; work-the-tracker picks the builder's process from it (2026-11-30)
+TYPES = ("feature", "bug", "improvement", "chore")
 ASK_COLS = ["Asked", "Default", "Reversible"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued
 STATUSES = ["Not started", "Claimed", "Building", "In review", "Waiting", "Blocked", "Parked", "Cancelled", "Done"]
 STOPPED = {"Parked", "Cancelled"}  # his call to stop a task: neither Blocked (no question waits) nor Done (deps on it stay unmet)
@@ -609,7 +613,7 @@ def summary(t, rec):
     g = lambda c: t.get(rec, c)
     return {"task": g(t.cfg["ID_COL"]), "title": g(t.cfg["TITLE_COL"]), "status": t.status(rec), "holder": g("Holder"),
             "environment": g("Environment"), "run": g("Run"), "branch": g("Branch"), "pr": g("PR"), "next_step": g("Next step"),
-            "blocker": g("Blocker"), "updated": g("Updated"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible")}
+            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "updated": g("Updated"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible")}
 
 
 def new_rec(t):
@@ -719,7 +723,8 @@ def cmd_next(cfg, a):
     groups["new"], groups["notready"] = groups["new"][:10], groups["notready"][:20]
     pick = (("LEFTOVER", groups["leftover"]) if groups["leftover"] else ("NEW", groups["new"]))
     first = pick[1][0] if pick[1] else None
-    nxt = {"kind": pick[0], "task": t.get(first, cfg["ID_COL"])} if first is not None else {"kind": "NONE"}
+    nxt = ({"kind": pick[0], "task": t.get(first, cfg["ID_COL"]), "type": t.get(first, TYPE_COL).lower() or "unset"}
+           if first is not None else {"kind": "NONE"})
     capped = at_cap(t, cfg) if pick[0] == "NEW" and first is not None else []
     if capped:  # the routine reads NEXT NONE as "stop starting tasks", which is the clean end of a run
         nxt = {"kind": "NONE", "reason": "builder cap", "cap": cfg["cap"], "held": capped}
@@ -730,6 +735,9 @@ def cmd_next(cfg, a):
         print(json.dumps({"next": nxt, "changes": changes, **d}, indent=1))
         return
     print(f"NEXT {nxt['kind']} {nxt.get('task', '')}".strip())
+    if nxt.get("task") and not capped:
+        print(f"TYPE {nxt['type']}" + (" (classify it: tracker set " + nxt["task"] + " --field Type --value " + "|".join(TYPES) + ")"
+                                        if nxt["type"] == "unset" else ""))
     if capped:
         print(f"AT CAP {len(capped)} of {cfg['cap']} builders: {', '.join(capped)}")
     for x in d["leftover"]:
@@ -934,6 +942,8 @@ def cmd_list(cfg, a):
         d = summary(t, rec)
         if a.open and d["status"] in ("Done", "Cancelled"):
             continue
+        if a.type and d["type"] != a.type:
+            continue
         d["notes"] = t.get(rec, ncol) if ncol else ""
         out.append(d)
     if a.json:
@@ -941,8 +951,8 @@ def cmd_list(cfg, a):
         return
     for d in out:
         note = " ".join(d["notes"].split())
-        print(f"{d['task']} | {d['status']} | {d['title']}" + (f" | {note[:160]}" + ("..." if len(note) > 160 else "") if note else ""))
-    print(f"{len(out)} rows" + (" (open only)" if a.open else ""))
+        print(f"{d['task']} | {d['status']} | {d['type'] or 'unset'} | {d['title']}" + (f" | {note[:160]}" + ("..." if len(note) > 160 else "") if note else ""))
+    print(f"{len(out)} rows" + (" (open only)" if a.open else "") + (f" (type {a.type})" if a.type else ""))
 
 
 def cmd_projects(a):
@@ -1098,7 +1108,7 @@ def notes_col(t, text, hint):
     return col
 
 
-def add_row(t, title, notes):
+def add_row(t, title, notes, kind):
     """Append a Not started row to t: the next id, the title, the notes, the ROW_FILTER value (or `next` would ignore it), and the
     ORDER_COLS values of the row that sorts last, so the new task is picked after the planned work, not before it."""
     cfg = t.cfg
@@ -1107,10 +1117,12 @@ def add_row(t, title, notes):
     ncol = notes_col(t, notes, "or put the text in the title")
     last = max(t.rows(), key=t.order, default=None)
     tid = next_id(t)
+    t.add_cols([TYPE_COL])
     rec = new_rec(t)
     t.set(rec, cfg["ID_COL"], tid)
     t.set(rec, cfg["TITLE_COL"], title)
     t.set(rec, "Status", "Not started")
+    t.set(rec, TYPE_COL, kind)
     if notes:
         t.set(rec, ncol, notes)
     why = t.unready(rec)
@@ -1139,13 +1151,13 @@ def cmd_add(cfg, a):
         raise Fail(2, "tracker add needs a title")
     if a.dry_run:  # the same row, built on the current file, not written
         t = fetch(cfg)[1]
-        tid, rec = add_row(t, title, notes)
+        tid, rec = add_row(t, title, notes, a.type)
         print(f"dry run: would add {tid}: {title}" + added_note(t, rec))
         print("row: " + "; ".join(f"{h}={c}" for h, c in zip(t.head.cells, rec.cells) if c))
         print(tracker_url(cfg))
         return
     def fn(t):
-        tid, rec = add_row(t, title, notes)
+        tid, rec = add_row(t, title, notes, a.type)
         return True, (tid, added_note(t, rec))
     tid, extra = mutate(cfg, f"tracker: add {title[:50]!r} ({identity(cfg)[2]})", fn)[0]
     print(f"added {tid}: {title}{extra}\n{tracker_url(cfg)}")
@@ -1242,6 +1254,12 @@ def cmd_set(cfg, a):
     command owns are refused: Status has its commands, and Holder/Environment/Run/Updated are the lease that claim and release keep."""
     def fn(t):
         rec = need_row(t, a.task)
+        value = a.value
+        if a.field.strip().lower() == TYPE_COL.lower():
+            value = value.strip().lower()
+            if value not in TYPES:
+                raise Fail(2, f"Type is one of {', '.join(TYPES)}, not '{a.value}'")
+            t.add_cols([TYPE_COL])
         i = t.index(a.field)
         if i < 0:
             raise Fail(2, f"the tracker has no '{a.field}' column (it has: {', '.join(h for h in t.head.cells if h)})")
@@ -1251,9 +1269,9 @@ def cmd_set(cfg, a):
         owned.update({t.index(c): f"{col} belongs to claim and release (the lease)" for c in ("Holder", "Environment", "Run", "Updated")})
         if i in owned:
             raise Fail(2, owned[i])
-        if (rec.cells[i] if i < len(rec.cells) else "") == a.value:
+        if (rec.cells[i] if i < len(rec.cells) else "") == value:
             return False, (col, False)
-        t.set(rec, col, a.value)
+        t.set(rec, col, value)
         return True, (col, True)
     col, changed = mutate(cfg, f"tracker: set {a.task} {a.field} ({identity(cfg)[2]})", fn)[0]
     print(f"set {a.task} {col}" if changed else f"{a.task} {col} unchanged")
@@ -1370,8 +1388,10 @@ def main(argv=None):
     add("check").add_argument("task", nargs="?")
     n = add("add")
     n.add_argument("title"), n.add_argument("--notes"), n.add_argument("--dry-run", action="store_true")
+    n.add_argument("--type", required=True, choices=TYPES, type=str.lower, help="feature, bug, improvement or chore: picks the builder's process")
     li = add("list")
     li.add_argument("--open", action="store_true"), li.add_argument("--json", action="store_true")
+    li.add_argument("--type", choices=TYPES, type=str.lower)
     w = add("show")
     w.add_argument("task"), w.add_argument("--json", action="store_true")
     u = add("unblock")
