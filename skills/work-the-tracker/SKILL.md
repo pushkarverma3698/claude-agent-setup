@@ -7,7 +7,7 @@ description: Use when told "work the tracker" (phone, laptop or a scheduled rout
 
 The tracker (a CSV in its own repo, driven by the `tracker` tool) is the only record of who works on what. The tool enforces the rules: it refuses a claim over a held row and over a leftover, so do not decide either yourself. Pick the project with `--project NAME` on every command (or `TRACKER_PROJECT=NAME`); inside a clone, the conf whose `CODE_REPO` matches it is used. Repo specifics (test commands, PR format, merge target) live in the project's task file; read it before building.
 
-1. `tracker next`. Output starts `NEXT LEFTOVER|NEW T-12`, or `NEXT NONE` (nothing to do: say so and stop).
+1. `tracker next`. Output starts `NEXT LEFTOVER|NEW T-12` then `TYPE <type>`, or `NEXT NONE` (nothing to do: say so and stop).
    Leftovers (stale work nobody holds) always come before new tasks. HELD rows are someone else's; skip them.
 2. `tracker claim T-12`. It makes the branch and worktree and prints `CLAIMED T-12 branch <b> claim <sha> worktree=… holder=…`, then the task card: every filled column (acceptance criteria, endpoints, tables, rules, dependencies), Next step and Blocker, and earlier merged PRs with what they left. Work only in that worktree.
    - Build from the card, not from the title. `tracker show T-12` prints it again at any time (read-only; `--json` for scripts).
@@ -16,7 +16,7 @@ The tracker (a CSV in its own repo, driven by the `tracker` tool) is the only re
    - exit 4: a leftover comes first. Claim the leftover the message names instead.
    - exit 2: config or API error, or the row is Done, Blocked or not ready. Read the message.
    A row is not ready when its dependencies are open, it has no acceptance criteria, or its criteria wait on a decision ("needs the founder's ok", "spec first", "TBD") with no `Answer <date>:` line after it. `tracker next` lists each as `NOT READY T-12 | <reason>`.
-3. Build in the worktree following the task file. Failing test first, smallest fix, push, open a PR whose body starts `Closes T-12` (or `Part of T-12` plus `Left: <what remains>`).
+3. Build in the worktree following the task file and the row's Type (table below). Failing test first, smallest fix, push, open a PR whose body starts `Closes T-12` (or `Part of T-12` plus `Left: <what remains>`), then a `Type: <type>` line and the evidence that type asks for.
 4. While waiting (CI, a review, a long build), keep the claim alive: `tracker beat T-12 --status "In review" --pr 34`. Statuses: Building, In review, Waiting. A row not touched for the lease (6 h by default) becomes a leftover anyone may take.
 5. Blocked on a decision or something only a person can do. First ask whether it can be undone. If it can, do not stop: pick the best option, build it and say so in the PR. Only a choice you cannot judge goes to the founder, always with what happens if nobody answers:
    - `tracker block T-12 "<question, one sentence>" --needs founder --default "<what you will build>" --reversible`: can be undone. 48 h later `next` takes the default and the task is built.
@@ -26,6 +26,21 @@ The tracker (a CSV in its own repo, driven by the `tracker` tool) is the only re
    It marks the row and sends the notification at once. Asking again does not restart the clock. Then run `tracker next` for other work.
 6. After the PR is reviewed and merged: `tracker done T-12 --pr 34`.
 7. Abandoning the task: `tracker release T-12`. An untouched claim goes back to the queue; a branch that carries work stays as a leftover.
+
+## Task types
+
+Every row has a Type. It tells you what kind of work you are doing, so you follow the right process and the PR shows the right proof.
+
+| Type | What it is | Process | The PR must show |
+|---|---|---|---|
+| `bug` | something that worked, or should work, is broken | Reproduce it first: a failing test, or the repro command from the card, run before the fix. Find the root cause (skill `systematic-debugging`) before changing code. | the failing test or repro before, passing after; the root cause in one line |
+| `feature` | a new thing the founder or a user can do | Write the acceptance criteria from the card as tests. Build the smallest slice that works end to end. | each criterion met, and the real path driven once (bot, UI, API) with its output |
+| `improvement` | something that works but is slow, noisy, costly or awkward | Measure it before you change it. | the number before and after, with the command that measured both |
+| `chore` | docs, config, dependency bumps, cleanup with no behaviour change | Lite depth (skill `ship`). | that nothing changed: the gate is green and no behaviour test moved |
+
+- `TYPE unset` on an old row: classify it before you build, with `tracker set T-12 --field Type --value <type>`. Choose by what the founder sees change: broken to working is a bug; something new is a feature; better at what it already does is an improvement; nothing visible is a chore.
+- When the work turns out to be a different type (a "feature" that is really a broken flow), set the new type and follow that process. Say so in the PR.
+- Filing a card: pick the type the same way and pass it with `--type`. `tracker add` refuses a card without one.
 
 Exit 5 from any command, or a push refused with "taken over": another session took the row. Stop, push nothing, report it.
 
@@ -38,6 +53,7 @@ Examples use `T-12` and PR 34; the real ids come from `tracker next`.
 Use this whenever you file work: an audit's findings, a bug you root-caused, a follow-up you leave behind. A builder who starts cold, months later, must be able to build from the card alone. A title-only card gets lost or built wrong.
 
 Every card has:
+0. **Type**: `--type feature|bug|improvement|chore` (see Task types).
 1. **Problem**, with a measured number and its date ("0 of 312 rows sent, prod query 2026-11-22"), not an adjective.
 2. **Files**: paths and function names, each checked to exist when you write the card.
 3. **Repro**: one read-only command or query that shows the problem today. The builder re-runs it to see if the card is still true.
@@ -61,7 +77,7 @@ Then re-read each card as the cold builder: could you start without asking anyth
 Triggers: "idea: ...", "add task ...", "later: ...", "remember to build ...". Queue it; do not build it now.
 
 1. Pick the project from his words (BH is `bh-morning`; oplify has an api and an app conf). List them with `ls /etc/claude-routines/*.conf`. Ask one question only if two fit or none does, then wait.
-2. `tracker add --conf /etc/claude-routines/<name>.conf "<title>" --notes "<the rest of what he said>"`. The title is his words in under 80 characters; drop `--notes` if there is nothing more.
+2. `tracker add --conf /etc/claude-routines/<name>.conf "<title>" --type <type> --notes "<the rest of what he said>"`. The title is his words in under 80 characters; drop `--notes` if there is nothing more. Pick the type from his words (see Task types); "X is broken" is a bug, "build X" a feature.
 3. Reply in one line with the id and the link it printed: `Added T-404: <title> <link>`.
 
 A task with nothing about what done looks like is filed Blocked, and so is one whose notes wait on a decision. The reply then says `(Blocked, not built until answered: <reason>)`: pass that on so he answers it. Exit 2 "no notes column": run it again with everything in the title. Never edit the CSV by hand. Add `--dry-run` to see what would be written.

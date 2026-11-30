@@ -479,7 +479,7 @@ class Behaviour(Sandbox):
         self.assertEqual(self.tracker("claim", "T-202").returncode, 2)
         self.assertEqual(self.tracker("claim", "T-203").returncode, 2)
         js = json.loads(self.tracker("next", "--json").stdout)
-        self.assertEqual(js["next"], {"kind": "NEW", "task": "T-205"})
+        self.assertEqual(js["next"], {"kind": "NEW", "task": "T-205", "type": "unset"})
 
     def test_12_missing_columns_refuse_then_migrate(self):
         legacy = [h for h in HEADER if h not in ("Holder", "Environment", "Run", "Branch", "PR", "Blocker", "Next step", "Updated")]
@@ -653,9 +653,9 @@ class AddTask(Sandbox):
 
     def test_30_adds_next_id_not_started_notes_and_sorts_after_the_planned_work(self):
         self.put([row("T-101", "First", Milestone="M1"), row("T-102", "Later", Milestone="M3"), row("T-110", "Finished", status="Done", Milestone="M2")],
-                 header=self.NOTES)
+                 header=self.NOTES + ["Type"])  # a file that already has the Type column keeps every other byte
         before = self.csv_bytes()
-        r = self.tracker("add", "  A new   idea ", "--notes", "line one, with comma\nline \"two\"")
+        r = self.tracker("add", "--type", "chore", "  A new   idea ", "--notes", "line one, with comma\nline \"two\"")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines(), ["added T-111: A new idea", self.LINK])
         new = self.rows()["T-111"]
@@ -671,8 +671,8 @@ class AddTask(Sandbox):
         self.put([row("T-101", "First", Notes="why: it broke\nsecond line"), row("T-110", "Finished", status="Done")], header=self.NOTES)
         r = self.tracker("list")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ["T-101 | Not started | First | why: it broke second line", "T-110 | Done | Finished", "2 rows"])
-        self.assertEqual(self.tracker("list", "--open").stdout.splitlines(), ["T-101 | Not started | First | why: it broke second line", "1 rows (open only)"])
+        self.assertEqual(r.stdout.splitlines(), ["T-101 | Not started | unset | First | why: it broke second line", "T-110 | Done | unset | Finished", "2 rows"])
+        self.assertEqual(self.tracker("list", "--open").stdout.splitlines(), ["T-101 | Not started | unset | First | why: it broke second line", "1 rows (open only)"])
         j = json.loads(self.tracker("list", "--json").stdout)
         self.assertEqual([(x["task"], x["status"], x["notes"]) for x in j], [("T-101", "Not started", "why: it broke\nsecond line"), ("T-110", "Done", "")])
         self.assertNotIn("-X PUT", self.log("gh.log"))  # a read: nothing written
@@ -705,19 +705,19 @@ class AddTask(Sandbox):
 
     def test_31_id_keeps_the_files_own_format(self):
         self.put([row("T-007"), row("T-009", status="Done")])
-        self.assertEqual(self.tracker("add", "x").stdout.splitlines()[0], "added T-010: x")
+        self.assertEqual(self.tracker("add", "--type", "chore", "x").stdout.splitlines()[0], "added T-010: x")
         self.put([row("T-099")])
-        self.assertEqual(self.tracker("add", "y").stdout.splitlines()[0], "added T-100: y")
+        self.assertEqual(self.tracker("add", "--type", "chore", "y").stdout.splitlines()[0], "added T-100: y")
         self.put([row("T-8"), row("T-12")])
-        self.assertEqual(self.tracker("add", "z").stdout.splitlines()[0], "added T-13: z")
+        self.assertEqual(self.tracker("add", "--type", "chore", "z").stdout.splitlines()[0], "added T-13: z")
         self.put([])
-        self.assertEqual(self.tracker("add", "first").stdout.splitlines()[0], "added T-1: first")
+        self.assertEqual(self.tracker("add", "--type", "chore", "first").stdout.splitlines()[0], "added T-1: first")
 
     def test_32_row_filter_value_is_set_so_next_sees_the_row(self):
         self.conf_extra = "ROW_FILTER=owner=eng\n"
         self.write_conf()
         self.put([row("T-300", "Not ours", Owner="Design"), row("T-200", "Ours")])
-        r = self.tracker("add", "Idea")
+        r = self.tracker("add", "--type", "chore", "Idea")
         self.assertEqual(r.stdout.splitlines()[0], "added T-301: Idea", r.stderr)  # ids are shared with the rows the filter hides
         self.assertEqual(self.rows()["T-301"]["Owner"], "eng")
         self.assertIn("NEW T-301 | Idea", self.tracker("next").stdout.splitlines())
@@ -725,20 +725,20 @@ class AddTask(Sandbox):
     def test_33_notes_need_a_column_and_the_conf_can_name_it(self):
         self.put([row("T-101")])
         before = self.csv_bytes()
-        r = self.tracker("add", "Idea", "--notes", "details")
+        r = self.tracker("add", "--type", "chore", "Idea", "--notes", "details")
         self.assertEqual(r.returncode, 2)
         self.assertIn("no notes column", r.stderr)
         self.assertEqual(self.csv_bytes(), before)
-        self.assertEqual(self.tracker("add", "Idea").returncode, 0)  # no notes: no column needed
+        self.assertEqual(self.tracker("add", "--type", "chore", "Idea").returncode, 0)  # no notes: no column needed
         self.conf_extra = "NOTES_COL='Open Qs'\n"
         self.write_conf()
-        self.assertEqual(self.tracker("add", "Second", "--notes", "details").returncode, 0)
+        self.assertEqual(self.tracker("add", "--type", "chore", "Second", "--notes", "details").returncode, 0)
         self.assertEqual(self.rows()["T-103"]["Open Qs"], "details")
 
     def test_34_crlf_file_without_final_newline_is_kept(self):
-        text = render([row("T-101", "Keep, this")], eol="\r\n").rstrip("\r\n")
+        text = render([row("T-101", "Keep, this")], header=HEADER + ["Type"], eol="\r\n").rstrip("\r\n")
         writef(os.path.join(self.fake, "tracker.csv"), text, "w")
-        self.assertEqual(self.tracker("add", "Idea").returncode, 0)
+        self.assertEqual(self.tracker("add", "--type", "chore", "Idea").returncode, 0)
         out = self.csv_bytes().decode()
         self.assertTrue(out.startswith(text + "\r\n"))
         self.assertTrue(out.endswith("\r\n"))
@@ -747,7 +747,7 @@ class AddTask(Sandbox):
     def test_35_dry_run_writes_nothing(self):
         self.put([row("T-101")], header=self.NOTES)
         before = self.csv_bytes()
-        r = self.tracker("add", "Idea", "--notes", "why", "--dry-run")
+        r = self.tracker("add", "--type", "chore", "Idea", "--notes", "why", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[0], "dry run: would add T-102: Idea")
         self.assertIn("Notes=why", r.stdout)
@@ -757,7 +757,7 @@ class AddTask(Sandbox):
 
     def test_36_empty_title_is_refused(self):
         self.put([row("T-101")])
-        r = self.tracker("add", "   ")
+        r = self.tracker("add", "--type", "chore", "   ")
         self.assertEqual(r.returncode, 2)
         self.assertNotIn("PUT", self.log("gh.log"))
 
@@ -765,11 +765,56 @@ class AddTask(Sandbox):
         self.put([row("T-101")])
         race = os.path.join(self.d, "race.csv")
         writef(race, render([row("T-101"), row("T-102", "Added by someone else")]))
-        r = self.tracker("add", "Mine", env={"FAKE_GH_RACE": race})
+        r = self.tracker("add", "--type", "chore", "Mine", env={"FAKE_GH_RACE": race})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("sha conflict, retry 1/5", r.stderr)
         self.assertEqual(r.stdout.splitlines()[0], "added T-103: Mine")
         self.assertEqual({k: v["Title"] for k, v in self.rows().items()}, {"T-101": "Thing", "T-102": "Added by someone else", "T-103": "Mine"})
+
+class TaskType(Sandbox):
+    """2026-11-30: no tracker had a type, so a builder learnt intent from the title alone; a bug could ship without a reproducing
+    test and a feature without a real-path demo. Every row now carries a Type that work-the-tracker maps to a process."""
+
+    def test_90_add_refuses_a_missing_or_unknown_type_and_adds_the_column(self):
+        self.put([row("T-101")])
+        before = readf(os.path.join(self.fake, "tracker.csv"))
+        for extra in ([], ["--type", "epic"]):
+            r = self.tracker("add", "Idea", *extra)
+            self.assertEqual(r.returncode, 2, extra)
+            self.assertIn("--type", r.stderr)
+        self.assertEqual(readf(os.path.join(self.fake, "tracker.csv")), before)
+        r = self.tracker("add", "Crash on save", "--type", "Bug")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.rows()
+        self.assertEqual((got["T-102"]["Type"], got["T-101"]["Type"]), ("bug", ""))
+        self.assertTrue(readf(os.path.join(self.fake, "tracker.csv")).splitlines()[0].endswith(",Type"))
+
+    def test_91_set_validates_type_and_adds_the_column_to_an_old_file(self):
+        self.put([row("T-101")])
+        r = self.tracker("set", "T-101", "--field", "Type", "--value", "epic")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("feature, bug, improvement, chore", r.stderr)
+        self.assertNotIn("-X PUT", self.log("gh.log"))
+        r = self.tracker("set", "T-101", "--field", "type", "--value", " Feature ")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "set T-101 Type"), r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Type"], "feature")
+
+    def test_92_next_prints_the_type_and_asks_to_classify_an_unset_row(self):
+        self.put([row("T-101", "Old row"), row("T-102", "Typed", Milestone="M2")], header=HEADER + ["Type"])
+        out = self.tracker("next").stdout.splitlines()
+        self.assertEqual(out[:2], ["NEXT NEW T-101", "TYPE unset (classify it: tracker set T-101 --field Type --value feature|bug|improvement|chore)"])
+        self.tracker("set", "T-101", "--field", "Type", "--value", "improvement")
+        self.assertEqual(self.tracker("next").stdout.splitlines()[1], "TYPE improvement")
+        self.assertEqual(json.loads(self.tracker("next", "--json").stdout)["next"], {"kind": "NEW", "task": "T-101", "type": "improvement"})
+        self.assertIn("Type: improvement", self.tracker("show", "T-101").stdout.splitlines())
+
+    def test_93_list_shows_and_filters_by_type(self):
+        self.put([row("T-101", "A", Type="bug"), row("T-102", "B", Type="feature"), row("T-103", "C")], header=HEADER + ["Type"])
+        self.assertEqual(self.tracker("list").stdout.splitlines(),
+                         ["T-101 | Not started | bug | A", "T-102 | Not started | feature | B", "T-103 | Not started | unset | C", "3 rows"])
+        self.assertEqual(self.tracker("list", "--type", "bug").stdout.splitlines(), ["T-101 | Not started | bug | A", "1 rows (type bug)"])
+        self.assertEqual([x["type"] for x in json.loads(self.tracker("list", "--json").stdout)], ["bug", "feature", ""])
+
 
 class Unblock(Sandbox):
     """`tracker unblock`: his answer to a Blocked row (or a block that no longer holds) puts it back in the queue, whoever holds it.
@@ -861,16 +906,16 @@ class TaskContext(Sandbox):
 
     def test_61_add_files_a_vague_task_as_blocked_with_the_reason(self):
         self.put([row("T-101", **{"Acceptance criteria": "returns 200"})], header=self.AC)
-        r = self.tracker("add", "Idea")
+        r = self.tracker("add", "--type", "chore", "Idea")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[0], "added T-102: Idea (Blocked, not built until answered: no acceptance criteria)")
         got = self.rows()["T-102"]
         self.assertEqual(got["Status"], "Blocked")
         self.assertTrue(got["Blocker"].startswith("needs founder: no acceptance criteria; answer with tracker unblock T-102"), got["Blocker"])
-        r = self.tracker("add", "Specd", "--notes", "GET /x returns 404 for an unknown id")
+        r = self.tracker("add", "--type", "chore", "Specd", "--notes", "GET /x returns 404 for an unknown id")
         self.assertEqual(r.stdout.splitlines()[0], "added T-103: Specd")
         self.assertEqual(self.rows()["T-103"]["Status"], "Not started")
-        r = self.tracker("add", "Gated", "--notes", "Refund flow; needs the founder's ok on fees")
+        r = self.tracker("add", "--type", "chore", "Gated", "--notes", "Refund flow; needs the founder's ok on fees")
         self.assertIn("waits on a decision", r.stdout.splitlines()[0])
         self.assertEqual(self.rows()["T-104"]["Status"], "Blocked")
         # his answer makes it ready: unblock --note writes it into the criteria
