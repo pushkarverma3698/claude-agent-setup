@@ -9,7 +9,9 @@ cat >"$T/defaults.json" <<'JSON'
   "widgets-co/widgets-api": {"bases": ["beta", "production"], "branch": "^feat/t(\\d+)-", "from": "production",
     "closes": "task"},
   "widgets-co/widgets-app": {"bases": ["beta", "production"], "branch": "^task/issue-(\\d+)-", "from": "production"},
-  "solo-co/solo": {"bases": ["beta", "main"], "branch": "^feat/t(\\d+)-", "closes": "task"}}}
+  "solo-co/solo": {"bases": ["beta", "main"], "branch": "^feat/t(\\d+)-", "closes": "task"},
+  "staged-co/staged": {"bases": ["beta", "main"], "task": "T-NNN", "format": "task-contract.md step 7",
+    "branch": "^feat/t(\\d+)-"}}}
 JSON
 export TOKEN_GUARD_DEFAULTS="$T/defaults.json" TOKEN_GUARD_POLICY="$T/no-policy.json"
 seq 1 1000 >"$T/big.txt"; seq 1 20 >"$T/small.txt"; seq 1 20 >"$T/small2.txt"
@@ -199,7 +201,7 @@ o=$(printf '%s' "$(b "gh pr merge 9 -R $SO --merge")" | FAKE_BASE=main FAKE_HEAD
 grep -q -- "--merge --match-head-commit <full head sha>" <<<"$o" && echo "ok   msg   promotion refusal names the flags" || { echo "FAIL promotion msg: $o"; fail=1; }
 vp() { # vp <expect: merged|refused> <head> <base> <merge command> <label>: the VPS wrapper at run time
   w=$(printf '%s' "$(b "$4")" | python3 "$H" | jq -r .hookSpecificOutput.updatedInput.command)
-  o=$(FAKE_REPO=$SO FAKE_HEAD=$2 FAKE_BASE=$3 PATH="$T/bin:$PATH" bash -c "$w" 2>&1); r=$?
+  o=$(FAKE_REPO=${VR-$SO} FAKE_HEAD=$2 FAKE_BASE=$3 PATH="$T/bin:$PATH" bash -c "$w" 2>&1); r=$?
   case "$1" in merged) [ $r -eq 0 ] && grep -q "MERGED 9" <<<"$o" ;; refused) [ $r -ne 0 ] && ! grep -q MERGED <<<"$o" && grep -q 'merge refused' <<<"$o" ;; esac \
     && echo "ok   VPS $1  $5" || { echo "FAIL VPS $1  $5 (rc=$r $o)"; fail=1; }
 }
@@ -208,6 +210,14 @@ vp refused feat/t1-x       main "gh pr merge 9 -R $SO $PM" "non-promotion head i
 vp refused chore/promote-x main "gh pr merge 9 -R $SO --squash" "promotion squash into main refused at run time"
 vp refused chore/promote-x main "gh pr merge 9 -R $SO --merge" "promotion merge without a pinned sha refused at run time"
 vp merged  feat/t1-x       beta "gh pr merge 9 -R $SO $PM" "promotion flags into the first base still merge"
+# a task-line repo checks the body of a task merge; a promotion body names no single task (2026-11-30: FounderOS #1394)
+ST=staged-co/staged
+FAKE_BODY='## What changed' FAKE_HEAD=chore/promote-x lap allow main "gh pr merge 9 -R $ST $PM" "task-line promotion merge needs no task line"
+FAKE_BODY='## What changed' FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $ST --squash" "task-line promotion squash still refused"
+FAKE_BODY='## What changed' FAKE_HEAD=feat/t1-x lap deny beta "gh pr merge 9 -R $ST --squash" "task-line merge into the first base still needs a task line"
+FAKE_BODY='## What changed' VR=$ST vp merged  chore/promote-x main "gh pr merge 9 -R $ST $PM" "task-line promotion merge runs at run time"
+FAKE_BODY='## What changed' VR=$ST vp refused feat/t1-x       beta "gh pr merge 9 -R $ST --squash" "task-line merge without a task line refused at run time"
+FAKE_BODY='## What changed' VR=$ST vp refused feat/t1-x       main "gh pr merge 9 -R $ST $PM" "task-line non-promotion head into main refused at run time"
 # claim before push (2026-10-29: T-247 built twice): a task-repo feat/t<id>-* push needs the branch on GitHub already
 G="$T/gh/acme/task-api.git"; mkdir -p "$G"; git init -q --bare "$G"
 git init -q "$T/tr" && git -C "$T/tr" remote add origin "$G" && git -C "$T/tr" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
