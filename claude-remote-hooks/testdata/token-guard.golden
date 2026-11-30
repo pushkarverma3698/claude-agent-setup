@@ -997,6 +997,241 @@
  "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \"updatedInput\": {\"command\": \"_ok=1; _v=$(gh pr view  -R acme/task-api --json url,baseRefName,headRefOid -q '.url+\\\" \\\"+.baseRefName+\\\" \\\"+.headRefOid') || _ok=0; _h=${_v##* }; _b=${_v% *}; case \\\"$_b\\\" in */acme/task-api/pull/*\\\" chore/integration\\\"|*/widgets-co/widgets-api/pull/*\\\" beta\\\"|*/widgets-co/widgets-app/pull/*\\\" beta\\\"|*/solo-co/solo/pull/*\\\" beta\\\") ;; */acme/task-api/pull/*|*/widgets-co/widgets-api/pull/*|*/widgets-co/widgets-app/pull/*|*/solo-co/solo/pull/*|\\\"\\\") _ok=0; echo \\\"token-guard: merge refused: PR  targets ${_b##* }; merge only into the repo's merge base (the first base in routine-policy.json)\\\" >&2 ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) _r=${_b#https://github.com/}; _c=$(gh api \\\"repos/${_r%%/pull/*}/commits/$_h/status\\\" -q '[.statuses[]|select(.context==\\\"local-ci\\\")][0].state'); [ \\\"$_c\\\" = success ] || { _ok=0; echo \\\"token-guard: merge refused: PR  head ${_h:0:7} has local-ci=${_c:-none}; run ci-run  first (GitHub CI cannot run)\\\" >&2; } ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) gh pr view  -R acme/task-api --json body -q .body | <PY> <HOOK> --check-body acme/task-api  >&2 || _ok=0 ;; esac; [ \\\"$_ok\\\" = 1 ] && { gh pr merge --squash -R acme/task-api\\n}\"}, \"permissionDecisionReason\": \"token-guard: merge runs only if the PR targets its repo's merge base\"}}\n"
 }
 {
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "chore/promote-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "chore/promote-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo -m --match-head-commit=0123456789abcdef0123456789abcdef01234567 --delete-branch\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "chore/promote-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: merge refused: promotion PR 9 into main merges only with `--merge --match-head-commit <full head sha>` (never --squash, --rebase, --auto or --admin).\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --squash --match-head-commit 0123456789abcdef0123456789abcdef01234567\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "chore/promote-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: merge refused: promotion PR 9 into main merges only with `--merge --match-head-commit <full head sha>` (never --squash, --rebase, --auto or --admin).\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "chore/promote-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: merge refused: promotion PR 9 into main merges only with `--merge --match-head-commit <full head sha>` (never --squash, --rebase, --auto or --admin).\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "chore/promote-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: merge refused: promotion PR 9 into main merges only with `--merge --match-head-commit <full head sha>` (never --squash, --rebase, --auto or --admin).\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567 --admin\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "chore/promote-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: merge refused: promotion PR 9 into main merges only with `--merge --match-head-commit <full head sha>` (never --squash, --rebase, --auto or --admin).\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567 --auto\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "chore/promote-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: merge refused: promotion PR 10 into main merges only with `--merge --match-head-commit <full head sha>` (never --squash, --rebase, --auto or --admin).\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567 && gh pr merge 10 -R solo-co/solo --squash\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "feat/t1-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: merge refused: PR 9 in solo-co/solo targets main from `feat/t1-x`; only a promotion PR from a chore/promote-* head merges into main, everything else into `beta`.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: merge refused: PR 9 in solo-co/solo targets main from `unknown`; only a promotion PR from a chore/promote-* head merges into main, everything else into `beta`.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "beta",
+  "FAKE_HEAD": "feat/t1-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --squash\"}}",
+ "stdout": ""
+}
+{
+ "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "FAKE_BASE": "main",
+  "FAKE_HEAD": "chore/promote-x",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: merge refused: promotion PR 9 into main merges only with `--merge --match-head-commit <full head sha>` (never --squash, --rebase, --auto or --admin).\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567\"}}",
+ "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \"updatedInput\": {\"command\": \"_ok=1; _v=$(gh pr view 9 -R solo-co/solo --json url,baseRefName,headRefOid -q '.url+\\\" \\\"+.baseRefName+\\\" \\\"+.headRefOid') || _ok=0; _h=${_v##* }; _b=${_v% *}; case \\\"$_b\\\" in */acme/task-api/pull/*\\\" chore/integration\\\"|*/widgets-co/widgets-api/pull/*\\\" beta\\\"|*/widgets-co/widgets-app/pull/*\\\" beta\\\"|*/solo-co/solo/pull/*\\\" beta\\\") ;; */widgets-co/widgets-api/pull/*\\\" production\\\"|*/widgets-co/widgets-app/pull/*\\\" production\\\"|*/solo-co/solo/pull/*\\\" main\\\") _p=$(gh pr view 9 -R solo-co/solo --json headRefName -q .headRefName); case \\\"$_p\\\" in chore/promote-*) ;; *) _ok=0; echo \\\"token-guard: merge refused: PR 9 targets ${_b##* } from ${_p:-unknown}; only a chore/promote-* head merges there\\\" >&2 ;; esac ;; */acme/task-api/pull/*|*/widgets-co/widgets-api/pull/*|*/widgets-co/widgets-app/pull/*|*/solo-co/solo/pull/*|\\\"\\\") _ok=0; echo \\\"token-guard: merge refused: PR 9 targets ${_b##* }; merge only into the repo's merge base (the first base in routine-policy.json)\\\" >&2 ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) _r=${_b#https://github.com/}; _c=$(gh api \\\"repos/${_r%%/pull/*}/commits/$_h/status\\\" -q '[.statuses[]|select(.context==\\\"local-ci\\\")][0].state'); [ \\\"$_c\\\" = success ] || { _ok=0; echo \\\"token-guard: merge refused: PR 9 head ${_h:0:7} has local-ci=${_c:-none}; run ci-run 9 first (GitHub CI cannot run)\\\" >&2; } ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) gh pr view 9 -R solo-co/solo --json body -q .body | <PY> <HOOK> --check-body acme/task-api 9 >&2 || _ok=0 ;; esac; [ \\\"$_ok\\\" = 1 ] && { gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567\\n}\"}, \"permissionDecisionReason\": \"token-guard: merge runs only if the PR targets its repo's merge base\"}}\n"
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567\"}}",
+ "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \"updatedInput\": {\"command\": \"_ok=1; _v=$(gh pr view 9 -R solo-co/solo --json url,baseRefName,headRefOid -q '.url+\\\" \\\"+.baseRefName+\\\" \\\"+.headRefOid') || _ok=0; _h=${_v##* }; _b=${_v% *}; case \\\"$_b\\\" in */acme/task-api/pull/*\\\" chore/integration\\\"|*/widgets-co/widgets-api/pull/*\\\" beta\\\"|*/widgets-co/widgets-app/pull/*\\\" beta\\\"|*/solo-co/solo/pull/*\\\" beta\\\") ;; */widgets-co/widgets-api/pull/*\\\" production\\\"|*/widgets-co/widgets-app/pull/*\\\" production\\\"|*/solo-co/solo/pull/*\\\" main\\\") _p=$(gh pr view 9 -R solo-co/solo --json headRefName -q .headRefName); case \\\"$_p\\\" in chore/promote-*) ;; *) _ok=0; echo \\\"token-guard: merge refused: PR 9 targets ${_b##* } from ${_p:-unknown}; only a chore/promote-* head merges there\\\" >&2 ;; esac ;; */acme/task-api/pull/*|*/widgets-co/widgets-api/pull/*|*/widgets-co/widgets-app/pull/*|*/solo-co/solo/pull/*|\\\"\\\") _ok=0; echo \\\"token-guard: merge refused: PR 9 targets ${_b##* }; merge only into the repo's merge base (the first base in routine-policy.json)\\\" >&2 ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) _r=${_b#https://github.com/}; _c=$(gh api \\\"repos/${_r%%/pull/*}/commits/$_h/status\\\" -q '[.statuses[]|select(.context==\\\"local-ci\\\")][0].state'); [ \\\"$_c\\\" = success ] || { _ok=0; echo \\\"token-guard: merge refused: PR 9 head ${_h:0:7} has local-ci=${_c:-none}; run ci-run 9 first (GitHub CI cannot run)\\\" >&2; } ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) gh pr view 9 -R solo-co/solo --json body -q .body | <PY> <HOOK> --check-body acme/task-api 9 >&2 || _ok=0 ;; esac; [ \\\"$_ok\\\" = 1 ] && { gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567\\n}\"}, \"permissionDecisionReason\": \"token-guard: merge runs only if the PR targets its repo's merge base\"}}\n"
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --squash\"}}",
+ "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \"updatedInput\": {\"command\": \"_ok=1; _v=$(gh pr view 9 -R solo-co/solo --json url,baseRefName,headRefOid -q '.url+\\\" \\\"+.baseRefName+\\\" \\\"+.headRefOid') || _ok=0; _h=${_v##* }; _b=${_v% *}; case \\\"$_b\\\" in */acme/task-api/pull/*\\\" chore/integration\\\"|*/widgets-co/widgets-api/pull/*\\\" beta\\\"|*/widgets-co/widgets-app/pull/*\\\" beta\\\"|*/solo-co/solo/pull/*\\\" beta\\\") ;; */acme/task-api/pull/*|*/widgets-co/widgets-api/pull/*|*/widgets-co/widgets-app/pull/*|*/solo-co/solo/pull/*|\\\"\\\") _ok=0; echo \\\"token-guard: merge refused: PR 9 targets ${_b##* }; merge only into the repo's merge base (the first base in routine-policy.json)\\\" >&2 ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) _r=${_b#https://github.com/}; _c=$(gh api \\\"repos/${_r%%/pull/*}/commits/$_h/status\\\" -q '[.statuses[]|select(.context==\\\"local-ci\\\")][0].state'); [ \\\"$_c\\\" = success ] || { _ok=0; echo \\\"token-guard: merge refused: PR 9 head ${_h:0:7} has local-ci=${_c:-none}; run ci-run 9 first (GitHub CI cannot run)\\\" >&2; } ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) gh pr view 9 -R solo-co/solo --json body -q .body | <PY> <HOOK> --check-body acme/task-api 9 >&2 || _ok=0 ;; esac; [ \\\"$_ok\\\" = 1 ] && { gh pr merge 9 -R solo-co/solo --squash\\n}\"}, \"permissionDecisionReason\": \"token-guard: merge runs only if the PR targets its repo's merge base\"}}\n"
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge\"}}",
+ "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \"updatedInput\": {\"command\": \"_ok=1; _v=$(gh pr view 9 -R solo-co/solo --json url,baseRefName,headRefOid -q '.url+\\\" \\\"+.baseRefName+\\\" \\\"+.headRefOid') || _ok=0; _h=${_v##* }; _b=${_v% *}; case \\\"$_b\\\" in */acme/task-api/pull/*\\\" chore/integration\\\"|*/widgets-co/widgets-api/pull/*\\\" beta\\\"|*/widgets-co/widgets-app/pull/*\\\" beta\\\"|*/solo-co/solo/pull/*\\\" beta\\\") ;; */acme/task-api/pull/*|*/widgets-co/widgets-api/pull/*|*/widgets-co/widgets-app/pull/*|*/solo-co/solo/pull/*|\\\"\\\") _ok=0; echo \\\"token-guard: merge refused: PR 9 targets ${_b##* }; merge only into the repo's merge base (the first base in routine-policy.json)\\\" >&2 ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) _r=${_b#https://github.com/}; _c=$(gh api \\\"repos/${_r%%/pull/*}/commits/$_h/status\\\" -q '[.statuses[]|select(.context==\\\"local-ci\\\")][0].state'); [ \\\"$_c\\\" = success ] || { _ok=0; echo \\\"token-guard: merge refused: PR 9 head ${_h:0:7} has local-ci=${_c:-none}; run ci-run 9 first (GitHub CI cannot run)\\\" >&2; } ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) gh pr view 9 -R solo-co/solo --json body -q .body | <PY> <HOOK> --check-body acme/task-api 9 >&2 || _ok=0 ;; esac; [ \\\"$_ok\\\" = 1 ] && { gh pr merge 9 -R solo-co/solo --merge\\n}\"}, \"permissionDecisionReason\": \"token-guard: merge runs only if the PR targets its repo's merge base\"}}\n"
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567\"}}",
+ "stdout": "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \"updatedInput\": {\"command\": \"_ok=1; _v=$(gh pr view 9 -R solo-co/solo --json url,baseRefName,headRefOid -q '.url+\\\" \\\"+.baseRefName+\\\" \\\"+.headRefOid') || _ok=0; _h=${_v##* }; _b=${_v% *}; case \\\"$_b\\\" in */acme/task-api/pull/*\\\" chore/integration\\\"|*/widgets-co/widgets-api/pull/*\\\" beta\\\"|*/widgets-co/widgets-app/pull/*\\\" beta\\\"|*/solo-co/solo/pull/*\\\" beta\\\") ;; */widgets-co/widgets-api/pull/*\\\" production\\\"|*/widgets-co/widgets-app/pull/*\\\" production\\\"|*/solo-co/solo/pull/*\\\" main\\\") _p=$(gh pr view 9 -R solo-co/solo --json headRefName -q .headRefName); case \\\"$_p\\\" in chore/promote-*) ;; *) _ok=0; echo \\\"token-guard: merge refused: PR 9 targets ${_b##* } from ${_p:-unknown}; only a chore/promote-* head merges there\\\" >&2 ;; esac ;; */acme/task-api/pull/*|*/widgets-co/widgets-api/pull/*|*/widgets-co/widgets-app/pull/*|*/solo-co/solo/pull/*|\\\"\\\") _ok=0; echo \\\"token-guard: merge refused: PR 9 targets ${_b##* }; merge only into the repo's merge base (the first base in routine-policy.json)\\\" >&2 ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) _r=${_b#https://github.com/}; _c=$(gh api \\\"repos/${_r%%/pull/*}/commits/$_h/status\\\" -q '[.statuses[]|select(.context==\\\"local-ci\\\")][0].state'); [ \\\"$_c\\\" = success ] || { _ok=0; echo \\\"token-guard: merge refused: PR 9 head ${_h:0:7} has local-ci=${_c:-none}; run ci-run 9 first (GitHub CI cannot run)\\\" >&2; } ;; esac; case \\\"$_b\\\" in */acme/task-api/pull/*) gh pr view 9 -R solo-co/solo --json body -q .body | <PY> <HOOK> --check-body acme/task-api 9 >&2 || _ok=0 ;; esac; [ \\\"$_ok\\\" = 1 ] && { gh pr merge 9 -R solo-co/solo --merge --match-head-commit 0123456789abcdef0123456789abcdef01234567\\n}\"}, \"permissionDecisionReason\": \"token-guard: merge runs only if the PR targets its repo's merge base\"}}\n"
+}
+{
  "args": [],
  "env": {
   "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",

@@ -81,15 +81,58 @@ def check_api_merge(cmd, cwd):
                      + API_MERGE_HELP)
 
 
+def merge_calls(cmd):
+    """Each `gh pr merge` as (PR, its own flags): the PR is a number, URL or branch, "" = the current branch's PR;
+    the flags run to the next `;`, `&`, `|` or newline."""
+    out = []
+    for m in re.finditer(r"\bgh\s+pr\s+merge(?:\s+([^\s;&|]+))?([^;&|\n]*)", cmd):
+        n = m.group(1) or ""
+        out.append(("" if n.startswith("-") else n, f"{n} {m.group(2)}"))
+    return out
+
+
 def merge_targets(cmd):
     """The PR of each `gh pr merge` (number, URL or branch); "" = the current branch's PR."""
-    return [("" if n.startswith("-") else n) for n in re.findall(r"\bgh\s+pr\s+merge(?:\s+([^\s;&|]+))?", cmd)]
+    return [n for n, _ in merge_calls(cmd)]
+
+
+# A promotion (beta -> main, beta -> production) carries work that already passed the merge base's gate, so a
+# session may merge it into a later base: only from a chore/promote-* head, as a merge commit (a squash strands the
+# main -> beta sync), pinned to the head it checked. Anything else into a later base stays refused (2026-11-30: the
+# ship skill has Claude promote, and this guard refused every promotion merge, so a person had to step in).
+PROMOTION_HEAD = "chore/promote-"
+PROMOTION_FLAGS = "`--merge --match-head-commit <full head sha>` (never --squash, --rebase, --auto or --admin)"
+
+
+def promotion_sha(args):
+    """The head sha a promotion merge pins, if its flags are --merge plus --match-head-commit <40-hex sha> and no
+    other merge method, --auto or --admin; else None."""
+    try:
+        toks = shlex.split(args)
+    except ValueError:
+        return None  # allow-failopen: unparsable flags are no promotion, so the merge stays refused
+    if not {"--merge", "-m"} & set(toks) or {"--squash", "-s", "--rebase", "-r", "--auto", "--admin"} & set(toks):
+        return None
+    sha = next((toks[i + 1] for i, t in enumerate(toks[:-1]) if t == "--match-head-commit"), None)
+    sha = sha or next((t.split("=", 1)[1] for t in toks if t.startswith("--match-head-commit=")), None)
+    return sha if sha and re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
+def promotion_refusal(repo, n, base, head, args):
+    """Why a merge into a later base is not a promotion this guard lets through; None when it is one."""
+    label = n or "(current branch)"
+    if not head.startswith(PROMOTION_HEAD):
+        return (f"merge refused: PR {label} in {repo} targets {base} from `{head or 'unknown'}`; only a promotion "
+                f"PR from a {PROMOTION_HEAD}* head merges into {base}, everything else into `{PR_BASES[repo][0]}`.")
+    if not promotion_sha(args):
+        return f"merge refused: promotion PR {label} into {base} merges only with {PROMOTION_FLAGS}."
+    return None
 
 
 def check_merge_now(cmd, cwd):
     """The laptop's merge guard (--pr-only): read the PR's base before the command runs. No rewrite, so
     the laptop's permission prompts still see the command. Fails closed in a guarded repo."""
-    for n in merge_targets(cmd):
+    for n, margs in merge_calls(cmd):
         u = re.search(r"github\.com/([\w.-]+/[\w.-]+)/pull/\d+", n)
         repo = slug(u.group(1)) if u else repo_of(cmd, cwd)
         if repo not in PR_BASES:
@@ -102,7 +145,15 @@ def check_merge_now(cmd, cwd):
         except Exception:
             out = []  # allow-failopen: no answer is handled below as a refusal (fail closed)
         base = out[1] if len(out) == 3 else "(unknown: gh could not read the PR)"
-        if base != PR_BASES[repo][0]:
+        if base in PR_BASES[repo][1:]:
+            try:
+                head = subprocess.run(args + ["--json", "headRefName", "-q", ".headRefName"], **run).stdout.strip()
+            except Exception:
+                head = ""  # allow-failopen: an unknown head is no promotion, so the merge is refused
+            why = promotion_refusal(repo, n, base, head, margs)
+            if why:
+                deny(why)
+        elif base != PR_BASES[repo][0]:
             deny(f"merge refused: PR {n or '(current branch)'} in {repo} targets {base}; merge only into "
                  f"`{PR_BASES[repo][0]}`.")
         if repo in TASK_LINE_REPOS:
@@ -129,7 +180,8 @@ def check_merge_now(cmd, cwd):
 def guard_merge(cmd, cwd, hook_file):
     """Prefix `gh pr merge` with a live base check: refuse unless the PR targets its repo's merge base.
     hook_file is token-guard.py itself: the wrapper pipes each PR body to `hook_file --check-body`."""
-    nums = merge_targets(cmd)
+    calls = merge_calls(cmd)
+    nums = [n for n, _ in calls]
     if not nums or "token-guard: merge refused" in cmd:
         return None
     src = remote_of(cmd, cwd)
@@ -140,6 +192,13 @@ def guard_merge(cmd, cwd, hook_file):
     rflag = f" -R {repo}" if repo else ""
     ok = "|".join(f'*/{r}/pull/*" {b[0]}"' for r, b in PR_BASES.items())
     guarded = "|".join(f"*/{r}/pull/*" for r in PR_BASES)
+    # a later base gets through only for a promotion: --merge pinned to a sha (read here from the command) and a
+    # chore/promote-* head (read live); any other merge falls to the refusal below
+    later = "|".join(f'*/{r}/pull/*" {b}"' for r, bs in PR_BASES.items() for b in bs[1:])
+    promo = lambda n, a: (
+        f'{later}) _p=$(gh pr view {n}{rflag} --json headRefName -q .headRefName); case "$_p" in {PROMOTION_HEAD}*) ;; '
+        f'*) _ok=0; echo "token-guard: merge refused: PR {n} targets ${{_b##* }} from ${{_p:-unknown}}; only a '
+        f'{PROMOTION_HEAD}* head merges there" >&2 ;; esac ;; ') if later and promotion_sha(a) else ""
     # the body check is the hook's body_missing(), so the wrapper and the laptop apply the same rule
     me = f"{shlex.quote(sys.executable)} {shlex.quote(hook_file)}"
     body = lambda n: "".join(
@@ -154,9 +213,9 @@ def guard_merge(cmd, cwd, hook_file):
     checks = "".join(
         f'_v=$(gh pr view {n}{rflag} --json url,baseRefName,headRefOid -q \'.url+" "+.baseRefName+" "+.headRefOid\') '
         f'|| _ok=0; _h=${{_v##* }}; _b=${{_v% *}}; '
-        f'case "$_b" in {ok}) ;; {guarded}|"") _ok=0; echo "token-guard: merge refused: PR {n} targets '
+        f'case "$_b" in {ok}) ;; {promo(n, a)}{guarded}|"") _ok=0; echo "token-guard: merge refused: PR {n} targets '
         f'${{_b##* }}; merge only into the repo\'s merge base (the first base in routine-policy.json)" >&2 ;; esac; '
         f'case "$_b" in {status(n)}esac; '
         f'case "$_b" in {body(n)}esac; '
-        for n in nums)
+        for n, a in calls)
     return f"_ok=1; {checks}[ \"$_ok\" = 1 ] && {{ {cmd}\n}}"
