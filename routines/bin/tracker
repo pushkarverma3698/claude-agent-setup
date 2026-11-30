@@ -2,9 +2,10 @@
 """tracker: one CSV task tracker per project, kept in its own GitHub repo, is the single source of truth for who works on what.
 
   tracker sync | next [--json] | claim T-NNN [--slug s] [--worktree P] | beat T-NNN [--status S] [--pr N] [--next TXT]
-  tracker block T-NNN "<text>" --needs founder|stakeholder | done T-NNN --pr N | release T-NNN | check [T-NNN] | migrate
+  tracker block T-NNN "<question>" --needs founder|stakeholder --default "<what happens with no answer>" --reversible|--why REASON
+  tracker needs [--send]   every Blocked row of every project (or --project), oldest first, with its age and default | done T-NNN --pr N | release T-NNN | check [T-NNN] | migrate
   tracker add "<title>" [--notes TXT] [--dry-run]   queue a new task (a new row)
-  tracker unblock T-NNN [--note TXT]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
+  tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
   tracker list [--open] [--json]   every row: id | status | title | notes; read it before `add` so nothing is filed twice
   tracker set T-NNN --field COL --value TXT   one cell (not the id, Status, Holder, Environment, Run or Updated)
@@ -25,12 +26,15 @@ MAX_BUILDERS (default 3, 0 = no cap) stops a NEW claim while that many rows are 
 A Not started row is READY only when its criteria column (CRITERIA_COL, default `Acceptance criteria` when the file has it)
 is filled and does not wait on an unanswered decision; `add` files a vague task as Blocked and `next` holds one as NOT READY
 (2026-11-15 audit: 6 of 12 ad-hoc BH rows were built from a title alone and ended Blocked mid-build).
+`block` states what happens with no answer (Default). One that can be undone (--reversible) is taken by `next` 48 h after it was
+Asked; one that needs --why (money, secret, send, personal, data, access) waits for the person and never fires on its own.
 Exit codes: 0 ok, 2 usage/config/API error, 3 held by someone else, 4 leftover first, 5 not the holder, 6 at builder cap.
 """
 import argparse, base64, csv, datetime as dt, io, json, math, os, random, re, secrets, shlex, shutil, socket, subprocess, sys, time
 import urllib.parse
 
 AGENT_COLS = ["Holder", "Environment", "Run", "Branch", "PR", "Blocker", "Next step", "Updated"]
+ASK_COLS = ["Asked", "Default", "Reversible"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued
 STATUSES = ["Not started", "Claimed", "Building", "In review", "Waiting", "Blocked", "Parked", "Cancelled", "Done"]
 STOPPED = {"Parked", "Cancelled"}  # his call to stop a task: neither Blocked (no question waits) nor Done (deps on it stay unmet)
 ACTIVE = {"Claimed", "Building", "In review", "Waiting"}
@@ -232,6 +236,16 @@ class Table:
     def missing(self):
         return [self.cfg["cols"][a] for a in AGENT_COLS if self.cfg["cols"][a] not in self.head.cells]
 
+    def add_cols(self, cols):
+        cols = [c for c in cols if self.index(c) < 0]
+        if cols:
+            self.head.cells += cols
+            self.head.dirty = True
+            for r in self.recs[1:]:
+                if r.cells:
+                    r.cells += [""] * (len(self.head.cells) - len(r.cells))
+                    r.dirty = True
+
     def index(self, col):
         col = self.cfg["cols"].get(col, col)
         low = [h.lower() for h in self.head.cells]
@@ -343,6 +357,64 @@ XREF = re.compile(r"\b([A-Za-z][\w-]*):([A-Za-z]*-?\d+)\b")  # `oplify-api:T-344
 XDONE = {}
 
 
+# ---------------------------------------------------------------- what happens when nobody answers a block
+DEFAULT_AFTER = dt.timedelta(hours=48)
+WHY = ["money", "secret", "send", "personal", "data", "access"]  # the only questions that must wait for the person
+# a question or default that touches one of those never fires on its own, whatever the caller or a hand-set cell says
+RISKY = re.compile(r"\b(?:money|pay(?:ing|ment|ments|s)?|paid|pric(?:e|es|ing)|refunds?|charg(?:e|es|ing)|bill(?:s|ing)|invoices?|subscriptions?|buy|purchase|"
+                   r"costs?|spend|upgrade|plans? price|api[ _-]?keys?|keys?|tokens?|secrets?|passwords?|credentials?|logins?|rotate|"
+                   r"delet(?:e|es|ing)|drop|truncate|wipe|erase|purge|overwrite|force[- ]push|prod(?:uction)?|live (?:data|site|account)|migrat\w*|"
+                   r"send|sends|sent|sending|email|e-mail|whatsapp|publish\w*|post to|submi(?:t|ss)\w*|apply to|real (?:forms?|applications?)|"
+                   r"phone numbers?|address(?:es)?|salary|visa|passport|medical|health|family|bank|cvs?|resumes?)\b|[₹$€£]\s?\d", re.I)
+WAITS = re.compile(r"\b(?:wait(?:s|ing)?|ask(?:ing)? again|re-?ask|stays? blocked|leave (?:it |the row )?blocked|do nothing|park(?: it)?|hold off|(?:leave|keep) (?:it |things )?as (?:it )?is|no change)\b", re.I)
+
+
+def ask_problem(needs, text, default, reversible, why):
+    """Why this block may not be written, or ""."""
+    if not default:
+        return 'say what happens with no answer: --default "<what you will build>" (a row nobody answers must not wait forever)'
+    if needs == "stakeholder":
+        return "a stakeholder's decision is never taken for them: drop --reversible" if reversible else ""
+    if reversible and why:
+        return "pass --reversible or --why, not both"
+    if not reversible and not why:
+        return (f"pass --reversible (the default can be undone: it is taken 48 h later and the task is built) or --why {'|'.join(WHY)} "
+                "(only the founder can answer). If neither fits, decide it yourself and build on")
+    if reversible and WAITS.search(default):
+        return f"a reversible default is what gets built, not waiting ({WAITS.search(default).group(0)!r})"
+    m = reversible and RISKY.search(text + "\n" + default)
+    if m:
+        return f"{m.group(0)!r} is not reversible by us: pass --why {'|'.join(WHY)} instead of --reversible, or reword it if it is not about that"
+    return ""
+
+
+def default_due(t, rec):
+    """The default `next` takes now for this Blocked row, or ""."""
+    g = lambda c: t.get(rec, c)
+    asked, blocker, default = parse_ts(g("Asked")), g("Blocker"), g("Default")
+    if t.status(rec) != "Blocked" or g("Reversible").lower() != "yes" or asked is None or now() - asked < DEFAULT_AFTER \
+            or not blocker.startswith("needs founder: ") or ask_problem("founder", blocker, default, True, None):
+        return ""
+    return default
+
+
+def apply_defaults(t):
+    """Blocked rows whose reversible default has waited 48 h go back in the queue with it as the answer: [(task, title, default)]."""
+    taken = []
+    for rec in t.rows():
+        default, task = default_due(t, rec), t.get(rec, t.cfg["ID_COL"])
+        if not default:
+            continue
+        try:
+            append_note(t, rec, "Answer", f"{default} (default taken, no reply in 48h)")
+        except Fail as e:
+            log(f"{task}: default not taken: {e}")
+            continue
+        requeue(t, rec)
+        taken.append((task, t.get(rec, t.cfg["TITLE_COL"]), default))
+    return taken
+
+
 def done_elsewhere(project):
     """Done ids of another project's tracker, fetched once per run. A project that cannot be read counts nothing Done, so the
     dependent row waits (and says which project) instead of being built early."""
@@ -446,13 +518,7 @@ def need_row(t, task):
 def cmd_migrate(cfg, a):
     def fn(t):
         miss = t.missing()
-        if miss:
-            t.head.cells += miss
-            t.head.dirty = True
-            for r in t.recs[1:]:
-                if r.cells:
-                    r.cells += [""] * (len(t.head.cells) - len(r.cells))
-                    r.dirty = True
+        t.add_cols(miss)
         return bool(miss), miss
     miss, _ = mutate(cfg, f"tracker: migrate ({identity(cfg)[2]})", fn)
     print("added columns: " + ", ".join(miss) if miss else "nothing to migrate")
@@ -534,7 +600,7 @@ def summary(t, rec):
     g = lambda c: t.get(rec, c)
     return {"task": g(t.cfg["ID_COL"]), "title": g(t.cfg["TITLE_COL"]), "status": t.status(rec), "holder": g("Holder"),
             "environment": g("Environment"), "run": g("Run"), "branch": g("Branch"), "pr": g("PR"), "next_step": g("Next step"),
-            "blocker": g("Blocker"), "updated": g("Updated")}
+            "blocker": g("Blocker"), "updated": g("Updated"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible")}
 
 
 def new_rec(t):
@@ -621,10 +687,18 @@ def cmd_next(cfg, a):
 
     def fn(t):
         ch = apply_sync(t, prs) + apply_reconcile(t, branches, heads, cfg)
-        return bool(ch), ch
-    changes, t = mutate(cfg, f"tracker: next ({identity(cfg)[2]})", fn)
+        taken = apply_defaults(t)
+        return bool(ch or taken), (ch + [f"{i} Blocked -> default taken: {d}" for i, _, d in taken], taken)
+    (changes, taken), t = mutate(cfg, f"tracker: next ({identity(cfg)[2]})", fn)
     for c in changes:
         log(c)
+    if taken:
+        try:
+            run_notify(cfg, f"DEFAULT TAKEN {cfg['PROJECT']} (no reply in 48h, it can be undone)\n"
+                       + "\n".join(f"{i} - {title}: {d}" for i, title, d in taken)
+                       + "\nWrong? Say so in the Claude app: the id and what you want instead.")
+        except Fail as e:
+            log(str(e))
     old = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     groups = {k: [] for k in ("leftover", "held", "blocked", "new", "notready")}
     for rec in sorted(t.rows(), key=t.order):
@@ -657,7 +731,8 @@ def cmd_next(cfg, a):
             continue
         print(f"HELD {x['task']} | {x['holder']} | {x['environment']} | {x['run']} | updated {x['age']} | skip: held by {x['holder']} until {x['lease_ends']}")
     for x in d["blocked"]:
-        print(f"BLOCKED {x['task']} | {x['blocker']}")
+        print(f"BLOCKED {x['task']} | {x['blocker']}" + (f" | asked {ago(parse_ts(x['asked']))}" if parse_ts(x["asked"]) else "")
+              + (f" | default: {x['default']}" + (" (taken 48h after it was asked)" if x["reversible"].lower() == "yes" else "") if x["default"] else ""))
     for x in d["new"]:
         print(f"NEW {x['task']} | {x['title']}")
     for x in d["notready"]:
@@ -934,10 +1009,19 @@ def run_notify(cfg, text):
 
 def cmd_block(cfg, a):
     blocker = f"needs {a.needs}: {a.text}"
+    default = " ".join((a.default or "").split())
+    bad = ask_problem(a.needs, a.text, default, a.reversible, a.why)
+    if bad:
+        raise Fail(2, bad)
 
     def edit(t, rec):
         dup = t.status(rec) == "Blocked" and t.get(rec, "Blocker") == blocker
-        t.setmany(rec, Status="Blocked", Blocker=blocker)
+        # asking again does not restart the clock (T-5 was re-asked 11-25, 11-26 and 11-27); a new default, or one that turns
+        # reversible, does: he has not been told it would be taken
+        rev = "yes" if a.reversible else "no"
+        keep = t.status(rec) == "Blocked" and (t.get(rec, "Default"), t.get(rec, "Reversible")) == (default, rev) and parse_ts(t.get(rec, "Asked"))
+        t.add_cols(ASK_COLS)
+        t.setmany(rec, Status="Blocked", Blocker=blocker, Asked=t.get(rec, "Asked") if keep else stamp(), Default=default, Reversible=rev)
         return dup, summary(t, rec)
     (dup, s), claim, gd = holder_cmd(cfg, a, "block", edit, allow_unheld=True)
     # a failed send leaves no marker in the claim file, so running the same command again sends it again
@@ -945,7 +1029,8 @@ def cmd_block(cfg, a):
         print(f"already sent: {a.task} is Blocked with the same text")
         return
     run_notify(cfg, f"BLOCKED {cfg['PROJECT']} {s['task']} - {s['title']}\nneeds {a.needs}\nenvironment: {s['environment'] or '-'}  "
-                    f"run: {s['run'] or '-'}\nbranch: {s['branch'] or '-'}  PR: {s['pr'] or '-'}\naction: {a.text}")
+                    f"run: {s['run'] or '-'}\nbranch: {s['branch'] or '-'}  PR: {s['pr'] or '-'}\naction: {a.text}\n"
+               + (f"if no answer in 48h: {default}" if a.reversible else f"until you answer: {default}" + (f" (waits for you: {a.why})" if a.why else "")))
     if claim and gd:
         with open(os.path.join(gd, "tracker-claim"), "w") as fh:
             json.dump({**claim, "notified": blocker}, fh)
@@ -1068,6 +1153,9 @@ def append_note(t, rec, label, note):
 def requeue(t, rec):
     """Back in the queue, whoever held it: a row with a branch becomes a leftover, so `next` hands that branch to the next builder
     first; one without goes back to Not started. Returns (state, branch)."""
+    for c in ASK_COLS:
+        if t.index(c) >= 0:
+            t.set(rec, c, "")
     if t.get(rec, "Branch"):
         t.setmany(rec, Status="Building", Holder="", Environment="", Run="", Blocker="", Updated="")
     else:
@@ -1083,13 +1171,17 @@ def requeued(verb, task, state, branch):
 def cmd_unblock(cfg, a):
     """His answer to a Blocked row, or a block that no longer holds: back in the queue (requeue). --note is kept in the notes column."""
     note = " ".join((a.note or "").split())
+    if note and a.take_default:
+        raise Fail(2, "pass --note or --take-default, not both")
 
     def fn(t):
         rec = need_row(t, a.task)
         st = t.status(rec)
         if st != "Blocked":
             raise Fail(2, f"{a.task} is {st or 'empty'}, not Blocked")
-        append_note(t, rec, "Answer", note)
+        if a.take_default and not t.get(rec, "Default"):
+            raise Fail(2, f"{a.task} has no Default: pass --note with the answer")
+        append_note(t, rec, "Answer", t.get(rec, "Default") if a.take_default else note)
         return True, requeue(t, rec)
     print(requeued("unblocked", a.task, *mutate(cfg, f"tracker: unblock {a.task} ({identity(cfg)[2]})", fn)[0]))
 
@@ -1194,6 +1286,56 @@ def cmd_check(args):
     return 5
 
 
+def project_confs(a):
+    """[(name, conf path)]: the one named, else every conf that names a tracker."""
+    if a.conf or a.project or os.environ.get("TRACKER_PROJECT"):
+        c = load_conf(a)
+        return [(c["PROJECT"], c["CONF"])]
+    seen = {}
+    # a conf dir set by hand is used alone: a test must not reach the real projects and their real notify command
+    only = os.environ.get("TRACKER_CONF_DIR", "")
+    for d in [only] if os.path.isdir(only) else conf_dirs():
+        for f in sorted(os.listdir(d)):
+            p = os.path.join(d, f)
+            if f.endswith(".conf") and f[:-5] not in seen and all(bash_vars(p, ["TRACKER_REPO", "CODE_REPO"]).values()):
+                seen[f[:-5]] = p
+    if not seen:
+        raise Fail(2, f"no project confs in {conf_dirs() or 'any config dir (set TRACKER_CONF_DIR)'}")
+    return sorted(seen.items())
+
+
+def cmd_needs(a):
+    """Every Blocked row with its age and default, oldest first: the one daily list of what waits on him (read-only; --send messages it)."""
+    out, old, notify = [], dt.datetime.min.replace(tzinfo=dt.timezone.utc), None
+    for name, path in project_confs(a):
+        try:
+            cfg = load_conf(argparse.Namespace(conf=path, project=name))
+            t = fetch(cfg)[1]
+        except Fail as e:  # one unreadable tracker must not hide the others
+            log(f"{name}: {e}")
+            out.append((old, f"{name} | tracker could not be read: {e}"))
+            continue
+        notify = notify or cfg
+        for rec in t.rows():
+            if t.status(rec) != "Blocked":
+                continue
+            s = summary(t, rec)
+            ts = parse_ts(s["asked"]) or parse_ts(s["updated"])
+            days = "age unknown" if ts is None else ago(ts).replace(" ago", "")
+            d = f"default: {s['default']}" if s["default"] else "no default"
+            if s["default"] and s["reversible"].lower() == "yes":
+                d += " (taken 48h after it was asked)"
+            out.append((ts or old, f"{name} {s['task']} | {days} | {s['title']} | {s['blocker']} | {d}"))
+    out.sort(key=lambda x: x[0])
+    if a.json:
+        print(json.dumps([x for _, x in out], indent=1))
+    else:
+        print("\n".join(x for _, x in out) or "nothing waits")
+    if a.send and out and notify:
+        run_notify(notify, f"NEEDS YOU: {len(out)} waiting, oldest first. Answer in the Claude app: `<project> T-n: ok` takes the default, or your own answer.\n\n"
+                   + "\n\n".join(x for _, x in out))
+
+
 def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--project")
@@ -1210,6 +1352,9 @@ def main(argv=None):
     b.add_argument("task"), b.add_argument("--status"), b.add_argument("--pr"), b.add_argument("--next")
     k = add("block")
     k.add_argument("task"), k.add_argument("text"), k.add_argument("--needs", required=True, choices=["founder", "stakeholder"])
+    k.add_argument("--default"), k.add_argument("--reversible", action="store_true"), k.add_argument("--why", choices=WHY)
+    ne = add("needs")
+    ne.add_argument("--send", action="store_true"), ne.add_argument("--json", action="store_true")
     d = add("done")
     d.add_argument("task"), d.add_argument("--pr", required=True)
     add("release").add_argument("task")
@@ -1221,7 +1366,7 @@ def main(argv=None):
     w = add("show")
     w.add_argument("task"), w.add_argument("--json", action="store_true")
     u = add("unblock")
-    u.add_argument("task"), u.add_argument("--note")
+    u.add_argument("task"), u.add_argument("--note"), u.add_argument("--take-default", action="store_true")
     s = add("set")
     s.add_argument("task"), s.add_argument("--field", required=True), s.add_argument("--value", required=True)
     nt = add("note")
@@ -1238,6 +1383,9 @@ def main(argv=None):
             return cmd_check(args)
         if args.cmd == "projects":
             return cmd_projects(args)
+        if args.cmd == "needs":
+            cmd_needs(args)
+            return 0
         cfg = load_conf(args)
         globals()["cmd_" + args.cmd](cfg, args)
         return 0
