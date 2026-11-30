@@ -368,6 +368,11 @@ RISKY = re.compile(r"\b(?:money|pay(?:ing|ment|ments|s)?|paid|pric(?:e|es|ing)|r
                    r"phone numbers?|address(?:es)?|salary|visa|passport|medical|health|family|bank|cvs?|resumes?)\b|[₹$€£]\s?\d", re.I)
 WAITS = re.compile(r"\b(?:wait(?:s|ing)?|ask(?:ing)? again|re-?ask|stays? blocked|leave (?:it |the row )?blocked|do nothing|park(?: it)?|hold off|(?:leave|keep) (?:it |things )?as (?:it )?is|no change)\b", re.I)
 
+# asking him to test, time, schedule, run or check something: an instruction at the start of a clause, not a noun ("run time", "test fixture")
+HANDBACK = re.compile(r"(?:^|[.;:,(]\s*(?:then |and )?|\b(?:please|you|to|and|then|must|should|step:?)\s+)(?:re-?)?(?:test|time|schedule|run|verify|check|try)"
+                      r"\s+(?:the|it|this|that|these|those|a|an|one|your|our|my|all|every|each|on|in|if|whether|again|by|once|\d+)\b", re.I)
+HANDBACK_WHY = ["money", "secret", "send", "personal"]
+
 
 def ask_problem(needs, text, default, reversible, why):
     """Why this block may not be written, or ""."""
@@ -377,6 +382,10 @@ def ask_problem(needs, text, default, reversible, why):
         return "a stakeholder's decision is never taken for them: drop --reversible" if reversible else ""
     if reversible and why:
         return "pass --reversible or --why, not both"
+    m = HANDBACK.search(text)
+    if m and why not in HANDBACK_WHY:
+        return (f"{m.group(0).strip(' .;:,(')!r} is work for you, not for him: run it yourself on the real path and record the numbers. "
+                f"Only a run that needs his money, secret, name or a personal fact goes to him: --why {'|'.join(HANDBACK_WHY)}")
     if not reversible and not why:
         return (f"pass --reversible (the default can be undone: it is taken 48 h later and the task is built) or --why {'|'.join(WHY)} "
                 "(only the founder can answer). If neither fits, decide it yourself and build on")

@@ -22,6 +22,7 @@ The tracker (a CSV in its own repo, driven by the `tracker` tool) is the only re
    - `tracker block T-12 "<question, one sentence>" --needs founder --default "<what you will build>" --reversible`: can be undone. 48 h later `next` takes the default and the task is built.
    - `tracker block T-12 "<question>" --needs founder --default "<what stays as it is>" --why money|secret|send|personal|data|access`: only he can answer. It waits.
    - `--needs stakeholder --default "<what stays as it is>"`: someone else's decision. It waits.
+   Never ask him to test, time, schedule, run, verify or check something: do it yourself on the real path and record the numbers (the tool refuses it unless `--why` is money, secret, send or personal).
    It marks the row and sends the notification at once. Asking again does not restart the clock. Then run `tracker next` for other work.
 6. After the PR is reviewed and merged: `tracker done T-12 --pr 34`.
 7. Abandoning the task: `tracker release T-12`. An untouched claim goes back to the queue; a branch that carries work stays as a leftover.
