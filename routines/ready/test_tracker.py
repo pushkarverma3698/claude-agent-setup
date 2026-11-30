@@ -667,6 +667,42 @@ class AddTask(Sandbox):
         self.assertEqual(nxt[0], "NEXT NEW T-101")
         self.assertEqual([l for l in nxt if l.startswith("NEW")], ["NEW T-101 | First", "NEW T-102 | Later", "NEW T-111 | A new idea"])
 
+    def test_30b_list_shows_every_row_and_open_hides_done(self):
+        self.put([row("T-101", "First", Notes="why: it broke\nsecond line"), row("T-110", "Finished", status="Done")], header=self.NOTES)
+        r = self.tracker("list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["T-101 | Not started | First | why: it broke second line", "T-110 | Done | Finished", "2 rows"])
+        self.assertEqual(self.tracker("list", "--open").stdout.splitlines(), ["T-101 | Not started | First | why: it broke second line", "1 rows (open only)"])
+        j = json.loads(self.tracker("list", "--json").stdout)
+        self.assertEqual([(x["task"], x["status"], x["notes"]) for x in j], [("T-101", "Not started", "why: it broke\nsecond line"), ("T-110", "Done", "")])
+        self.assertNotIn("-X PUT", self.log("gh.log"))  # a read: nothing written
+
+    def test_30c_note_appends_a_dated_labelled_line_once(self):
+        self.put([row("T-101", "First", Notes="why: it broke")], header=self.NOTES)
+        r = self.tracker("note", "T-101", "07:10 IST · agent · sweep:   web-client dead", "--label", "Evidence")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "noted T-101"), r.stderr)
+        today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        self.assertEqual(self.rows()["T-101"]["Notes"], f"why: it broke\nEvidence {today}: 07:10 IST · agent · sweep: web-client dead")
+        self.assertEqual(self.tracker("note", "T-101", "07:10 IST · agent · sweep: web-client dead", "--label", "Evidence").stdout.strip(),
+                         "T-101 already has that note")
+        self.assertEqual(self.tracker("note", "T-101", "plain").returncode, 0)
+        self.assertTrue(self.rows()["T-101"]["Notes"].endswith(f"\nNote {today}: plain"))
+        self.assertEqual(self.tracker("note", "T-999", "x").returncode, 2)
+
+    def test_30d_projects_lists_confs_with_a_tracker(self):
+        conf = os.path.join(self.d, "conf")
+        writef(os.path.join(conf, "triage.conf"), "PROFILE=alt\nREPO=app\nGOAL=x\n")  # a routine with no tracker is not a project
+        writef(os.path.join(conf, "zz-side.conf"), "TRACKER_REPO=acme/tracker\nTRACKER_PATH=side.csv\nCODE_REPO=acme/side\nWORK_BASE=beta\nPAUSED=1\n")
+        r = self.tracker("projects")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertIn("proj-a | acme/app | main | acme/tracker/backlog.csv", lines)
+        self.assertIn("zz-side | acme/side | beta | acme/tracker/side.csv | paused", lines)
+        self.assertFalse([x for x in lines if x.startswith("triage")])
+        j = json.loads(self.tracker("projects", "--json").stdout)
+        self.assertTrue({o["project"] for o in j} >= {"proj-a", "zz-side"})
+        self.assertNotIn("contents", self.log("gh.log"))  # read from the confs alone: no GitHub call
+
     def test_31_id_keeps_the_files_own_format(self):
         self.put([row("T-007"), row("T-009", status="Done")])
         self.assertEqual(self.tracker("add", "x").stdout.splitlines()[0], "added T-010: x")

@@ -68,4 +68,40 @@ eq "--help prints usage" "$(./claude-notify --help 2>&1 | head -1)" 'claude-noti
 eq "-h prints usage" "$(./claude-notify -h 2>&1 | head -1)" 'claude-notify [--html] [--buttons <file>] "<text>"   (or the text on stdin)'
 eq "unknown option: nothing sent" "$(./claude-notify --bogus x 2>&1)" 'claude-notify: unknown option --bogus (nothing sent; see claude-notify --help)'
 
+# Send log (2026-11-30): one JSON line per message in $TELEGRAM_LOG_DIR/notify-<user>.jsonl, with a fake curl (no network).
+mkdir -p "$T/bin" "$T/log"
+printf '#!/bin/bash\ncat >/dev/null; [ -e "%s/refuse" ] && echo "{\\"ok\\":false,\\"description\\":\\"Bad Request\\"}" || echo "{\\"ok\\":true}"\n' "$T" >"$T/bin/curl"; chmod +x "$T/bin/curl"
+printf 'TELEGRAM_BOT_TOKEN=tok123\nTELEGRAM_CHAT_ID=42\n' >"$T/env"
+L="$T/log/notify-$(id -un).jsonl"
+lastf() { python3 -c 'import sys,json; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print(r.get(sys.argv[2]))' "$L" "$1"; }
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" CLAUDE_NOTIFY_SRC=routine:demo ./claude-notify 'hello <b>x</b>' 2>&1)
+eq "log: stdout still just sent" "$out" sent
+eq "log: one line" "$(wc -l <"$L" | tr -d ' ')" 1
+eq "log: text kept whole" "$(lastf text)" 'hello <b>x</b>'
+eq "log: src from CLAUDE_NOTIFY_SRC" "$(lastf src)" routine:demo
+eq "log: sent count" "$(lastf sent)/$(lastf parts)" 1/1
+eq "log: repo from cwd" "$(lastf repo)" "$(basename "$(git rev-parse --show-toplevel)")"
+eq "log: file is 0640" "$(python3 -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode&0o777))' "$L")" 0o640
+printf 'Open|https://x.test/1\n' >"$T/b4.txt"
+( unset CLAUDE_NOTIFY_SRC; PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" CLAUDECODE=1 ./claude-notify --html --buttons "$T/b4.txt" 'a<b>b</b>' >/dev/null 2>&1 )
+eq "log: session src inside Claude" "$(lastf src)" session
+eq "log: html flag" "$(lastf html)" True
+eq "log: buttons kept" "$(lastf buttons)" "[['Open', 'https://x.test/1']]"
+: >"$T/refuse"
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify 'refused one' 2>/dev/null)
+eq "log: refused send prints nothing" "$out" ""
+eq "log: refused send logged unsent" "$(lastf sent)/$(lastf parts)" 0/1
+case "$(lastf error)" in *"Bad Request"*) ok "log: refusal reason kept";; *) bad "log: refusal reason" "$(lastf error)";; esac
+case "$(cat "$L")" in *tok123*) bad "log: token leaked" "token in log";; *) ok "log: token never logged";; esac
+rm -f "$T/refuse"
+PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/missing" ./claude-notify 'no env' >/dev/null 2>&1
+eq "log: missing env still logged" "$(lastf text)|$(lastf sent)" "no env|0"
+long=$(python3 -c 'print("y"*5000)')
+PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify "$long" >/dev/null 2>&1
+eq "log: long message is one line, two parts" "$(lastf parts)/$(lastf sent)/$(lastf text | wc -c | tr -d ' ')" 2/2/5001
+TELEGRAM_LOG_MAX_BYTES=10 PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify 'after rotate' >/dev/null 2>&1
+eq "log: rotates past the cap" "$(wc -l <"$L" | tr -d ' ')|$( [ -s "$L.1" ] && echo kept)" "1|kept"
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/nope" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify 'no log dir' 2>&1)
+eq "log: missing log folder changes nothing" "$out" sent
+
 exit $fail

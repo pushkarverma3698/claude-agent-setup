@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""telegram-log: every Telegram message to and from the founder, as one readable digest.
+
+  telegram-log [--since 24h|7d|90m|<ISO>] [--cursor NAME] [--src TEXT] [--routine NAME] [--who agent|bot|user]
+               [--grep REGEX] [--skip-routine NAME]... [--max-chars N] [--json]
+  telegram-log --advance NAME --to <ISO>      move cursor NAME to <ISO> (the "until" a read printed)
+
+Reads $TELEGRAM_LOG_DIR (default /var/log/telegram), newest rotation last:
+  notify-<user>.jsonl   claude-notify: routine reports, verdicts, sweeps, session messages (who=agent)
+  founderos.jsonl       the FounderOS bot: what it sent (who=bot) and what the founder typed to it (src user, who=user)
+A later FounderOS line with the same chat and message id is an edit of that message; `del` removes it.
+
+The digest groups messages by day in $NOTIFY_TZ (default the machine's zone) with the sender, the routine,
+the repo and branch on a header line and the text below it. HTML tags are stripped. The same text from the same
+sender, times masked, is printed once with its count. --cursor NAME reads from where `--advance NAME` left it
+(else --since, default 24h), so a daily job sees each message once. 2026-11-30: problems the founder only read
+on Telegram never reached a tracker.
+"""
+import argparse, datetime as dt, glob, html, json, os, re, sys
+
+TAGS = re.compile(r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a|blockquote|tg-spoiler|span|tg-emoji)(?:\s[^>]*)?>", re.I)
+TIMES = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?\b|\b\d{1,2}:\d{2}(?::\d{2})?\b")
+WT = re.compile(r"/wt/([^/]+)")
+TASK_SUFFIX = re.compile(r"^(.+?)-(t-?\d+\b.*)$", re.I)
+
+
+def log_dir():
+    return os.environ.get("TELEGRAM_LOG_DIR") or "/var/log/telegram"
+
+
+def cursor_file(name):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise SystemExit(f"telegram-log: bad cursor name {name!r} (letters, digits, . _ - only)")
+    base = os.environ.get("TELEGRAM_LOG_CURSOR_DIR") or os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "telegram-log")
+    return os.path.join(base, name)
+
+
+def parse_ts(s):
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        t = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def iso(t):
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_since(s, now):
+    m = re.fullmatch(r"(\d+)\s*([mhd])", s.strip())
+    if m:
+        unit = {"m": "minutes", "h": "hours", "d": "days"}[m.group(2)]
+        return now - dt.timedelta(**{unit: int(m.group(1))})
+    t = parse_ts(s)
+    if not t:
+        raise SystemExit(f"telegram-log: --since wants 90m, 24h, 7d or an ISO time, not {s!r}")
+    return t
+
+
+def zone():
+    name = os.environ.get("NOTIFY_TZ")
+    if name:
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo(name), os.environ.get("NOTIFY_TZ_LABEL") or name
+        except Exception:  # an unknown zone falls back to the machine's
+            pass
+    t = dt.datetime.now().astimezone()
+    return t.tzinfo, t.strftime("%Z")
+
+
+def files(d):
+    """Rotated file first, so lines stay in write order within each sender."""
+    out = []
+    for live in sorted(glob.glob(os.path.join(d, "*.jsonl"))):
+        out += [p for p in (live + ".1", live) if os.path.isfile(p)]
+    return out
+
+
+def strip_html(text):
+    return html.unescape(TAGS.sub("", text))
+
+
+def routine_of(cwd, src):
+    m = WT.search(cwd or "")
+    if m:
+        name = m.group(1)
+        t = TASK_SUFFIX.match(name)
+        return (t.group(1), t.group(2)) if t else (name, "")
+    if ":" in (src or ""):
+        kind, _, name = src.partition(":")
+        if kind in ("routine", "runner") and name and name != "?":
+            return name, ""
+    return "", ""
+
+
+def read_records(d, warn):
+    recs, by_mid = [], {}
+    for path in files(d):
+        try:
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError as e:
+            warn(f"cannot read {path}: {e.strerror}")
+            continue
+        notify = os.path.basename(path).startswith("notify-")
+        with fh:
+            for n, raw in enumerate(fh, 1):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    o = json.loads(raw)
+                except ValueError:
+                    continue
+                t = parse_ts(o.get("ts")) if isinstance(o, dict) else None
+                if not t:
+                    continue
+                src = str(o.get("src") or "")
+                if notify or "sent" in o:
+                    routine, task = routine_of(o.get("cwd"), src)
+                    text = str(o.get("text") or "")
+                    recs.append({"ts": t, "who": "agent", "src": src, "routine": routine, "task": task, "repo": o.get("repo") or "",
+                                 "branch": o.get("branch") or "", "chat": "founder", "text": strip_html(text) if o.get("html") else text,
+                                 "sent": bool(o.get("sent")), "parts": o.get("parts"), "error": o.get("error") or "",
+                                 "buttons": [b[0] for b in o.get("buttons") or [] if b]})
+                    continue
+                chat, mid = str(o.get("chat") or ""), o.get("mid")
+                key = (chat, mid) if isinstance(mid, int) else None
+                if o.get("del") is True:
+                    if key in by_mid:
+                        by_mid.pop(key)["deleted"] = True
+                    continue
+                if not isinstance(o.get("text"), str):
+                    continue
+                who = "user" if src in ("user", "founder") else "bot"
+                rec = {"ts": t, "who": who, "src": src, "routine": "", "task": "", "repo": "FounderOS" if who == "bot" else "", "branch": "",
+                       "chat": "group" if chat.startswith("-") else "dm", "text": o["text"] if who == "user" else strip_html(o["text"]),
+                       "sent": True, "error": ""}
+                if key in by_mid:  # an edit: the message now reads like this
+                    old = by_mid[key]
+                    old.update(text=rec["text"], edited=iso(t))
+                    continue
+                if key:
+                    by_mid[key] = rec
+                recs.append(rec)
+    recs = [r for r in recs if not r.get("deleted")]
+    recs.sort(key=lambda r: r["ts"])
+    return recs
+
+
+def collapse(recs):
+    """Same sender, same routine, same text once times are masked: one entry with a count and the last time."""
+    seen, out = {}, []
+    for r in recs:
+        k = (r["who"], r["src"], r["routine"], TIMES.sub("#", r["text"]).strip())
+        if k in seen:
+            first = seen[k]
+            first["count"] += 1
+            first["last"] = r["ts"]
+            continue
+        r = dict(r, count=1, last=r["ts"])
+        seen[k] = r
+        out.append(r)
+    return out
+
+
+def header_of(r, tz):
+    where = " · ".join(x for x in (
+        (r["routine"] + (f" ({r['task']})" if r["task"] else "")) if r["routine"] else "",
+        r["repo"] + (f"@{r['branch']}" if r["branch"] else "") if r["repo"] else "") if x)
+    who = {"agent": "agent", "bot": "bot", "user": "FOUNDER"}[r["who"]]
+    bits = [r["ts"].astimezone(tz).strftime("%H:%M"), who, r["src"] or "?"]
+    if where:
+        bits.append(where)
+    if r["who"] != "agent":
+        bits.append(r["chat"])
+    if r["count"] > 1:
+        bits.append(f"×{r['count']}, last {r['last'].astimezone(tz).strftime('%a %H:%M')}")
+    if not r["sent"]:
+        bits.append("NOT DELIVERED" + (f": {r['error']}" if r["error"] else ""))
+    if r.get("edited"):
+        bits.append("edited")
+    return "  ".join(bits[:2]) + "  " + " | ".join(bits[2:])
+
+
+def body_of(r, max_chars):
+    text = r["text"].strip("\n")
+    if max_chars and len(text) > max_chars:
+        text = text[:max_chars].rstrip() + f"\n… [{len(r['text']) - max_chars} more chars: --max-chars 0 shows all]"
+    lines = [ln.rstrip() for ln in text.split("\n")]
+    out, blank = [], False
+    for ln in lines:  # runs of blank lines become one
+        if not ln:
+            if not blank:
+                out.append("")
+            blank = True
+            continue
+        blank = False
+        out.append("    " + ln)
+    if r.get("buttons"):
+        out.append("    [buttons: " + ", ".join(r["buttons"]) + "]")
+    return out
+
+
+def digest(recs, since, until, tz, label, cursor, total):
+    counts = {}
+    for r in recs:
+        counts[r["who"]] = counts.get(r["who"], 0) + r["count"]
+    senders = {}
+    for r in recs:
+        s = "founder" if r["who"] == "user" else (r["routine"] or r["src"] or "?")
+        senders[s] = senders.get(s, 0) + r["count"]
+    fmt = lambda t: t.astimezone(tz).strftime("%a %d %b %H:%M")
+    out = [f"Telegram log {fmt(since)} → {fmt(until)} {label}: {total} messages"
+           + (f" ({', '.join(f'{v} {k}' for k, v in sorted(counts.items()))})" if counts else ""),
+           f"from: {', '.join(f'{k} {v}' for k, v in sorted(senders.items(), key=lambda kv: -kv[1]))}" if senders else "from: nobody",
+           f"until={iso(until)}" + (f"  (after reading: telegram-log --advance {cursor} --to {iso(until)})" if cursor else "")]
+    day = None
+    for r in recs:
+        d = r["ts"].astimezone(tz).strftime("%a %d %b")
+        if d != day:
+            out += ["", f"== {d} =="]
+            day = d
+        out += ["", header_of(r, tz)] + body_of(r, ARGS.max_chars)
+    if not recs:
+        out += ["", "No messages in this window."]
+    return out
+
+
+def main(argv=None):
+    global ARGS
+    p = argparse.ArgumentParser(prog="telegram-log", description=__doc__.split("\n")[0])
+    p.add_argument("--since")
+    p.add_argument("--cursor")
+    p.add_argument("--advance")
+    p.add_argument("--to")
+    p.add_argument("--src")
+    p.add_argument("--routine")
+    p.add_argument("--who", choices=["agent", "bot", "user"])
+    p.add_argument("--grep")
+    p.add_argument("--skip-routine", action="append", default=[])
+    p.add_argument("--max-chars", type=int, default=2500)
+    p.add_argument("--json", action="store_true")
+    a = ARGS = p.parse_args(argv)
+    now = dt.datetime.now(dt.timezone.utc)
+    if a.advance:
+        t = parse_ts(a.to or "")
+        if not t:
+            p.error("--advance needs --to <ISO time> (the until= a read printed)")
+        f = cursor_file(a.advance)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + ".tmp", "w") as fh:
+            fh.write(iso(t) + "\n")
+        os.replace(f + ".tmp", f)
+        print(f"cursor {a.advance} = {iso(t)}")
+        return 0
+    since = None
+    if a.cursor:
+        try:
+            since = parse_ts(open(cursor_file(a.cursor)).read())
+        except OSError:
+            since = None
+    if since is None:
+        since = parse_since(a.since or "24h", now)
+    d = log_dir()
+    warns = []
+    if not os.path.isdir(d):
+        warns.append(f"no log folder {d}: nothing has been logged yet (setup-claude-routines creates it)")
+    recs = [r for r in read_records(d, warns.append) if since < r["ts"] <= now]
+    rx = re.compile(a.grep, re.I) if a.grep else None
+    recs = [r for r in recs if (not a.src or a.src.lower() in r["src"].lower())
+            and (not a.routine or r["routine"] == a.routine)
+            and (not a.who or r["who"] == a.who)
+            and r["routine"] not in a.skip_routine
+            and (not rx or rx.search(r["text"]))]
+    total = len(recs)
+    recs = collapse(recs)
+    for w in warns:
+        print("telegram-log: " + w, file=sys.stderr)
+    if a.json:
+        out = [dict(r, ts=iso(r["ts"]), last=iso(r["last"])) for r in recs]
+        print(json.dumps({"since": iso(since), "until": iso(now), "total": total, "records": out}, indent=1, ensure_ascii=False))
+        return 0
+    tz, label = zone()
+    print("\n".join(digest(recs, since, now, tz, label, a.cursor, total)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
