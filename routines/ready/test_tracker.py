@@ -1120,6 +1120,25 @@ class Asks(Sandbox):
         r = subprocess.run([sys.executable, TRACKER, "needs", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
         self.assertEqual((r.returncode, self.log("notify.log").count("---")), (0, 1))  # nothing waits: no message
 
+    def test_89_a_test_or_a_run_is_not_handed_to_the_founder(self):
+        # T-4 asked him to time a queue on his phone and T-5 to schedule a job; both are work an agent does (2026-11-30)
+        for text in ("time the apply queue on your phone", "schedule the hand-off routine on the Mac", "run the migration check", "please verify the page",
+                     "test it on staging", "check that the form opens"):
+            for extra in (["--reversible"], ["--why", "access"], ["--why", "data"]):
+                self.put([row("T-101")])
+                r = self.block("--default", "keep the current one", *extra, text=text)
+                self.assertEqual(r.returncode, 2, (text, extra, r.stdout))
+                self.assertIn("run it yourself", r.stderr)
+                self.assertEqual(self.rows()["T-101"]["Status"], "Not started")
+        for why in ("money", "secret", "send", "personal"):
+            self.put([row("T-101")])
+            self.assertEqual(self.block("--default", "keep it", "--why", why, text="run the paid sweep once?").returncode, 0)
+        for text in ("sort by date or by run time?", "which schedule page wins?", "which test fixture format, CSV or JSON?"):  # about one, not asking for one
+            self.put([row("T-101")])
+            self.assertEqual(self.block("--default", "the first one", "--reversible", text=text).returncode, 0, text)
+        self.put([row("T-101")])
+        self.assertEqual(self.block("--default", "keep it", text="please verify the invoice layout", needs="stakeholder").returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
