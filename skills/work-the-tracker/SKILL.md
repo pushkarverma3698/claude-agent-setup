@@ -18,7 +18,11 @@ The tracker (a CSV in its own repo, driven by the `tracker` tool) is the only re
    A row is not ready when its dependencies are open, it has no acceptance criteria, or its criteria wait on a decision ("needs the founder's ok", "spec first", "TBD") with no `Answer <date>:` line after it. `tracker next` lists each as `NOT READY T-12 | <reason>`.
 3. Build in the worktree following the task file. Failing test first, smallest fix, push, open a PR whose body starts `Closes T-12` (or `Part of T-12` plus `Left: <what remains>`).
 4. While waiting (CI, a review, a long build), keep the claim alive: `tracker beat T-12 --status "In review" --pr 34`. Statuses: Building, In review, Waiting. A row not touched for the lease (6 h by default) becomes a leftover anyone may take.
-5. Blocked on a decision or something only a person can do: `tracker block T-12 "<what is needed, in one sentence>" --needs founder` (or `--needs stakeholder`). It marks the row and sends the notification at once. Then run `tracker next` for other work.
+5. Blocked on a decision or something only a person can do. First ask whether it can be undone. If it can, do not stop: pick the best option, build it and say so in the PR. Only a choice you cannot judge goes to the founder, always with what happens if nobody answers:
+   - `tracker block T-12 "<question, one sentence>" --needs founder --default "<what you will build>" --reversible`: can be undone. 48 h later `next` takes the default and the task is built.
+   - `tracker block T-12 "<question>" --needs founder --default "<what stays as it is>" --why money|secret|send|personal|data|access`: only he can answer. It waits.
+   - `--needs stakeholder --default "<what stays as it is>"`: someone else's decision. It waits.
+   It marks the row and sends the notification at once. Asking again does not restart the clock. Then run `tracker next` for other work.
 6. After the PR is reviewed and merged: `tracker done T-12 --pr 34`.
 7. Abandoning the task: `tracker release T-12`. An untouched claim goes back to the queue; a branch that carries work stays as a leftover.
 
@@ -67,6 +71,8 @@ Triggers: he replies to a "Needs you" item with a task id and an answer ("T-160:
 
 1. `tracker unblock --conf /etc/claude-routines/<name>.conf T-160 --note "<his answer>"`. The answer lands in the notes column as `Answer <date>: …` for the next builder. A row with a branch becomes a leftover, so the next build resumes that branch first.
 2. Reply in one line with what it printed.
+
+"ok" or "yes" to a row with a default: `tracker unblock … T-160 --take-default`. "What needs me?": `tracker needs` (every project, oldest first).
 
 A block whose reason is plainly gone (the work it waited on is merged or saved) may be unblocked without asking; say so in the reply.
 

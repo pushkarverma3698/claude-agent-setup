@@ -440,14 +440,14 @@ class Behaviour(Sandbox):
         self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
         self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
         wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
-        r = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", cwd=wt)
+        r = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--default", "keep the old record", "--why", "access", cwd=wt)
         self.assertEqual(r.returncode, 0, r.stderr)
         msg = self.log("notify.log")
         for needle in ("proj-a", "T-101", "Alpha", "laptop", "runA", "feat/t101-alpha", "need the DNS login; add it to the vault"):
             self.assertIn(needle, msg)
         self.assertEqual(msg.count("need the DNS login; add it to the vault"), 1)  # the text is printed once, not as blocker and action
         self.assertEqual(self.rows()["T-101"]["Blocker"], "needs founder: need the DNS login; add it to the vault")
-        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", cwd=wt)
+        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--default", "keep the old record", "--why", "access", cwd=wt)
         self.assertEqual(again.returncode, 0)
         self.assertIn("already sent", again.stdout)
         self.assertEqual(self.log("notify.log").count("---"), 1)
@@ -455,12 +455,12 @@ class Behaviour(Sandbox):
         self.assertEqual(self.tracker("claim", "T-102").returncode, 0)
         wt2 = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t102-beta")
         writef(os.path.join(self.fake, "notify.fail"), "")
-        bad = self.tracker("block", "T-102", "need access", "--needs", "stakeholder", cwd=wt2)
+        bad = self.tracker("block", "T-102", "need access", "--needs", "stakeholder", "--default", "ship without it", cwd=wt2)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("notify failed", bad.stderr)
         self.assertEqual(self.rows()["T-102"]["Status"], "Blocked")
         os.remove(os.path.join(self.fake, "notify.fail"))
-        self.assertEqual(self.tracker("block", "T-102", "need access", "--needs", "stakeholder", cwd=wt2).returncode, 0)
+        self.assertEqual(self.tracker("block", "T-102", "need access", "--needs", "stakeholder", "--default", "ship without it", cwd=wt2).returncode, 0)
         self.assertEqual(self.log("notify.log").count("---"), 2)
 
     def test_11_row_filter_block_re_and_deps(self):
@@ -991,6 +991,134 @@ class SetParkReopen(Sandbox):
         r = self.tracker("reopen", "T-104")
         self.assertEqual(r.returncode, 2)
         self.assertIn("T-104 is Not started, not Done, Parked or Cancelled", r.stderr)
+
+
+class Asks(Sandbox):
+    """A block carries a Default and the time it was Asked; a reversible one is taken 48 h later (2026-11-30: 6 of 18 founderos-jobs
+    rows waited a median of 6.5 days on one person, with nothing said about what happens if no answer comes)."""
+    ASK = HEADER + ["Asked", "Default", "Reversible"]
+    NOTES = ASK + ["Notes"]
+
+    def block(self, *extra, text="two ways to sort the list", needs="founder", task="T-101"):
+        return self.tracker("block", task, text, "--needs", needs, *extra)
+
+    def asked(self, hours, task="T-101", **kw):
+        return row(task, status="Blocked", **{"Blocker": "needs founder: sort by date or name?", "Asked": ago(hours), "Default": "sort by date",
+                                              "Reversible": "yes", **kw})
+
+    def test_80_block_is_refused_without_a_default_or_a_reason(self):
+        self.put([row("T-101")])
+        for extra, needle in (([], "--default"),
+                              (["--default", "sort by date"], "--reversible"),
+                              (["--default", "sort by date", "--reversible", "--why", "money"], "not both"),
+                              (["--default", "wait for an answer", "--reversible"], "not waiting"),
+                              (["--default", "leave it as it is", "--reversible"], "not waiting"),
+                              (["--default", "ask again next week", "--reversible"], "not waiting")):
+            r = self.block(*extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stdout, r.stderr))
+            self.assertIn(needle, r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Not started")  # a refusal writes and sends nothing
+        self.assertEqual(self.log("notify.log"), "")
+        self.assertEqual(self.block("--default", "x", "--reversible", needs="stakeholder").returncode, 2)
+
+    def test_81_reversible_is_refused_for_money_secrets_data_and_sending(self):
+        for text, default in (("which refund amount?", "full"), ("pick one", "delete the old rows"), ("rotate the API key?", "yes"),
+                              ("which invoice layout?", "send the email to the client"), ("run it on prod data?", "yes"), ("pick one", "drop the table"),
+                              ("which plan price?", "keep it"), ("may it run 5 real submissions?", "run them"),
+                              ("which CV for this role?", "the second one"), ("his phone number?", "leave it out")):
+            self.put([row("T-101")])
+            r = self.block("--default", default, "--reversible", text=text)
+            self.assertEqual(r.returncode, 2, (text, default, r.stdout))
+            self.assertIn("--why", r.stderr)
+        self.put([row("T-101")])
+        self.assertEqual(self.block("--default", "keep it", "--why", "money", text="which plan price?").returncode, 0)
+        self.assertEqual(self.rows()["T-101"]["Reversible"], "no")
+
+    def test_82_block_records_the_ask_and_adds_the_columns(self):
+        self.put([row("T-101"), row("T-102", "Other")])
+        r = self.block("--default", "sort by  date", "--reversible")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.rows()
+        self.assertEqual((got["T-101"]["Default"], got["T-101"]["Reversible"]), ("sort by date", "yes"))
+        self.assertRegex(got["T-101"]["Asked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
+        self.assertEqual((got["T-102"]["Title"], got["T-102"]["Default"]), ("Other", ""))
+        self.assertIn("if no answer in 48h: sort by date", self.log("notify.log"))
+
+    def test_83_asking_again_keeps_the_clock_unless_the_default_changes(self):
+        old = ago(30)
+        for default, kept in (("sort by date", True), ("sort by name", False)):
+            self.put([self.asked(30, Asked=old)], header=self.ASK)
+            self.assertEqual(self.block("--default", default, "--reversible", text="reworded: which sort?").returncode, 0)
+            self.assertEqual(self.rows()["T-101"]["Asked"] == old, kept, default)
+        # it waited as "only you": turned reversible, the 48 h start now, or `next` would take it before he was told it can be taken
+        self.put([self.asked(99, Asked=ago(99), Reversible="no")], header=self.NOTES)
+        self.assertEqual(self.block("--default", "sort by date", "--reversible", text="reworded: which sort?").returncode, 0)
+        self.tracker("next")
+        self.assertEqual(self.rows()["T-101"]["Status"], "Blocked")
+
+    def test_84_next_takes_a_reversible_default_after_48h_and_says_so(self):
+        self.put([self.asked(49, Notes="spec"), self.asked(47, "T-102"), self.asked(99, "T-103", Reversible="no"),
+                  self.asked(99, "T-104", Default=""), self.asked(99, "T-105", Asked="")], header=self.NOTES)
+        r = self.tracker("next")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "NEXT NEW T-101")
+        got = self.rows()
+        self.assertEqual([got[f"T-10{i}"]["Status"] for i in range(1, 6)], ["Not started"] + ["Blocked"] * 4)
+        self.assertRegex(got["T-101"]["Notes"], r"^spec\nAnswer \d{4}-\d\d-\d\d: sort by date \(default taken, no reply in 48h\)$")
+        self.assertEqual((got["T-101"]["Asked"], got["T-101"]["Default"], got["T-101"]["Reversible"], got["T-101"]["Blocker"]), ("", "", "", ""))
+        self.assertEqual(self.log("notify.log").count("T-101"), 1)
+        self.assertNotIn("T-102", self.log("notify.log"))
+        self.tracker("next")  # taken once
+        self.assertEqual(self.log("notify.log").count("T-101"), 1)
+
+    def test_85_a_branch_becomes_a_leftover_and_a_hand_set_risky_default_never_fires(self):
+        self.put([self.asked(60, Branch="feat/t101-thing", Notes="n"), self.asked(60, "T-102", Default="delete every row"),
+                  self.asked(60, "T-103", Blocker="needs stakeholder: which colour?")], header=self.NOTES)
+        self.branch_on_remote("feat/t101-thing", 60)
+        out = self.tracker("next").stdout
+        self.assertEqual(out.splitlines()[0], "NEXT LEFTOVER T-101")
+        self.assertEqual([self.rows()[t]["Status"] for t in ("T-102", "T-103")], ["Blocked", "Blocked"])
+
+    def test_86_a_failed_notify_or_no_notes_column_does_not_stop_next(self):
+        self.put([self.asked(60), row("T-102", "Other")], header=self.ASK)  # nowhere to write the answer: the row stays Blocked
+        r = self.tracker("next")
+        self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, "NEXT NEW T-102"), r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Blocked")
+        writef(os.path.join(self.fake, "notify.fail"), "")
+        self.put([self.asked(60, Notes="n")], header=self.NOTES)
+        r = self.tracker("next")
+        self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, "NEXT NEW T-101"), r.stderr)
+
+    def test_87_unblock_can_take_the_default_and_clears_the_ask(self):
+        self.put([self.asked(3, Notes="n"), self.asked(3, "T-102", Default="")], header=self.NOTES)
+        r = self.tracker("unblock", "T-101", "--take-default")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.rows()["T-101"]
+        self.assertRegex(got["Notes"], r"Answer \d{4}-\d\d-\d\d: sort by date$")
+        self.assertEqual((got["Status"], got["Asked"], got["Default"]), ("Not started", "", ""))
+        self.assertEqual(self.tracker("unblock", "T-102", "--take-default").returncode, 2)
+
+    def test_88_needs_lists_every_blocked_row_oldest_first_and_sends_one_message(self):
+        self.put([self.asked(50, Reversible="no"), self.asked(170, "T-102", Blocker="needs founder: which token?", Default="retire it", Reversible="no"),
+                  row("T-103"), row("T-104", "Old", status="Blocked", Blocker="needs founder: legacy question", Updated=ago(24 * 9))], header=self.ASK)
+        e = {"TRACKER_CONF_DIR": os.path.join(self.d, "conf")}
+        r = subprocess.run([sys.executable, TRACKER, "needs", "--project", "proj-a"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [x for x in r.stdout.splitlines() if x.startswith("proj-a ")]
+        self.assertEqual([x.split()[1] for x in lines], ["T-104", "T-102", "T-101"])
+        self.assertIn("9d", lines[0])
+        self.assertIn("no default", lines[0])
+        self.assertIn("default: retire it", lines[1])
+        self.assertNotIn("T-103", r.stdout)
+        self.assertEqual(self.log("notify.log"), "")
+        # no --project: every conf, one message with --send
+        r = subprocess.run([sys.executable, TRACKER, "needs", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log("notify.log").count("---"), 1)
+        self.assertIn("proj-b T-102", self.log("notify.log"))
+        self.put([row("T-103")])
+        r = subprocess.run([sys.executable, TRACKER, "needs", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
+        self.assertEqual((r.returncode, self.log("notify.log").count("---")), (0, 1))  # nothing waits: no message
 
 
 if __name__ == "__main__":
