@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""decision-bridge: the tracker half of the founder's Telegram decision cards. Cron runs it every minute as claude-agent.
+
+The jobs bot (FounderOS src/gateway/decision-*.ts) runs as another user, shows the cards and writes his taps down. This worker
+  1. applies each new tap once with `tracker unblock` or `tracker park`, after re-reading the row: an answer to a question that
+     changed, or to a row that is no longer blocked, is refused and says so;
+  2. writes the waiting questions to feed.json (every REFRESH s, and right after a tap).
+
+Shared folder (DECISIONS_DIR, made here: group `users`, setgid): feed.json (worker), taps.jsonl (bot, read only here), cards.json (bot).
+Own state: ~/.local/state/decision-bridge.json. `--once-dry` prints the cards and the questions that get none, and changes nothing.
+Only a question he can read on a phone becomes a card (PLAIN rules); the rest stay in `tracker needs`.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+SHARED = os.environ.get("DECISIONS_DIR", "/var/log/telegram/decisions")
+STATE = os.environ.get("DECISION_BRIDGE_STATE", os.path.expanduser("~/.local/state/decision-bridge.json"))
+TRACKER = os.environ.get("TRACKER_BIN", "tracker")
+LABELS = {"founderos-app": "FounderOS product", "founderos-jobs": "Job hunt", "agent-setup": "Agent setup",
+          "bh-morning": "BachelorHouse backend", "bh-client": "BachelorHouse website", "oplify-api": "Oplify server", "oplify-app": "Oplify app"}
+REFRESH = 600            # s between two reads of the trackers
+MAX_QUESTION = 260       # characters: what a phone shows without scrolling
+MAX_LABEL = 36           # characters of a button before Telegram cuts it
+GIVE_UP = 30 * 60        # s: a tap the tracker still cannot save is reported as not saved
+TAP_MAX_AGE = 7 * 86400  # s: an older tap is never applied
+KEEP_RESULT = 2 * 86400  # s a result stays in feed.json
+KEEP_HANDLED = 60 * 86400  # s a handled tap id is remembered; longer than TAP_MAX_AGE, so none is applied twice
+TIMEOUT = 120            # s for one tracker call
+
+# Same idea as founderos-app's content gate: what he cannot act on from a phone.
+PLAIN = [re.compile(p) for p in (
+    r"(?i)\bt-\d+\b", r"\b(?!COVID-19\b)[A-Z]{1,6}-\d+\b", r"#\d+", r"(?i)\bPRs?\s*\d+", r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b",
+    r"(?i)https?://|\bwww\.", r"(?i)\b[a-z0-9-]+\.(?:com|in|io|org|net|dev|app|ai|co)\b", r"(?i)\b(?:HTTP|status|error)\s*[1-5]\d\d\b",
+    r"\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b", r"(?:^|[\s(])(?:~|\.{1,2})?/[\w.~-]+", r"\b(?:feat|fix|chore|hotfix|docs|refactor|test)/[\w.-]+",
+    r"(?i)\b[\w-]+\.(?:csv|json|sql|ya?ml|env|md|log|lock|sh|py|ts|js)\b", r"(?i)\bhand-?offs?\b|\bneeds founder\b|\bagent:\w+",
+    r"`", r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")]
+# Words that stop `tracker` from queueing a row when they land in its notes (its GATE).
+GATE = re.compile(r"(?i)(?:needs?|waits? (?:on|for)) (?:the )?(?:founder|pushkar|his|stakeholder)|founder'?s? (?:ok|okay|approval|decision|call|answer)"
+                  r"|if (?:he )?approves?d?\b|spec first|\bTBD\b|decide (?:whether|if)|to be decided|open question")
+SECRET = re.compile(r"(?<!\S)(?=\S*\d)(?=\S*[A-Za-z])[\w:./+=-]{24,}(?!\S)")
+# A default that means "do not build it". `unblock` would hand the task to a builder, so it is parked instead.
+NO_ACTION = re.compile(r"(?i)^(?:keep|stay|leave|wait|do nothing|don'?t|not|no)\b")
+
+
+def log(msg):
+    print(f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} {msg}", flush=True)
+
+
+def clean(s):
+    return " ".join((s or "").split())
+
+
+def question_of(row):
+    """The question of a row that waits for him, or None."""
+    m = re.match(r"(?is)^needs founder:\s*(.+)$", (row.get("blocker") or "").strip())
+    return clean(m.group(1)) if m and row.get("status") == "Blocked" else None
+
+
+def card_id(project, row):
+    raw = "\0".join((project, row["task"], clean(row.get("blocker")), clean(row.get("default")), clean(row.get("reversible")).lower()))
+    return hashlib.sha256(raw.encode()).hexdigest()[:10]
+
+
+def why_no_card(question, default):
+    if len(question) > MAX_QUESTION:
+        return f"too long ({len(question)} characters)"
+    if "?" not in question:
+        return "not a question"
+    for text in (question, default):
+        for p in PLAIN:
+            m = p.search(text)
+            if m:
+                return f"not plain words: {m.group(0).strip()!r}"
+    return ""
+
+
+def yes_fits(question):
+    """Yes alone must be a whole answer: one "May I …?" with no choice and nothing more to say."""
+    return bool(re.match(r"(?i)^may\b", question)) and not re.search(r"(?i)\b(?:or|which|if yes|say|also need|how much)\b", question)
+
+
+def make_card(project, row):
+    """(card for the feed, {button key: (verb, answer)})"""
+    question, default, rev = question_of(row), clean(row.get("default")), clean(row.get("reversible")).lower() == "yes"
+    buttons, actions = [], {}
+    if yes_fits(question):
+        buttons.append({"key": "yes", "label": "Yes"})
+        actions["yes"] = ["unblock", "Yes"]
+    if default:
+        buttons.append({"key": "default", "label": default if len(default) <= MAX_LABEL else "Go with the suggestion"})
+        actions["default"] = ["park" if NO_ACTION.match(default) else "unblock", default]
+    if rev and default:
+        nothing = f"If you do nothing: “{default}” is taken 48 hours after it was asked. It can be undone."
+    else:
+        nothing = "If you do nothing: this task waits." + (f" Suggested: {default}" if default else "")
+    cid = card_id(project, row)
+    return {"id": cid, "project": project, "label": LABELS.get(project, project), "question": question,
+            "ifNothing": nothing if nothing[-1] in ".!?" else nothing + ".", "buttons": buttons}, actions
+
+
+def tracker(*args):
+    return subprocess.run([TRACKER, *args], capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+
+
+def rows_of(project):
+    r = tracker("list", "--project", project, "--open", "--json")
+    if r.returncode:
+        raise RuntimeError(f"tracker list {project}: exit {r.returncode} {clean(r.stderr)[:200]}")
+    return json.loads(r.stdout)
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path, value, mode):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(value, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def collect():
+    """(cards in the order to ask, actions by card id, projects read, [(project, task, why)] without a card)"""
+    ready, actions, read, skipped = [], {}, [], []
+    for project in LABELS:
+        try:
+            rows = rows_of(project)
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+            log(f"{project} not read: {e}")
+            continue
+        read.append(project)
+        for row in rows:
+            q = question_of(row)
+            if q is None:
+                continue
+            why = why_no_card(q, clean(row.get("default")))
+            if why:
+                skipped.append((project, row["task"], why))
+                continue
+            card, acts = make_card(project, row)
+            actions[card["id"]] = {"project": project, "task": row["task"], "question": q, "actions": acts}
+            ticking = clean(row.get("reversible")).lower() == "yes" and bool(row.get("default"))
+            ready.append(((not ticking, row.get("asked") or "9"), card))
+    ready.sort(key=lambda x: x[0])
+    return [c for _, c in ready], actions, read, skipped
+
+
+def read_taps():
+    path = os.path.join(SHARED, "taps.jsonl")
+    if not os.path.exists(path):
+        return []
+    taps = []
+    with open(path) as f:
+        for line in f:
+            if not line.endswith("\n"):
+                break  # being written; next minute
+            try:
+                t = json.loads(line)
+                t["at"] = datetime.fromisoformat(t["ts"].replace("Z", "+00:00")).timestamp()
+                str(t["tapId"]), str(t["cardId"])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                log(f"bad tap line ignored: {line[:80]!r}")
+                continue
+            taps.append(t)
+    return taps
+
+
+def note_for(question, answer):
+    q = "" if GATE.search(question) else f', asked "{question}"'
+    return f"founder on Telegram{q}: {answer}"
+
+
+def apply_tap(tap, known, now, started):
+    """{"ok", "text"}, or None to try again next minute."""
+    card = known.get(tap["cardId"])
+    if not card or now - tap["at"] > TAP_MAX_AGE:
+        return {"ok": False, "text": "Nothing was saved: this question is too old. Answer it in a session."}
+    if tap.get("key") is None:
+        verb, answer = "unblock", clean(tap.get("note"))
+        if not answer:
+            return {"ok": False, "text": "Nothing was saved: the answer was empty."}
+        if SECRET.search(answer):
+            return {"ok": False, "text": "Nothing was saved: that looks like a key or password. Never send those here."}
+    elif tap["key"] in card["actions"]:
+        verb, answer = card["actions"][tap["key"]]
+    else:
+        return {"ok": False, "text": "Nothing was saved: that button is out of date."}
+    late = now - tap["at"] > GIVE_UP
+    failed = {"ok": False, "text": "Nothing was saved: the task list could not be reached. Try again later."} if late else None
+    try:
+        row = next((r for r in rows_of(card["project"]) if r["task"] == card["task"]), None)
+        if row is None or question_of(row) is None:
+            return {"ok": True, "text": f"Saved: {answer}."} if started else \
+                {"ok": False, "text": "Nothing was saved: this task no longer waits for you."}
+        if card_id(card["project"], row) != tap["cardId"]:
+            return {"ok": False, "text": "Nothing was saved: the question changed. The new one comes as its own message."}
+        mark_started(tap["tapId"])
+        r = tracker(verb, "--project", card["project"], card["task"], "--note=" + note_for(card["question"], answer))
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+        log(f"tap {tap['tapId']}: {e}")
+        return failed
+    if r.returncode:
+        mark_started(tap["tapId"], False)
+        log(f"tap {tap['tapId']}: tracker {verb} exit {r.returncode} {clean(r.stderr)[:200]}")
+        return failed
+    log(f"tap {tap['tapId']}: {verb} {card['project']} {card['task']}")
+    after = "The task is parked; nothing is built." if verb == "park" else "The task is back in the queue with your answer."
+    return {"ok": True, "text": f"Saved: {answer.rstrip('.')}. {after}"}
+
+
+def mark_started(tap_id, on=True):
+    """Remember on disk that the tracker call was started, so a crash after it is not reported as "nothing saved"."""
+    state = read_json(STATE, {})
+    started = state.setdefault("started", {})
+    if on:
+        started[tap_id] = time.time()
+    else:
+        started.pop(tap_id, None)
+    write_json(STATE, state, 0o600)
+
+
+def main():
+    if "--once-dry" in sys.argv[1:]:
+        cards, _, _, skipped = collect()
+        for c in cards:
+            print(f"CARD {c['label']}: {c['question']} | {c['ifNothing']} | {[b['label'] for b in c['buttons']]}")
+        for s in skipped:
+            print("NONE", *s)
+        return 0
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    lock = open(STATE + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    if not os.path.isdir(SHARED):
+        os.mkdir(SHARED)
+        os.chmod(SHARED, 0o2770)
+    now = time.time()
+    state = read_json(STATE, {})
+    handled = state.setdefault("handled", {})
+    applied = False
+    for tap in read_taps():
+        if tap["tapId"] in handled or now - tap["at"] > KEEP_HANDLED:
+            continue
+        res = apply_tap(tap, state.get("known", {}), now, tap["tapId"] in state.get("started", {}))
+        state["started"] = read_json(STATE, {}).get("started", {})
+        if res is None:
+            continue
+        handled[tap["tapId"]] = {**res, "at": now}
+        write_json(STATE, state, 0o600)
+        applied = True
+    if applied or now - state.get("fed", 0) >= REFRESH:
+        cards, actions, read, skipped = collect()
+        state["known"] = {**state.get("known", {}), **actions}
+        state["fed"] = now
+        state["handled"] = {k: v for k, v in handled.items() if now - v["at"] < KEEP_HANDLED}
+        state["started"] = {k: v for k, v in state.get("started", {}).items() if now - v < TAP_MAX_AGE}
+        write_json(STATE, state, 0o600)  # before the feed: a card he can tap must be one this worker knows
+        results = {k: {"ok": v["ok"], "text": v["text"]} for k, v in state["handled"].items() if now - v["at"] < KEEP_RESULT}
+        write_json(os.path.join(SHARED, "feed.json"),
+                   {"generatedAt": int(now * 1000), "readProjects": read, "cards": cards, "results": results}, 0o640)
+        log(f"fed {len(cards)} cards, {len(skipped)} without one, {len(read)}/{len(LABELS)} projects")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

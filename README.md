@@ -15,6 +15,7 @@ Hooks, routines and helper scripts for running Claude Code (and other coding age
 - `agy`, `agy-guard`: dispatch work to Google Antigravity, and refuse to start when another agent is writing.
 - `pr-brain`, `branch-sweep`, `claude-notify`: PR review sweeper, stale-branch cleanup, Telegram notifications.
 - `telegram-log` (in `routines/bin/`): every Telegram message as one digest, so a routine can file what the founder only read on his phone. See "Telegram log" below.
+- `decision-bridge` (in `routines/bin/`): the tracker half of the Telegram decision cards. Cron runs it every minute as claude-agent (`* * * * * ~/.local/bin/decision-bridge >> ~/.local/state/decision-bridge.log 2>&1`); it feeds waiting questions to the jobs bot and applies his taps. `--once-dry` shows what would be asked.
 
 ## Laptop install: hooks and skills
 
