@@ -156,7 +156,9 @@ def check_merge_now(cmd, cwd):
         elif base != PR_BASES[repo][0]:
             deny(f"merge refused: PR {n or '(current branch)'} in {repo} targets {base}; merge only into "
                  f"`{PR_BASES[repo][0]}`.")
-        if repo in TASK_LINE_REPOS:
+        # a promotion carries tasks that already passed this check on their own PRs, and a promotion body names no
+        # single task (2026-11-30: FounderOS #1394 had the right flags and was refused for a missing `Closes T-NNN`)
+        if repo in TASK_LINE_REPOS and base not in PR_BASES[repo][1:]:
             try:
                 body = subprocess.run(["gh", "pr", "view", out[0], "--json", "body", "-q", ".body"], **run).stdout
             except Exception:
@@ -201,7 +203,8 @@ def guard_merge(cmd, cwd, hook_file):
         f'{PROMOTION_HEAD}* head merges there" >&2 ;; esac ;; ') if later and promotion_sha(a) else ""
     # the body check is the hook's body_missing(), so the wrapper and the laptop apply the same rule
     me = f"{shlex.quote(sys.executable)} {shlex.quote(hook_file)}"
-    body = lambda n: "".join(
+    # a later base skips the body check (a promotion; anything else there is already refused by the base check)
+    body = lambda n: (f"{later}) ;; " if later else "") + "".join(
         f'*/{r}/pull/*) gh pr view {n}{rflag} --json body -q .body | {me} --check-body {r} {n} >&2 || _ok=0 ;; '
         for r in TASK_LINE_REPOS)
     status = lambda n: "".join(
