@@ -33,6 +33,7 @@ Rules for shell, worktrees, evidence and CI-watch: /home/claude-agent/agent-jobs
 4. A question only the founder can answer, or criteria that do not say what done looks like: `tracker block --project {{NAME}} T-<n> "<the question>" --needs founder --default "<what you will build with no answer>" --reversible` (or `--why money|secret|send|personal|data|access` when only he can answer), then `tracker next`. Human-only parts (a key, a provider console): ship all code and end the PR with numbered "Founder steps".
 
 ## Step 2 - Build (one Sonnet builder per claimed task, no `isolation`)
+Builder loop: start each builder with `run_in_background: true` in its claimed worktree. When one finishes, review its PR (Step 3) and claim the next `tracker next` row for the freed slot at once, so the pool stays full until the cap. Merge one PR at a time with `--match-head-commit`. Where the `orchestrate-builders` skill is installed this is its loop; this file wins where they differ.
 Prompt: "Repo {{REPO}}, task {{REPO}}#T-<n>, <new | resume>, CLAIMED line: <paste it>. Lead notes: <at most 10 lines the card lacks>. Load the `{{NAME}}-task` skill and follow its '## Build' section." Keep the `task …#T-<n>` marker and the CLAIMED line whole: token-guard checks both.
 
 ## Step 3 - Review each PR (as each builder finishes)
