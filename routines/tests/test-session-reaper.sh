@@ -19,7 +19,7 @@ cat >"$T/claude" <<'EOS'
 #!/bin/bash
 case "$1" in
   agents) cat "$CLAUDE_CONFIG_DIR/agents.json" ;;
-  stop) echo "$(basename "$CLAUDE_CONFIG_DIR") $2" >>"$FAKE/stops"; echo "stopped $2" ;;
+  stop) [ -z "${STOP_FAILS:-}" ] || exit 1; echo "$(basename "$CLAUDE_CONFIG_DIR") $2" >>"$FAKE/stops"; echo "stopped $2" ;;
 esac
 EOS
 # claude-profile-env: each profile has its own config dir; a bgd-down-<p> file makes bgd_ready refuse, as the real one does
@@ -58,6 +58,12 @@ stopped "alt w2" && ok "working run idle 7h is stopped, under its own profile" |
 grep -q '^reaper: 3 routine runs stopped' "$FAKE/out" && ok "count line says 3" || bad "count line: $(grep 'routine runs' "$FAKE/out")"
 grep -q '^stopped routine run d1 (main, done, no activity 4[45] min)' "$FAKE/out" && ok "journal line names the run, profile, state and idle time" \
   || bad "journal line: $(grep 'routine run d1' "$FAKE/out")"
+
+fresh stop-fails
+echo "[$(run_json d1 done 45)]" >"$FAKE/main/agents.json"
+reap STOP_FAILS=1
+grep -q '^could not stop routine run d1 (main, done)' "$FAKE/out" && grep -q '^reaper: 0 routine runs stopped' "$FAKE/out" \
+  && ok "a failed claude stop is logged and not counted" || bad "stop failure: $(grep 'routine run' "$FAKE/out")"
 
 fresh threshold
 echo "[$(run_json d1 done 45)]" >"$FAKE/main/agents.json"

@@ -52,7 +52,8 @@ for p in ${REAPER_PROFILES:-main alt alt2}; do
     case "$st" in done|blocked) [ "$idle" -ge "$rmin" ] || continue ;; *) [ "$at" -lt "$cut" ] || continue ;; esac
     if [ "${DRY_RUN:-0}" = 1 ]; then echo "would stop routine run $id ($p, $st, no activity ${idle} min)"; continue; fi
     if as_agent timeout 60 bash -c 'source "$0" "$1" >/dev/null && cd "$HOME" && "$claude" stop "$2"' "$penv" "$p" "$id" >/dev/null 2>&1
-    then r=$((r + 1)); echo "stopped routine run $id ($p, $st, no activity ${idle} min)"; fi
+    then r=$((r + 1)); echo "stopped routine run $id ($p, $st, no activity ${idle} min)"
+    else echo "could not stop routine run $id ($p, $st)"; fi
   done < <(tail -n +2 <<<"$out" | jq -r '.[] | select(.kind == "background" and .pid != null and ((.name // "") | startswith("routine: ")))
              | "\(.id) \(.sessionId) \(.state // "unknown") \(.startedAt // 0)"' 2>/dev/null)
 done
