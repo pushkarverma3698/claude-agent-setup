@@ -26,7 +26,7 @@ mkdir -p ~/.claude/hooks ~/.claude/skills
 install -m 755 claude-remote-hooks/token-guard.py claude-remote-hooks/guard-bash.sh claude-remote-hooks/verdict-stop.py claude-remote-hooks/wip-save.py ~/.claude/hooks/
 [ ! -d ~/.claude/hooks/token_guard ] || rm -r ~/.claude/hooks/token_guard
 cp -R claude-remote-hooks/token_guard ~/.claude/hooks/   # must sit next to token-guard.py
-cp -R skills/work-the-tracker skills/agy-loop ~/.claude/skills/
+cp -R skills/work-the-tracker skills/agy-loop skills/onboard-repo ~/.claude/skills/
 mkdir -p ~/.local/bin && for f in tracker claim-branch worktree-holds; do ln -sf "$PWD/routines/bin/$f" ~/.local/bin/; done
 ln -sf "$PWD/agy" "$PWD/agy-guard" ~/.local/bin/
 ```
@@ -102,12 +102,14 @@ python3 routines/ready/test_routine_fixes.py   # some cases need GNU tools (run 
 
 ## Onboarding a repo: routine-new
 
+The `onboard-repo` skill runs these steps for you: ask Claude to "onboard <owner/repo>".
+
 ```bash
 ./routine-new <owner/repo> <integration-branch> "HH:MM [HH:MM…]" [--tz <zone>] [--boot-check <ci-check>] --dry-run
 ./routine-new <owner/repo> <integration-branch> "HH:MM [HH:MM…]" [--tz <zone>] [--boot-check <ci-check>]
 ```
 
-`--dry-run` runs every read-only check, prints each write it would make (GitHub, VPS, conf folder) and the conf it would write, and exits 1 when a real run would stop. A real run then, each step skipping what exists: checks write access here and for `claude-agent` on the VPS, creates the integration branch, creates and seeds the private tracker repo, protects the branch, clones on the VPS, writes the conf (routine, tracker and `GUARD_REPOS` keys), the one-line run prompt and the job as the skill `<overlay>/routines/skills/<name>-run/SKILL.md`, runs `sync-agent-rules` (and checks the skill reached `/opt/agent-rules/skills-routines/` on the VPS), then `setup-claude-routines`, and checks that the guard policy on the laptop and on the VPS lists the repo. `--no-deploy` skips the timers but still installs the policy. `--paused` writes `PAUSED=1` in the conf, so the timer is installed but disabled until you delete that line and re-run `setup-claude-routines` (use it to write the job contract before the first run).
+`--dry-run` runs every read-only check, prints each write it would make (GitHub, VPS, conf folder) and the conf it would write, and exits 1 when a real run would stop. A real run then, each step skipping what exists: checks write access here and for `claude-agent` on the VPS, creates the integration branch, creates and seeds the private tracker repo, protects the branch, clones on the VPS, writes the conf (routine, tracker and `GUARD_REPOS` keys), the one-line run prompt, the skills `<overlay>/routines/skills/<name>-run/SKILL.md` (lead steps: tracker, builders, review, promotion, report) and `<name>-task/SKILL.md` (the task contract builders and phone sessions follow), adds the repo to `AUTOMERGE` in `routines.env` (`:promote` when the integration branch is not the default branch, so promotions merge themselves on green CI), runs `sync-agent-rules` (and checks the skill reached `/opt/agent-rules/skills-routines/` on the VPS), then `setup-claude-routines`, and checks that the guard policy on the laptop and on the VPS lists the repo. `--no-deploy` skips the timers but still installs the policy. `--paused` writes `PAUSED=1` in the conf, so the timer is installed but disabled until you delete that line and re-run `setup-claude-routines` (use it to write the job contract before the first run).
 
 It stops, instead of carrying on unguarded, when GitHub refuses branch protection (a private repo on a free plan; `--allow-unprotected` goes on and lists it as a step left) or when the policy does not list the repo. `routine-policy` itself refuses a conf with `CODE_REPO` and no `GUARD_REPOS` entry for that repo in any conf.
 
