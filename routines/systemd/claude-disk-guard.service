@@ -1,0 +1,7 @@
+[Unit]
+Description=Free regenerable disk space when / runs low (claude-disk-guard)
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/local/bin/claude-disk-guard

@@ -57,8 +57,8 @@ rc=$(run)
 [ -z "${VERBOSE:-}" ] || { cat "$T/out" "$T/calls.log"; }
 [ "$rc" = 0 ] && ok "setup-claude-routines runs against the fakes" || bad "setup rc=$rc: $(tail -5 "$T/out")"
 
-bins="claude-agent-fetch claude-clutter-clean claude-remote-serve claude-remote-update claude-session-reaper claude-wake-on-error routine-worktree"
-units="claude-agent-fetch.service claude-agent-fetch.timer claude-clutter-clean.service claude-clutter-clean.timer claude-remote-update.service claude-remote-update.timer claude-remote@.service claude-session-reaper.service claude-session-reaper.timer claude-wip-sweep.service claude-wip-sweep.timer"
+bins="claude-agent-fetch claude-clutter-clean claude-disk-guard claude-remote-serve claude-remote-update claude-session-reaper claude-wake-on-error routine-worktree"
+units="claude-agent-fetch.service claude-agent-fetch.timer claude-clutter-clean.service claude-clutter-clean.timer claude-disk-guard.service claude-disk-guard.timer claude-remote-update.service claude-remote-update.timer claude-remote@.service claude-session-reaper.service claude-session-reaper.timer claude-wip-sweep.service claude-wip-sweep.timer"
 for f in $bins; do
   d="$R/usr/local/bin/$f"
   if cmp -s "$REPO/routines/bin/$f" "$d" && [ "$(mode "$d")" = 755 ]; then ok "$f installed, 755, same bytes"; else bad "$f missing, differs or wrong mode"; fi
@@ -72,8 +72,8 @@ cmp -s "$REPO/routines/needrestart/claude.conf" "$d" && [ "$(mode "$d")" = 644 ]
 # root:root on the VPS: put() must pass no owner for these
 ! grep -q '^owner' "$T/calls.log" && ok "no owner requested (root:root, as on the VPS)" || bad "owner requested: $(grep '^owner' "$T/calls.log")"
 grep -q '^systemctl daemon-reload' "$T/calls.log" && ok "daemon-reload runs" || bad "no daemon-reload"
-# the five timers that are enabled on the VPS are enabled by the installer; nothing else new
-for t in claude-agent-fetch claude-clutter-clean claude-remote-update claude-session-reaper claude-wip-sweep; do
+# the housekeeping timers that are enabled on the VPS are enabled by the installer; nothing else new
+for t in claude-agent-fetch claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep; do
   grep -q "^systemctl enable $t.timer" "$T/calls.log" && ok "$t.timer enabled" || bad "$t.timer not enabled"
 done
 # a second run changes nothing
@@ -103,7 +103,7 @@ wake_n=0
 # public repo: the genericised files carry no private names; the values come from routines.env (HOST_LABEL, REVIEW_KEEP, TESTDB_CONTAINER)
 files=$(for f in $bins; do echo "$REPO/routines/bin/$f"; done; for f in $units; do echo "$REPO/routines/systemd/$f"; done)
 # shellcheck disable=SC2086
-! grep -lniE 'oplify|founderos|bachelor|bh-verify|applyqa' $files >/dev/null && ok "no private names in the seven scripts or nine units" || bad "private name in: $(grep -lniE 'oplify|founderos|bachelor|bh-verify|applyqa' $files)"
+! grep -lniE 'oplify|founderos|bachelor|bh-verify|applyqa' $files >/dev/null && ok "no private names in the housekeeping scripts or units" || bad "private name in: $(grep -lniE 'oplify|founderos|bachelor|bh-verify|applyqa' $files)"
 grep -q -- '--permission-mode $mode' "$REPO/routines/bin/claude-remote-serve" && grep -q 'REMOTE_PERMISSION_MODE:-bypassPermissions' "$REPO/routines/bin/claude-remote-serve" && ok "phone sessions spawn in bypassPermissions" || bad "remote-control permission mode not passed"
 grep -q 'HOST_LABEL' "$REPO/routines/bin/claude-remote-serve" && grep -q 'REVIEW_KEEP' "$REPO/routines/bin/claude-clutter-clean" && ok "host label and keep-list are read from routines.env" || bad "routines.env keys missing"
 # fresh_or_die: a checkout that differs from origin's default branch (origin/HEAD, here "trunk") is refused with exit 65
@@ -126,4 +126,30 @@ echo c >"$G/other/claude-routines/x.conf" && gc "$G/other" commit -qam newer && 
 [ "$(ROUTINES_ALLOW_UNMERGED=1 grc "$w/claude-routines" .)" = 0 ] && ok "guard: ROUTINES_ALLOW_UNMERGED=1 installs a branch on purpose" || bad "guard ignored ROUTINES_ALLOW_UNMERGED"
 [ "$(grc "$T/defs" .)" = 0 ] && ok "guard: a folder outside git is skipped" || bad "guard refused a non-git folder"
 [ -d "$R/var/log/telegram" ] && ok "telegram log folder made" || bad "no /var/log/telegram"
+# claude-disk-guard: fake df reports free MB from a file; each fake prune "frees" a set amount and logs itself
+D="$T/dg"; mkdir -p "$D/bin"; dg="$REPO/routines/bin/claude-disk-guard"
+cat >"$D/bin/df" <<'X'
+#!/bin/bash
+echo Avail; cat "$DG/free"
+X
+cat >"$D/bin/docker" <<'X'
+#!/bin/bash
+echo "docker $*" >>"$DG/calls"; case "$*" in "builder prune -af") add=${DG_BUILDER:-0};; "image prune -af --filter until=72h") add=${DG_IMAGE:-0};; *) add=0;; esac
+echo $(( $(cat "$DG/free") + add )) >"$DG/free"
+X
+cat >"$D/bin/sudo" <<'X'
+#!/bin/bash
+echo "sudo $*" >>"$DG/calls"; echo $(( $(cat "$DG/free") + ${DG_NPM:-0} )) >"$DG/free"
+X
+chmod +x "$D/bin/"*
+dgrun() { # dgrun <free MB> [env...]: run the guard with a 10G threshold, print its exit code
+  local f=$1; shift; echo "$f" >"$D/free"; : >"$D/calls"
+  env PATH="$D/bin:$PATH" DG="$D" DISK_GUARD_ENV=/nonexistent DISK_GUARD_LOCK="$D/lock" DISK_MIN_FREE_GB=10 "$@" bash "$dg" >"$D/out" 2>&1; echo "$?"
+}
+[ "$(dgrun 20000)" = 0 ] && [ ! -s "$D/calls" ] && ok "disk-guard: above the threshold nothing runs" || bad "disk-guard pruned with space free: $(cat "$D/calls")"
+[ "$(dgrun 1000 DG_BUILDER=15000)" = 0 ] && [ "$(cat "$D/calls")" = "docker builder prune -af" ] && ok "disk-guard: stops after build cache once back above" || bad "disk-guard: $(cat "$D/calls")"
+[ "$(dgrun 1000 DG_BUILDER=2000 DG_IMAGE=9000)" = 0 ] && grep -q 'image prune -af --filter until=72h' "$D/calls" && ! grep -q npm "$D/calls" && ok "disk-guard: escalates to old unused images, not further" || bad "disk-guard escalation: $(cat "$D/calls")"
+[ "$(dgrun 1000)" = 1 ] && grep -q npm "$D/calls" && grep -q 'still' "$D/out" && ok "disk-guard: exits 1 and says so when nothing regenerable is left" || bad "disk-guard end state: $(cat "$D/out")"
+[ "$(dgrun 1000 DRY_RUN=1)" = 0 ] && [ ! -s "$D/calls" ] && grep -q 'would run: docker build cache' "$D/out" && ok "disk-guard: dry run changes nothing" || bad "disk-guard dry run ran: $(cat "$D/calls")"
+! grep -v '^#' "$dg" | grep -q 'volume' && ok "disk-guard never prunes docker volumes" || bad "disk-guard touches volumes"
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }

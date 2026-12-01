@@ -1,0 +1,34 @@
+#!/bin/bash
+# Disk-pressure guard (2026-12-01). On 2026-12-01 / reached 11 MB free: `next build` failed with ENOSPC,
+# pushes hung and image pulls failed, and the sessions could not free space themselves (rm -rf is denied).
+# Docker build cache and old images had grown to 19G between the daily clutter-clean runs, which only
+# prunes cache older than 7 days. Every 10 minutes this checks free space on / and, below DISK_MIN_FREE_GB
+# (routines.env, default 10), frees regenerable data in order until it is back above: all docker build
+# cache, then images no container uses that are older than 72h, then the npm cache. It never touches
+# volumes, running or stopped containers' images, worktrees or anything under ~/work.
+# --dry-run (or DRY_RUN=1): print free space and what would run, change nothing.
+set -uo pipefail
+e=${DISK_GUARD_ENV:-/etc/claude-routines/routines.env}; [ -r "$e" ] && . "$e"   # optional: DISK_MIN_FREE_GB
+dry=0; { [ "${1:-}" = --dry-run ] || [ "${DRY_RUN:-0}" = 1 ]; } && dry=1
+min=$(( ${DISK_MIN_FREE_GB:-10} * 1024 ))
+free_mb() { df --output=avail -m / | tail -1 | tr -d ' '; }
+exec 9>"${DISK_GUARD_LOCK:-/run/claude-disk-guard.lock}"; ! command -v flock >/dev/null || flock -n 9 || exit 0   # one run at a time
+start=$(free_mb)
+if [ "$start" -ge "$min" ]; then echo "disk-guard: ${start}M free, threshold ${min}M, nothing to do"; exit 0; fi
+echo "disk-guard: ${start}M free, below ${min}M"
+step() { # step <label> <command...>: run while still below the threshold
+  local label=$1; shift
+  [ "$(free_mb)" -lt "$min" ] || return 0
+  if [ $dry = 1 ]; then echo "would run: $label"; return 0; fi
+  local b; b=$(free_mb); "$@" >/dev/null 2>&1 || true
+  echo "disk-guard: $label freed $(( $(free_mb) - b ))M"
+}
+if command -v docker >/dev/null 2>&1; then
+  step "docker build cache" docker builder prune -af
+  step "unused docker images older than 72h" docker image prune -af --filter until=72h
+fi
+step "npm cache" sudo -u claude-agent -i npm cache clean --force
+end=$(free_mb)
+[ $dry = 1 ] && { echo "disk-guard: dry run, nothing removed"; exit 0; }
+if [ "$end" -lt "$min" ]; then echo "disk-guard: still ${end}M free after every step; what is left is not regenerable" >&2; exit 1; fi
+echo "disk-guard: ${end}M free (was ${start}M)"
