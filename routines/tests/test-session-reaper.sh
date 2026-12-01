@@ -38,7 +38,7 @@ run_json() { # run_json <id> <state> <minutes since start> [name] [pid]
 }
 fresh() { FAKE="$T/$1"; export FAKE; mkdir -p "$FAKE/main" "$FAKE/alt" "$FAKE/home"; echo '[]' >"$FAKE/main/agents.json"; echo '[]' >"$FAKE/alt/agents.json"; }
 reap() { # reap [env…]: the whole reaper with the fakes; output in $FAKE/out
-  env HOME="$FAKE/home" PATH="$T/bin:$PATH" REAPER_AS_SELF=1 REAPER_PROFILE_ENV="$T/profile-env" REAPER_PROFILES="main alt" \
+  env HOME="$FAKE/home" PATH="$T/bin:$PATH" REAPER_AS_SELF=1 REAPER_PROFILE_ENV="$T/profile-env" REAPER_PROFILES="main alt" SWEEP_STATE_DIR="$FAKE/sweep" \
     IDLE_HOURS=6 JOB_HOURS=100000 PRESSURE_PCT=101 "$@" bash "$REAPER" >"$FAKE/out" 2>&1
 }
 stopped() { grep -qx "$1" "$FAKE/stops" 2>/dev/null; }
@@ -58,12 +58,24 @@ stopped "alt w2" && ok "working run idle 7h is stopped, under its own profile" |
 grep -q '^reaper: 3 routine runs stopped' "$FAKE/out" && ok "count line says 3" || bad "count line: $(grep 'routine runs' "$FAKE/out")"
 grep -q '^stopped routine run d1 (main, done, no activity 4[45] min)' "$FAKE/out" && ok "journal line names the run, profile, state and idle time" \
   || bad "journal line: $(grep 'routine run d1' "$FAKE/out")"
+m() { [ -e "$FAKE/sweep/dead-$1" ]; }
+m d1 && m b1 && m w2 && ! m d2 && ! m w1 && ! m s1 && ok "each stopped run has routine-sweep's dead-<id> marker, kept runs have none" \
+  || bad "markers: $(ls "$FAKE/sweep" 2>/dev/null | tr '\n' ' ')"
+grep -qF 'notify "dead-$id"' "$HERE/../bin/routine-sweep" && ok "routine-sweep skips a run by the same dead-<id> marker" \
+  || bad "routine-sweep no longer uses dead-<id> markers; the reaper's stops would send 'died' messages"
 
 fresh stop-fails
 echo "[$(run_json d1 done 45)]" >"$FAKE/main/agents.json"
 reap STOP_FAILS=1
 grep -q '^could not stop routine run d1 (main, done)' "$FAKE/out" && grep -q '^reaper: 0 routine runs stopped' "$FAKE/out" \
   && ok "a failed claude stop is logged and not counted" || bad "stop failure: $(grep 'routine run' "$FAKE/out")"
+[ ! -e "$FAKE/sweep/dead-d1" ] && ok "a failed stop removes its marker, so a later real death is still reported" || bad "marker left after failed stop"
+
+fresh mark-fails
+echo "[$(run_json d1 done 45)]" >"$FAKE/main/agents.json"
+reap SWEEP_STATE_DIR=/dev/null/sweep
+! stopped "main d1" && grep -q '^could not mark routine run d1 (main, done) for routine-sweep, not stopped' "$FAKE/out" \
+  && ok "no marker, no stop: the run is kept rather than risk a false 'died' message" || bad "mark-fails: stops=$(cat "$FAKE/stops" 2>/dev/null) $(grep 'routine run' "$FAKE/out")"
 
 fresh threshold
 echo "[$(run_json d1 done 45)]" >"$FAKE/main/agents.json"
@@ -73,7 +85,7 @@ reap ROUTINE_IDLE_MIN=60
 fresh dry
 echo "[$(run_json d1 done 45)]" >"$FAKE/main/agents.json"
 reap DRY_RUN=1
-[ ! -e "$FAKE/stops" ] && grep -q '^would stop routine run d1 (main, done' "$FAKE/out" && ok "DRY_RUN=1 lists and stops nothing" \
+[ ! -e "$FAKE/stops" ] && [ ! -e "$FAKE/sweep" ] && grep -q '^would stop routine run d1 (main, done' "$FAKE/out" && ok "DRY_RUN=1 lists and stops or marks nothing" \
   || bad "DRY_RUN: $(cat "$FAKE/stops" 2>/dev/null) / $(grep 'routine run' "$FAKE/out")"
 
 fresh bgd-down

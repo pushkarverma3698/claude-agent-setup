@@ -37,9 +37,12 @@ echo "reaper: $n stopped (no activity > ${hours}h)"
 # while it sat 4.4G into swap; `ps` names them `claude bg-spare`, but the real spares are one per daemon at ~30M.
 # No setting caps this: the bg docs and --help have no idle or spare knob. So a run named "routine: …" is stopped with
 # `claude stop` once it is done or blocked with no new transcript entry for ROUTINE_IDLE_MIN (default 30), or after
-# IDLE_HOURS with none whatever its state. `claude stop` keeps the conversation and the state (done stays done, so
-# routine-sweep sees no dead run); `claude attach` or claude-handover reopens it, and the routine's next run still removes
-# it. Handover and other --bg sessions are left to the daemon. A profile whose claude-bgd is down is skipped.
+# IDLE_HOURS with none whatever its state. `claude stop` keeps the conversation; `claude attach` or claude-handover reopens
+# it, and the routine's next run still removes it. A done run stays done, but a blocked or working one turns "stopped",
+# which routine-sweep reports as a dead run, so the reaper first writes routine-sweep's own marker for that run
+# ($SWEEP_STATE_DIR/dead-<id>, removed again if the stop fails): a stop is in the journal, never a Telegram (2026-12-01:
+# the first live run turned 4 runs "stopped" and the next sweep would have sent 4 false "died" messages).
+# Handover and other --bg sessions are left to the daemon. A profile whose claude-bgd is down is skipped.
 # "New entry" is the newest .timestamp in the transcript and its subagent logs, NOT the file's mtime: an idle --bg run
 # re-appends its metadata lines (custom-title, mode, last-prompt…, which carry no timestamp) every so often, so on
 # 2026-12-01 all five idle runs had an mtime under 17 min old while their last entry was 103-582 min old.
@@ -54,6 +57,7 @@ last_entry() { # last_entry <config dir> <sessionId> <startedAt ms> -> ms
   if [ "$t" -gt 0 ]; then echo $(( t * 1000 )); else echo "$3"; fi
 }
 rmin="${ROUTINE_IDLE_MIN:-30}"; penv="${REAPER_PROFILE_ENV:-/usr/local/bin/claude-profile-env}"; r=0
+sweep="${SWEEP_STATE_DIR:-/home/claude-agent/.cache/routine-sweep}"
 as_agent() { if [ -n "${REAPER_AS_SELF:-}" ]; then "$@"; else runuser -u claude-agent -- env HOME=/home/claude-agent "$@"; fi; }
 for p in ${REAPER_PROFILES:-main alt alt2}; do
   # first line: the profile's config dir; then `claude agents --json --all`
@@ -64,9 +68,10 @@ for p in ${REAPER_PROFILES:-main alt alt2}; do
     at=$(last_entry "$cfg" "$sid" "$st0"); idle=$(( (now - at) / 60000 ))
     case "$st" in done|blocked) [ "$idle" -ge "$rmin" ] || continue ;; *) [ "$at" -lt "$cut" ] || continue ;; esac
     if [ "${DRY_RUN:-0}" = 1 ]; then echo "would stop routine run $id ($p, $st, no activity ${idle} min)"; continue; fi
+    as_agent mkdir -p "$sweep" && as_agent touch "$sweep/dead-$id" || { echo "could not mark routine run $id ($p, $st) for routine-sweep, not stopped"; continue; }
     if as_agent timeout 60 bash -c 'source "$0" "$1" >/dev/null && cd "$HOME" && "$claude" stop "$2"' "$penv" "$p" "$id" >/dev/null 2>&1
     then r=$((r + 1)); echo "stopped routine run $id ($p, $st, no activity ${idle} min)"
-    else echo "could not stop routine run $id ($p, $st)"; fi
+    else as_agent rm -f "$sweep/dead-$id"; echo "could not stop routine run $id ($p, $st)"; fi
   done < <(tail -n +2 <<<"$out" | jq -r '.[] | select(.kind == "background" and .pid != null and ((.name // "") | startswith("routine: ")))
              | "\(.id) \(.sessionId) \(.state // "unknown") \(.startedAt // 0)"' 2>/dev/null)
 done
