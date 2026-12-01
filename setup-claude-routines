@@ -64,7 +64,8 @@
 #     claude-disk-guard.timer           every 10 min: below DISK_MIN_FREE_GB free on / (default 10), prune docker build cache,
 #                                       then unused images older than 72h, then the npm cache (2026-12-01: / hit 11 MB free)
 #     claude-remote-update.timer        nightly: claude update, then restart only idle, outdated Remote Control servers
-#     claude-session-reaper.timer       every 5 min: stop Remote Control sessions with no transcript write for IDLE_HOURS
+#     claude-session-reaper.timer       every 5 min: stop Remote Control sessions with no transcript write for IDLE_HOURS,
+#                                       and routine runs done or blocked with none for ROUTINE_IDLE_MIN (default 30)
 #     claude-wip-sweep.timer            every 10 min: wip-save.py --sweep ~/work, for sessions killed with no hook (SIGKILL, OOM)
 #     claude-remote@<profile>:<target>.service   one Remote Control server (claude-remote-serve); started by hand, not here
 #     (the six scripts behind these, and routine-worktree, are in routines/bin; they read optional HOST_LABEL, REVIEW_KEEP,
