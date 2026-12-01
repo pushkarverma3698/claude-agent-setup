@@ -8,7 +8,7 @@
 # every idle session at ~21:35Z, so no clock on it ever ran out and sessions lived for days). A
 # session with no transcript counts from startedAt. The status field is not trusted either way.
 # Stops and kills go to the journal only (2026-11-07: they were 55% of the founder's Telegram and none needed him).
-# Written by setup-claude-remote on the founder's laptop; edit it there.
+# Written by setup-claude-routines on the founder's laptop; edit it there.
 set -uo pipefail
 hours="${IDLE_HOURS:-6}"; now=$(( $(date +%s) * 1000 )); cut=$((now - hours * 3600000)); n=0
 last_active() { # last_active <config dir> <sessionId> <startedAt ms> -> ms
@@ -30,6 +30,33 @@ for f in /home/claude-agent/.claude{,-alt,-alt2}/sessions/*.json; do
   if kill -TERM "$pid"; then n=$((n + 1)); echo "stopped $pid ($unit, no activity ${age}h)"; fi
 done
 echo "reaper: $n stopped (no activity > ${hours}h)"
+
+# Finished routine runs. claude-routine starts each run as `claude --bg … --remote-control`. Once its turn ends (state
+# done, or blocked on questions it already sent through claude-notify and the tracker) the run idles at 200-250M until the
+# daemon retires it 8 h later or the routine's next run removes it. 2026-12-01: six such runs held 1.3G of the 7.7G box
+# while it sat 4.4G into swap; `ps` names them `claude bg-spare`, but the real spares are one per daemon at ~30M.
+# No setting caps this: the bg docs and --help have no idle or spare knob. So a run named "routine: …" is stopped with
+# `claude stop` once it is done or blocked with no transcript write for ROUTINE_IDLE_MIN (default 30), or after IDLE_HOURS
+# with none whatever its state. `claude stop` keeps the conversation and the state (done stays done, so routine-sweep sees
+# no dead run); `claude attach` or claude-handover reopens it, and the routine's next run still removes it. Handover and
+# other --bg sessions are left to the daemon. A profile whose claude-bgd is down is skipped (no transient daemon).
+rmin="${ROUTINE_IDLE_MIN:-30}"; penv="${REAPER_PROFILE_ENV:-/usr/local/bin/claude-profile-env}"; r=0
+as_agent() { if [ -n "${REAPER_AS_SELF:-}" ]; then "$@"; else runuser -u claude-agent -- env HOME=/home/claude-agent "$@"; fi; }
+for p in ${REAPER_PROFILES:-main alt alt2}; do
+  # first line: the profile's config dir; then `claude agents --json --all`
+  out=$(as_agent timeout 60 bash -c 'source "$0" "$1" >/dev/null && bgd_ready "$1" 2>/dev/null && cd "$HOME" &&
+    echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" && "$claude" agents --json --all 2>/dev/null' "$penv" "$p") || continue
+  cfg=$(head -1 <<<"$out")
+  while read -r id sid st st0; do
+    at=$(last_active "$cfg" "$sid" "$st0"); idle=$(( (now - at) / 60000 ))
+    case "$st" in done|blocked) [ "$idle" -ge "$rmin" ] || continue ;; *) [ "$at" -lt "$cut" ] || continue ;; esac
+    if [ "${DRY_RUN:-0}" = 1 ]; then echo "would stop routine run $id ($p, $st, no activity ${idle} min)"; continue; fi
+    if as_agent timeout 60 bash -c 'source "$0" "$1" >/dev/null && cd "$HOME" && "$claude" stop "$2"' "$penv" "$p" "$id" >/dev/null 2>&1
+    then r=$((r + 1)); echo "stopped routine run $id ($p, $st, no activity ${idle} min)"; fi
+  done < <(tail -n +2 <<<"$out" | jq -r '.[] | select(.kind == "background" and .pid != null and ((.name // "") | startswith("routine: ")))
+             | "\(.id) \(.sessionId) \(.state // "unknown") \(.startedAt // 0)"' 2>/dev/null)
+done
+echo "reaper: $r routine runs stopped (done or blocked > ${rmin} min, any state > ${hours}h)"
 
 # Tool jobs. A job root is either a Bash tool call (`bash -c source …/shell-snapshots/…`, live
 # session or not) or a process a tool call backgrounded whose shell already exited, so it was
