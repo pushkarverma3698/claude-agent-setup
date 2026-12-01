@@ -82,16 +82,22 @@ reap
 ! stopped "main d1" && stopped "alt d2" && ok "a profile whose claude-bgd is down is skipped, the others still run" \
   || bad "bgd down: stops=$(cat "$FAKE/stops" 2>/dev/null)"
 
-# A transcript write counts as activity (needs GNU find -printf, as on the VPS and CI; BSD find falls back to startedAt).
-if find "$T" -maxdepth 0 -printf '' 2>/dev/null; then
-  fresh activity
-  echo "[$(run_json d1 done 120)]" >"$FAKE/main/agents.json"
-  mkdir -p "$FAKE/main/projects/-home-claude-agent-work"; : >"$FAKE/main/projects/-home-claude-agent-work/d1-sess.jsonl"
-  reap
-  ! stopped "main d1" && ok "done run started 2h ago but written just now is kept" || bad "recent transcript write ignored"
-else
-  echo "skip transcript-activity case: BSD find has no -printf"
-fi
+# Activity is the newest timestamped transcript entry (main log or a subagent log), not the file's mtime.
+iso() { jq -nr --argjson t $(( now - $1 * 60 )) '$t | todate | sub("Z$"; ".123Z")'; }   # iso <minutes ago>
+entry() { printf '{"type":"assistant","timestamp":"%s","message":{"role":"assistant"}}\n' "$(iso "$1")"; }
+meta() { printf '{"type":"custom-title","customTitle":"routine: demo"}\n{"type":"mode","mode":"normal"}\n'; }
+fresh activity
+echo "[$(run_json d1 done 120),$(run_json d2 done 120),$(run_json d3 done 120),$(run_json w1 working 600)]" >"$FAKE/main/agents.json"
+P="$FAKE/main/projects/-home-claude-agent-work"; mkdir -p "$P/d3-sess/subagents"
+{ entry 110; entry 5; meta; } >"$P/d1-sess.jsonl"                 # a real entry 5 min ago
+{ entry 110; entry 90; meta; meta; } >"$P/d2-sess.jsonl"           # mtime now, but only metadata since 90 min ago
+{ entry 110; meta; } >"$P/d3-sess.jsonl"; entry 3 >"$P/d3-sess/subagents/agent-a1.jsonl"   # a subagent wrote 3 min ago
+{ entry 590; entry 400; meta; } >"$P/w1-sess.jsonl"                # "working", nothing for 400 min
+reap
+! stopped "main d1" && ok "done run with an entry 5 min ago is kept" || bad "recent transcript entry ignored"
+stopped "main d2" && ok "done run whose file was just touched by metadata only is stopped" || bad "metadata re-append kept it alive: $(cat "$FAKE/out")"
+! stopped "main d3" && ok "a subagent entry 3 min ago counts as activity" || bad "subagent log ignored"
+stopped "main w1" && ok "working run with no entry for 400 min is stopped (IDLE_HOURS=6)" || bad "stale working run kept"
 
 echo; [ $fails -eq 0 ] && echo "all passed" || echo "$fails failed"
 exit $fails
