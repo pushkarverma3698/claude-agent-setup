@@ -29,6 +29,7 @@ try:
     from token_guard.push import check_task_push
     from token_guard.waits import check_wait
     from token_guard.reads import check_cat, check_connector, check_ranges, check_read
+    from token_guard.rm import check_rm
 except ImportError as e:  # a copy of this file without token_guard/: refuse loudly rather than guard nothing
     sys.stderr.write(f"BLOCKED by token-guard: its rules are missing ({e}). Copy the token_guard/ directory from "
                      f"claude-agent-setup/claude-remote-hooks next to {HOOK_FILE}.\n")
@@ -37,7 +38,7 @@ except ImportError as e:  # a copy of this file without token_guard/: refuse lou
 # Bash rules in the order they run; the first refusal wins, so the order is part of the behaviour.
 LAPTOP_BASH = (check_pr_create, check_api_merge, check_merge_now, check_task_push)
 VPS_BASH = (check_cat, check_ranges, check_pr_create, check_task_push, check_api_merge,
-            lambda cmd, cwd: check_local_ci_post(cmd))
+            lambda cmd, cwd: check_local_ci_post(cmd), check_rm)
 DISPATCH_TOOLS = ("Agent", "Task")
 COMPACT_CONTEXT = ("This session just auto-compacted. Keep going: check the branch and next step with git status, "
                    "do not re-read files you already summarised, and finish the task end to end.")
