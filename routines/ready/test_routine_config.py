@@ -399,11 +399,11 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         c = self.conf()
         for want in ('SCHEDULE="03:04 15:00"', "SCHEDULE_TZ=UTC", "REPO=shop", "BASE=beta", "VERDICT=shop-daily",
                      "VERDICT_AT=21:00:00", "TRACKER_REPO=acme/shop-tracker", "TRACKER_PATH=backlog.csv", "CODE_REPO=acme/shop",
-                     "WORK_BASE=beta", r"GUARD_REPOS=('acme/shop|bases=beta|branch=^feat/t(\d+)-')"):
+                     "WORK_BASE=beta", r"GUARD_REPOS=('acme/shop|bases=beta main|branch=^feat/t(\d+)-')"):
             self.assertIn(want, c)
         chk = subprocess.run(["bash", "-c", 'source "$1"; echo "$TRACKER_REPO $SCHEDULE ${GUARD_REPOS[0]}"', "_", f"{self.confs}/shop-daily.conf"],
                              capture_output=True, text=True)
-        self.assertEqual(chk.stdout.strip(), r"acme/shop-tracker 03:04 15:00 acme/shop|bases=beta|branch=^feat/t(\d+)-")
+        self.assertEqual(chk.stdout.strip(), r"acme/shop-tracker 03:04 15:00 acme/shop|bases=beta main|branch=^feat/t(\d+)-")
         # migrate ran on the draft conf before anything was written, then next as the last step
         tl = read(f"{self.d}/tracker.log").splitlines()
         self.assertTrue(tl[0].startswith("migrate --project shop-daily --conf "), tl)
@@ -412,7 +412,7 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         self.assertIn("Done.", r.stdout)
         # --no-deploy still installs the guard policy, and the repo is in it
         pol = json.loads(read(f"{self.d}/home/.claude/hooks/routine-policy.json"))
-        self.assertEqual(pol["repos"]["acme/shop"], {"bases": ["beta"], "branch": r"^feat/t(\d+)-"})
+        self.assertEqual(pol["repos"]["acme/shop"], {"bases": ["beta", "main"], "branch": r"^feat/t(\d+)-"})
         self.assertIn("/opt/agent-rules/hooks/routine-policy.json", read(f"{self.d}/ssh.log"))
         self.assertIn("guard policy lists acme/shop on the laptop and on vps-test", r.stdout)
         # exactly two steps left: the job contract and the tracker rows
@@ -444,7 +444,7 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         for want in ("would: create the first commit", "would: create branch beta", "would: create the PRIVATE repo acme/shop-tracker",
                      "would: seed acme/shop-tracker/backlog.csv", "would: PUT branch protection on beta",
                      "would: run tracker migrate", "/skills/shop-daily-run/SKILL.md (", "would: run sync-agent-rules",
-                     "then setup-claude-routines (timers", r"| GUARD_REPOS=('acme/shop|bases=beta|branch=^feat/t(\d+)-')",
+                     "then setup-claude-routines (timers", r"| GUARD_REPOS=('acme/shop|bases=beta main|branch=^feat/t(\d+)-')",
                      "guard policy with shop-daily.conf: acme/shop", "== left for you (2)", "0 check(s) would stop"):
             self.assertIn(want, r.stdout)
 
