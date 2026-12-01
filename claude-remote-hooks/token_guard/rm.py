@@ -12,7 +12,8 @@ from .common import deny
 SCRATCH = ("/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp")
 RESERVED = re.compile(r"^(claude|tmux|systemd|cc-daemon|snap|\.)")  # tmp roots other programs own
 BUILD = re.compile(r"/\.claude/worktrees/[^/]+/(?:[^/]+/)*(?:node_modules|\.next|dist)(?:/.*)?$")
-WRAPPERS = {"command", "builtin", "exec", "nohup", "time", "nice", "ionice", "env", "sudo", "doas", "timeout"}
+RM = ("rm", "/bin/rm", "/usr/bin/rm")
+FEEDERS = ("xargs", "-exec", "-execdir", "-ok", "-okdir")  # rm gets its paths at run time
 SHELLS = {"bash", "sh", "zsh", "dash"}
 SEP = set("();<>|&\n")
 HELP = ("rm -rf is allowed only on scratch: /tmp/<name> or /var/tmp/<name> (e.g. /tmp/x-$$), and node_modules, .next "
@@ -21,8 +22,13 @@ HELP = ("rm -rf is allowed only on scratch: /tmp/<name> or /var/tmp/<name> (e.g.
         "~/.npm, or report it to the founder.")
 
 
+HEREDOC = re.compile(r"(?<!<)<<(?!<)-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)(?:^[ \t]*\2[ \t]*$|\Z)", re.S | re.M)
+
+
 def tokens(cmd):
-    lex = shlex.shlex(cmd.replace("$$", "1"), posix=True, punctuation_chars="();<>|&")
+    """Shell words and operators; a newline is an operator; heredoc bodies are data, so they are dropped."""
+    cmd = HEREDOC.sub(lambda m: m.group(0)[:m.start(3) - m.start(0)], cmd.replace("$$", "1"))
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars="();<>|&")
     lex.whitespace_split, lex.whitespace, lex.commenters = True, " \t\r", ""
     lex.wordchars += "\n"
     out = []
@@ -35,45 +41,37 @@ def tokens(cmd):
 
 
 def segments(toks):
-    """Commands split on separators; a redirect op swallows its target (and a fd number before it)."""
-    seg, skip = [], False
+    """(operator before, words) per simple command; a redirect op swallows its target (and a fd number before it).
+    `(` and `)` come through as their own operator with no words, so the caller can scope a subshell's cd."""
+    seg, skip, op = [], False, ""
     for t in toks:
         if set(t) <= SEP:
-            if "<" in t or ">" in t:
+            if ("<" in t or ">" in t) and not set(t) & set("()"):
                 if seg and seg[-1].isdigit():
                     seg.pop()
                 skip = True
                 continue
             if seg:
-                yield seg
-            seg = []
+                yield op, seg
+            seg, op = [], t
+            if "(" in t or ")" in t:
+                yield t, []
             continue
         if skip:
             skip = False
             continue
         seg.append(t)
     if seg:
-        yield seg
+        yield op, seg
 
 
 def rm_args(seg):
-    """(args, how) for an rm in this segment: how is 'cmd', or 'unknown' when its paths come from xargs/-exec."""
-    i = 0
-    while i < len(seg) and re.match(r"^\w+=", seg[i]):
-        i += 1
-    while i < len(seg) and os.path.basename(seg[i]) in WRAPPERS:
-        name = os.path.basename(seg[i]); i += 1
-        while i < len(seg) and (seg[i].startswith("-") or re.match(r"^\w+=", seg[i])):
-            i += 1
-        if name == "timeout" and i < len(seg):
-            i += 1
-    if i < len(seg) and seg[i].lstrip("\\") in ("rm", "/bin/rm", "/usr/bin/rm"):
-        return seg[i + 1:], "cmd"
-    for j, t in enumerate(seg):
-        if t in ("xargs", "-exec", "-execdir", "-ok") or os.path.basename(t) == "xargs":
-            for k in range(j + 1, len(seg)):
-                if seg[k].lstrip("\\") in ("rm", "/bin/rm", "/usr/bin/rm"):
-                    return seg[k + 1:], "unknown"
+    """(args, how) for the first rm word in this command: how is 'cmd', or 'unknown' when xargs or find -exec
+    supplies its paths. Any rm word counts, so wrappers (timeout -s KILL 30, nice -n 5, env -i) cannot hide it."""
+    for k, t in enumerate(seg):
+        if t.lstrip("\\") in RM:
+            return seg[k + 1:], ("unknown" if any(x in FEEDERS or os.path.basename(x) == "xargs" for x in seg[:k])
+                                 else "cmd")
     return None, None
 
 
@@ -128,10 +126,17 @@ def check_rm(cmd, cwd, depth=0):
     toks = tokens(cmd)
     if toks is None:
         return
-    here = cwd
-    for seg in segments(toks):
+    here, stack, prev_cd = cwd, [], False
+    for op, seg in segments(toks):
+        if "(" in op and not seg:
+            stack.append(here); continue
+        if ")" in op and not seg:
+            here = stack.pop() if stack else None; continue
+        if prev_cd and op == "||":
+            here = None  # the cd may have failed: rm then runs where it started
         base = os.path.basename(seg[0])
-        if base == "cd":
+        prev_cd = base in ("cd", "pushd")
+        if prev_cd:
             d = seg[1] if len(seg) > 1 else "~"
             here = None if ("$" in d or d == "-" or here is None and not d.startswith(("/", "~"))) else \
                 os.path.join(here or "/", os.path.expanduser(d))
@@ -139,7 +144,7 @@ def check_rm(cmd, cwd, depth=0):
         if base in SHELLS and "-c" in seg and depth < 3:
             k = seg.index("-c")
             if k + 1 < len(seg):
-                check_rm(seg[k + 1], here or cwd, depth + 1)
+                check_rm(seg[k + 1], here, depth + 1)
             continue
         args, how = rm_args(seg)
         if args is None:

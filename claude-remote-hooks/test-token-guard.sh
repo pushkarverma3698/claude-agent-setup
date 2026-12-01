@@ -475,4 +475,23 @@ run deny  "$(b 'find . -name dist -exec rm -rf {} +')" "find -exec rm -rf"
 run deny  "$(b 'ls | xargs rm -rf')" "xargs rm -rf"
 run deny  "$(b 'bash -c "rm -rf ~"')" "bash -c rm -rf"
 run deny  "$(bc "$R" 'rm -rf node_modules')" "relative node_modules in a repo checkout"
+run allow "$(b 'cat > clean.sh <<EOF
+rm -rf "$D"
+EOF
+chmod +x clean.sh')" "rm -rf inside a heredoc body is data"
+run allow "$(b "cat > c.sh <<'X'
+rm -rf ~
+X")" "quoted heredoc delimiter"
+run allow "$(b 'nice -n 5 rm -rf /tmp/x-build')" "wrapper with args, scratch path"
+run allow "$(b "(cd $W && rm -rf node_modules)")" "cd and rm in the same subshell"
+run deny  "$(b 'cat <<EOF
+x
+EOF
+rm -rf ~')" "rm -rf after a heredoc ends"
+run deny  "$(b 'grep x <<<"$v"; rm -rf ~')" "here-string is not a heredoc"
+run deny  "$(b 'timeout -s KILL 30 rm -rf ~')" "timeout with options before rm -rf"
+run deny  "$(b 'env -i rm -rf /opt/x')" "env -i before rm -rf"
+run deny  "$(bc "$R" "(cd /tmp/x-a); rm -rf src")" "cd inside a subshell does not move the next rm"
+run deny  "$(bc "$R" "cd /tmp/x-a || rm -rf src")" "rm after a failed cd runs where it started"
+run deny  "$(b "cd /tmp/x-a; cd $R && bash -c 'rm -rf src'")" "bash -c rm -rf inherits the cd"
 exit $fail

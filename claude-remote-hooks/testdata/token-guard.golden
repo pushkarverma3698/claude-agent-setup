@@ -4376,6 +4376,138 @@
 {
  "args": [],
  "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"cat > clean.sh <<EOF\\nrm -rf \\\"$D\\\"\\nEOF\\nchmod +x clean.sh\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"cat > c.sh <<'X'\\nrm -rf ~\\nX\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"nice -n 5 rm -rf /tmp/x-build\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"(cd /home/claude-agent/work/FounderOS/.claude/worktrees/w1 && rm -rf node_modules)\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: rm -rf ~: outside /tmp, /var/tmp and worktree build dirs. rm -rf is allowed only on scratch: /tmp/<name> or /var/tmp/<name> (e.g. /tmp/x-$$), and node_modules, .next or dist inside a .claude/worktrees/<name> worktree, as literal paths (no variables but $$, no `..`, no xargs or find -exec). Anything else: delete the exact files without -rf, `npm cache clean --force` for ~/.npm, or report it to the founder.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"cat <<EOF\\nx\\nEOF\\nrm -rf ~\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: rm -rf ~: outside /tmp, /var/tmp and worktree build dirs. rm -rf is allowed only on scratch: /tmp/<name> or /var/tmp/<name> (e.g. /tmp/x-$$), and node_modules, .next or dist inside a .claude/worktrees/<name> worktree, as literal paths (no variables but $$, no `..`, no xargs or find -exec). Anything else: delete the exact files without -rf, `npm cache clean --force` for ~/.npm, or report it to the founder.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"grep x <<<\\\"$v\\\"; rm -rf ~\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: rm -rf ~: outside /tmp, /var/tmp and worktree build dirs. rm -rf is allowed only on scratch: /tmp/<name> or /var/tmp/<name> (e.g. /tmp/x-$$), and node_modules, .next or dist inside a .claude/worktrees/<name> worktree, as literal paths (no variables but $$, no `..`, no xargs or find -exec). Anything else: delete the exact files without -rf, `npm cache clean --force` for ~/.npm, or report it to the founder.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"timeout -s KILL 30 rm -rf ~\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: rm -rf /opt/x: outside /tmp, /var/tmp and worktree build dirs. rm -rf is allowed only on scratch: /tmp/<name> or /var/tmp/<name> (e.g. /tmp/x-$$), and node_modules, .next or dist inside a .claude/worktrees/<name> worktree, as literal paths (no variables but $$, no `..`, no xargs or find -exec). Anything else: delete the exact files without -rf, `npm cache clean --force` for ~/.npm, or report it to the founder.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"env -i rm -rf /opt/x\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: rm -rf src: outside /tmp, /var/tmp and worktree build dirs. rm -rf is allowed only on scratch: /tmp/<name> or /var/tmp/<name> (e.g. /tmp/x-$$), and node_modules, .next or dist inside a .claude/worktrees/<name> worktree, as literal paths (no variables but $$, no `..`, no xargs or find -exec). Anything else: delete the exact files without -rf, `npm cache clean --force` for ~/.npm, or report it to the founder.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"/home/claude-agent/work/FounderOS\",\"tool_input\":{\"command\":\"(cd /tmp/x-a); rm -rf src\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: rm -rf src: relative to a directory this guard cannot work out. rm -rf is allowed only on scratch: /tmp/<name> or /var/tmp/<name> (e.g. /tmp/x-$$), and node_modules, .next or dist inside a .claude/worktrees/<name> worktree, as literal paths (no variables but $$, no `..`, no xargs or find -exec). Anything else: delete the exact files without -rf, `npm cache clean --force` for ~/.npm, or report it to the founder.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"/home/claude-agent/work/FounderOS\",\"tool_input\":{\"command\":\"cd /tmp/x-a || rm -rf src\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: rm -rf src: outside /tmp, /var/tmp and worktree build dirs. rm -rf is allowed only on scratch: /tmp/<name> or /var/tmp/<name> (e.g. /tmp/x-$$), and node_modules, .next or dist inside a .claude/worktrees/<name> worktree, as literal paths (no variables but $$, no `..`, no xargs or find -exec). Anything else: delete the exact files without -rf, `npm cache clean --force` for ~/.npm, or report it to the founder.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"cd /tmp/x-a; cd /home/claude-agent/work/FounderOS && bash -c 'rm -rf src'\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
   "TOKEN_GUARD_DEFAULTS": "<W>/run/none.json",
   "TOKEN_GUARD_POLICY": "<W>/run/none.json"
  },
