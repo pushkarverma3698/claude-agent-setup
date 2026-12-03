@@ -57,6 +57,16 @@ fresh feature; pr 1; run acme/app
 grep -q 'acme/app#1 beta <- feat/t1-x: feat 1' "$FAKE/notify" && ok "one Telegram lists the merge" || bad "notify: $(cat "$FAKE/notify" 2>/dev/null)"
 [ $RC = 0 ] && ok "exit 0" || bad "exit $RC"
 
+# A CANCELLED run replaced by a later run of the same check does not block; anything else red still does.
+fresh superseded; pr 31 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:05:00Z"}]'; run acme/app
+[ "$(cat "$FAKE/merged" 2>/dev/null)" = "31 -R acme/app --squash --match-head-commit $SHA" ] && ok "superseded cancelled run ignored: merged" || bad "superseded cancelled run ignored: merged: $(cat "$FAKE/out")"
+fresh newestcancel; pr 32 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-02T10:05:00Z"}]'; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "newest run cancelled: not merged" || bad "newest run cancelled: not merged: $(cat "$FAKE/out")"
+fresh olderred; pr 33 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:05:00Z"}]'; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "an older FAILURE of the same check still blocks" || bad "an older FAILURE of the same check still blocks: $(cat "$FAKE/out")"
+fresh lonecancel; pr 34 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"unit","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-02T10:01:00Z"}]'; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "a lone cancelled check still blocks" || bad "a lone cancelled check still blocks: $(cat "$FAKE/out")"
+
 fresh nomerge
 pr 2 '.isDraft = true'
 pr 3 '.statusCheckRollup[0].status = "IN_PROGRESS" | .statusCheckRollup[0].conclusion = null'
