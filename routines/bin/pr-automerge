@@ -40,12 +40,18 @@ notify_once() { # notify_once <marker> <text>
   if [[ "$(claude-notify "$2" 2>&1)" == *sent* ]]; then : >"$S/$1"; else say "notify failed ($1); next run" >&2; fi
 }
 
-# checks_green <rollup json> <required status context or ''>: exit 0 when every check is done and green
+# checks_green <rollup json> <required status context or ''>: exit 0 when every check is done and green.
+# A CANCELLED run is ignored only when a later run of the same check (workflow + name) exists: a newer run replaced
+# it (2026-12-03: promotion #1426 sat green for ~24h behind one superseded CANCELLED run). Every other run counts.
 checks_green() {
   jq -e --arg need "$2" '
     def ok: if .__typename == "StatusContext" then .state == "SUCCESS"
             else .status == "COMPLETED" and (.conclusion | IN("SUCCESS", "SKIPPED", "NEUTRAL")) end;
-    length > 0 and all(.[]; ok)
+    . as $all
+    | [.[] | . as $r | select(($r.__typename != "StatusContext" and $r.conclusion == "CANCELLED"
+        and any($all[]; .__typename != "StatusContext" and (.workflowName // "") == ($r.workflowName // "")
+                and .name == $r.name and (.startedAt // "") > ($r.startedAt // ""))) | not)] as $live
+    | ($live | length > 0 and all(.[]; ok))
     and ($need == "" or any(.[]; .__typename == "StatusContext" and .context == $need and .state == "SUCCESS"))' <<<"$1" >/dev/null
 }
 
