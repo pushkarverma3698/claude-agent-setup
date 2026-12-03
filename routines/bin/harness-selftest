@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# harness-selftest — catch the harness failures that cost us before. Offline unless --remote. Read-only.
+#
+#   1 settings   every Claude settings file is valid JSON (2026-11: an invalid settings.json silently disabled
+#                every hook for 3.5 days)
+#   2 remote     every skill in sync-agent-rules' REMOTE_SKILLS is a directory with SKILL.md (a removed skill broke sync)
+#   3 symlinks   every ~/.claude/skills/* symlink resolves
+#   4 guard      token_guard still lets a chore/promote-* merge into main through, as the ship skill says Claude does
+#   5 remote     (--remote only) ssh founderos-vps: claude-agent's settings.json is valid JSON
+#
+# Usage: harness-selftest [--only 1,2,3,4,5] [--remote] [--settings FILE]... [--claude-dir DIR]
+#                         [--sync-script FILE] [--guard-dir DIR] [--host HOST]
+# Env (flags win): HS_CLAUDE_DIR (~/.claude)  HS_SYNC_SCRIPT (~/Projects/scripts/ai-tools/agent-overlay/sync-agent-rules)
+#                  HS_GUARD_DIR (claude-remote-hooks next to this script's repo)  HS_HOST (founderos-vps)
+# Exit 0 = every check passed, 1 = at least one FAIL, 2 = bad usage.
+set -u
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLAUDE_DIR="${HS_CLAUDE_DIR:-$HOME/.claude}"
+SYNC="${HS_SYNC_SCRIPT:-$HOME/Projects/scripts/ai-tools/agent-overlay/sync-agent-rules}"
+GUARD_DIR="${HS_GUARD_DIR:-$here/../../claude-remote-hooks}"
+HOST="${HS_HOST:-founderos-vps}"
+ONLY="1,2,3,4"; REMOTE=0; EXTRA=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --only) ONLY="${2:?}"; shift 2 ;;
+    --remote) REMOTE=1; shift ;;
+    --settings) EXTRA+=("${2:?}"); shift 2 ;;
+    --claude-dir) CLAUDE_DIR="${2:?}"; shift 2 ;;
+    --sync-script) SYNC="${2:?}"; shift 2 ;;
+    --guard-dir) GUARD_DIR="${2:?}"; shift 2 ;;
+    --host) HOST="${2:?}"; shift 2 ;;
+    -h|--help) sed -n 2,15p "$0"; exit 0 ;;
+    *) echo "harness-selftest: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+[ "$REMOTE" = 1 ] && ONLY="$ONLY,5"
+want() { case ",$ONLY," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+fails=0
+pass() { echo "PASS  $1: $2"; }
+fail() { echo "FAIL  $1: $2"; fails=$((fails+1)); }
+json_ok() { python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" 2>/dev/null; }
+
+if want 1; then
+  files=("$CLAUDE_DIR/settings.json")
+  [ -f "$CLAUDE_DIR/settings.local.json" ] && files+=("$CLAUDE_DIR/settings.local.json")
+  [ ${#EXTRA[@]} -gt 0 ] && files+=("${EXTRA[@]}")
+  for f in "${files[@]}"; do
+    if [ ! -f "$f" ]; then fail "settings-json" "$f is missing"
+    elif json_ok "$f"; then pass "settings-json" "$f is valid JSON"
+    else fail "settings-json" "$f is not valid JSON (hooks silently stop running)"; fi
+  done
+fi
+
+if want 2; then
+  if [ ! -f "$SYNC" ]; then fail "remote-skills" "sync script $SYNC not found"
+  else
+    list=$(sed -n 's/^REMOTE_SKILLS="\(.*\)"[[:space:]]*$/\1/p' "$SYNC" | head -1)
+    if [ -z "$list" ]; then fail "remote-skills" "no REMOTE_SKILLS= line in $SYNC"
+    else
+      bad=""
+      for s in $list; do [ -f "$CLAUDE_DIR/skills/$s/SKILL.md" ] || bad="$bad $s"; done
+      if [ -z "$bad" ]; then pass "remote-skills" "all $(wc -w <<<"$list" | tr -d ' ') REMOTE_SKILLS have $CLAUDE_DIR/skills/<name>/SKILL.md"
+      else fail "remote-skills" "no SKILL.md for:$bad (sync-agent-rules would break)"; fi
+    fi
+  fi
+fi
+
+if want 3; then
+  bad=""; n=0
+  if [ -d "$CLAUDE_DIR/skills" ]; then
+    for l in "$CLAUDE_DIR"/skills/*; do
+      [ -L "$l" ] || continue; n=$((n+1))
+      [ -e "$l" ] || bad="$bad $(basename "$l")"
+    done
+    if [ -z "$bad" ]; then pass "skill-symlinks" "$n skill symlinks all resolve"
+    else fail "skill-symlinks" "dangling:$bad"; fi
+  else fail "skill-symlinks" "$CLAUDE_DIR/skills not found"; fi
+fi
+
+if want 4; then
+  m="$GUARD_DIR/token_guard/merge.py"; g="$GUARD_DIR/token-guard.py"
+  if [ ! -f "$m" ]; then fail "ship-vs-guard" "$m not found"
+  elif ! grep -q '^PROMOTION_HEAD = "chore/promote-"' "$m"; then
+    fail "ship-vs-guard" "merge.py lost PROMOTION_HEAD = \"chore/promote-\" (ship skill says Claude merges promotions)"
+  elif ! command -v python3 >/dev/null || [ ! -f "$g" ]; then
+    pass "ship-vs-guard" "static check only (PROMOTION_HEAD present; guard not runnable here)"
+  else
+    t=$(mktemp -d); mkdir "$t/bin"
+    cat >"$t/defaults.json" <<'JSON'
+{"repos": {"solo-co/solo": {"bases": ["beta", "main"], "branch": "^feat/t(\\d+)-", "closes": "task"}}}
+JSON
+    cat >"$t/bin/gh" <<'GH'
+#!/bin/bash
+[ "$2" = view ] && grep -q -- '--json headRefName' <<<"$*" && { echo "chore/promote-x"; exit 0; }
+[ "$2" = view ] && { echo "https://github.com/solo-co/solo/pull/$3 main abc1234def5678"; exit 0; }
+exit 0
+GH
+    chmod +x "$t/bin/gh"
+    sha=0123456789abcdef0123456789abcdef01234567
+    cmd="gh pr merge 9 -R solo-co/solo --merge --match-head-commit $sha"
+    payload=$(python3 -c 'import json,sys; print(json.dumps({"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":sys.argv[2],"tool_input":{"command":sys.argv[1]}}))' "$cmd" "$t")
+    out=$(printf '%s' "$payload" | TOKEN_GUARD_DEFAULTS="$t/defaults.json" TOKEN_GUARD_POLICY="$t/none.json" PATH="$t/bin:$PATH" python3 "$g" --pr-only 2>&1); rc=$?
+    rm -r "$t"
+    if [ $rc -eq 0 ] && [ -z "$out" ]; then pass "ship-vs-guard" "guard allows a chore/promote-* --merge into main (ran token-guard.py --pr-only on a sample)"
+    else fail "ship-vs-guard" "guard refused a promotion merge (rc=$rc): ${out:0:160}"; fi
+  fi
+fi
+
+if want 5; then
+  if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" 'sudo -n -u claude-agent sh -c "jq -e . ~/.claude/settings.json >/dev/null"' 2>&1); then
+    pass "vps-settings" "claude-agent's ~/.claude/settings.json on $HOST is valid JSON"
+  else fail "vps-settings" "$HOST claude-agent settings.json: ${out:0:160}"; fi
+fi
+
+[ "$fails" -eq 0 ] && echo "harness-selftest: all checks passed" || echo "harness-selftest: $fails FAIL"
+[ "$fails" -eq 0 ]
