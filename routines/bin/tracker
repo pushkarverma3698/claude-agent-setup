@@ -38,6 +38,10 @@ import urllib.parse
 AGENT_COLS = ["Holder", "Environment", "Run", "Branch", "PR", "Blocker", "Next step", "Updated"]
 TYPE_COL = "Type"  # what kind of work a row is; work-the-tracker picks the builder's process from it (2026-11-30)
 TYPES = ("feature", "bug", "improvement", "chore")
+PRIORITY_COL = "Priority"  # P0 (drop everything) .. P3 (someday); `next` picks the lowest first, a blank counts as DEFAULT_PRIORITY (2026-12-04)
+PRIORITIES = ("P0", "P1", "P2", "P3")
+DEFAULT_PRIORITY = "P2"
+AGENT_COL = "Agent"  # who built it: <tool>[/<model>]@<host>, written by claim and kept after done/release so the history stays (2026-12-04)
 ASK_COLS = ["Asked", "Default", "Reversible"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued
 STATUSES = ["Not started", "Claimed", "Building", "In review", "Waiting", "Blocked", "Parked", "Cancelled", "Done"]
 STOPPED = {"Parked", "Cancelled"}  # his call to stop a task: neither Blocked (no question waits) nor Done (deps on it stay unmet)
@@ -131,6 +135,26 @@ def identity(cfg):
            or os.environ.get("CLAUDE_CODE_SESSION_ID") or cfg.get("TRACKER_RUN")
            or "manual-" + now().strftime("%Y%m%d%H%M"))
     return env, run, f"{env}:{run}:{secrets.token_hex(3)}"
+
+
+def agent_name(cfg):
+    """<tool>[/<model>]@<host> for the Agent column. $TRACKER_AGENT wins; otherwise the tool is read from the env vars each CLI sets."""
+    env = identity(cfg)[0]
+    if os.environ.get("TRACKER_AGENT"):
+        return f"{os.environ['TRACKER_AGENT']}@{env}"
+    e = os.environ
+    tool = ("claude" if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") else
+            "codex" if any(k.startswith("CODEX_") for k in e) else
+            "antigravity" if e.get("ANTIGRAVITY_AGENT") or e.get("AGY_SESSION") else
+            "gemini" if e.get("GEMINI_CLI") else
+            "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else "manual")
+    model = e.get("TRACKER_MODEL") or (e.get("ANTHROPIC_MODEL", "") if tool == "claude" else "")
+    return f"{tool}{'/' + model if model else ''}@{env}"
+
+
+def priority_of(t, rec):
+    v = t.get(rec, PRIORITY_COL).upper()
+    return v if v in PRIORITIES else DEFAULT_PRIORITY
 
 
 # ---------------------------------------------------------------- time
@@ -335,8 +359,9 @@ class Table:
 
     def order(self, rec):
         nat = lambda s: [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", s)]
-        cols = [c.strip() for c in self.cfg["ORDER_COLS"].split(",") if c.strip()]
-        return [nat(self.get(rec, c)) for c in cols] + [task_num(self.get(rec, self.cfg["ID_COL"]))]
+        cols = [c.strip() for c in self.cfg["ORDER_COLS"].split(",") if c.strip() and c.strip().lower() != PRIORITY_COL.lower()]
+        prio = [PRIORITIES.index(priority_of(self, rec))] if self.index(PRIORITY_COL) >= 0 else []
+        return prio + [nat(self.get(rec, c)) for c in cols] + [task_num(self.get(rec, self.cfg["ID_COL"]))]
 
 
 # a criteria text that waits on someone's decision; an `Answer <date>:` line written after it (tracker unblock --note) settles it
@@ -613,7 +638,7 @@ def summary(t, rec):
     g = lambda c: t.get(rec, c)
     return {"task": g(t.cfg["ID_COL"]), "title": g(t.cfg["TITLE_COL"]), "status": t.status(rec), "holder": g("Holder"),
             "environment": g("Environment"), "run": g("Run"), "branch": g("Branch"), "pr": g("PR"), "next_step": g("Next step"),
-            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "updated": g("Updated"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible")}
+            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "agent": g(AGENT_COL), "updated": g("Updated"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible")}
 
 
 def new_rec(t):
@@ -861,6 +886,7 @@ def cmd_claim(cfg, a):
         if m.returncode:
             raise Fail(2, f"git merge origin/{branch} in {wt} failed: {(m.stderr or m.stdout).strip()}")
     env, run, holder = identity(cfg)
+    agent = agent_name(cfg)
 
     def fn(t2):
         rec2 = need_row(t2, task)
@@ -869,6 +895,9 @@ def cmd_claim(cfg, a):
             who = t2.get(rec2, "Holder") or "unknown"
             raise Fail(3, f"{task} was taken meanwhile ({s2}, holder {who}); branch {branch} stays claimed and shows up as a leftover in `tracker next`")
         t2.setmany(rec2, Status="Claimed", Holder=holder, Environment=env, Run=run, Branch=branch, Updated=stamp(), Blocker="")
+        t2.add_cols([AGENT_COL])
+        seen = [x.strip() for x in t2.get(rec2, AGENT_COL).split(",") if x.strip()]
+        t2.set(rec2, AGENT_COL, ", ".join(seen + [agent] if agent not in seen else seen))  # a resume by another agent adds it
         return True, None
     try:
         mutate(cfg, f"tracker: claim {task} ({holder})", fn)
@@ -951,7 +980,7 @@ def cmd_list(cfg, a):
         return
     for d in out:
         note = " ".join(d["notes"].split())
-        print(f"{d['task']} | {d['status']} | {d['type'] or 'unset'} | {d['title']}" + (f" | {note[:160]}" + ("..." if len(note) > 160 else "") if note else ""))
+        print(f"{d['task']} | {d['priority']} | {d['status']} | {d['type'] or 'unset'} | {d['title']}" + (f" | by {d['agent']}" if d['agent'] else "") + (f" | {note[:160]}" + ("..." if len(note) > 160 else "") if note else ""))
     print(f"{len(out)} rows" + (" (open only)" if a.open else "") + (f" (type {a.type})" if a.type else ""))
 
 
@@ -1108,7 +1137,7 @@ def notes_col(t, text, hint):
     return col
 
 
-def add_row(t, title, notes, kind):
+def add_row(t, title, notes, kind, priority=DEFAULT_PRIORITY):
     """Append a Not started row to t: the next id, the title, the notes, the ROW_FILTER value (or `next` would ignore it), and the
     ORDER_COLS values of the row that sorts last, so the new task is picked after the planned work, not before it."""
     cfg = t.cfg
@@ -1117,12 +1146,13 @@ def add_row(t, title, notes, kind):
     ncol = notes_col(t, notes, "or put the text in the title")
     last = max(t.rows(), key=t.order, default=None)
     tid = next_id(t)
-    t.add_cols([TYPE_COL])
+    t.add_cols([TYPE_COL, PRIORITY_COL])
     rec = new_rec(t)
     t.set(rec, cfg["ID_COL"], tid)
     t.set(rec, cfg["TITLE_COL"], title)
     t.set(rec, "Status", "Not started")
     t.set(rec, TYPE_COL, kind)
+    t.set(rec, PRIORITY_COL, priority)
     if notes:
         t.set(rec, ncol, notes)
     why = t.unready(rec)
@@ -1132,7 +1162,7 @@ def add_row(t, title, notes, kind):
         col, _, val = cfg["ROW_FILTER"].partition("=")
         t.set(rec, col.strip(), val.strip())
     for col in (c.strip() for c in cfg["ORDER_COLS"].split(",")):
-        if last is not None and col and t.index(col) >= 0 and not t.get(rec, col):
+        if last is not None and col and col.lower() != PRIORITY_COL.lower() and t.index(col) >= 0 and not t.get(rec, col):
             t.set(rec, col, t.get(last, col))
     return tid, rec
 
@@ -1151,13 +1181,13 @@ def cmd_add(cfg, a):
         raise Fail(2, "tracker add needs a title")
     if a.dry_run:  # the same row, built on the current file, not written
         t = fetch(cfg)[1]
-        tid, rec = add_row(t, title, notes, a.type)
+        tid, rec = add_row(t, title, notes, a.type, a.priority)
         print(f"dry run: would add {tid}: {title}" + added_note(t, rec))
         print("row: " + "; ".join(f"{h}={c}" for h, c in zip(t.head.cells, rec.cells) if c))
         print(tracker_url(cfg))
         return
     def fn(t):
-        tid, rec = add_row(t, title, notes, a.type)
+        tid, rec = add_row(t, title, notes, a.type, a.priority)
         return True, (tid, added_note(t, rec))
     tid, extra = mutate(cfg, f"tracker: add {title[:50]!r} ({identity(cfg)[2]})", fn)[0]
     print(f"added {tid}: {title}{extra}\n{tracker_url(cfg)}")
@@ -1260,6 +1290,11 @@ def cmd_set(cfg, a):
             if value not in TYPES:
                 raise Fail(2, f"Type is one of {', '.join(TYPES)}, not '{a.value}'")
             t.add_cols([TYPE_COL])
+        if a.field.strip().lower() == PRIORITY_COL.lower():
+            value = value.strip().upper()
+            if value not in PRIORITIES:
+                raise Fail(2, f"Priority is one of {', '.join(PRIORITIES)}, not '{a.value}'")
+            t.add_cols([PRIORITY_COL])
         i = t.index(a.field)
         if i < 0:
             raise Fail(2, f"the tracker has no '{a.field}' column (it has: {', '.join(h for h in t.head.cells if h)})")
@@ -1388,6 +1423,7 @@ def main(argv=None):
     add("check").add_argument("task", nargs="?")
     n = add("add")
     n.add_argument("title"), n.add_argument("--notes"), n.add_argument("--dry-run", action="store_true")
+    n.add_argument("--priority", default=DEFAULT_PRIORITY, choices=PRIORITIES, type=str.upper, help="P0 urgent .. P3 someday (default P2)")
     n.add_argument("--type", required=True, choices=TYPES, type=str.lower, help="feature, bug, improvement or chore: picks the builder's process")
     li = add("list")
     li.add_argument("--open", action="store_true"), li.add_argument("--json", action="store_true")
