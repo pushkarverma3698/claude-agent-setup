@@ -272,9 +272,10 @@ class Behaviour(Sandbox):
         writef(os.path.join(self.fake, "tip_age"), "7")  # the branch tip is a claim commit 7h old
         self.put([row("T-101", status="Building", Holder="x:y:z", Branch="feat/t101-thing", Updated=ago(7)), row("T-102", "Next one")])
         self.assertEqual(self.tracker("next").stdout.splitlines()[0], "NEXT LEFTOVER T-101")
-        r = self.tracker("claim", "T-101")
+        r = self.tracker("claim", "T-101", env={"TRACKER_AGENT": "codex"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("CLAIM_HOURS=6", self.log("cb.log"))
+        self.assertEqual(self.rows()["T-101"]["Agent"], "codex@laptop")  # claim records who builds it
         writef(os.path.join(self.fake, "tip_age"), "3")  # a claim commit younger than the lease still refuses
         self.put([row("T-101", status="Building", Holder="x:y:z", Branch="feat/t101-thing", Updated=ago(7))])
         self.assertEqual(self.tracker("claim", "T-101").returncode, 3)
@@ -653,7 +654,7 @@ class AddTask(Sandbox):
 
     def test_30_adds_next_id_not_started_notes_and_sorts_after_the_planned_work(self):
         self.put([row("T-101", "First", Milestone="M1"), row("T-102", "Later", Milestone="M3"), row("T-110", "Finished", status="Done", Milestone="M2")],
-                 header=self.NOTES + ["Type"])  # a file that already has the Type column keeps every other byte
+                 header=self.NOTES + ["Type", "Priority"])  # a file that already has the Type and Priority columns keeps every other byte
         before = self.csv_bytes()
         r = self.tracker("add", "--type", "chore", "  A new   idea ", "--notes", "line one, with comma\nline \"two\"")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -671,8 +672,8 @@ class AddTask(Sandbox):
         self.put([row("T-101", "First", Notes="why: it broke\nsecond line"), row("T-110", "Finished", status="Done")], header=self.NOTES)
         r = self.tracker("list")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines(), ["T-101 | Not started | unset | First | why: it broke second line", "T-110 | Done | unset | Finished", "2 rows"])
-        self.assertEqual(self.tracker("list", "--open").stdout.splitlines(), ["T-101 | Not started | unset | First | why: it broke second line", "1 rows (open only)"])
+        self.assertEqual(r.stdout.splitlines(), ["T-101 | P2 | Not started | unset | First | why: it broke second line", "T-110 | P2 | Done | unset | Finished", "2 rows"])
+        self.assertEqual(self.tracker("list", "--open").stdout.splitlines(), ["T-101 | P2 | Not started | unset | First | why: it broke second line", "1 rows (open only)"])
         j = json.loads(self.tracker("list", "--json").stdout)
         self.assertEqual([(x["task"], x["status"], x["notes"]) for x in j], [("T-101", "Not started", "why: it broke\nsecond line"), ("T-110", "Done", "")])
         self.assertNotIn("-X PUT", self.log("gh.log"))  # a read: nothing written
@@ -736,7 +737,7 @@ class AddTask(Sandbox):
         self.assertEqual(self.rows()["T-103"]["Open Qs"], "details")
 
     def test_34_crlf_file_without_final_newline_is_kept(self):
-        text = render([row("T-101", "Keep, this")], header=HEADER + ["Type"], eol="\r\n").rstrip("\r\n")
+        text = render([row("T-101", "Keep, this")], header=HEADER + ["Type", "Priority"], eol="\r\n").rstrip("\r\n")
         writef(os.path.join(self.fake, "tracker.csv"), text, "w")
         self.assertEqual(self.tracker("add", "--type", "chore", "Idea").returncode, 0)
         out = self.csv_bytes().decode()
@@ -787,7 +788,7 @@ class TaskType(Sandbox):
         self.assertEqual(r.returncode, 0, r.stderr)
         got = self.rows()
         self.assertEqual((got["T-102"]["Type"], got["T-101"]["Type"]), ("bug", ""))
-        self.assertTrue(readf(os.path.join(self.fake, "tracker.csv")).splitlines()[0].endswith(",Type"))
+        self.assertTrue(readf(os.path.join(self.fake, "tracker.csv")).splitlines()[0].endswith(",Type,Priority"))
 
     def test_91_set_validates_type_and_adds_the_column_to_an_old_file(self):
         self.put([row("T-101")])
@@ -811,9 +812,51 @@ class TaskType(Sandbox):
     def test_93_list_shows_and_filters_by_type(self):
         self.put([row("T-101", "A", Type="bug"), row("T-102", "B", Type="feature"), row("T-103", "C")], header=HEADER + ["Type"])
         self.assertEqual(self.tracker("list").stdout.splitlines(),
-                         ["T-101 | Not started | bug | A", "T-102 | Not started | feature | B", "T-103 | Not started | unset | C", "3 rows"])
-        self.assertEqual(self.tracker("list", "--type", "bug").stdout.splitlines(), ["T-101 | Not started | bug | A", "1 rows (type bug)"])
+                         ["T-101 | P2 | Not started | bug | A", "T-102 | P2 | Not started | feature | B", "T-103 | P2 | Not started | unset | C", "3 rows"])
+        self.assertEqual(self.tracker("list", "--type", "bug").stdout.splitlines(), ["T-101 | P2 | Not started | bug | A", "1 rows (type bug)"])
         self.assertEqual([x["type"] for x in json.loads(self.tracker("list", "--json").stdout)], ["bug", "feature", ""])
+
+
+class PriorityAndAgent(Sandbox):
+    """2026-12-04: Priority (P0..P3, blank = P2) orders `next`; Agent records who claimed and built each task and survives done."""
+
+    def test_94_next_picks_by_priority_then_number(self):
+        self.put([row("T-101", "Low", Priority="P3"), row("T-102", "Blank"), row("T-103", "Urgent", Priority="P0")], header=HEADER + ["Priority"])
+        nxt = self.tracker("next").stdout.splitlines()
+        self.assertEqual(nxt[0], "NEXT NEW T-103")
+        self.assertEqual([l for l in nxt if l.startswith("NEW")], ["NEW T-103 | Urgent", "NEW T-102 | Blank", "NEW T-101 | Low"])
+
+    def test_95_add_takes_priority_and_set_validates_it(self):
+        self.put([row("T-101")])
+        self.assertEqual(self.tracker("add", "Fire", "--type", "bug", "--priority", "p0").returncode, 0)
+        self.assertEqual(self.rows()["T-102"]["Priority"], "P0")
+        self.assertEqual(self.tracker("add", "Idea", "--type", "chore").returncode, 0)
+        self.assertEqual(self.rows()["T-103"]["Priority"], "P2")
+        r = self.tracker("set", "T-101", "--field", "Priority", "--value", "high")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("P0, P1, P2, P3", r.stderr)
+        self.assertEqual(self.tracker("set", "T-101", "--field", "priority", "--value", " p1 ").returncode, 0)
+        self.assertEqual(self.rows()["T-101"]["Priority"], "P1")
+
+    def test_96_agent_name_from_env(self):
+        import importlib.machinery, importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "tracker")
+        spec = importlib.util.spec_from_loader("tracker_mod", importlib.machinery.SourceFileLoader("tracker_mod", path))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        keep = dict(os.environ)
+        try:
+            for k in [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "TRACKER_", "ANTHROPIC_MODEL", "CURSOR", "GEMINI", "AGY", "ANTIGRAVITY"))]:
+                del os.environ[k]
+            os.environ["TRACKER_ENV"] = "vps"
+            self.assertEqual(m.agent_name({}), "manual@vps")
+            os.environ.update(CLAUDECODE="1", ANTHROPIC_MODEL="opus")
+            self.assertEqual(m.agent_name({}), "claude/opus@vps")
+            os.environ["TRACKER_AGENT"] = "antigravity"
+            self.assertEqual(m.agent_name({}), "antigravity@vps")
+        finally:
+            os.environ.clear()
+            os.environ.update(keep)
 
 
 class Unblock(Sandbox):
