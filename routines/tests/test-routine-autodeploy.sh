@@ -47,7 +47,7 @@ run --dry-run
 
 # 2. first real run deploys both heads, from the clone of the overlay, in local mode, and logs one line.
 run
-[ "$RC" = 0 ] && [ "$(installs)" = 1 ] && grep -q "overlay=$T/state/scripts host=local" "$DEPLOY_LOG" \
+[ "$RC" = 0 ] && [ "$(installs)" = 1 ] && grep -q "overlay=$T/state/scripts/ai-tools/agent-overlay host=local" "$DEPLOY_LOG" \
   && [ "$(cat "$T/state/last")" = "$(sha setup) $(sha scripts)" ] && grep -q "^deployed $(sha setup | cut -c1-8) $(sha scripts | cut -c1-8)\$" "$T/out" \
   && ok "first run deploys and records both shas" || { bad "first run (rc=$RC)"; cat "$T/out"; }
 
