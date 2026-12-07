@@ -9,9 +9,13 @@
 #   failure  records nothing (the next tick retries), sends ONE claude-notify line per failing sha pair, exits 1.
 #            The old install stays: setup-claude-routines validates every definition before it touches the VPS and
 #            writes each file with a rename, so a failed run never leaves a half-written claude-routine.
+#   skills   after the installer, copies <overlay>/routines/skills/ to /opt/agent-rules/skills-routines/ (what
+#            sync-agent-rules does from the Mac), so a skill-only merge lands too (T-102: scripts#109 installed its timer
+#            but the supervisor kept the old scan.py). A failed copy is a failed deploy.
 #   --dry-run  fetches, prints what it would do, installs nothing and records nothing.
 # Env (tests set these): AUTODEPLOY_DIR (state + checkouts), AUTODEPLOY_SETUP_URL, AUTODEPLOY_SCRIPTS_URL,
-# AUTODEPLOY_BRANCH, AUTODEPLOY_OVERLAY_SUBDIR, AUTODEPLOY_CRED_USER (user whose gh login fetches; empty = plain git), AUTODEPLOY_NOTIFY.
+# AUTODEPLOY_BRANCH, AUTODEPLOY_OVERLAY_SUBDIR, AUTODEPLOY_CRED_USER (user whose gh login fetches; empty = plain git), AUTODEPLOY_NOTIFY,
+# AUTODEPLOY_SKILLS_DEST, AUTODEPLOY_SKILLS_OWNER (owner of the copied skills; empty = leave as written).
 set -euo pipefail
 
 DRY=0
@@ -25,6 +29,8 @@ NOTIFY="${AUTODEPLOY_NOTIFY:-claude-notify}"
 # The overlay (AGENT_OVERLAY_DIR on the Mac) is a folder inside the scripts repo, not its root: the first live tick
 # (2026-12-07 20:43Z) failed with "no routine folder" when it pointed at the repo root.
 OVERLAY_SUB="${AUTODEPLOY_OVERLAY_SUBDIR-ai-tools/agent-overlay}"
+SKILLS_DEST="${AUTODEPLOY_SKILLS_DEST:-/opt/agent-rules/skills-routines}"
+SKILLS_OWNER="${AUTODEPLOY_SKILLS_OWNER-founderos}"   # sync-agent-rules writes /opt/agent-rules as founderos over ssh
 
 mkdir -p "$DIR"
 # One run at a time (a manual run against the timer's). systemd already never overlaps the unit with itself, so a
@@ -74,10 +80,19 @@ for n in claude-agent-setup scripts; do
   git -C "$DIR/$n" clean -qfdx
 done
 log=$(mktemp); trap 'rm -f "$log"' EXIT
+OVERLAY="$DIR/scripts${OVERLAY_SUB:+/$OVERLAY_SUB}"
+# Same flags as sync-agent-rules: --delete drops a skill removed upstream; a missing source folder fails loudly.
+sync_skills() {
+  echo "== routine skills -> $SKILLS_DEST"
+  [ -d "$OVERLAY/routines/skills" ] || { echo "routine-autodeploy: no $OVERLAY/routines/skills"; return 1; }
+  mkdir -p "$SKILLS_DEST"
+  rsync -a --delete --exclude .DS_Store --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$OVERLAY/routines/skills/" "$SKILLS_DEST/" || return 1
+  [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$SKILLS_DEST"
+}
 # local = run the installer on this machine (no ssh hop). NOTIFY_ENV_SRC is unset on purpose: /etc/claude-notify.env
 # stays as it is, and this script never reads /opt/founderos/.env.
-if AGENT_RULES_HOST=local AGENT_OVERLAY_DIR="$DIR/scripts${OVERLAY_SUB:+/$OVERLAY_SUB}" NOTIFY_ENV_SRC= AGENT_SETUP_ENV=/dev/null \
-     "$DIR/claude-agent-setup/setup-claude-routines" >"$log" 2>&1; then
+if AGENT_RULES_HOST=local AGENT_OVERLAY_DIR="$OVERLAY" NOTIFY_ENV_SRC= AGENT_SETUP_ENV=/dev/null \
+     "$DIR/claude-agent-setup/setup-claude-routines" >"$log" 2>&1 && sync_skills >>"$log" 2>&1; then
   printf '%s\n' "$pair" >"$DIR/last.new" && mv "$DIR/last.new" "$DIR/last"
   rm -f "$DIR/notified"
   echo "deployed ${new_a:0:8} ${new_b:0:8}"
