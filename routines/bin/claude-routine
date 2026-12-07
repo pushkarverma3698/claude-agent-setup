@@ -42,7 +42,7 @@ once_today() {
 # and then "ok". Only an exact "ok" counted, so main was skipped 35 times in 14 days. Now the last non-empty line decides.
 probe_verdict() {
   local a
-  a=$(printf '%s\n' "${1,,}" | grep -v '^[[:space:]]*$' | tail -n 1 | tr -d '[:space:]'); a=${a%.}
+  a=$(printf '%s\n' "${1,,}" | grep -v '^[[:space:]]*$' | tail -n 1 | tr -d '[:space:]') || true; a=${a%.}
   if [ "$a" = ok ]; then echo ok
   elif [[ "${1,,}" == *"/login"* || "${1,,}" == *"oauth token"* || "${1,,}" == *authenticat* || "${1,,}" == *"oauth session"* || "${1,,}" == *"invalid api key"* ]]; then echo auth
   elif [[ "${1,,}" == *"past due"* || "${1,,}" == *"can't use your claude subscription"* ]]; then echo billing

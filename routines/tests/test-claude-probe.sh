@@ -21,6 +21,8 @@ v "rate limit" "You've hit your usage limit" limit
 v "expired login" "OAuth token has expired. Please run /login" auth
 v "past due" "Your payment is past due" billing
 v "ok inside a sentence" "token ok but expired" retry
+# claude-routine runs under set -euo pipefail; an empty or warning-only answer must not abort it.
+r=$(bash -c 'set -euo pipefail; source "$1"; v=$(probe_verdict ""); ans=""; L=$2; signin_warn main; echo "$v"' _ "$T/fns" "$T") && [ "$r" = retry ] && ok "set -e: empty answer does not abort" || bad "set -e abort: $r"
 
 # signin_warn: one notice per account per day across routines, the warning line logged, nothing when absent.
 L="$T/cache"; mkdir -p "$L"
