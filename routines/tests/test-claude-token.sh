@@ -34,4 +34,8 @@ chk "alt alt2"; [ ! -e "$T/sent" ] && ok "healthy: silent" || bad "healthy sent:
 touch -d '-340 days' "$T/tokens/alt"; chk alt; grep -q "alt: token expires in about 25 days" "$T/sent" 2>/dev/null && ok "expiry warning within 30 days" || bad "no expiry warning"
 rm -f "$T/sent"; echo invalid >"$T/tokens/alt"; chk alt; grep -q "alt: token rejected" "$T/sent" && ! grep -q invalid "$T/sent" && ok "rejected token reported, value not sent" || bad "rejected: $(cat "$T/sent" 2>/dev/null)"
 rm -f "$T/sent" "$T/login_ok" "$T/tokens/alt"; chk alt2; grep -q "alt2: cannot sign in" "$T/sent" && [ "$(wc -l <"$T/sent")" -eq 1 ] && ok "expired login: one line" || bad "login fail: $(cat "$T/sent" 2>/dev/null)"
+# 2026-12-07: setup-claude-routines replaces /etc/claude-routines wholesale, which deleted tokens kept inside it.
+sync_dir=$(grep -o 'rm -rf /etc/[a-z-]*;' "$HERE/../../setup-claude-routines" | sed 's/rm -rf //; s/;//' | sort -u)
+def_dir=$(grep -o 'CLAUDE_TOKEN_DIR:-[^}]*' "$HERE/../bin/claude-profile-env" | cut -d- -f2-)
+[ -n "$sync_dir" ] && [ -n "$def_dir" ] && case "$def_dir/" in "$sync_dir"/*) false;; esac && ok "token dir $def_dir is outside the replaced $sync_dir" || bad "token dir $def_dir is inside $sync_dir, which setup-claude-routines replaces"
 [ $fails = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

@@ -23,7 +23,7 @@ case "$cmd" in
   "tar -xf - -C "*) bash -c "$cmd" ;;
   "sudo -n env STAGE="*)
     sed -e "s#/usr/local/bin#$ROOT/usr/local/bin#g" -e "s#/etc/systemd/system#$ROOT/etc/systemd/system#g" \
-        -e "s#/etc/claude-routines#$ROOT/etc/claude-routines#g" -e "s#/home/claude-agent#$ROOT/home/claude-agent#g" \
+        -e "s#/etc/claude-routines#$ROOT/etc/claude-routines#g" -e "s#/etc/claude-tokens#$ROOT/etc/claude-tokens#g" -e "s#/home/claude-agent#$ROOT/home/claude-agent#g" \
         -e "s#/var/lib/systemd#$ROOT/var/lib/systemd#g" -e "s#/etc/needrestart#$ROOT/etc/needrestart#g" \
         -e "s#/var/log/telegram#$ROOT/var/log/telegram#g" \
         -e 's#"${rearm\[@\]}"#${rearm[@]+"${rearm[@]}"}#' |   # bash 3.2 (macOS) trips on an empty array under set -u; the VPS has bash 5
