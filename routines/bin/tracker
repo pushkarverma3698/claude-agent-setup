@@ -731,12 +731,11 @@ def cmd_next(cfg, a):
     for c in changes:
         log(c)
     if taken:
-        try:
-            run_notify(cfg, f"DEFAULT TAKEN {cfg['PROJECT']} (no reply in 48h, it can be undone)\n"
-                       + "\n".join(f"{i} - {title}: {d}" for i, title, d in taken)
-                       + "\nWrong? Say so in the Claude app: the id and what you want instead.")
-        except Fail as e:
-            log(str(e))
+        why = run_notify(cfg, f"DEFAULT TAKEN {cfg['PROJECT']} (no reply in 48h, it can be undone)\n"
+                         + "\n".join(f"{i} - {title}: {d}" for i, title, d in taken)
+                         + "\nWrong? Say so in the Claude app: the id and what you want instead.")
+        if why:
+            log(f"not notified: {why}")
     old = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     groups = {k: [] for k in ("leftover", "held", "blocked", "new", "notready")}
     for rec in sorted(t.rows(), key=t.order):
@@ -1044,15 +1043,24 @@ def cmd_done(cfg, a):
     print(f"done {a.task}")
 
 
+NOTIFY_SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "founderos-vps", "claude-notify"]
+
+
 def run_notify(cfg, text):
+    """Send `text`; return "" when sent, else the reason. Never raises: callers have already written their row.
+    A notify command that is not installed (the laptop has no claude-notify) goes through ssh to the VPS, text on
+    stdin, so no bot token lives here."""
     cmd = shlex.split(cfg["NOTIFY_CMD"])
+    if not shutil.which(cmd[0]):
+        cmd = NOTIFY_SSH
     try:
-        r = subprocess.run(cmd, input=text, capture_output=True, text=True)
-    except OSError as e:
-        raise Fail(2, f"notify failed (the row is written): {e}")
+        r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)[:200]
     # claude-notify always exits 0 and prints "sent" only when Telegram accepted the message
-    if r.returncode or (os.path.basename(cmd[0]) == "claude-notify" and "sent" not in r.stdout):
-        raise Fail(2, f"notify failed (the row is written): {(r.stderr or r.stdout).strip()[:200]}")
+    if r.returncode or (os.path.basename(cmd[-1]) == "claude-notify" and "sent" not in r.stdout):
+        return ((r.stderr or r.stdout).strip() or f"exit {r.returncode}")[:200]
+    return ""
 
 
 def cmd_block(cfg, a):
@@ -1076,9 +1084,13 @@ def cmd_block(cfg, a):
     if dup and not (claim and claim.get("notified") != blocker):
         print(f"already sent: {a.task} is Blocked with the same text")
         return
-    run_notify(cfg, f"BLOCKED {cfg['PROJECT']} {s['task']} - {s['title']}\nneeds {a.needs}\nenvironment: {s['environment'] or '-'}  "
+    why = run_notify(cfg, f"BLOCKED {cfg['PROJECT']} {s['task']} - {s['title']}\nneeds {a.needs}\nenvironment: {s['environment'] or '-'}  "
                     f"run: {s['run'] or '-'}\nbranch: {s['branch'] or '-'}  PR: {s['pr'] or '-'}\naction: {a.text}\n"
                + (f"if no answer in 48h: {default}" if a.reversible else f"until you answer: {default}" + (f" (waits for you: {a.why})" if a.why else "")))
+    if why:  # no marker, so the same command sends again; the row is already written, so this is not an error
+        print(f"not notified: {why}", file=sys.stderr)
+        print(f"blocked {a.task}, not notified")
+        return
     if claim and gd:
         with open(os.path.join(gd, "tracker-claim"), "w") as fh:
             json.dump({**claim, "notified": blocker}, fh)
@@ -1394,8 +1406,10 @@ def cmd_needs(a):
     else:
         print("\n".join(x for _, x in out) or "nothing waits")
     if a.send and out and notify:
-        run_notify(notify, f"NEEDS YOU: {len(out)} waiting, oldest first. Answer in the Claude app: `<project> T-n: ok` takes the default, or your own answer.\n\n"
-                   + "\n\n".join(x for _, x in out))
+        why = run_notify(notify, f"NEEDS YOU: {len(out)} waiting, oldest first. Answer in the Claude app: `<project> T-n: ok` takes the default, or your own answer.\n\n"
+                         + "\n\n".join(x for _, x in out))
+        if why:
+            print(f"not notified: {why}", file=sys.stderr)
 
 
 def main(argv=None):

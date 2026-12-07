@@ -457,12 +457,41 @@ class Behaviour(Sandbox):
         wt2 = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t102-beta")
         writef(os.path.join(self.fake, "notify.fail"), "")
         bad = self.tracker("block", "T-102", "need access", "--needs", "stakeholder", "--default", "ship without it", cwd=wt2)
-        self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("notify failed", bad.stderr)
+        self.assertEqual(bad.returncode, 0, bad.stderr)  # the row is written: a failed send is a warning, not an error
+        self.assertIn("not notified", bad.stderr)
         self.assertEqual(self.rows()["T-102"]["Status"], "Blocked")
         os.remove(os.path.join(self.fake, "notify.fail"))
         self.assertEqual(self.tracker("block", "T-102", "need access", "--needs", "stakeholder", "--default", "ship without it", cwd=wt2).returncode, 0)
         self.assertEqual(self.log("notify.log").count("---"), 2)
+
+    def test_10b_missing_notify_binary_falls_back_to_ssh_and_a_dead_ssh_still_exits_0(self):
+        self.conf_extra = "NOTIFY_CMD=claude-notify-not-installed\n"  # a later key wins over the one write_conf puts first
+        self.write_conf()
+        fake_ssh = '#!/usr/bin/env bash\n[ -f "$FAKE_GH_DIR/ssh.fail" ] && { echo "ssh: no route" >&2; exit 255; }\necho "ARGS: $*" >> "$FAKE_GH_DIR/ssh.log"; cat >> "$FAKE_GH_DIR/ssh.log"; echo "---" >> "$FAKE_GH_DIR/ssh.log"; echo sent\n'
+        writef(os.path.join(self.bin, "ssh"), fake_ssh)
+        os.chmod(os.path.join(self.bin, "ssh"), 0o755)
+        self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
+        args = ("--needs", "founder", "--default", "keep the old record", "--why", "access")
+        self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
+        wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
+        r = self.tracker("block", "T-101", "need the DNS login", *args, cwd=wt)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sent = self.log("ssh.log")
+        self.assertRegex(sent.splitlines()[0], r"^ARGS: .*founderos-vps claude-notify$")
+        self.assertIn("need the DNS login", sent)  # the message travels on stdin, never in the command line
+        self.assertNotIn("need the DNS login", sent.splitlines()[0])
+        # ssh dead too: row written, reason on stderr, exit 0, and the same command sends again once ssh works
+        self.assertEqual(self.tracker("claim", "T-102").returncode, 0)
+        wt2 = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t102-beta")
+        writef(os.path.join(self.fake, "ssh.fail"), "")
+        bad = self.tracker("block", "T-102", "need access", "--needs", "stakeholder", "--default", "ship without it", cwd=wt2)
+        self.assertEqual(bad.returncode, 0, bad.stderr)
+        self.assertIn("not notified:", bad.stderr)
+        self.assertIn("no route", bad.stderr)
+        self.assertEqual(self.rows()["T-102"]["Status"], "Blocked")
+        os.remove(os.path.join(self.fake, "ssh.fail"))
+        self.assertEqual(self.tracker("block", "T-102", "need access", "--needs", "stakeholder", "--default", "ship without it", cwd=wt2).returncode, 0)
+        self.assertEqual(self.log("ssh.log").count("---"), 2)
 
     def test_11_row_filter_block_re_and_deps(self):
         self.conf_extra = "ROW_FILTER=owner=eng\nBLOCK_COL='Open Qs'\nBLOCK_RE='Q-[A-Za-z0-9]+'\n"
