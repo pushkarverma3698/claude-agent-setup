@@ -23,6 +23,7 @@ else
   name="$label-$target"; spawn="--spawn worktree --capacity 2"
 fi
 # Spawned sessions ignore settings.json defaultMode; remote-control takes its own flag (founder asked for bypass, 2026-11-07).
+# The app can still switch a session's mode after it starts. permissions.disableAutoMode in the synced settings refuses auto (T-61).
 mode="${REMOTE_PERMISSION_MODE:-bypassPermissions}"
 # remote-control wants a terminal; script gives it a pty and keeps the server in the foreground.
 exec /usr/bin/script -qfc "$claude remote-control --name $name $spawn --permission-mode $mode --no-create-session-in-dir" /dev/null

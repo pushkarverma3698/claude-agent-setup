@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run: bash routines/tests/test-harness-selftest.sh   (no network, no tokens). Exit 0 = all cases pass.
-# Red and green fixtures for harness-selftest checks 1-4; every path is injected.
+# Red and green fixtures for harness-selftest checks 1-5; every path is injected.
 S="$(cd "$(dirname "$0")/.." && pwd)/bin/harness-selftest"
 G="$(cd "$(dirname "$0")/../.." && pwd)/claude-remote-hooks"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -47,4 +47,12 @@ cp -r "$G" "$T/guard-red"; sed -i.bak 's/^PROMOTION_HEAD = .*/PROMOTION_HEAD = "
 chk fail "guard without chore/promote- allowance" --only 4 --guard-dir "$T/guard-red"
 cp -r "$G" "$T/guard-red2"; sed -i.bak 's/^\(PROMOTION_HEAD = "chore\/promote-"\)/\1\nPROMOTION_HEAD = "zzz-"/' "$T/guard-red2/token_guard/merge.py"
 chk fail "guard that refuses the sample promotion merge (runtime check)" --only 4 --guard-dir "$T/guard-red2"
+# check 5: a fake ssh runs the remote command against a fixture home standing in for claude-agent's
+mkdir -p "$T/bin" "$T/vps/.claude"
+printf '#!/bin/bash\nc=${!#}; HOME="%s" bash -c "${c#sudo -n -u claude-agent }"\n' "$T/vps" >"$T/bin/ssh"; chmod +x "$T/bin/ssh"
+vps() { echo "$1" >"$T/vps/.claude/settings.json"; PATH="$T/bin:$PATH" chk "$2" "$3" --only 5 --remote; }
+vps '{"permissions":{"defaultMode":"bypassPermissions","disableAutoMode":"disable"}}' pass "VPS stays in bypass: auto mode disabled"
+vps '{"permissions":{"defaultMode":"bypassPermissions"}}' fail "app can switch a VPS session to auto (T-61)"
+vps '{"permissions":{"defaultMode":"auto","disableAutoMode":"disable"}}' fail "VPS default mode is not bypass"
+vps '{"permissions": ' fail "VPS settings.json invalid"
 exit $fail
