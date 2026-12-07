@@ -11,7 +11,7 @@
 #            writes each file with a rename, so a failed run never leaves a half-written claude-routine.
 #   --dry-run  fetches, prints what it would do, installs nothing and records nothing.
 # Env (tests set these): AUTODEPLOY_DIR (state + checkouts), AUTODEPLOY_SETUP_URL, AUTODEPLOY_SCRIPTS_URL,
-# AUTODEPLOY_BRANCH, AUTODEPLOY_CRED_USER (user whose gh login fetches; empty = plain git), AUTODEPLOY_NOTIFY.
+# AUTODEPLOY_BRANCH, AUTODEPLOY_OVERLAY_SUBDIR, AUTODEPLOY_CRED_USER (user whose gh login fetches; empty = plain git), AUTODEPLOY_NOTIFY.
 set -euo pipefail
 
 DRY=0
@@ -22,6 +22,9 @@ SCRIPTS_URL="${AUTODEPLOY_SCRIPTS_URL:-https://github.com/pushkarverma3698/scrip
 BRANCH="${AUTODEPLOY_BRANCH:-main}"
 CRED_USER="${AUTODEPLOY_CRED_USER-claude-agent}"
 NOTIFY="${AUTODEPLOY_NOTIFY:-claude-notify}"
+# The overlay (AGENT_OVERLAY_DIR on the Mac) is a folder inside the scripts repo, not its root: the first live tick
+# (2026-12-07 20:43Z) failed with "no routine folder" when it pointed at the repo root.
+OVERLAY_SUB="${AUTODEPLOY_OVERLAY_SUBDIR-ai-tools/agent-overlay}"
 
 mkdir -p "$DIR"
 # One run at a time (a manual run against the timer's). systemd already never overlaps the unit with itself, so a
@@ -73,7 +76,7 @@ done
 log=$(mktemp); trap 'rm -f "$log"' EXIT
 # local = run the installer on this machine (no ssh hop). NOTIFY_ENV_SRC is unset on purpose: /etc/claude-notify.env
 # stays as it is, and this script never reads /opt/founderos/.env.
-if AGENT_RULES_HOST=local AGENT_OVERLAY_DIR="$DIR/scripts" NOTIFY_ENV_SRC= AGENT_SETUP_ENV=/dev/null \
+if AGENT_RULES_HOST=local AGENT_OVERLAY_DIR="$DIR/scripts${OVERLAY_SUB:+/$OVERLAY_SUB}" NOTIFY_ENV_SRC= AGENT_SETUP_ENV=/dev/null \
      "$DIR/claude-agent-setup/setup-claude-routines" >"$log" 2>&1; then
   printf '%s\n' "$pair" >"$DIR/last.new" && mv "$DIR/last.new" "$DIR/last"
   rm -f "$DIR/notified"
