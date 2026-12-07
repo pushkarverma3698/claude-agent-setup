@@ -10,13 +10,13 @@ case "${1:-}" in
 esac
 claude=/home/claude-agent/.local/bin/claude
 # Long-lived login (2026-12-07): a token from `claude setup-token` (valid ~1 year) in $CLAUDE_TOKEN_DIR/<profile>
-# (default /etc/claude-routines/tokens, dir 0750 root:claude-agent, file 0600 claude-agent) is used as
+# (default /etc/claude-tokens, dir 0750 root:claude-agent, file 0600 claude-agent) is used as
 # CLAUDE_CODE_OAUTH_TOKEN, so routines no longer stop when the interactive /login lapses. No file: the login as before.
 # A profile listed in CLAUDE_PROFILE_NO_TOKEN (comma list) skips its token: profile_token_check puts it there when
 # Claude rejects the token, so the run falls back to the login. The token is never printed or logged.
 unset CLAUDE_CODE_OAUTH_TOKEN PROFILE_TOKEN
 PROFILE_NAME=$1
-_tok="${CLAUDE_TOKEN_DIR:-/etc/claude-routines/tokens}/$1"
+_tok="${CLAUDE_TOKEN_DIR:-/etc/claude-tokens}/$1"
 if [[ ",${CLAUDE_PROFILE_NO_TOKEN:-}," != *",$1,"* ]] && [ -r "$_tok" ] && [ -s "$_tok" ]; then
   CLAUDE_CODE_OAUTH_TOKEN=$(head -c 4096 "$_tok" | tr -d '[:space:]')
   [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || { export CLAUDE_CODE_OAUTH_TOKEN; PROFILE_TOKEN=$_tok; }
