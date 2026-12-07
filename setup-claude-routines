@@ -190,6 +190,8 @@ tl=/var/log/telegram
 [ -d "$tl" ] || { mkdir -p "$tl"; echo "  made $tl"; }
 [ "$(stat -c '%a %U:%G' "$tl" 2>/dev/null)" = "2770 root:users" ] || { chown root:users "$tl"; chmod 2770 "$tl"; echo "  set $tl to 2770 root:users"; }
 put 755 /usr/local/bin/claude-notify "$STAGE/claude-notify"
+# Long-lived Claude tokens (claude-profile-env): the founder installs /etc/claude-routines/tokens/<profile> himself.
+[ "$(stat -c '%a %U:%G' /etc/claude-routines/tokens 2>/dev/null)" = "750 root:claude-agent" ] || { mkdir -p /etc/claude-routines/tokens; chown root:claude-agent /etc/claude-routines/tokens; chmod 750 /etc/claude-routines/tokens; echo "  set /etc/claude-routines/tokens to 750 root:claude-agent"; }
 put 755 /usr/local/bin/routine-verdict "$STAGE/routine-verdict"
 for f in "$r"/bin/*; do
   [ -f "$f" ] || continue   # a test run leaves routines/bin/__pycache__ in the checkout
