@@ -39,3 +39,4 @@ jobs:
       - run: bash routines/tests/test-claude-stuck.sh
       - run: bash routines/tests/test-session-reaper.sh
       - run: bash routines/tests/test-harness-selftest.sh
+      - run: bash routines/tests/test-routine-autodeploy.sh

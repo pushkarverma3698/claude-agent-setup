@@ -124,18 +124,20 @@ def main():
     host = ENV.get("AGENT_RULES_HOST")
     if not host:
         sys.exit("routine-policy: set AGENT_RULES_HOST (ssh host) in ~/.config/claude-agent-setup/env")
-    os.makedirs(os.path.dirname(LAPTOP), exist_ok=True)
-    for dest in (LAPTOP, LAPTOP.replace(".json", ".defaults.json")):
+    # host "local" = running on the VPS itself (routine-autodeploy): no laptop copy, no ssh hop.
+    local = host == "local"
+    for dest in () if local else (LAPTOP, LAPTOP.replace(".json", ".defaults.json")):
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
         with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(dest), delete=False) as fh:
             fh.write(text)
         os.chmod(fh.name, 0o644)
         os.replace(fh.name, dest)
     # write then rename, so the hook never reads half a file
     dflt = REMOTE.replace(".json", ".defaults.json")
-    subprocess.run(["ssh", host, f"mkdir -p {os.path.dirname(REMOTE)} && cat > {REMOTE}.new && chmod 644 {REMOTE}.new "
+    subprocess.run((["bash", "-c"] if local else ["ssh", host]) + [f"mkdir -p {os.path.dirname(REMOTE)} && cat > {REMOTE}.new && chmod 644 {REMOTE}.new "
                     f"&& cp {REMOTE}.new {dflt}.new && mv {dflt}.new {dflt} && mv {REMOTE}.new {REMOTE}"],
                    input=text, text=True, check=True, timeout=30)
-    print(f"routine-policy: wrote {LAPTOP} and {host}:{REMOTE} (+ .defaults.json; {len(json.loads(text)['repos'])} repos)")
+    print(f"routine-policy: wrote {'' if local else LAPTOP + ' and '}{host}:{REMOTE} (+ .defaults.json; {len(json.loads(text)['repos'])} repos)")
 
 
 if __name__ == "__main__":

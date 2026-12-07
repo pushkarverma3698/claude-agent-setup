@@ -1,0 +1,12 @@
+# Written by setup-claude-routines; edit it there.
+# Deploys merged routine changes (claude-agent-setup + the scripts repo's definitions) to this VPS (routines/bin/routine-autodeploy).
+[Unit]
+Description=Deploy merged routine changes to this VPS
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=root
+ExecStart=/usr/local/bin/routine-autodeploy
+TimeoutStartSec=10min

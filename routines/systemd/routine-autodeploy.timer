@@ -1,0 +1,10 @@
+# Written by setup-claude-routines; edit it there.
+[Unit]
+Description=Check every 5 minutes whether a merge needs deploying
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

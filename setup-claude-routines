@@ -77,12 +77,24 @@
 #     claude-routine@<name>.timer       one OnCalendar per SCHEDULE time (drop-in), Persistent=true
 #     claude-routine@<name>.service     oneshot: claude-routine <name>
 #
-# Usage: setup-claude-routines          (then: verify-agent-setup)
+#     routine-autodeploy.timer          every 5 min: routines/bin/routine-autodeploy compares origin/main of this repo and of the
+#                                       overlay with the last good deploy and, when either moved, runs this script ON the VPS
+#                                       (AGENT_RULES_HOST=local) from its own clean checkouts. After one manual run here, a merge
+#                                       reaches the VPS with no human step (T-101).
+#
+# Usage: setup-claude-routines [--dry-run]   (then: verify-agent-setup)
+#   --dry-run          checks the definitions, lists what would be installed, changes nothing.
+#   AGENT_RULES_HOST=local   run on the VPS itself: every VPS step runs through `bash -c` instead of ssh (used by routine-autodeploy).
 set -euo pipefail
+
+DRY_RUN=0
+case "${1:-}" in --dry-run) DRY_RUN=1;; "") ;; *) echo "usage: setup-claude-routines [--dry-run]" >&2; exit 64;; esac
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/lib/agent-env.sh"; need_host
 HOST="$AGENT_RULES_HOST"
+# vps "<shell command>": runs it on the VPS (stdin passes through). Host "local" means we are already there.
+vps() { if [ "$HOST" = local ]; then bash -c "$1"; else ssh "$HOST" "$1"; fi; }
 OVERLAY="${AGENT_OVERLAY_DIR:-}"
 DEFS="${ROUTINE_CONF_DIR:-${OVERLAY:+$OVERLAY/claude-routines}}"
 [ -n "$DEFS" ] && [ -d "$DEFS" ] || { echo "setup-claude-routines: no routine folder: set AGENT_OVERLAY_DIR or ROUTINE_CONF_DIR" >&2; exit 64; }
@@ -126,9 +138,13 @@ done
 dup=$(sort "$vgroups" | uniq -d); rm -f "$vgroups"
 [ -z "$dup" ] || { echo "VERDICT group used by two routines: $dup" >&2; exit 1; }
 shopt -u nullglob
+if [ "$DRY_RUN" = 1 ]; then
+  echo "== --dry-run: would install ${DEFS/#$HOME/~} -> /etc/claude-routines, claude-notify, routine-verdict, $(ls "$HERE"/routines/bin | wc -l | tr -d ' ') scripts from routines/bin, $(ls "$HERE"/routines/systemd | wc -l | tr -d ' ') units, then re-arm the timers, on $HOST. Nothing changed."
+  exit 0
+fi
 
 echo "== routines: copy definitions to /etc/claude-routines"
-( cd "$DEFS" && shopt -s nullglob && COPYFILE_DISABLE=1 tar --no-xattrs -cf - *.conf *.md $( [ -f routines.env ] && echo routines.env ) ) | ssh "$HOST" 'sudo -n bash -c "
+( cd "$DEFS" && shopt -s nullglob && COPYFILE_DISABLE=1 tar --no-xattrs -cf - *.conf *.md $( [ -f routines.env ] && echo routines.env ) ) | vps 'sudo -n bash -c "
   set -e; rm -rf /etc/claude-routines.new; mkdir -p /etc/claude-routines.new
   tar -xf - -C /etc/claude-routines.new --no-same-owner --no-same-permissions
   chown -R root:root /etc/claude-routines.new; chmod 755 /etc/claude-routines.new; chmod 644 /etc/claude-routines.new/*
@@ -138,7 +154,7 @@ echo "== routines: claude-notify (Telegram status messages) and its env file"
 # claude-notify is a file next to this script; the two Telegram keys are copied (never printed) from
 # NOTIFY_ENV_SRC, an env file on the VPS that is only read. Unset: /etc/claude-notify.env is left as it is.
 if [ -z "${NOTIFY_ENV_SRC:-}" ]; then echo "  NOTIFY_ENV_SRC unset; /etc/claude-notify.env left as it is"; else
-ssh "$HOST" "sudo -n env SRC='$NOTIFY_ENV_SRC' bash -s" <<'ROOT'
+vps "sudo -n env SRC='$NOTIFY_ENV_SRC' bash -s" <<'ROOT'
 set -euo pipefail
 src=$SRC; dst=/etc/claude-notify.env
 new=$(mktemp); trap 'rm -f "$new"' EXIT
@@ -166,19 +182,20 @@ echo "== routines: scripts, units and job files (real files in this folder and t
 #   skills: not here. Every profile's skills folder links to /opt/agent-rules/skills-remote, which sync-agent-rules
 #   fills (this repo's skills/ via ~/.claude/skills, the overlay's routines/skills/ via skills-routines/)
 #   routines/husky/init.sh           -> /home/claude-agent/.config/husky/init.sh (env for repos' pre-push hooks)
-stage=$(ssh "$HOST" 'mktemp -d')
-( cd "$HERE" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - claude-notify routine-verdict routines ) | ssh "$HOST" "tar -xf - -C '$stage'"
-[ -z "$OVERLAY" ] || [ ! -d "$OVERLAY/routines" ] || ( cd "$OVERLAY" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - routines ) | ssh "$HOST" "tar -xf - -C '$stage'"
+stage=$(vps 'mktemp -d')
+( cd "$HERE" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - claude-notify routine-verdict routines ) | vps "tar -xf - -C '$stage'"
+[ -z "$OVERLAY" ] || [ ! -d "$OVERLAY/routines" ] || ( cd "$OVERLAY" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - routines ) | vps "tar -xf - -C '$stage'"
 # The overlay's own timers (routines/systemd/*.timer, not templates) are armed below like the housekeeping ones;
 # without this an overlay timer was copied to /etc/systemd/system and never enabled.
 overlay_timers=""
 [ -z "$OVERLAY" ] || [ ! -d "$OVERLAY/routines/systemd" ] || overlay_timers=$(ls "$OVERLAY/routines/systemd" | grep '\.timer$' | grep -v @ | tr '\n' ' ')
-ssh "$HOST" "sudo -n env STAGE='$stage' OVERLAY_TIMERS='$overlay_timers' bash -s" <<'ROOT'
+vps "sudo -n env STAGE='$stage' OVERLAY_TIMERS='$overlay_timers' bash -s" <<'ROOT'
 set -euo pipefail
 shopt -s nullglob   # an overlay without jobs/ or ready/ copies none
 put() { # put <mode> <dest> <src> [owner]: copies only when the bytes differ
   if cmp -s "$3" "$2"; then return 0; fi
-  install -D -m "$1" ${4:+-o "$4" -g "$4"} "$3" "$2"; echo "  wrote $2"
+  # install to a sibling name, then rename: a running script keeps its old inode and a failed copy never leaves a half-written file
+  install -D -m "$1" ${4:+-o "$4" -g "$4"} "$3" "$2.new" && mv -f "$2.new" "$2"; echo "  wrote $2"
 }
 put_stdin() { # put_stdin <mode> <dest>, content on stdin
   local tmp; tmp=$(mktemp); cat >"$tmp"; put "$1" "$2" "$tmp"; rm -f "$tmp"
@@ -293,7 +310,7 @@ systemctl daemon-reload
 systemctl enable --now routine-sweep.timer >/dev/null 2>&1
 # VPS housekeeping timers, moved into git 2026-11-02 (they were enabled on the VPS before; arm = enable, and start with the
 # stamp at now, so a re-install never fires a catch-up run). Their files come from routines/bin and routines/systemd above.
-for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge; do arm "$t.timer"; done
+for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge routine-autodeploy; do arm "$t.timer"; done
 for t in ${OVERLAY_TIMERS:-}; do arm "$t"; echo "  $t (overlay) next: $(systemctl show -p NextElapseUSecRealtime --value "$t")"; done
 echo "  routine-sweep.timer next: $(systemctl show -p NextElapseUSecRealtime --value routine-sweep.timer)"
 settle() { # settle <timer unit> <paused 0|1> <routine name>: arm the timer, or with PAUSED=1 stop and disable it (the drop-in stays)
