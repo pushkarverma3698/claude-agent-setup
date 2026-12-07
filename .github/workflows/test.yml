@@ -29,6 +29,7 @@ jobs:
       - run: python3 routines/ready/test_telegram_log.py
       - run: python3 routines/ready/test_decision_bridge.py
       - run: bash routines/tests/test-claude-bgd.sh
+      - run: bash routines/tests/test-claude-probe.sh
       - run: python3 routines/ready/test_routine_config.py
       - run: bash routines/tests/test-routine-sweep.sh
       - run: bash routines/tests/test-pr-automerge.sh
