@@ -352,7 +352,10 @@ class Table:
             ts = parse_ts(self.get(rec, "Updated"))
             young = ts is not None and now() - ts < self.cfg["lease"]
             # an empty holder with a branch is a claim whose row write crashed (see reconcile): held until the lease passes
-            return "held" if young and (self.get(rec, "Holder") or self.get(rec, "Branch")) else "leftover"
+            if young and (self.get(rec, "Holder") or self.get(rec, "Branch")):
+                return "held"
+            # a stale row whose deps are open cannot be finished yet: as a leftover it would jump the queue on every `next`
+            return "notready" if self.deps_unmet(rec) else "leftover"
         if st == "Not started":
             return "notready" if self.deps_unmet(rec) or self.blocked_by(rec) or self.unready(rec) else "new"
         return "other"
@@ -1301,7 +1304,7 @@ def requeue(t, rec):
 
 def requeued(verb, task, state, branch):
     return f"{verb} {task}: " + {"leftover": f"leftover, `next` resumes {branch} first", "new": "Not started, ready for the next build"} \
-        .get(state, "Not started, still waiting on its dependencies")
+        .get(state, f"waits on its dependencies, then `next` resumes {branch}" if branch else "Not started, still waiting on its dependencies")
 
 
 def cmd_unblock(cfg, a):

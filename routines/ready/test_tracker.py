@@ -648,6 +648,23 @@ class Dependencies(Sandbox):
         self.other([row("T-344", status="Done")])
         self.assertEqual(self.tracker("next").stdout.splitlines()[0], "NEXT NEW T-5")
 
+    def test_26b_stale_row_with_an_open_dep_waits_instead_of_jumping_the_queue(self):
+        # 2026-12-07: T-2's last step lived in another project's Blocked rows; as a leftover it came first on every `next`,
+        # each session claimed it, found nothing to build, released it, and it was offered again
+        self.other([row("T-4", status="Blocked")])
+        self.put([row("T-2", status="Building", Branch="feat/t2-thing", PR="#60", Updated=ago(9), **{"Depends on": "other:T-4"}),
+                  row("T-3", "Free")])
+        out = self.tracker("next").stdout.splitlines()
+        self.assertEqual(out[0], "NEXT NEW T-3")
+        self.assertIn("NOT READY T-2 | deps not done: other:T-4", out)
+        c = self.tracker("claim", "T-3")
+        self.assertEqual(c.returncode, 0, c.stderr)  # not "leftover first: T-2"
+        r = self.tracker("claim", "T-2", who="B")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("not ready: deps not done: other:T-4", r.stderr)
+        self.other([row("T-4", status="Done")])
+        self.assertIn("LEFTOVER T-2", self.tracker("next", who="B").stdout)
+
     def test_27_local_and_other_project_deps_mix(self):
         self.other([row("T-9", status="Done")])
         self.put([row("T-1"), row("T-5", **{"Depends on": "T-1, other:T-9"})])
