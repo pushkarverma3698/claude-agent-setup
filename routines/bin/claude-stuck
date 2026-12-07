@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# claude-stuck: Notification hook. A session that waits on a permission prompt, an MCP dialog, an agent question or a
+# usage-limit stop used to tell nobody (2026-12-07: found hours later). Sends ONE claude-notify line: where it runs,
+# what it waits on, and the session link when Claude Code gives one. The same session and type is sent at most once
+# an hour. idle_prompt is never sent (routines end on their own); the hook matcher in sync-agent-rules leaves it out.
+# Never fails the session: exit 0 always.
+set -u
+input=$(cat)
+type=$(jq -r '.notification_type // empty' 2>/dev/null <<<"$input") || exit 0
+[ -n "$type" ] && [ "$type" != idle_prompt ] || exit 0
+session=$(jq -r '.session_id // "unknown"' <<<"$input" | tr -c 'A-Za-z0-9_-' _)
+dir=${XDG_CACHE_HOME:-$HOME/.cache}/claude-stuck; mkdir -p "$dir" 2>/dev/null || exit 0
+find "$dir" -type f -mmin +120 -delete 2>/dev/null
+mark="$dir/$session.$type"
+[ -z "$(find "$mark" -mmin -60 2>/dev/null)" ] || exit 0
+touch "$mark"
+where=$(basename "$(jq -r '.cwd // "unknown"' <<<"$input")")
+msg=$(jq -r '.message // "waiting"' <<<"$input" | tr '\n' ' ' | cut -c1-200)
+link=$(jq -r '.session_url // .remote_url // empty' <<<"$input")
+claude-notify "⚠️ Session stuck in $where: $msg ($type)${link:+ $link}" >/dev/null 2>&1 || true
+exit 0
