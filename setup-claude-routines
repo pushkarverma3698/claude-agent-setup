@@ -195,7 +195,9 @@ shopt -s nullglob   # an overlay without jobs/ or ready/ copies none
 put() { # put <mode> <dest> <src> [owner]: copies only when the bytes differ
   if cmp -s "$3" "$2"; then return 0; fi
   # install to a sibling name, then rename: a running script keeps its old inode and a failed copy never leaves a half-written file
-  install -D -m "$1" ${4:+-o "$4" -g "$4"} "$3" "$2.new" && mv -f "$2.new" "$2"; echo "  wrote $2"
+  # two statements, not `a && b`: set -e ignores a failure on the left of &&, so a failed install would print "wrote"
+  install -D -m "$1" ${4:+-o "$4" -g "$4"} "$3" "$2.new"
+  mv -f "$2.new" "$2"; echo "  wrote $2"
 }
 put_stdin() { # put_stdin <mode> <dest>, content on stdin
   local tmp; tmp=$(mktemp); cat >"$tmp"; put "$1" "$2" "$tmp"; rm -f "$tmp"
