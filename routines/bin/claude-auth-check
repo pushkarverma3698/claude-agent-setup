@@ -1,0 +1,33 @@
+#!/bin/bash
+# claude-auth-check: daily (claude-auth-check.timer). For each profile (main alt alt2): one haiku call with the
+# profile's env (token file if any, else the login). One Telegram line via claude-notify only when an account fails
+# to authenticate, its token was rejected, or its token is within 30 days of its 1-year life (from the file's mtime,
+# which `install` sets when the founder installs it). Silent when healthy. Never prints a token.
+# Test overrides: AUTH_CHECK_PROFILE_ENV, AUTH_CHECK_PROFILES, AUTH_CHECK_NOTIFY, CLAUDE_TOKEN_DIR, TOKEN_LIFE_DAYS.
+set -uo pipefail
+[ "$(id -un)" = claude-agent ] || [ -n "${AUTH_CHECK_PROFILE_ENV:-}" ] || exec sudo -n -u claude-agent -H "$0" "$@"
+PENV=${AUTH_CHECK_PROFILE_ENV:-/usr/local/bin/claude-profile-env}
+NOTIFY=${AUTH_CHECK_NOTIFY:-/usr/local/bin/claude-notify}
+life=${TOKEN_LIFE_DAYS:-365} warn=30
+problems=()
+for p in ${AUTH_CHECK_PROFILES:-main alt alt2}; do
+  (
+    unset CLAUDE_PROFILE_NO_TOKEN
+    source "$PENV" "$p"
+    tok=${PROFILE_TOKEN:-}
+    if [ -n "$tok" ]; then
+      left=$(( (life * 86400 - ($(date +%s) - $(stat -c %Y "$tok"))) / 86400 ))
+      [ "$left" -gt "$warn" ] || echo "$p: token expires in about $left days, run claude setup-token and install it again"
+      profile_token_check 2>/dev/null || echo "$p: token rejected, routines fall back to the login; make and install a new token"
+    fi
+    a=$(cd /tmp && timeout 120 "$claude" -p --model haiku "Reply with the single word ok" </dev/null 2>&1 || true); l=${a,,}
+    case $l in *"/login"*|*"oauth token"*|*authenticat*|*"oauth session"*|*"invalid api key"*|*unauthorized*)
+      echo "$p: cannot sign in (${tok:+token and }login both fail), its routines will not run; install a token or run /login" ;; esac
+  ) >"/tmp/claude-auth-check.$$.$p" 2>/dev/null
+  while IFS= read -r line; do [ -z "$line" ] || problems+=("$line"); done <"/tmp/claude-auth-check.$$.$p"; rm -f "/tmp/claude-auth-check.$$.$p"
+done
+[ ${#problems[@]} -gt 0 ] || { echo "claude-auth-check: all accounts sign in"; exit 0; }
+printf '%s\n' "${problems[@]}"
+msg="Claude accounts on the server — you need to: $(IFS=';'; echo "${problems[*]}" | sed 's/;/; /g')"
+CLAUDE_NOTIFY_SRC=runner:claude-auth-check "$NOTIFY" "$msg" >/dev/null 2>&1 || true
+exit 0

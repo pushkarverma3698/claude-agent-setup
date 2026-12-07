@@ -8,6 +8,8 @@
 set -euo pipefail
 source "${CLAUDE_BGD_PROFILE_ENV:-/usr/local/bin/claude-profile-env}" "${1:-}"
 cd "${CLAUDE_BGD_HOME:-/home/claude-agent}"
+# A rejected token file must not take the daemon (and every --bg session) down: fall back to the login.
+! declare -F profile_token_check >/dev/null || profile_token_check || true
 tick=${CLAUDE_BGD_TICK:-20}
 
 child=

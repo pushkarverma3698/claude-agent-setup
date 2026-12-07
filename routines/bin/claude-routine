@@ -189,6 +189,8 @@ profile=""
 read -ra order <<<"$(rotate "$(cat "$L/last-profile" 2>/dev/null || true)" "${plist[@]}")"
 for p in "${order[@]}"; do
   source /usr/local/bin/claude-profile-env "$p"
+  # A token file Claude rejects: drop it (CLAUDE_PROFILE_NO_TOKEN, kept for the later sources) and use the login.
+  profile_token_check || ! once_today "token-$p" || notify "$(title_of "$name") — you need to: make a new token for the $(label_of "$p") account (claude setup-token) and install it."$'\n'"Claude rejected its token, so the run used the account's login instead ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC})."
   [ ${#plist[@]} -gt 1 ] || { profile=$p; break; }
   if probe_ok; then profile=$p; break; fi
   echo "skip $(probe_msg "$p")"

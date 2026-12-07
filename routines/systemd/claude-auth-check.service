@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily check that every Claude account on the server can sign in (Telegram only on a problem)
+
+[Service]
+Type=oneshot
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/claude-auth-check

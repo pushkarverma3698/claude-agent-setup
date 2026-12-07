@@ -9,6 +9,30 @@ case "${1:-}" in
   *)    echo "unknown profile '${1:-}' (main, alt or alt2)" >&2; exit 64 ;;
 esac
 claude=/home/claude-agent/.local/bin/claude
+# Long-lived login (2026-12-07): a token from `claude setup-token` (valid ~1 year) in $CLAUDE_TOKEN_DIR/<profile>
+# (default /etc/claude-routines/tokens, dir 0750 root:claude-agent, file 0600 claude-agent) is used as
+# CLAUDE_CODE_OAUTH_TOKEN, so routines no longer stop when the interactive /login lapses. No file: the login as before.
+# A profile listed in CLAUDE_PROFILE_NO_TOKEN (comma list) skips its token: profile_token_check puts it there when
+# Claude rejects the token, so the run falls back to the login. The token is never printed or logged.
+unset CLAUDE_CODE_OAUTH_TOKEN PROFILE_TOKEN
+PROFILE_NAME=$1
+_tok="${CLAUDE_TOKEN_DIR:-/etc/claude-routines/tokens}/$1"
+if [[ ",${CLAUDE_PROFILE_NO_TOKEN:-}," != *",$1,"* ]] && [ -r "$_tok" ] && [ -s "$_tok" ]; then
+  CLAUDE_CODE_OAUTH_TOKEN=$(head -c 4096 "$_tok" | tr -d '[:space:]')
+  [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || { export CLAUDE_CODE_OAUTH_TOKEN; PROFILE_TOKEN=$_tok; }
+fi
+unset _tok
+# profile_token_check: with a token loaded, one haiku call; when Claude rejects the token (auth error), drop it for
+# this process and its children and fall back to the login. Returns 1 on fallback, 0 otherwise (no token, ok, limit, overload).
+profile_token_check() {
+  [ -n "${PROFILE_TOKEN:-}" ] || return 0
+  local a; a=$(cd /tmp && timeout 120 "$claude" -p --model haiku "Reply with the single word ok" </dev/null 2>&1 || true); a=${a,,}
+  case $a in *"/login"*|*"oauth token"*|*authenticat*|*"oauth session"*|*"invalid api key"*|*unauthorized*) ;; *) return 0 ;; esac
+  export CLAUDE_PROFILE_NO_TOKEN="${CLAUDE_PROFILE_NO_TOKEN:+$CLAUDE_PROFILE_NO_TOKEN,}$PROFILE_NAME"
+  unset CLAUDE_CODE_OAUTH_TOKEN PROFILE_TOKEN
+  echo "claude-profile-env: the $PROFILE_NAME token was rejected; using the profile's login instead" >&2
+  return 1
+}
 bgd_ready() { # the profile's claude-bgd daemon is up (origin foreground, not a transient one)
   local st; st=$("$claude" daemon status 2>/dev/null || true)   # no pipe: grep -q + pipefail = SIGPIPE
   grep -q '^origin: *foreground' <<<"$st" || {

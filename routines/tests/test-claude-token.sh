@@ -1,0 +1,37 @@
+#!/bin/bash
+# Token fallback in claude-profile-env and claude-auth-check, against a fake `claude`. No network, no root.
+# Usage: bash routines/tests/test-claude-token.sh
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+T=$(mktemp -d); trap 'rm -r -- "$T"' EXIT
+fails=0; ok() { echo "ok   $1"; }; bad() { echo "FAIL $1"; fails=$((fails+1)); }
+# Fake claude: token "good" or no token + $T/login_ok -> ok; anything else -> auth error.
+cat >"$T/claude" <<EOS
+#!/bin/bash
+if [ -n "\${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then [ "\$CLAUDE_CODE_OAUTH_TOKEN" = good ] && echo ok || echo "Invalid API key · Please run /login"
+elif [ -e "$T/login_ok" ]; then echo ok; else echo "OAuth token has expired. Please run /login"; fi
+EOS
+chmod +x "$T/claude"
+sed "s#^claude=.*#claude=$T/claude#" "$HERE/../bin/claude-profile-env" >"$T/penv"
+export CLAUDE_TOKEN_DIR="$T/tokens"; mkdir -p "$CLAUDE_TOKEN_DIR"
+run() { bash -c "source '$T/penv' $1; $2" 2>/dev/null; }
+
+[ "$(run alt 'echo ${CLAUDE_CODE_OAUTH_TOKEN:-none}')" = none ] && ok "no token file: login used" || bad "no token file"
+echo good >"$T/tokens/alt"
+[ "$(run alt 'echo ${CLAUDE_CODE_OAUTH_TOKEN:-none}')" = good ] && ok "token file loaded" || bad "token file not loaded"
+[ "$(run alt2 'echo ${CLAUDE_CODE_OAUTH_TOKEN:-none}')" = none ] && ok "other profile unaffected" || bad "token leaked to alt2"
+echo invalid >"$T/tokens/alt"
+r=$(run alt 'profile_token_check; echo "rc=$? tok=${CLAUDE_CODE_OAUTH_TOKEN:-none} no=$CLAUDE_PROFILE_NO_TOKEN"; source '"$T/penv"' alt; echo "resourced=${CLAUDE_CODE_OAUTH_TOKEN:-none}"')
+[ "$r" = $'rc=1 tok=none no=alt\nresourced=none' ] && ok "rejected token falls back to login and stays off" || bad "fallback: $r"
+out=$(run alt 'profile_token_check' 2>&1; bash -c "source '$T/penv' alt; profile_token_check" 2>&1)
+[[ "$out" != *invalid* ]] && ok "token never printed" || bad "token printed"
+
+# claude-auth-check
+chk() { AUTH_CHECK_PROFILE_ENV="$T/penv" AUTH_CHECK_PROFILES="$1" AUTH_CHECK_NOTIFY="$T/notify" bash "$HERE/../bin/claude-auth-check" >/dev/null; }
+printf '#!/bin/bash\necho "$1" >>%s/sent\n' "$T" >"$T/notify"; chmod +x "$T/notify"
+touch "$T/login_ok"; echo good >"$T/tokens/alt"; rm -f "$T/sent"
+chk "alt alt2"; [ ! -e "$T/sent" ] && ok "healthy: silent" || bad "healthy sent: $(cat "$T/sent")"
+touch -d '-340 days' "$T/tokens/alt"; chk alt; grep -q "alt: token expires in about 25 days" "$T/sent" 2>/dev/null && ok "expiry warning within 30 days" || bad "no expiry warning"
+rm -f "$T/sent"; echo invalid >"$T/tokens/alt"; chk alt; grep -q "alt: token rejected" "$T/sent" && ! grep -q invalid "$T/sent" && ok "rejected token reported, value not sent" || bad "rejected: $(cat "$T/sent" 2>/dev/null)"
+rm -f "$T/sent" "$T/login_ok" "$T/tokens/alt"; chk alt2; grep -q "alt2: cannot sign in" "$T/sent" && [ "$(wc -l <"$T/sent")" -eq 1 ] && ok "expired login: one line" || bad "login fail: $(cat "$T/sent" 2>/dev/null)"
+[ $fails = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
