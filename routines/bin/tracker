@@ -145,8 +145,6 @@ def agent_name(cfg):
     e = os.environ
     tool = ("claude" if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") else
             "codex" if any(k.startswith("CODEX_") for k in e) else
-            "antigravity" if e.get("ANTIGRAVITY_AGENT") or e.get("AGY_SESSION") else
-            "gemini" if e.get("GEMINI_CLI") else
             "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else "manual")
     model = e.get("TRACKER_MODEL") or (e.get("ANTHROPIC_MODEL", "") if tool == "claude" else "")
     return f"{tool}{'/' + model if model else ''}@{env}"
