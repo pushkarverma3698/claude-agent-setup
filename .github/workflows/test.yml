@@ -34,5 +34,6 @@ jobs:
       - run: bash routines/tests/test-pr-automerge.sh
       - run: bash routines/tests/test-vps-scripts.sh
       - run: bash routines/tests/test-heavy-slot.sh
+      - run: bash routines/tests/test-routine-stuck.sh
       - run: bash routines/tests/test-session-reaper.sh
       - run: bash routines/tests/test-harness-selftest.sh
