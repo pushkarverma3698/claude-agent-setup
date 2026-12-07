@@ -6,6 +6,7 @@
 #   - leftovers: rows that are active but past their lease. Runs `claude-routine <name>`, which skips itself while the
 #     routine's lead is still working (live_run, a record under 45 min old) and which probes the account when PROFILE
 #     is a comma list. Not repeated here. New work stays with the routine's own SCHEDULE.
+#   - run ledger: `runs close` once per sweep writes the end state of finished runs (`runs --help`).
 #   - Blocked rows: not sent here. `tracker block` sends the first notice and routine-verdict lists them daily under
 #     "Needs you" (2026-11-07: the daily re-send here was 66 messages a week, the same row reaching him up to 4 ways a day).
 # --dry-run prints each decision and starts, sends and writes nothing (`tracker next` still repairs tracker drift, as always).
@@ -66,6 +67,8 @@ sweep_one() { # sweep_one <conf>
 }
 
 shopt -s nullglob
+# Run ledger (T-91): fill in the runs that ended since the last sweep, before any start below removes their job files.
+[ $dry = 1 ] || timeout 600 runs close || { say "runs close failed (exit $?)" >&2; rc=1; }
 for c in "$D"/*.conf; do sweep_one "$c" || rc=1; done
 [ $dry = 1 ] || find "$S" -type f -mtime +30 -delete 2>/dev/null || true
 exit $rc

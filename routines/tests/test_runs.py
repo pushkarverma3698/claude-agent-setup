@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""routines/bin/runs against fake job folders and a fake gh. No network, no tokens.
+Usage: python3 routines/tests/test_runs.py"""
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+RUNS = Path(__file__).resolve().parent.parent / "bin" / "runs"
+
+
+def iso(minutes_ago=0):
+    t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes_ago)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Ledger(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name)
+        (self.t / "bin").mkdir()
+        # fake gh: `gh pr view <url> --json state` answers from the url's last path part
+        gh = self.t / "bin" / "gh"
+        gh.write_text('#!/bin/bash\nu=$3; case ${u##*/} in 1) s=MERGED;; 2) s=OPEN;; 3) s=CLOSED;; *) exit 1;; esac\n'
+                      '[ -f "$FAKE_MERGED" ] && s=MERGED\necho "{\\"state\\":\\"$s\\"}"\n')
+        gh.chmod(0o755)
+        if not shutil.which("timeout"):   # macOS has none; the VPS and CI do
+            (self.t / "bin" / "timeout").write_text('#!/bin/bash\nshift; exec "$@"\n')
+            (self.t / "bin" / "timeout").chmod(0o755)
+        self.env = dict(os.environ, PATH=f"{self.t / 'bin'}:{os.environ['PATH']}",
+                        RUNS_FILE=str(self.t / "runs.jsonl"), RUNS_CGROUP=str(self.t / "cg"),
+                        FAKE_MERGED=str(self.t / "merged-now"))
+
+    def runs(self, *a):
+        p = subprocess.run([str(RUNS), *a], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def rows(self):
+        return [json.loads(x) for x in (self.t / "runs.jsonl").read_text().splitlines()]
+
+    def job(self, jid, state, prs=(), idle=120, timeline=(), cmds=(), **extra):
+        d = self.t / "jobs" / jid
+        d.mkdir(parents=True)
+        tr = self.t / f"{jid}.jsonl"
+        usage = {"input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 70, "output_tokens": 5}
+        msg = {"id": "m1", "model": "claude-opus-5-5", "usage": usage,
+               "content": [{"type": "tool_use", "name": "Bash", "input": {"command": c}} for c in cmds]}
+        # the same message is written twice, as real transcripts do: it must count once
+        tr.write_text("".join(json.dumps({"timestamp": iso(idle), "type": "assistant", "message": msg}) + "\n" for _ in range(2)))
+        sub = self.t / jid / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-a.jsonl").write_text(json.dumps({"timestamp": iso(idle), "message": {"id": "s1", "usage": usage}}) + "\n")
+        st = {"state": state, "updatedAt": iso(idle), "linkScanPath": str(tr),
+              "children": [{"kind": "pr", "href": f"https://github.com/o/r/pull/{n}"} for n in prs], **extra}
+        (d / "state.json").write_text(json.dumps(st))
+        if timeline:
+            (d / "timeline.jsonl").write_text("".join(json.dumps(s if isinstance(s, dict) else {"state": s}) + "\n" for s in timeline))
+        return str(d / "state.json")
+
+    def start(self, jid, state_file, routine="proj", account="alt"):
+        self.runs("start", "--routine", routine, "--project", "repo", "--account", account,
+                  "--model", "opus", "--job", jid, "--state-file", state_file)
+
+    def result_of(self, jid, *close_args, **job):
+        self.start(jid, self.job(jid, **job))
+        self.runs("close", *close_args)
+        return [r for r in self.rows() if r["run"] == jid][0]
+
+    def test_start_appends_one_open_line(self):
+        self.start("a1", str(self.t / "jobs" / "a1" / "state.json"))
+        (row,) = self.rows()
+        for k in ("start", "end", "routine", "project", "tasks", "account", "model", "tokens_in", "tokens_out", "result", "prs"):
+            self.assertIn(k, row)
+        self.assertIsNone(row["end"])
+        self.assertIsNone(row["result"])
+
+    def test_each_end_state_gives_its_class(self):
+        cases = {
+            "merged": dict(state="done", prs=[2, 1]),
+            "pr-open": dict(state="done", prs=[2]),
+            "idle": dict(state="done", cmds=["tracker next", "git status"]),
+            "done": dict(state="done", cmds=["tracker add 'x' --project y"]),
+            "blocked:login": dict(state="blocked", needs="run /login for the main account"),
+            "blocked:access": dict(state="blocked", needs="give the agent account sudo"),
+            "blocked:approval": dict(state="blocked", prs=[2], needs="approve the release PR"),
+            "blocked:limit": dict(state="blocked", detail="You've hit your session limit"),
+            "blocked:needs-you": dict(state="blocked", needs="restart the Mac worker"),
+            "failed:error": dict(state="failed", detail="API Error: 500"),
+            "failed:auth": dict(state="failed", detail="OAuth token has expired"),
+            "failed:stalled": dict(state="working", idle=600, detail="starting…"),
+        }
+        for i, (want, job) in enumerate(cases.items()):
+            with self.subTest(want):
+                row = self.result_of(f"j{i}", **job)
+                self.assertEqual(row["result"], want)
+                self.assertIsNotNone(row["end"])
+
+    def test_row_carries_tokens_model_tasks_and_prs(self):
+        row = self.result_of("b1", state="done", prs=[1], cmds=["cd /w && tracker claim T-91 --project p", "tracker beat T-91"])
+        self.assertEqual((row["tokens_in"], row["tokens_out"]), (200, 10))   # lead once + one subagent message
+        self.assertEqual(row["model"], "claude-opus-5-5")
+        self.assertEqual(row["tasks"], ["T-91"])
+        self.assertEqual(row["prs"], ["https://github.com/o/r/pull/1"])
+        self.assertEqual(row["account"], "alt")
+
+    def test_missing_state_is_failed_unknown(self):
+        self.start("c1", str(self.t / "jobs" / "c1" / "state.json"))
+        self.runs("close")
+        self.assertIsNone(self.rows()[0]["result"], "a run that just started may not have its state file yet")
+        self.runs("close", "--final")
+        self.assertEqual(self.rows()[0]["result"], "failed:unknown")
+
+    def test_live_run_stays_open_until_final(self):
+        self.start("d1", self.job("d1", state="working", idle=1))
+        self.runs("close")
+        self.assertIsNone(self.rows()[0]["end"])
+        self.runs("close", "--routine", "other", "--final")
+        self.assertIsNone(self.rows()[0]["end"], "--routine must not close another routine's run")
+        self.runs("close", "--routine", "proj", "--final")
+        self.assertEqual(self.rows()[0]["result"], "failed:stalled")
+
+    def test_fresh_blocked_run_waits_for_the_founder(self):
+        row = self.result_of("e1", state="blocked", idle=1, needs="approve it")
+        self.assertIsNone(row["end"])
+
+    def test_reaper_stop_keeps_the_class_it_had(self):
+        self.assertEqual(self.result_of("f1", state="stopped", timeline=["working", "blocked", "stopped"],
+                                        needs="approve it")["result"], "blocked:approval")
+        self.assertEqual(self.result_of("f2", state="stopped", timeline=["working", "done"])["result"], "idle")
+        self.assertEqual(self.result_of("f3", state="stopped", timeline=["working"])["result"], "failed:stalled")
+
+    def test_stopped_run_as_seen_on_the_vps(self):
+        # real shape (founderos-app 2026-12-07): state.json says only "stopped"; the reason is in the timeline
+        row = self.result_of("r1", state="stopped", detail="stopped", needs=None,
+                             timeline=[{"state": "blocked", "detail": "T-12 install needs sudo; blocked on you"}],
+                             cmds=['tracker block --project founderos-app T-12 "needs the install"'])
+        self.assertEqual((row["result"], row["why"]), ("blocked:access", "T-12 install needs sudo; blocked on you"))
+        self.assertEqual(row["tasks"], ["T-12"])
+        self.assertEqual(self.result_of("r2", state="done", cmds=["tracker note --project p T-38 'x'"])["result"], "done")
+
+    def test_oom_names_the_unit(self):
+        ev = self.t / "cg" / "claude-bgd@alt.service" / "memory.events"
+        ev.parent.mkdir(parents=True)
+        ev.write_text("oom 0\noom_kill 2\n")
+        self.start("g1", self.job("g1", state="failed"))
+        ev.write_text("oom 1\noom_kill 3\n")
+        self.runs("close")
+        self.assertEqual((self.rows()[0]["result"], self.rows()[0]["unit"]), ("failed:oom", "claude-bgd@alt.service"))
+
+    def test_later_merge_updates_the_row_even_after_the_job_is_removed(self):
+        sf = self.job("h1", state="done", prs=[2])
+        self.start("h1", sf)
+        self.runs("close")
+        self.assertEqual(self.rows()[0]["result"], "pr-open")
+        os.remove(sf)
+        (self.t / "merged-now").touch()
+        self.runs("close")
+        self.assertEqual(self.rows()[0]["result"], "merged")
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_a_later_gh_error_or_oom_kill_does_not_rewrite_a_closed_run(self):
+        ev = self.t / "cg" / "claude-bgd@alt.service" / "memory.events"
+        ev.parent.mkdir(parents=True)
+        ev.write_text("oom_kill 0\n")
+        self.start("k1", self.job("k1", state="done", prs=[1]))
+        self.start("k2", self.job("k2", state="failed"))
+        self.runs("close")
+        (self.t / "bin" / "gh").write_text("#!/bin/bash\nexit 1\n")
+        ev.write_text("oom_kill 1\n")
+        self.runs("close")
+        self.assertEqual([r["result"] for r in self.rows()], ["merged", "failed:error"])
+
+    def test_add_writes_an_ended_row_and_bad_lines_survive(self):
+        (self.t / "runs.jsonl").write_text("not json\n")
+        self.runs("add", "--routine", "proj", "--project", "repo", "--result", "failed:no-account")
+        self.runs("close", "--final")
+        lines = (self.t / "runs.jsonl").read_text().splitlines()
+        self.assertEqual(lines[0], "not json")
+        row = json.loads(lines[1])
+        self.assertEqual((row["result"], row["end"], row["account"]), ("failed:no-account", row["start"], None))
+
+    def test_table_and_where(self):
+        self.result_of("i1", state="done", prs=[1])
+        self.result_of("i2", state="done")
+        self.start("i3", self.job("i3", state="working", idle=1), routine="other")
+        out = self.runs("--since", "7d")
+        self.assertRegex(out, r"project\s+result\s+runs\s+tokens_in\s+tokens_out")
+        self.assertRegex(out, r"repo\s+merged\s+1\s+200\s+10")
+        self.assertRegex(out, r"repo\s+idle\s+1")
+        self.assertRegex(out, r"repo\s+running\s+1")
+        self.assertRegex(self.runs("--since", "7d", "--by", "account"), r"alt\s+3")
+        where = self.runs("where")
+        self.assertRegex(where, r"running\s+other")
+        self.assertRegex(where, r"last\s+proj\s+.*idle")
+
+    def test_claude_routine_hooks_write_rows_and_never_stop_the_run(self):
+        src = (RUNS.parent / "claude-routine").read_text()
+        block = src[src.index("# >>> ledger"):src.index("# <<< ledger")]
+        script = ("set -euo pipefail\nname=proj repo=repo profile=alt model=opus STUCK_POLL=0\n" + block +
+                  '\njob_id() { echo "$FAKE_ID"; }\nledger_start\nledger_add failed:no-account "why not"\necho survived\n')
+        env = dict(self.env, PATH=f"{RUNS.parent}:{self.env['PATH']}", FAKE_ID="z1", CLAUDE_CONFIG_DIR=str(self.t))
+        p = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        started, failed = self.rows()
+        self.assertEqual((started["run"], started["state_file"], started["account"]),
+                         ("z1", str(self.t / "jobs" / "z1" / "state.json"), "alt"))
+        self.assertEqual((failed["result"], failed["why"]), ("failed:no-account", "why not"))
+        # a ledger that cannot be written, and a session the listing does not show: the run carries on
+        env.update(RUNS_FILE="/dev/null/x/runs.jsonl", FAKE_ID="")
+        p = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("survived", p.stdout)
+        self.assertIn("run ledger not written", p.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

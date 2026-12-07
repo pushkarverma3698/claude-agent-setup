@@ -208,6 +208,9 @@ r="$STAGE/routines"
 tl=/var/log/telegram
 [ -d "$tl" ] || { mkdir -p "$tl"; echo "  made $tl"; }
 [ "$(stat -c '%a %U:%G' "$tl" 2>/dev/null)" = "2770 root:users" ] || { chown root:users "$tl"; chmod 2770 "$tl"; echo "  set $tl to 2770 root:users"; }
+# The run ledger (routines/bin/runs): claude-routine and routine-sweep write it as claude-agent, anyone may read it.
+rl=/var/lib/claude-routines
+[ "$(stat -c '%a %U:%G' "$rl" 2>/dev/null)" = "755 claude-agent:claude-agent" ] || { install -d -m 755 -o claude-agent -g claude-agent "$rl"; echo "  set $rl to 755 claude-agent"; }
 put 755 /usr/local/bin/claude-notify "$STAGE/claude-notify"
 # Long-lived Claude tokens (claude-profile-env): the founder installs /etc/claude-tokens/<profile> himself.
 [ "$(stat -c '%a %U:%G' /etc/claude-tokens 2>/dev/null)" = "750 root:claude-agent" ] || { mkdir -p /etc/claude-tokens; chown root:claude-agent /etc/claude-tokens; chmod 750 /etc/claude-tokens; echo "  set /etc/claude-tokens to 750 root:claude-agent"; }
