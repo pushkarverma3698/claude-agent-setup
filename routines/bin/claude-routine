@@ -237,9 +237,33 @@ fi
 label="routine: $name $(TZ=UTC date '+%Y-%m-%d %H:%M') UTC"
 # GOAL in the conf: a separate small model decides when the run is done, instead of the lead stopping to report.
 task=$(cat "$prompt"); [ -z "$GOAL" ] || task="/goal $task Done when: $GOAL"
-out=$(timeout 90 "$claude" --bg --disallowedTools "$no_self_wakeups" -n "$label" --remote-control "$label" "$@" -- "$task" </dev/null 2>&1) || {
-  printf '%s\n' "$out" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >&2; echo "claude-routine: $name failed to start" >&2
-  need="start it by hand from the Claude app if you want it today."; why="Claude refused to start the session on the $(label_of "$profile") account (technical detail: $(printf '%s' "$out" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | tr '\n' ' ' | cut -c1-140))"; exit 1; }
+# >>> start_job (the test runs this block against a fake claude)
+# 2026-11-30: a first run on an account sat on "stuck on a startup dialog" (job state.json detail), exit 0, no message.
+STUCK_WAIT=${STUCK_WAIT:-30}; STUCK_POLL=${STUCK_POLL:-3}
+job_id() { "$claude" agents --json --all 2>/dev/null | jq -r --arg n "$label" '[.[] | select(.kind == "background" and .name == $n) | .id] | first // empty'; }
+job_stuck() { # true when the new job reports the startup dialog on two polls in a row within STUCK_WAIT seconds
+  local i id hits=0 st
+  for ((i = 0; i < STUCK_WAIT / STUCK_POLL; i++)); do
+    sleep "$STUCK_POLL"; id=$(job_id); st="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/jobs/$id/state.json"
+    if [ -n "$id" ] && [ -f "$st" ] && [ "$(jq -r '.detail // empty' "$st")" = "stuck on a startup dialog" ]; then
+      hits=$((hits + 1)); [ "$hits" -lt 2 ] || { stuck_id=$id; return 0; }
+    else hits=0; fi
+  done; return 1
+}
+drop_job() { "$claude" stop "$1" >/dev/null 2>&1 || true; "$claude" rm "$1" >/dev/null 2>&1 || true; }
+start_job() {
+  out=$(timeout 90 "$claude" --bg --disallowedTools "$no_self_wakeups" -n "$label" --remote-control "$label" "$@" -- "$task" </dev/null 2>&1) || {
+    printf '%s\n' "$out" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >&2; echo "claude-routine: $name failed to start" >&2
+    need="start it by hand from the Claude app if you want it today."; why="Claude refused to start the session on the $(label_of "$profile") account (technical detail: $(printf '%s' "$out" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | tr '\n' ' ' | cut -c1-140))"; exit 1; }
+  if job_stuck; then
+    echo "claude-routine: $name is stuck on a startup dialog ($stuck_id); stopping it and starting once more" >&2; drop_job "$stuck_id"
+    out=$(timeout 90 "$claude" --bg --disallowedTools "$no_self_wakeups" -n "$label" --remote-control "$label" "$@" -- "$task" </dev/null 2>&1) || { need="start it by hand from the Claude app if you want it today."; why="the second start on the $(label_of "$profile") account was refused"; exit 1; }
+    if job_stuck; then drop_job "$stuck_id"; need="start it by hand from the Claude app if you want it today."
+      why="the session started twice on the $(label_of "$profile") account and stopped both times on a startup dialog (for example a folder trust question)"; exit 1; fi
+  fi
+}
+# <<< start_job
+start_job "$@"
 started=1
 # 2026-10-27u: no "started" Telegram; the run's own "picked N tasks" message is the first one (a failed start still notifies via the EXIT trap).
 logger -t claude-routine "$name: started on $(label_of "$profile")" 2>/dev/null || true
