@@ -1006,6 +1006,23 @@ class TaskContext(Sandbox):
         self.assertEqual(r.returncode, 2)
         self.assertIn("T-101 is not ready: no acceptance criteria", r.stderr)
 
+    def test_62b_the_gate_ignores_quoted_text_and_done_when_and_catches_a_decisions_line(self):
+        """T-51: a phrase inside backticks, double quotes or a Done when clause is not a request for a decision."""
+        ready = ["Per the brief the label reads `needs the founder's approval`. Done when: page loads",
+                 'The button says "needs the founder\'s approval". Done when: page loads',
+                 "Problem: the page is slow. Done when: Telegram shows needs the founder's ok, then it is shipped\nTest loop: x",
+                 "Problem: x.\nDecisions: none\nDone when: it works"]
+        ready.append("Per the brief the label reads: needs the founder's approval. Done when: page loads")
+        gated = ["Problem: x.\nDecisions: should the founder approve the refund fee",
+                 "Pick the plan. The founder decides which one to ship.",
+                 "Refund flow; needs the founder's ok on fees. Done when: it works"]
+        self.put([row(f"T-{i}", **{"Acceptance criteria": t}) for i, t in enumerate(ready + gated, 1)], header=self.AC)
+        out = self.tracker("next").stdout.splitlines()
+        for i in range(1, len(ready) + 1):
+            self.assertFalse(any(l.startswith(f"NOT READY T-{i} ") for l in out), (i, out))
+        for i in range(len(ready) + 1, len(ready) + len(gated) + 1):
+            self.assertTrue(any(l.startswith(f"NOT READY T-{i} | waits on a decision") for l in out), (i, out))
+
     def test_63_claim_prints_the_card_after_the_claimed_line_and_show_reprints_it(self):
         self.put([row("T-100", status="Done"), row("T-101", **{"Acceptance criteria": "returns 200\nwrites an audit row", "Tables": "users",
                                                                 "Depends on": "T-100"})], header=self.AC)
