@@ -1254,6 +1254,61 @@ class Asks(Sandbox):
         r = subprocess.run([sys.executable, TRACKER, "needs", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
         self.assertEqual((r.returncode, self.log("notify.log").count("---")), (0, 1))  # nothing waits: no message
 
+    def needs_line(self, task):
+        r = self.tracker("needs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return next(x for x in r.stdout.splitlines() if x.split()[1:2] == [task])
+
+    def test_87a_add_stamps_asked_on_a_task_it_files_blocked(self):
+        # 2026-12-06: 17 of 60 rows in the daily list printed "age unknown"; all were filed Blocked by `add`, which stamped no time
+        self.put([row("T-101", **{"Acceptance criteria": "returns 200"})], header=self.ASK + ["Acceptance criteria"])
+        self.assertEqual(self.tracker("add", "--type", "chore", "Idea").returncode, 0)
+        got = self.rows()["T-102"]
+        self.assertEqual(got["Status"], "Blocked")
+        self.assertLessEqual(abs((dt.datetime.strptime(got["Asked"], "%Y-%m-%dT%H:%MZ") - dt.datetime.utcnow()).total_seconds()), 120)
+        self.assertIn("| 0m |", self.needs_line("T-102").replace("just now", "0m"))
+        self.tracker("add", "--type", "chore", "Specd", "--notes", "GET /x returns 404 for an unknown id")
+        self.assertEqual(self.rows()["T-103"]["Asked"], "")  # a ready task was not asked anything
+
+    def test_87b_migrate_backfills_asked_from_the_tracker_history(self):
+        hist = os.path.join(self.d, "tracker-git")
+        sh("git", "init", "-q", "-b", "main", hist)
+        sh("git", "config", "user.email", "t@example.invalid", cwd=hist)
+        sh("git", "config", "user.name", "t", cwd=hist)
+        legacy = [h for h in self.ASK if h != "Asked"]
+
+        def commit(days, rows):
+            writef(os.path.join(hist, "backlog.csv"), render(rows, header=legacy))
+            when = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            sh("git", "add", "backlog.csv", cwd=hist)
+            subprocess.run(["git", "commit", "-qm", f"day -{days}"], cwd=hist, check=True, env={**os.environ, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when})
+
+        blk = lambda t: row(t, status="Blocked", Blocker="needs founder: no acceptance criteria")
+        commit(10, [row("T-101"), blk("T-102")])
+        commit(6, [blk("T-101"), blk("T-102")])
+        commit(3, [blk("T-101"), row("T-102")])          # answered, then blocked again: the age counts from the second ask
+        commit(2, [blk("T-101"), blk("T-102"), blk("T-103")])
+        now = [blk("T-101"), blk("T-102"), blk("T-103"), blk("T-104")]  # T-104: not in any commit yet
+        commit(1, now[:3] + [row("T-105")])
+        self.put(now, header=legacy)
+        self.assertIn("age unknown", self.needs_line("T-101"))
+        r = self.tracker("migrate", env={"TRACKER_GIT_URL": hist})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.rows()
+        day = lambda d: (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=d)).strftime("%Y-%m-%d")
+        self.assertEqual((got["T-101"]["Asked"][:10], got["T-102"]["Asked"][:10], got["T-103"]["Asked"][:10]), (day(6), day(2), day(2)))
+        self.assertEqual(got["T-104"]["Asked"], "")  # no history to go on: left unknown, not made up
+        self.assertIn("Asked backfilled from history: T-101, T-102, T-103", r.stdout)
+        self.assertIn("| 6d |", self.needs_line("T-101"))
+        self.assertIn("nothing to migrate", self.tracker("migrate", env={"TRACKER_GIT_URL": hist}).stdout)
+
+    def test_87c_migrate_without_history_still_adds_columns(self):
+        self.put([row("T-101", status="Blocked", Blocker="needs founder: x")])
+        r = self.tracker("migrate", env={"TRACKER_GIT_URL": os.path.join(self.d, "no-such-repo")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("history not read", r.stderr)
+        self.assertEqual(self.rows()["T-101"].get("Asked", ""), "")
+
     def test_89_a_test_or_a_run_is_not_handed_to_the_founder(self):
         # T-4 asked him to time a queue on his phone and T-5 to schedule a job; both are work an agent does (2026-11-30)
         for text in ("time the apply queue on your phone", "schedule the hand-off routine on the Mac", "run the migration check", "please verify the page",

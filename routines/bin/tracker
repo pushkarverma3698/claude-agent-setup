@@ -562,13 +562,66 @@ def need_row(t, task):
 
 
 # ---------------------------------------------------------------- commands
+def tracker_history(cfg):
+    """[(commit time, Table or None)] of the tracker file, newest first, from a fresh clone of TRACKER_REPO (TRACKER_GIT_URL overrides
+    the source). None for a version that does not parse. Raises Fail when the history cannot be read."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        url = os.environ.get("TRACKER_GIT_URL")
+        clone = ["git", "clone", "-q", url, d] if url else ["gh", "repo", "clone", cfg["TRACKER_REPO"], d, "--", "-q"]
+        r = subprocess.run(clone + ["--branch", cfg["TRACKER_BRANCH"]], capture_output=True, text=True)
+        if r.returncode:
+            raise Fail(2, (r.stderr.strip().splitlines() or ["clone failed"])[-1])
+        log = subprocess.run(["git", "-C", d, "log", "--format=%H %cI", "--", cfg["TRACKER_PATH"]], capture_output=True, text=True).stdout.split("\n")
+        out = []
+        for line in filter(None, log):
+            sha, at = line.split(" ", 1)
+            text = subprocess.run(["git", "-C", d, "show", f"{sha}:{cfg['TRACKER_PATH']}"], capture_output=True, text=True).stdout
+            try:
+                out.append((dt.datetime.fromisoformat(at).astimezone(dt.timezone.utc), Table(text, cfg)))
+            except Fail:
+                out.append((None, None))
+        return out
+
+
+def blocked_since(history, task):
+    """When the row's current Blocked stretch began: the oldest commit of the unbroken newest-first run where it is Blocked."""
+    since = None
+    for at, t in history:
+        rec = t.find(task) if t is not None else None
+        if rec is None or t.status(rec) != "Blocked":
+            break
+        since = at
+    return since
+
+
+def undated_blocked(t):
+    return [t.get(r, t.cfg["ID_COL"]) for r in t.rows() if t.status(r) == "Blocked" and not parse_ts(t.get(r, "Asked"))]
+
+
 def cmd_migrate(cfg, a):
+    """Adds the missing agent columns, and dates Blocked rows filed with no Asked time (by `add` before it stamped one, or by
+    hand) from the tracker's git history, so `needs` shows their age instead of "age unknown" (2026-12-06: 17 of 60 rows)."""
+    since, undated = {}, undated_blocked(fetch(cfg)[1])
+    if undated:
+        try:
+            hist = tracker_history(cfg)
+            since = {task: blocked_since(hist, task) for task in undated}
+        except Fail as e:
+            log(f"tracker history not read, Asked left empty: {e}")
+
     def fn(t):
         miss = t.missing()
         t.add_cols(miss)
-        return bool(miss), miss
-    miss, _ = mutate(cfg, f"tracker: migrate ({identity(cfg)[2]})", fn)
-    print("added columns: " + ", ".join(miss) if miss else "nothing to migrate")
+        back = [task for task in undated_blocked(t) if since.get(task)]
+        if back:
+            t.add_cols(["Asked"])
+            for task in back:
+                t.set(t.find(task), "Asked", stamp(since[task]))
+        return bool(miss or back), (miss, back)
+    (miss, back), _ = mutate(cfg, f"tracker: migrate ({identity(cfg)[2]})", fn)
+    print("\n".join(filter(None, ["added columns: " + ", ".join(miss) if miss else "",
+                                   "Asked backfilled from history: " + ", ".join(back) if back else ""])) or "nothing to migrate")
 
 
 def ids(cfg, text):
@@ -1177,8 +1230,9 @@ def add_row(t, title, notes, kind, priority=DEFAULT_PRIORITY):
     if notes:
         t.set(rec, ncol, notes)
     why = t.unready(rec)
-    if why:  # filed, so the idea is not lost, but as a question for him instead of a build
-        t.setmany(rec, Status="Blocked", Blocker=f"needs founder: {why}; answer with tracker unblock {tid} --note '<what done looks like>'")
+    if why:  # filed, so the idea is not lost, but as a question for him instead of a build; Asked dates it for `needs`
+        t.add_cols(["Asked"])
+        t.setmany(rec, Status="Blocked", Blocker=f"needs founder: {why}; answer with tracker unblock {tid} --note '<what done looks like>'", Asked=stamp())
     if cfg.get("ROW_FILTER"):
         col, _, val = cfg["ROW_FILTER"].partition("=")
         t.set(rec, col.strip(), val.strip())
