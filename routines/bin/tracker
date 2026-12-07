@@ -569,7 +569,7 @@ def tracker_history(cfg):
     with tempfile.TemporaryDirectory() as d:
         url = os.environ.get("TRACKER_GIT_URL")
         clone = ["git", "clone", "-q", url, d] if url else ["gh", "repo", "clone", cfg["TRACKER_REPO"], d, "--", "-q"]
-        r = subprocess.run(clone + ["--branch", cfg["TRACKER_BRANCH"]], capture_output=True, text=True)
+        r = subprocess.run(clone + ["--single-branch", "--no-checkout", "--branch", cfg["TRACKER_BRANCH"]], capture_output=True, text=True)
         if r.returncode:
             raise Fail(2, (r.stderr.strip().splitlines() or ["clone failed"])[-1])
         log = subprocess.run(["git", "-C", d, "log", "--format=%H %cI", "--", cfg["TRACKER_PATH"]], capture_output=True, text=True).stdout.split("\n")
