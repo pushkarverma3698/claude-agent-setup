@@ -1,0 +1,94 @@
+#!/bin/bash
+# routine-autodeploy [--dry-run] — runs on the VPS (root, every 5 min, routine-autodeploy.timer). When origin/main of
+# claude-agent-setup OR of the scripts repo (the overlay: routine definitions) has moved since the last good deploy,
+# it fast-forwards its own clean checkouts and runs setup-claude-routines from them in local mode. 2026-12-08: PR #87
+# merged and the VPS kept the old claude-routine until someone ran the installer by hand from the Mac.
+# Pull, not push: no GitHub secret and no inbound path to the VPS. Git auth is claude-agent's gh credential helper,
+# so root needs no token of its own.
+#   success  records "<setup sha> <scripts sha>" in $DIR/last and logs one journal line: deployed <sha> <sha>
+#   failure  records nothing (the next tick retries), sends ONE claude-notify line per failing sha pair, exits 1.
+#            The old install stays: setup-claude-routines validates every definition before it touches the VPS and
+#            writes each file with a rename, so a failed run never leaves a half-written claude-routine.
+#   --dry-run  fetches, prints what it would do, installs nothing and records nothing.
+# Env (tests set these): AUTODEPLOY_DIR (state + checkouts), AUTODEPLOY_SETUP_URL, AUTODEPLOY_SCRIPTS_URL,
+# AUTODEPLOY_BRANCH, AUTODEPLOY_OVERLAY_SUBDIR, AUTODEPLOY_CRED_USER (user whose gh login fetches; empty = plain git), AUTODEPLOY_NOTIFY.
+set -euo pipefail
+
+DRY=0
+case "${1:-}" in --dry-run) DRY=1;; "") ;; *) echo "usage: routine-autodeploy [--dry-run]" >&2; exit 64;; esac
+DIR="${AUTODEPLOY_DIR:-/var/lib/routine-autodeploy}"
+SETUP_URL="${AUTODEPLOY_SETUP_URL:-https://github.com/pushkarverma3698/claude-agent-setup.git}"
+SCRIPTS_URL="${AUTODEPLOY_SCRIPTS_URL:-https://github.com/pushkarverma3698/scripts.git}"
+BRANCH="${AUTODEPLOY_BRANCH:-main}"
+CRED_USER="${AUTODEPLOY_CRED_USER-claude-agent}"
+NOTIFY="${AUTODEPLOY_NOTIFY:-claude-notify}"
+# The overlay (AGENT_OVERLAY_DIR on the Mac) is a folder inside the scripts repo, not its root: the first live tick
+# (2026-12-07 20:43Z) failed with "no routine folder" when it pointed at the repo root.
+OVERLAY_SUB="${AUTODEPLOY_OVERLAY_SUBDIR-ai-tools/agent-overlay}"
+
+mkdir -p "$DIR"
+# One run at a time (a manual run against the timer's). systemd already never overlaps the unit with itself, so a
+# machine without flock (the Mac, in tests) just skips this; a missing flock must not read as "lock held".
+if command -v flock >/dev/null; then
+  exec 9>"$DIR/lock"
+  flock -n 9 || { echo "routine-autodeploy: another run holds the lock"; exit 0; }
+fi
+
+# Our checkouts are root's, in a folder only we write. Fetching as root uses claude-agent's gh credential helper
+# (git config via env, so nothing is written to any gitconfig); safe.directory so setup's own git calls trust them too.
+export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
+if [ -n "$CRED_USER" ]; then
+  export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1=
+  export GIT_CONFIG_KEY_2=credential.helper
+  GIT_CONFIG_VALUE_2="!runuser -u $CRED_USER -- env HOME=/home/$CRED_USER /usr/local/bin/gh auth git-credential"
+  export GIT_CONFIG_VALUE_2
+fi
+
+sync_repo() { # sync_repo <name> <url>: clone or fetch, print origin/<branch> sha
+  local d="$DIR/$1"
+  if [ ! -d "$d/.git" ]; then
+    [ "$DRY" = 0 ] || { git ls-remote "$2" "refs/heads/$BRANCH" | cut -f1; return; }
+    rm -r -f "$d"; git clone --quiet "$2" "$d" >&2
+  fi
+  git -C "$d" fetch --quiet origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+  git -C "$d" rev-parse "origin/$BRANCH"
+}
+
+new_a=$(sync_repo claude-agent-setup "$SETUP_URL")
+new_b=$(sync_repo scripts "$SCRIPTS_URL")
+[ -n "$new_a" ] && [ -n "$new_b" ] || { echo "routine-autodeploy: could not read origin/$BRANCH of both repos" >&2; exit 1; }
+pair="$new_a $new_b"
+last=$(cat "$DIR/last" 2>/dev/null || true)
+# The HEAD-moved check: nothing to do while both heads are what was last deployed.
+if [ "$pair" = "$last" ]; then
+  [ "$DRY" = 0 ] || echo "routine-autodeploy: up to date (${new_a:0:8} ${new_b:0:8})"
+  exit 0
+fi
+if [ "$DRY" = 1 ]; then
+  echo "routine-autodeploy: --dry-run: would deploy ${new_a:0:8} ${new_b:0:8} (last: ${last:-none}); installed nothing"
+  exit 0
+fi
+
+for n in claude-agent-setup scripts; do
+  git -C "$DIR/$n" checkout --quiet --detach -f "origin/$BRANCH"
+  git -C "$DIR/$n" clean -qfdx
+done
+log=$(mktemp); trap 'rm -f "$log"' EXIT
+# local = run the installer on this machine (no ssh hop). NOTIFY_ENV_SRC is unset on purpose: /etc/claude-notify.env
+# stays as it is, and this script never reads /opt/founderos/.env.
+if AGENT_RULES_HOST=local AGENT_OVERLAY_DIR="$DIR/scripts${OVERLAY_SUB:+/$OVERLAY_SUB}" NOTIFY_ENV_SRC= AGENT_SETUP_ENV=/dev/null \
+     "$DIR/claude-agent-setup/setup-claude-routines" >"$log" 2>&1; then
+  printf '%s\n' "$pair" >"$DIR/last.new" && mv "$DIR/last.new" "$DIR/last"
+  rm -f "$DIR/notified"
+  echo "deployed ${new_a:0:8} ${new_b:0:8}"
+  exit 0
+fi
+# Failed: one line per failing pair, even though the next tick retries it (a bad merge would otherwise page every 5 min).
+tail -n 5 "$log" >&2
+if [ "$(cat "$DIR/notified" 2>/dev/null || true)" != "$pair" ]; then
+  reason=$(grep -v '^==' "$log" | tail -n 1 | cut -c1-200)
+  "$NOTIFY" "routine-autodeploy FAILED for ${new_a:0:8} ${new_b:0:8}: ${reason:-see journalctl -u routine-autodeploy}. The old install is still running." >/dev/null || true
+  printf '%s\n' "$pair" >"$DIR/notified"
+fi
+echo "routine-autodeploy: deploy of ${new_a:0:8} ${new_b:0:8} failed" >&2
+exit 1
