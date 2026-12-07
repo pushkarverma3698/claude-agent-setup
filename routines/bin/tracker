@@ -368,7 +368,15 @@ class Table:
 GATE = re.compile(r"(?:needs?|waits? (?:on|for)) (?:the )?(?:founder|pushkar|his|stakeholder)\S*(?: (?:ok|okay|approval|decision|call|answer))?"
                   r"|founder'?s? (?:ok|okay|approval|decision|call|answer)|if (?:he )?approves?d?\b|spec first|\bTBD\b"
                   r"|decide (?:whether|if)|to be decided|open question", re.I)
+# a request aimed at him: the founder as the subject of a decision verb (not negated), or a `Decisions:` line that asks a question
+ASKS = re.compile(r"\b(?:founder|pushkar|stakeholder)\b[^.\n]{0,40}?(?<![/\w])(?:decide|approve|choose|answer)s?\b"
+                  r"|^\s*Decisions:[^\n]*(?:\?|\b(?:should|whether|which)\b)", re.I | re.M)
+NEGATED = re.compile(r"\b(?:nothing|no|not|never|none)\b[^.\n]*$", re.I)
 ANSWER = re.compile(r"^\s*Answer \d{4}-\d\d-\d\d:", re.M)
+# text that only mentions a phrase never gates: backticks, double quotes, the rest of a sentence after "reads/says/labelled/titled:", and a Done when clause (up to the next label)
+QUOTED = re.compile(r"`[^`\n]*`|\"[^\"\n]*\"|\u201c[^\u201d\n]*\u201d"
+                    r"|\b(?:reads|says|labell?ed|titled)\b:?[^.\n]*"
+                    r"|\bDone when\b.*?(?=\n|[.;] (?:Test loop|Depends on|Decisions|Evidence|Files|Repro|Why|Problem|Measured|Note)\s*:|$)", re.I)
 
 
 def unready_reason(text):
@@ -376,7 +384,8 @@ def unready_reason(text):
     text = (text or "").strip()
     if not text or text == "Added with `tracker add`.":
         return "no acceptance criteria"
-    gates = list(GATE.finditer(text))
+    scan = QUOTED.sub(lambda m: " " * len(m.group(0)), text)
+    gates = sorted(list(GATE.finditer(scan)) + [m for m in ASKS.finditer(scan) if not NEGATED.search(scan[:m.start()].rpartition("\n")[2])], key=lambda m: m.end())
     if gates and not ANSWER.search(text, gates[-1].end()):
         return f"waits on a decision ({gates[-1].group(0)!r})"
     return ""
