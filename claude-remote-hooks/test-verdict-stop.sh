@@ -73,7 +73,7 @@ q | run pass 'Run this:
 ```
 echo "Should I?"
 ```' "a question inside a code block"
-q | run pass "**Is the manual testing done?** No. Prod has sent 2 applications." "his own question, restated and answered"
+q | run pass "**Is the manual testing done?** No. Two cases are left." "his own question, restated and answered"
 ACTIVE=true q | ACTIVE=true run pass "Which one?" "one block only"
 { edit; } | run ask "Pushed. Should I merge?
 Verdict: YES" "question above the verdict line"
