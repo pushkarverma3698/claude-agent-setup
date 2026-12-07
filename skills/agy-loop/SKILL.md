@@ -147,4 +147,4 @@ When `agy new --wait` returns:
   - When `agy send --wait` returns, re-verify the new commit once in `<worktree>`.
 
 - **Hard Circuit Breaker (Max 2 Cycles):**
-  - Never run a Cycle 3. If a BLOCKER remains after Cycle 2, stop the loop: either push the remaining fix directly or mark the task blocked (`tracker block ... --needs founder`) with the exact evidence.
+  - Never run a Cycle 3. If a BLOCKER remains after Cycle 2, stop the loop: either push the remaining fix directly or mark the task blocked (`tracker block ... --needs founder --class money|send|irreversible|access|personal`) with the exact evidence.
