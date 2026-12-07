@@ -90,11 +90,15 @@ wake="$REPO/routines/bin/claude-wake-on-error"
 err='{"type":"assistant","isApiErrorMessage":true}'; usr='{"type":"user"}'; good='{"type":"assistant"}'; side='{"type":"user","isSidechain":true}'
 wake_rc() { # wake_rc <flag> <max tries> <transcript lines...>
   local flag=$1 max=$2; shift 2; printf '%s\n' "$@" >"$T/tr.jsonl"
-  printf '{"transcript_path":"%s","session_id":"s%s","error":"authentication_failed"}' "$T/tr.jsonl" "$((++wake_n))" \
+  printf '{"transcript_path":"%s","session_id":"s%s","error":"%s"}' "$T/tr.jsonl" "$RANDOM$RANDOM" "${WAKE_ERR:-authentication_failed}" \
     | HOME="$T/wh" CLAUDE_WAKE_ON_ERROR=$flag WAKE_WAIT_SECS=0 WAKE_MAX_TRIES=$max bash "$wake" 2>"$T/wake.err"; echo "$?"
 }
 wake_n=0
 [ "$(wake_rc 1 2 "$usr" "$err")" = 2 ] && grep -q authentication_failed "$T/wake.err" && ok "wake: error is newest, exit 2 names the error" || bad "wake: no exit 2 on a live error"
+for e in rate_limit server_error overloaded; do # every error type the settings matcher routes here gets the same retry
+  [ "$(WAKE_ERR=$e wake_rc 1 2 "$usr" "$err")" = 2 ] && grep -q "$e" "$T/wake.err" && ok "wake: $e is retried and named" || bad "wake: no retry on $e"
+  [ "$(WAKE_ERR=$e wake_rc 1 2 "$err" "$usr")" = 0 ] && ok "wake: $e stays out when a user typed since" || bad "wake: $e woke over a user message"
+done
 [ "$(wake_rc 1 2 "$usr" "$err" '{"type":"last-prompt"}' "$side" '{"type":"system"}' 'not json{')" = 2 ] && ok "wake: metadata, sidechain and a torn line do not hide the error" || bad "wake: trailing lines hid the error"
 [ "$(wake_rc 1 2 "$err" "$usr")" = 0 ] && ok "wake: stays out when a user typed since" || bad "wake: woke over a user message"
 [ "$(wake_rc 1 2 "$err" "$usr" "$good")" = 0 ] && ok "wake: stays out after a good turn" || bad "wake: woke after a good turn"
