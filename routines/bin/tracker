@@ -410,10 +410,17 @@ WAITS = re.compile(r"\b(?:wait(?:s|ing)?|ask(?:ing)? again|re-?ask|stays? blocke
 HANDBACK = re.compile(r"(?:^|[.;:,(]\s*(?:then |and )?|\b(?:please|you|to|and|then|must|should|step:?)\s+)(?:re-?)?(?:test|time|schedule|run|verify|check|try)"
                       r"\s+(?:the|it|this|that|these|those|a|an|one|your|our|my|all|every|each|on|in|if|whether|again|by|once|\d+)\b", re.I)
 HANDBACK_WHY = ["money", "secret", "send", "personal"]
+# the only five things that wait for him (2026-12-08, T-83): anything else he is asked is a decision the builder takes itself
+ASK_CLASSES = ["money", "send", "irreversible", "access", "personal"]
+DECIDE_IT = "decide it: take the default, write 'Decided <date> by Claude (reversible): ...' on the card and carry on"
+# waiting on a deploy, merge or CI is time, not a question for him
+DEPLOY_WAIT = re.compile(r"\bwait(?:s|ing)?\s+(?:for|until|on)\s+(?:the\s+|a\s+)?(?:deploy\w*|merge\w*|release|ci|prod\w*)\b", re.I)
 
 
 def ask_problem(needs, text, default, reversible, why):
     """Why this block may not be written, or ""."""
+    if needs == "founder" and DEPLOY_WAIT.search(text):
+        return f"waiting for a deploy, merge or CI is time, not a question for him: {DECIDE_IT}"
     if not default:
         return 'say what happens with no answer: --default "<what you will build>" (a row nobody answers must not wait forever)'
     if needs == "stakeholder":
@@ -1128,6 +1135,8 @@ def run_notify(cfg, text):
 def cmd_block(cfg, a):
     blocker = f"needs {a.needs}: {a.text}"
     default = " ".join((a.default or "").split())
+    if a.needs == "founder" and a.ask_class not in ASK_CLASSES:
+        raise Fail(2, f"--needs founder takes only --class {'|'.join(ASK_CLASSES)}: {DECIDE_IT}")
     bad = ask_problem(a.needs, a.text, default, a.reversible, a.why)
     if bad:
         raise Fail(2, bad)
@@ -1139,8 +1148,9 @@ def cmd_block(cfg, a):
         rev = "yes" if a.reversible else "no"
         keep = t.status(rec) == "Blocked" and (t.get(rec, "Default"), t.get(rec, "Reversible")) == (default, rev) and parse_ts(t.get(rec, "Asked"))
         t.add_cols(ASK_COLS)
-        t.setmany(rec, Status="Blocked", Blocker=blocker, Asked=t.get(rec, "Asked") if keep else stamp(), Default=default, Reversible=rev)
-        return dup, summary(t, rec)
+        before = summary(t, rec)  # the notice names the environment and run that held it, which the row no longer carries
+        t.setmany(rec, Status="Blocked", Holder="", Environment="", Run="", Blocker=blocker, Asked=t.get(rec, "Asked") if keep else stamp(), Default=default, Reversible=rev)
+        return dup, {**summary(t, rec), "environment": before["environment"], "run": before["run"]}
     (dup, s), claim, gd = holder_cmd(cfg, a, "block", edit, allow_unheld=True)
     # a failed send leaves no marker in the claim file, so running the same command again sends it again
     if dup and not (claim and claim.get("notified") != blocker):
@@ -1492,6 +1502,7 @@ def main(argv=None):
     k = add("block")
     k.add_argument("task"), k.add_argument("text"), k.add_argument("--needs", required=True, choices=["founder", "stakeholder"])
     k.add_argument("--default"), k.add_argument("--reversible", action="store_true"), k.add_argument("--why", choices=WHY)
+    k.add_argument("--class", dest="ask_class", help="founder asks only: " + "|".join(ASK_CLASSES))
     ne = add("needs")
     ne.add_argument("--send", action="store_true"), ne.add_argument("--json", action="store_true")
     d = add("done")

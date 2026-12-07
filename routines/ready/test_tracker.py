@@ -441,14 +441,14 @@ class Behaviour(Sandbox):
         self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
         self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
         wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
-        r = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--default", "keep the old record", "--why", "access", cwd=wt)
+        r = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access", cwd=wt)
         self.assertEqual(r.returncode, 0, r.stderr)
         msg = self.log("notify.log")
         for needle in ("proj-a", "T-101", "Alpha", "laptop", "runA", "feat/t101-alpha", "need the DNS login; add it to the vault"):
             self.assertIn(needle, msg)
         self.assertEqual(msg.count("need the DNS login; add it to the vault"), 1)  # the text is printed once, not as blocker and action
         self.assertEqual(self.rows()["T-101"]["Blocker"], "needs founder: need the DNS login; add it to the vault")
-        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--default", "keep the old record", "--why", "access", cwd=wt)
+        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access", cwd=wt)
         self.assertEqual(again.returncode, 0)
         self.assertIn("already sent", again.stdout)
         self.assertEqual(self.log("notify.log").count("---"), 1)
@@ -471,7 +471,7 @@ class Behaviour(Sandbox):
         writef(os.path.join(self.bin, "ssh"), fake_ssh)
         os.chmod(os.path.join(self.bin, "ssh"), 0o755)
         self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
-        args = ("--needs", "founder", "--default", "keep the old record", "--why", "access")
+        args = ("--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access")
         self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
         wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
         r = self.tracker("block", "T-101", "need the DNS login", *args, cwd=wt)
@@ -1134,7 +1134,8 @@ class Asks(Sandbox):
     NOTES = ASK + ["Notes"]
 
     def block(self, *extra, text="two ways to sort the list", needs="founder", task="T-101"):
-        return self.tracker("block", task, text, "--needs", needs, *extra)
+        cls = ["--class", "access"] if needs == "founder" and "--class" not in extra else []
+        return self.tracker("block", task, text, "--needs", needs, *cls, *extra)
 
     def asked(self, hours, task="T-101", **kw):
         return row(task, status="Blocked", **{"Blocker": "needs founder: sort by date or name?", "Asked": ago(hours), "Default": "sort by date",
@@ -1154,6 +1155,41 @@ class Asks(Sandbox):
         self.assertEqual(self.rows()["T-101"]["Status"], "Not started")  # a refusal writes and sends nothing
         self.assertEqual(self.log("notify.log"), "")
         self.assertEqual(self.block("--default", "x", "--reversible", needs="stakeholder").returncode, 2)
+
+    def test_80b_founder_block_takes_only_the_five_classes(self):
+        self.put([row("T-101"), row("T-102", "Other")])
+        for extra in ([], ["--class", "test"], ["--class", "verify"]):
+            r = self.tracker("block", "T-101", "two ways to sort", "--needs", "founder", "--default", "by date", "--reversible", *extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stderr))
+            self.assertIn("take the default, write 'Decided <date> by Claude (reversible)", r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Not started")
+        self.assertEqual(self.log("notify.log"), "")
+        for cls in ("money", "send", "irreversible", "access", "personal"):
+            self.put([row("T-101")])
+            r = self.tracker("block", "T-101", "need his call", "--needs", "founder", "--class", cls, "--default", "keep it", "--why", "access")
+            self.assertEqual(r.returncode, 0, (cls, r.stderr))
+            self.assertEqual(self.rows()["T-101"]["Status"], "Blocked", cls)
+        self.put([row("T-101")])  # stakeholder needs no class
+        self.assertEqual(self.tracker("block", "T-101", "need access", "--needs", "stakeholder", "--default", "ship without it").returncode, 0)
+
+    def test_80c_deploy_and_verify_handbacks_are_refused_even_with_a_class(self):
+        self.put([row("T-101")])
+        for text in ("wait for the deploy, then it is live", "waiting for CI to finish", "please verify the change on prod", "run the live test on the real path"):
+            r = self.block("--default", "keep it", "--why", "access", "--class", "access", text=text)
+            self.assertEqual(r.returncode, 2, (text, r.stderr))
+            self.assertEqual(self.rows()["T-101"]["Status"], "Not started")
+
+    def test_80d_block_clears_the_holder_and_unblock_returns_not_started(self):
+        self.put([row("T-101")])
+        self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
+        wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-thing")
+        r = self.tracker("block", "T-101", "need the DNS login", "--needs", "founder", "--class", "access", "--default", "keep it", "--why", "access", cwd=wt)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["Holder"], got["Environment"], got["Run"]), ("Blocked", "", "", ""))
+        r = self.tracker("unblock", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Building" if got["Branch"] else "Not started")  # a branch is resumed as a leftover
 
     def test_81_reversible_is_refused_for_money_secrets_data_and_sending(self):
         for text, default in (("which refund amount?", "full"), ("pick one", "delete the old rows"), ("rotate the API key?", "yes"),
