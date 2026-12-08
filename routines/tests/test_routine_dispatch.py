@@ -72,6 +72,33 @@ class Dispatch(unittest.TestCase):
         starts, _ = self.run_dispatch()
         self.assertEqual(starts, ["a main"])   # main's limit is past the 5 h window, alt's is not
 
+    def test_account_out_reads_the_ledger_only(self):
+        self.ledger({"run": "y", "start": iso(100), "end": iso(90), "account": "main", "result": "failed:limit"})
+        out = subprocess.run([str(DISPATCH), "--account-out", "main"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("limit hit", out.stdout)
+        # a recent interactive transcript does not make an account "out" for a handover
+        d = self.t / "home" / ".claude-alt" / "projects" / "p"
+        d.mkdir(parents=True)
+        (d / "s.jsonl").write_text("{}")
+        self.assertEqual(subprocess.run([str(DISPATCH), "--account-out", "alt"], env=self.env).returncode, 0)
+
+    def test_handover_picks_first_account_not_out(self):
+        """T-105: claude-handover main,alt with main at its limit starts on alt; all out names each reason."""
+        self.ledger({"run": "y", "start": iso(100), "end": iso(90), "account": "main", "result": "failed:limit"})
+        src = (DISPATCH.parent / "claude-handover").read_text()
+        block = src.split("# >>> pick_profile\n")[1].split("# <<< pick_profile")[0]
+        env = dict(self.env, HANDOVER_DISPATCH=str(DISPATCH))
+        sh = lambda arg: subprocess.run(["bash", "-c", block + 'pick_profile "$1"', "x", arg], env=env, capture_output=True, text=True)
+        self.assertEqual(sh("main,alt").stdout.strip(), "alt")
+        self.assertEqual(sh("alt2").stdout.strip(), "alt2")
+        self.ledger({"run": "y", "start": iso(100), "end": iso(90), "account": "main", "result": "failed:limit"},
+                    {"run": "z", "start": iso(50), "end": iso(40), "account": "alt", "result": "failed:auth"})
+        r = sh("main,alt")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("main: limit hit", r.stderr)
+        self.assertIn("alt: failed:auth", r.stderr)
+
     def test_no_ready_row_no_session(self):
         self.routine("a")
         self.routine("b")

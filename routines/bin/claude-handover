@@ -1,12 +1,14 @@
 #!/bin/bash
-# claude-handover <session-id> <main|alt|alt2>: continue a Claude session under the other account, so it
+# claude-handover <session-id> <main|alt|alt2>[,<next>...]: continue a Claude session under the other account, so it
 # shows up (and answers) in that account's Claude app. Transcripts are shared on disk through the
 # linked projects/ dir; this resumes one in the background, in its own directory, with Remote Control.
 # <session-id>: the local UUID or a prefix of it, session_… from the app URL, or cse_…
+# A comma list (T-105) tries each account in order and takes the first the run ledger does not mark out
+# (`routine-dispatch --account-out`: limit, sign-in or billing); all out = exit 1 naming each reason.
 # Written by setup-claude-routines on the founder's laptop; edit it there.
 set -euo pipefail
 [ "$(id -un)" = claude-agent ] || exec sudo -n -u claude-agent -H "$0" "$@"
-[ $# -eq 2 ] || { echo "usage: claude-handover <session-id> <main|alt|alt2>" >&2; exit 64; }
+[ $# -eq 2 ] || { echo "usage: claude-handover <session-id> <main|alt|alt2>[,<next>...]" >&2; exit 64; }
 want=$1 to=$2
 P=/home/claude-agent/.claude/projects
 shopt -s nullglob
@@ -22,6 +24,19 @@ sid=$(basename "$f" .jsonl)
 cwd=$(jq -r 'select(.cwd != null) | .cwd' "$f" | tail -1)
 [ -n "$cwd" ] || { echo "claude-handover: transcript $sid records no directory" >&2; exit 1; }
 [ -d "$cwd" ] || { echo "claude-handover: $cwd is gone (worktree removed); nothing to continue in" >&2; exit 1; }
+# >>> pick_profile
+pick_profile() { # pick_profile <a,b,c>: first account not out per the ledger; prints it, or the reasons on stderr
+  local p why all="" chk=${HANDOVER_DISPATCH:-routine-dispatch}
+  IFS=, read -ra cands <<<"$1"
+  [ ${#cands[@]} -gt 1 ] && command -v "$chk" >/dev/null || { echo "${cands[0]}"; return 0; }
+  for p in "${cands[@]}"; do
+    if why=$("$chk" --account-out "$p" 2>&1); then echo "$p"; return 0; fi
+    all+="$p: ${why:-out}; "
+  done
+  echo "claude-handover: every account is out: ${all%; }" >&2; return 1
+}
+# <<< pick_profile
+to=$(pick_profile "$to") || exit 1
 source /usr/local/bin/claude-profile-env "$to"
 bgd_ready "$to"
 cd "$cwd"
