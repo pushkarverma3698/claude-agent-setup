@@ -218,6 +218,8 @@ tl=/var/log/telegram
 rl=/var/lib/claude-routines
 [ "$(stat -c '%a %U:%G' "$rl" 2>/dev/null)" = "755 claude-agent:claude-agent" ] || { mkdir -p "$rl"; chown claude-agent:claude-agent "$rl"; chmod 755 "$rl"; echo "  set $rl to 755 claude-agent"; }
 put 755 /usr/local/bin/claude-notify "$STAGE/claude-notify"
+# prod-peek logs (T-89): routine sessions read prod unit journals without sudo. Read-only; new sessions pick it up.
+id -nG claude-agent | grep -qw systemd-journal || { usermod -aG systemd-journal claude-agent; echo "  added claude-agent to systemd-journal (prod-peek logs)"; }
 # Long-lived Claude tokens (claude-profile-env): the founder installs /etc/claude-tokens/<profile> himself.
 [ "$(stat -c '%a %U:%G' /etc/claude-tokens 2>/dev/null)" = "750 root:claude-agent" ] || { mkdir -p /etc/claude-tokens; chown root:claude-agent /etc/claude-tokens; chmod 750 /etc/claude-tokens; echo "  set /etc/claude-tokens to 750 root:claude-agent"; }
 put 755 /usr/local/bin/routine-verdict "$STAGE/routine-verdict"

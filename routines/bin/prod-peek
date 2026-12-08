@@ -1,0 +1,67 @@
+#!/bin/bash
+# prod-peek: read-only looks at prod for routine sessions, so they verify a deploy themselves (T-89).
+#   prod-peek logs <unit> [<since>]      journalctl of one allowed unit, last 300 lines (since: 1h, 30m, 2d; default 1h)
+#   prod-peek sql [--db <name>] '<query>' one SELECT / WITH / EXPLAIN / SHOW / TABLE statement, run in a read-only
+#                                         transaction with a 30 s timeout; anything else is refused before it reaches Postgres
+#   prod-peek health                      HTTP status of each PROD_PEEK_URLS entry
+# Read-only twice over: the statement is checked here (one statement, no ';' inside), and Postgres runs it with
+# default_transaction_read_only=on, so even a data-modifying CTE fails there. No new DB role or password: the query runs
+# through `docker exec` in the DB's own container as its POSTGRES_USER.
+# Env: PROD_PEEK_UNITS (allowed units), PROD_PEEK_DBS ("name=container …"), PROD_PEEK_URLS, PROD_PEEK_DOCKER (tests).
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+set -uo pipefail
+UNITS=${PROD_PEEK_UNITS:-founderos founderos-ui founderos-hub-http founderos-ui-demo}
+DBS=${PROD_PEEK_DBS:-founderos=founderos-postgres oplify=oplify-messaging-api-postgres-1}
+URLS=${PROD_PEEK_URLS:-}
+DOCKER=${PROD_PEEK_DOCKER:-docker}
+die() { echo "prod-peek: $*" >&2; exit 2; }
+
+logs() {
+  local unit=${1:-} since=${2:-1h}
+  [ -n "$unit" ] || die "usage: prod-peek logs <unit> [<since>]; units: $UNITS"
+  unit=${unit%.service}
+  case " $UNITS " in *" $unit "*) ;; *) die "unit '$unit' is not in the allowed list: $UNITS";; esac
+  [[ "$since" =~ ^([0-9]+)([mhd])$ ]] || die "since is like 30m, 1h or 2d, not '$since'"
+  local n=${BASH_REMATCH[1]} u
+  case ${BASH_REMATCH[2]} in m) u=min;; h) u=hour;; d) u=day;; esac
+  journalctl -u "$unit.service" --since "-$n $u" --no-pager -o short-iso | tail -n 300
+}
+
+sql_ok() { # sql_ok <query>: 0 when it is one read statement
+  local q=$1 s
+  s=$(printf '%s' "$q" | sed -E 's/[[:space:]]+$//; s/;$//')
+  [[ "$s" != *";"* ]] || { echo "one statement only (no ';' inside)"; return 1; }
+  [[ "${s,,}" =~ ^[[:space:]]*(select|with|explain|show|table)[[:space:]] ]] || { echo "only SELECT, WITH, EXPLAIN, SHOW or TABLE"; return 1; }
+  [[ ! "${s,,}" =~ (^|[^a-z_])(insert|update|delete|drop|alter|truncate|create|grant|revoke|copy|vacuum|call|do|set|reset|lock|analyze)([^a-z_]|$) ]] \
+    || { echo "a write or admin keyword is in the query"; return 1; }
+  # functions a read-only transaction still lets through: they act on the server, not on table data
+  [[ ! "${s,,}" =~ (pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|set_config|lo_[a-z]+|pg_read_|pg_ls_|pg_stat_file|dblink|pg_sleep|pg_advisory) ]] \
+    || { echo "server-side function not allowed"; return 1; }
+  [[ ! "${s,,}" =~ explain[[:space:]].*analy[sz]e ]] || { echo "EXPLAIN ANALYZE runs the query; use EXPLAIN"; return 1; }
+  return 0
+}
+
+sql() {
+  local db=founderos
+  [ "${1:-}" = --db ] && { db=${2:-}; shift 2; }
+  local q=${1:-} c="" e why
+  [ -n "$q" ] || die "usage: prod-peek sql [--db <name>] '<select …>'"
+  for e in $DBS; do [ "${e%%=*}" = "$db" ] && c=${e#*=}; done
+  [ -n "$c" ] || die "no database '$db' (known: $DBS)"
+  why=$(sql_ok "$q") || die "refused: $why"
+  q=$(printf '%s' "$q" | sed -E 's/[[:space:]]+$//; s/;$//')
+  "$DOCKER" exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30s' "$c" \
+    sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -P pager=off -f -' <<<"$q;"
+}
+
+health() {
+  [ -n "$URLS" ] || die "PROD_PEEK_URLS is empty"
+  local u; for u in $URLS; do echo "$(curl -s -o /dev/null -m 15 -w '%{http_code}' "$u" || echo 000) $u"; done
+}
+
+case "${1:-}" in
+  logs) shift; logs "$@" ;;
+  sql) shift; sql "$@" ;;
+  health) health ;;
+  *) die "usage: prod-peek logs <unit> [<since>] | sql [--db <name>] '<select>' | health" ;;
+esac
