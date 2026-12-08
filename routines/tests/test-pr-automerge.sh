@@ -120,4 +120,17 @@ fresh unlisted; pr 26; run other/repo
 fresh none; run ""
 [ $RC = 0 ] && grep -q "no AUTOMERGE repos" "$FAKE/out" && ok "no AUTOMERGE: exit 0, nothing done" || bad "none: $RC $(cat "$FAKE/out")"
 
+
+# One PR (T-96): `pr-automerge <n> -R <repo>` is a session's merge path; it merges or says what is missing.
+fresh one_green; pr 30; pr 31; run "" 30 -R acme/app
+[ "$(cat "$FAKE/merged")" = "30 -R acme/app --squash --match-head-commit $SHA" ] && [ $RC = 0 ] && ok "one PR: green merges only that PR, repo need not be in AUTOMERGE" || bad "one green: $RC $(cat "$FAKE/merged" 2>/dev/null) | $(cat "$FAKE/out")"
+fresh one_red; pr 32 '.statusCheckRollup[0].conclusion = "FAILURE"'; run "" 32 -R acme/app
+[ ! -f "$FAKE/merged" ] && [ $RC = 1 ] && grep -q "acme/app#32: checks not all green" "$FAKE/out" && ok "one PR: red CI refused, exit 1, says why" || bad "one red: $RC $(cat "$FAKE/out")"
+fresh one_body; pr 33 '.body = "x"'; run "" 33 -R acme/app
+[ ! -f "$FAKE/merged" ] && [ $RC = 1 ] && grep -q "lacks: What changed" "$FAKE/out" && ok "one PR: bad body refused with the missing section" || bad "one body: $RC $(cat "$FAKE/out")"
+fresh one_usage; run "" 34
+[ $RC = 64 ] && ok "one PR without -R: usage, exit 64" || bad "usage: $RC"
+fresh one_promo; pr 35 '.baseRefName = "main" | .headRefName = "chore/promote-x"'; run "acme/app:promote" 35 -R acme/app
+grep -q -- "--merge --match-head-commit" "$FAKE/merged" 2>/dev/null && ok "one PR: :promote from AUTOMERGE still applies" || bad "one promo: $(cat "$FAKE/out")"
+
 echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }

@@ -248,3 +248,51 @@ def guard_merge(cmd, cwd, hook_file):
         f'case "$_b" in {body(n, a)}esac; '
         for n, a in calls)
     return f"_ok=1; {checks}[ \"$_ok\" = 1 ] && {{ {cmd}\n}}"
+
+
+# T-96 (2026-12-08): a routine session has one merge path, `pr-automerge <n> -R <owner/repo>`, which checks CI and the
+# PR body itself and says what is missing. A direct merge from a routine worktree is refused outright. The command is
+# split into shell words first, so a merge named inside a quoted string (a commit message, a grep) is not a merge.
+ROUTINE_ROOT = os.environ.get("TOKEN_GUARD_ROUTINE_ROOT") or "/home/claude-agent/work/wt"
+SEPARATORS = {";", "&&", "||", "|", "&", "(", ")", "\n"}
+
+
+def command_words(cmd):
+    """Each simple command in cmd as its list of words (env assignments dropped); None when cmd does not parse."""
+    lex = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+    lex.whitespace_split = True
+    try:
+        toks = list(lex)
+    except ValueError:
+        return None
+    out, cur = [], []
+    for t in toks + [";"]:
+        if t in SEPARATORS:
+            if cur:
+                out.append(cur)
+            cur = []
+        elif cur or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            cur.append(t)
+    return out
+
+
+def is_merge(words):
+    w = [x for x in words if x not in ("command", "exec", "sudo", "-n")]
+    if w[:3] == ["gh", "pr", "merge"]:
+        return True
+    if w[:2] == ["gh", "api"]:
+        rest = " ".join(w[2:])
+        return bool(re.search(r"pulls/\d+/merge\b|/merges\b|" + API_MERGE_GQL, rest))
+    return False
+
+
+def check_routine_merge(cmd, cwd):
+    root = ROUTINE_ROOT.rstrip("/") + "/"
+    if not (cwd.rstrip("/") + "/").startswith(root):
+        return
+    words = command_words(cmd)
+    if words is None:
+        return  # allow-failopen: an unparsable command is left to the other rules
+    if any(is_merge(w) for w in words):
+        deny("a routine session merges only through `pr-automerge <n> -R <owner/repo>`: it checks CI and the PR "
+             "body and merges, or prints exactly what is missing.")

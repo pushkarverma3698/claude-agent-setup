@@ -1,5 +1,8 @@
 #!/bin/bash
 # pr-automerge [--dry-run]   (hourly, pr-automerge.timer)
+# pr-automerge [--dry-run] <n> -R <owner/repo>: the one merge path for a session (T-96; the guard refuses a direct
+#   merge in routine sessions). Applies the same checks to that PR only, whether or not the repo is in AUTOMERGE, and
+#   merges or prints exactly what is missing (exit 0 merged, 1 not merged). `:promote` still comes from AUTOMERGE.
 # Merges finished PRs so nobody has to press the button. Opt-in per repo: AUTOMERGE in /etc/claude-routines/routines.env,
 # space-separated `owner/repo` entries; `owner/repo:promote` also merges promotions into the repo's later bases.
 # The bases come from the token guard's routine-policy.json (bases[0] = integration branch, later ones = promotion
@@ -20,7 +23,13 @@
 # Written by setup-claude-routines on the founder's laptop; edit it there.
 set -uo pipefail
 [ -n "${AUTOMERGE_NO_SUDO:-}" ] || [ "$(id -un)" = claude-agent ] || exec sudo -n -u claude-agent -H "$0" "$@"
-dry=0; [ "${1:-}" = --dry-run ] && dry=1
+dry=0; [ "${1:-}" = --dry-run ] && { dry=1; shift; }
+one=""; one_repo=""
+if [ $# -gt 0 ]; then
+  one=${1#\#}; [ "${2:-}" = -R ] && one_repo=${3:-}
+  [[ "$one" =~ ^[0-9]+$ && "$one_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
+    || { echo "usage: pr-automerge [--dry-run] [<n> -R <owner/repo>]" >&2; exit 64; }
+fi
 ENVF=${AUTOMERGE_ENV:-/etc/claude-routines/routines.env}
 POLICY=${AUTOMERGE_POLICY:-/opt/agent-rules/hooks/routine-policy.json}
 GUARD=${AUTOMERGE_GUARD:-/opt/agent-rules/hooks/token-guard.py}
@@ -31,6 +40,9 @@ rc=0; merged=()
 
 say() { echo "pr-automerge: $*"; }
 [ -n "${AUTOMERGE+x}" ] || { [ ! -f "$ENVF" ] || AUTOMERGE=$(set +u; source "$ENVF" >/dev/null 2>&1; echo "${AUTOMERGE:-}"); }
+if [ -n "$one" ]; then   # one PR: its repo, with :promote only when AUTOMERGE grants it
+  e="$one_repo"; for x in ${AUTOMERGE:-}; do [ "$x" = "$one_repo:promote" ] && e=$x; done; AUTOMERGE=$e
+fi
 [ -n "${AUTOMERGE:-}" ] || { say "nothing to do: no AUTOMERGE repos in $ENVF"; exit 0; }
 [ -r "$POLICY" ] || { say "no policy file $POLICY: merging nothing" >&2; exit 1; }
 
@@ -86,19 +98,23 @@ FIELDS=number,title,isDraft,isCrossRepository,labels,baseRefName,headRefName,hea
 for entry in $AUTOMERGE; do
   repo=${entry%%:*}; promote=0; [ "$entry" = "$repo:promote" ] && promote=1
   bases=$(jq -c --arg r "$repo" '.repos[$r].bases // empty' "$POLICY" 2>/dev/null)
-  [ -n "$bases" ] || { say "skip $repo: not in $POLICY"; continue; }
+  [ -n "$bases" ] || { say "skip $repo: not in $POLICY"; [ -z "$one" ] || rc=1; continue; }
   need=$(jq -r --arg r "$repo" '.repos[$r].status // ""' "$POLICY")
   squash=$(gh api "repos/$repo" --jq 'if .allow_squash_merge then 1 else 0 end' 2>/dev/null) || { say "skip $repo: gh api failed" >&2; rc=1; continue; }
-  prs=$(gh pr list -R "$repo" --state open --limit 100 --json number 2>/dev/null) || { say "skip $repo: gh pr list failed" >&2; rc=1; continue; }
-  for n in $(jq -r '.[].number' <<<"$prs"); do
+  if [ -n "$one" ]; then nums=$one
+  else
+    prs=$(gh pr list -R "$repo" --state open --limit 100 --json number 2>/dev/null) || { say "skip $repo: gh pr list failed" >&2; rc=1; continue; }
+    nums=$(jq -r '.[].number' <<<"$prs")
+  fi
+  for n in $nums; do
     pr=$(gh pr view "$n" -R "$repo" --json "$FIELDS" 2>/dev/null) || { say "$repo#$n: gh pr view failed" >&2; rc=1; continue; }
     if [ "$(jq -r .mergeStateStatus <<<"$pr")" = UNKNOWN ]; then   # GitHub computes it lazily; the first read starts it
       sleep "$PAUSE_S"; pr=$(gh pr view "$n" -R "$repo" --json "$FIELDS" 2>/dev/null) || continue
     fi
     d=$(decide "$repo" "$promote" "$pr" "$bases" "$need" "$squash")
     case "$d" in
-      skip\ *) say "$repo#$n: ${d#skip }" ;;
-      body\ *) say "$repo#$n: green but ${d#body }"
+      skip\ *) say "$repo#$n: ${d#skip }"; [ -z "$one" ] || rc=1 ;;
+      body\ *) say "$repo#$n: green but ${d#body }"; [ -z "$one" ] || rc=1
                notify_once "body-${repo//\//_}-$n-$(jq -r .headRefOid <<<"$pr")" \
                  "Auto-merge held $repo#$n: checks are green but the PR body fails the guard's check. ${d#body token-guard: }" ;;
       merge\ *)
