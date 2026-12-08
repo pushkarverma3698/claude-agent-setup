@@ -34,6 +34,7 @@ jobs:
       - run: bash routines/tests/test-routine-sweep.sh
       - run: python3 routines/tests/test_runs.py
       - run: python3 routines/tests/test_routine_dispatch.py
+      - run: bash routines/tests/test-account-check.sh
       - run: bash routines/tests/test-pr-automerge.sh
       - run: bash routines/tests/test-vps-scripts.sh
       - run: bash routines/tests/test-heavy-slot.sh
