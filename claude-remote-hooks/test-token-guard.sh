@@ -494,4 +494,18 @@ run deny  "$(b 'env -i rm -rf /opt/x')" "env -i before rm -rf"
 run deny  "$(bc "$R" "(cd /tmp/x-a); rm -rf src")" "cd inside a subshell does not move the next rm"
 run deny  "$(bc "$R" "cd /tmp/x-a || rm -rf src")" "rm after a failed cd runs where it started"
 run deny  "$(b "cd /tmp/x-a; cd $R && bash -c 'rm -rf src'")" "bash -c rm -rf inherits the cd"
+# T-96: a routine worktree merges only through pr-automerge; a merge named inside quotes is not a merge.
+export TOKEN_GUARD_ROUTINE_ROOT="$T/wt"; mkdir -p "$T/wt/r"
+rt() { # rt <expect: deny|pass> <command> <label>
+  out=$(printf '%s' "$(bc "$T/wt/r" "$2")" | python3 "$H" 2>&1); rc=$?
+  case "$1" in deny) [ $rc -eq 2 ] && grep -q 'pr-automerge <n>' <<<"$out" ;; pass) [ $rc -eq 0 ] ;; esac \
+    && echo "ok   $1  $3" || { echo "FAIL $1  $3 (rc=$rc)"; fail=1; }
+}
+rt deny "gh pr merge 5 -R solo-co/solo --squash" "routine: direct merge refused with the pr-automerge advice"
+rt deny "cd /tmp && gh pr merge 5" "routine: merge after && refused"
+rt deny "gh api -X PUT repos/solo-co/solo/pulls/5/merge" "routine: api merge refused"
+rt pass "git commit -m 'docs: say gh pr merge is refused'" "routine: commit message naming a merge passes"
+rt pass "grep -n 'gh pr merge' notes.md" "routine: grep for a merge passes"
+rt pass "pr-automerge 5 -R solo-co/solo" "routine: pr-automerge passes"
+unset TOKEN_GUARD_ROUTINE_ROOT
 exit $fail
