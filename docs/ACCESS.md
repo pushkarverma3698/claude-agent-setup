@@ -10,7 +10,7 @@ A row marked **founder grants** is a missing credential: do that step once, then
 | Claude (interactive /login fallback) | `CLAUDE_CONFIG_DIR` per profile | VPS `~/.claude*` | same account | lapses on its own | in place (fallback only) |
 | GitHub | `gh` login | VPS `~/.config/gh/hosts.yml` | `repo`, `workflow`, `read:org`, `gist` | no expiry (OAuth) | in place |
 | GitHub org billing / Actions minutes | none | n/a | org billing admin | n/a | **founder grants:** org Settings, Billing, add a spending limit so CI does not stop on minutes |
-| Telegram notices | `TELEGRAM_BOT_TOKEN` | routines.env | send to the founder chat | none | in place |
+| Telegram notices | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | VPS `/etc/claude-notify.env` (0640 root:claude-agent), read by `claude-notify` | send to the founder chat | none | in place |
 | Google Drive uploads | `rclone` remote `gdrive` | VPS `~/.config/rclone` | Drive file access | refresh token, revoked if unused 6 months | in place |
 | Figma (read-only) | token in `~/.config/figma/figma.env` | VPS | read files | per token setting | in place |
 | Prod database (read-only peeks) | `prod-peek sql` role | VPS, via `routines/bin/prod-peek` | read-only transactions | none | in place |
