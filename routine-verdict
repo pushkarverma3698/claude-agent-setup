@@ -44,6 +44,8 @@
 # ROUTINE_VERDICT_BRANCH_RE (head-branch filter, for tests); ROUTINE_VERDICT_TRACKER (the tracker command, default
 # `tracker` on PATH); ROUTINE_VERDICT_LEDGER (see above); ROUTINE_VERDICT_WORK (/home/claude-agent/work) and ROUTINE_VERDICT_PROFILE_ENV
 # (/usr/local/bin/claude-profile-env) for where the run's Claude session is looked up (tests point them at fakes).
+# ROUTINE_VERDICT_RUNS (/var/lib/claude-routines/runs.jsonl): the run ledger (`runs`, T-91); the routine's newest ended line in
+# the window says whether its run finished, else the session lookup decides. Missing or unreadable = the session lookup.
 # Exit 1 when GitHub could not be read or Telegram did not answer "sent".
 set -uo pipefail
 export GH_PROMPT_DISABLED=1 NO_COLOR=1 LC_ALL=C.UTF-8 2>/dev/null || true
@@ -62,6 +64,7 @@ TRACKER=${ROUTINE_VERDICT_TRACKER:-tracker}
 LEDGER=${ROUTINE_VERDICT_LEDGER:-/home/claude-agent/agent-jobs/founder-actions.md}
 WORK=${ROUTINE_VERDICT_WORK:-/home/claude-agent/work}
 PENV=${ROUTINE_VERDICT_PROFILE_ENV:-/usr/local/bin/claude-profile-env}
+RUNS=${ROUTINE_VERDICT_RUNS:-/var/lib/claude-routines/runs.jsonl}
 
 # Groups come from the routine definitions (2026-10-27; were hard-coded here): a <name>.conf with VERDICT=<group>
 # gives the group, VERDICT_REPOS (tag|owner/repo|bases, bases space separated), VERDICT_CHECKS (repo|check that must
@@ -114,8 +117,11 @@ rc=0
 # ---- jq: first failing rule per PR -----------------------------------------------------------------
 read -r -d '' JQ_RULES <<'JQ'
 def s7: .[0:7];
+# A merged PR is judged on the checks that ran before the merge: the merge itself can start a CI run (2026-12-04, T-47:
+# its failure or cancel, started at or after mergedAt, was printed as the merged PR's proof).
 def norm_rollup:
-  [ (.statusCheckRollup // [])[]
+  (.mergedAt // "") as $merged
+  | [ (.statusCheckRollup // [])[]
     | if .__typename == "StatusContext"
       then {key: .context, name: .context, at: (.startedAt // ""),
             done: ((.state|ascii_upcase) as $s | ($s != "PENDING" and $s != "EXPECTED")),
@@ -126,7 +132,8 @@ def norm_rollup:
             res: (if .status == "COMPLETED" then ((.conclusion // "none")|ascii_downcase) else (.status|ascii_downcase) end),
             nostart: (.status == "COMPLETED" and (.conclusion // "") == "FAILURE"
                       and ((try ((.completedAt|fromdateiso8601) - (.startedAt|fromdateiso8601)) catch 99) < 15))}
-      end ]
+      end
+    | select($merged == "" or .at == "" or .at < $merged) ]
   | group_by(.key) | map(max_by(.at));
 # A GitHub Actions job that "failed" within 15 s never started (2026-10-29: an org's Actions billing). When a local CI runner
 # ran the same ci.yml jobs on this head (status local-ci = success), such a job is not counted against the PR.
@@ -190,7 +197,7 @@ queue_of() { # tag repo group
 # also needs that session to report state=done.
 run_status() { # routine
   local r=$1 conf=$DEFS/$1.conf svc res code ts act profiles repo p rows sess v
-  RUN_OK=0 RUN_WHY="" SESS=""
+  RUN_OK=0 RUN_WHY="" SESS="" LROW=""
   svc=$(systemctl show -p Result,ExecMainStatus,ExecMainExitTimestamp,ActiveState "claude-routine@$r.service" 2>/dev/null)
   [ -n "$svc" ] || { RUN_WHY="$r run NOT VERIFIED (cannot read its systemd unit)"; return; }
   res=$(sed -n 's/^Result=//p' <<<"$svc"); code=$(sed -n 's/^ExecMainStatus=//p' <<<"$svc")
@@ -200,6 +207,22 @@ run_status() { # routine
   elif [ "$res" != success ] || [ "$code" != 0 ]; then RUN_WHY="$r service FAILED (Result=$res, exit $code)"; return
   elif [ -z "$ts" ] || [ "$(date -u -d "$ts" +%s 2>/dev/null || echo 0)" -lt "$(date -u -d "$cutoff" +%s 2>/dev/null || echo 0)" ]
   then RUN_WHY="$r did not run in the last ${HOURS}h (last exit: ${ts:-never})"; return; fi
+
+  # The run ledger (runs.jsonl, T-91) records how each run ended; its newest ended line in the window decides (T-35:
+  # finished runs whose session sat idle, waiting or blocked read as "not finished"). An open or missing line falls
+  # back to the session lookup below (routine-sweep closes lines hourly).
+  LROW=$(jq -R -c --arg r "$r" --arg c "$cutoff" 'fromjson? | select(.routine == $r and (.start // "") >= $c)' "$RUNS" 2>/dev/null \
+         | jq -s -c 'max_by(.start) // empty | select(.end != null and .result != null)' 2>/dev/null)
+  if [ -n "$LROW" ]; then
+    v=$(jq -r '.result' <<<"$LROW")
+    case $v in
+      blocked:limit) RUN_WHY="$r run not finished: session state=blocked (ledger $v)" ;;
+      blocked:login) RUN_WHY="$r run ledger: signed out of Claude" ;;
+      failed:*) RUN_WHY="$r run ledger: failed (${v#failed:})" ;;
+      *) RUN_OK=1 ;;
+    esac
+    return
+  fi
 
   profiles=$(source "$conf" 2>/dev/null; echo "$PROFILE"); repo=$(source "$conf" 2>/dev/null; echo "$REPO")
   rows=""
@@ -237,7 +260,11 @@ OOM_FILE=/sys/fs/cgroup/claude.slice/memory.events
 metrics_of() { # group
   local st end e f p dur k0 k1
   RUN_END="" RUN_DUR="" MEMTXT="" OOM_NOW=""
-  [ -n "${SESS:-}" ] || return 0
+  if [ "$RUN_OK" = 1 ] && [ -n "${LROW:-}" ]; then
+    st=$(date -u -d "$(jq -r .start <<<"$LROW")" +%s 2>/dev/null) && e=$(date -u -d "$(jq -r .end <<<"$LROW")" +%s 2>/dev/null) \
+      && { RUN_END=$(date -u -d "@$e" '+%H:%M UTC'); dur=$(( (e - st) / 60 )); RUN_DUR="$((dur / 60))h $((dur % 60))m"; }
+  fi
+  [ -n "${SESS:-}" ] || { [ -z "${LROW:-}" ] || oom_of "$1"; return 0; }
   st=$(jq -r '(.startedAt/1000)|floor' <<<"$SESS"); p=$(jq -r .profile <<<"$SESS")
   f=$( set +u; source "$PENV" "$p" >/dev/null 2>&1
        echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(jq -r '.cwd' <<<"$SESS" | tr '/.' '--')/$(jq -r .sessionId <<<"$SESS").jsonl" )
@@ -247,6 +274,10 @@ metrics_of() { # group
       && { end=$e; RUN_END=$(date -u -d "@$e" '+%H:%M UTC'); }
   fi
   dur=$(( (end - st) / 60 )); RUN_DUR="$((dur / 60))h $((dur % 60))m"
+  oom_of "$1"
+}
+oom_of() { # group; sets MEMTXT and OOM_NOW
+  local k0 k1
   k1=$(sed -n 's/^oom_kill //p' "$OOM_FILE" 2>/dev/null)
   if [ -n "$k1" ]; then
     k0=$(cat "$STATE_DIR/$1.oom" 2>/dev/null)
@@ -370,6 +401,8 @@ plain_why() { # one entry of why[] -> a sentence a non-engineer can read
     *"session state=blocked"*) echo "it is stopped (usually a Claude usage limit, or it is waiting for an answer)" ;;
     *"session state=working"*|*"session state=running"*) echo "it is still working" ;;
     *"run not finished"*) echo "it has not finished" ;;
+    *"run ledger: failed"*) echo "it ${1#*run ledger: }" ;;
+    *"run ledger: signed out"*) echo "it stopped: Claude is signed out on its account" ;;
     *"0 PRs: queue is empty"*) echo "no tasks were waiting, so nothing was built" ;;
     *"0 PRs although"*) echo "tasks were waiting but the run made no PRs" ;;
     *"0 PRs and the queue could not be read"*) echo "no PRs were made and the task queue could not be read" ;;
@@ -421,7 +454,7 @@ for grp in "${GRPS[@]}"; do
   proj=$(proj_of "$routine")
   stuck=0; case "${RUN_WHY:-}" in *"state=blocked"*) stuck=1;; esac
   norun=0; case "${RUN_WHY:-}" in *"did not run in the last"*|*"no \"routine:"*|*"older than"*) norun=1;; esac
-  crashed=0; case "${RUN_WHY:-}" in *"service FAILED"*) crashed=1;; esac
+  crashed=0; case "${RUN_WHY:-}" in *"service FAILED"*|*"run ledger: "*) crashed=1;; esac
   metrics_of "$grp"
   tracker_blocked "$grp"
   merged=$(jq -r -n --slurpfile recsf <(printf '%s' "$allrecs") --arg since "$SINCE" --argjson max 5 '
