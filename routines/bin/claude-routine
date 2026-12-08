@@ -274,6 +274,18 @@ label="routine: $name $(TZ=UTC date '+%Y-%m-%d %H:%M') UTC"
 task=$(cat "$prompt")
 # DISPATCH_ARG: routine-dispatch names the project a generic routine works on (project-plan, T-94).
 [ -z "${DISPATCH_ARG:-}" ] || { [[ "$DISPATCH_ARG" =~ ^[a-z0-9][a-z0-9-]*$ ]] && task="$task"$'\n\n'"Project: $DISPATCH_ARG"; }
+# >>> budgets
+# Budget envelopes (T-86): $D/budgets.md holds a markdown table | service | monthly cap | owner card |, set once by the
+# founder (caps are money; docs/BUDGETS.md has the format). Its rows go into the prompt so spend inside a cap needs no
+# question and spend at the cap stops. No file, or no rows: the prompt says so and paid calls stay a money question.
+BUDGETS_FILE=${BUDGETS_FILE:-$D/budgets.md}
+rows=$(grep -E '^\|' "$BUDGETS_FILE" 2>/dev/null | grep -viE '^\|[[:space:]]*service[[:space:]]*\|' | grep -vE '^\|[[:space:]:|-]*$' | head -20)
+if [ -n "$rows" ]; then
+  task="$task"$'\n\n'"Budgets (monthly caps, $BUDGETS_FILE): spend inside a cap without asking; at or over a cap, stop that spend and say so in the report."$'\n'"| service | monthly cap | owner card |"$'\n'"$rows"
+else
+  task="$task"$'\n\n'"Budgets: none set ($BUDGETS_FILE). Any new paid call is a money question."
+fi
+# <<< budgets
 [ -z "$GOAL" ] || task="/goal $task Done when: $GOAL"
 # >>> start_job (the test runs this block against a fake claude)
 # 2026-11-30: a first run on an account sat on "stuck on a startup dialog" (job state.json detail), exit 0, no message.
