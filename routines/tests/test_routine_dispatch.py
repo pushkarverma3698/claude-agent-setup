@@ -30,7 +30,7 @@ class Dispatch(unittest.TestCase):
             (t / f).chmod(0o755)
         self.env = dict(os.environ, DISPATCH_CONF_DIR=str(t / "conf"), RUNS_FILE=str(t / "runs.jsonl"),
                         DISPATCH_HOME=str(t / "home"), DISPATCH_TRACKER=str(t / "tracker"),
-                        DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", FAKE_NEXT=str(t / "next"),
+                        DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", DISPATCH_RUNS="true", FAKE_NEXT=str(t / "next"),
                         FAKE_STARTS=str(t / "starts"))
 
     def routine(self, name, prio=None, updated="2026-12-01T00:00Z", dispatch=1, profile="main,alt,alt2"):

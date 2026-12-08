@@ -13,7 +13,7 @@ Each tick:
      P0/P1 rows), then the oldest row. One start per free slot and free account, each on its own account:
      `claude-routine <name>` with DISPATCH_PROFILE=<account>, which then skips its own probe.
 Routines without DISPATCH=1 keep their timer; supervisor, telegram-triage and agent-audit are never dispatched.
-Env (tests): DISPATCH_CONF_DIR, RUNS_FILE, DISPATCH_HOME, DISPATCH_TRACKER, DISPATCH_START, DISPATCH_SLOTS.
+Env (tests): DISPATCH_RUNS, DISPATCH_CONF_DIR, RUNS_FILE, DISPATCH_HOME, DISPATCH_TRACKER, DISPATCH_START, DISPATCH_SLOTS.
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
 import datetime
@@ -29,6 +29,7 @@ LEDGER = Path(os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.json
 HOME = Path(os.environ.get("DISPATCH_HOME") or "/home/claude-agent")
 TRACKER = os.environ.get("DISPATCH_TRACKER") or "tracker"
 START = os.environ.get("DISPATCH_START") or "claude-routine"
+RUNS = os.environ.get("DISPATCH_RUNS") or "runs"
 SLOTS = int(os.environ.get("DISPATCH_SLOTS") or 3)
 LIMIT_HOURS = float(os.environ.get("DISPATCH_LIMIT_HOURS") or 5)
 ACCOUNTS = ("main", "alt", "alt2")
@@ -116,6 +117,11 @@ def main():
     if sys.argv[1:] and not dry:
         print("usage: routine-dispatch [--dry-run]", file=sys.stderr)
         return 64
+    # End the runs that finished since routine-sweep's last hourly close, so their slot and account count as free.
+    try:
+        subprocess.run([RUNS, "close"], capture_output=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"runs close failed ({e}); live runs may be over-counted")
     rows = ledger()
     live = live_runs(rows)
     busy_routines = {r.get("routine") for r in live}
