@@ -36,12 +36,13 @@ elif command -v gtimeout >/dev/null 2>&1; then to() { gtimeout "$@"; }
 else to() { local s="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }; fi
 
 # ---- hook input (JSON on stdin: cwd, source). Optional; a terminal run has none ----
-cwd="$PWD"
+cwd="$PWD"; model="${SESSION_BRIEF_MODEL:-}"
 if [ ! -t 0 ]; then
   in=$(to 1 cat 2>/dev/null || true)
   if [ -n "$in" ] && command -v jq >/dev/null 2>&1; then
     c=$(printf '%s' "$in" | jq -r '.cwd // empty' 2>/dev/null || true)
     [ -n "$c" ] && [ -d "$c" ] && cwd="$c"
+    model=$(printf '%s' "$in" | jq -r '.model // empty' 2>/dev/null || true)
   fi
 fi
 cd "$cwd" 2>/dev/null || { echo "session-brief: cannot enter $cwd"; exit 0; }
@@ -126,6 +127,13 @@ if [ -n "$upstream" ]; then
 fi
 wt=""; [ "$linked" = 1 ] && wt=" (linked worktree)"
 echo "== session-brief: $repo @ $branch$wt | dirty files: $dirty | $sync"
+# Model by role (T-77, decided 2026-12-07): Sonnet builds, Opus reviews and designs. Opus drained the shared limits.
+if [ -n "$model" ]; then
+  case "$model" in
+    *opus*) echo "Model: $model. Opus is for review and design; for a build task switch to Sonnet (/model sonnet) or hand it to a Sonnet builder." ;;
+    *) echo "Model: $model" ;;
+  esac
+fi
 [ "$frc" -ne 0 ] && echo "fetch: failed or timed out (rc=$frc); remote info below may be stale"
 
 # ---- pull, only when safe ----
