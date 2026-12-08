@@ -6,7 +6,8 @@
 #   2 remote     every skill in sync-agent-rules' REMOTE_SKILLS is a directory with SKILL.md (a removed skill broke sync)
 #   3 symlinks   every ~/.claude/skills/* symlink resolves
 #   4 guard      token_guard still lets a chore/promote-* merge into main through, as the ship skill says Claude does
-#   5 remote     (--remote only) ssh founderos-vps: claude-agent's settings.json is valid JSON
+#   5 remote     (--remote only) ssh founderos-vps: claude-agent's settings.json is valid JSON, defaults to bypass and
+#                disables auto mode (T-61: the app switched phone sessions to auto over the server's launch flag)
 #
 # Usage: harness-selftest [--only 1,2,3,4,5] [--remote] [--settings FILE]... [--claude-dir DIR]
 #                         [--sync-script FILE] [--guard-dir DIR] [--host HOST]
@@ -107,9 +108,10 @@ GH
 fi
 
 if want 5; then
-  if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" 'sudo -n -u claude-agent sh -c "jq -e . ~/.claude/settings.json >/dev/null"' 2>&1); then
-    pass "vps-settings" "claude-agent's ~/.claude/settings.json on $HOST is valid JSON"
-  else fail "vps-settings" "$HOST claude-agent settings.json: ${out:0:160}"; fi
+  q='.permissions.defaultMode == \"bypassPermissions\" and .permissions.disableAutoMode == \"disable\"'
+  if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "sudo -n -u claude-agent sh -c 'jq -e \"$q\" ~/.claude/settings.json >/dev/null'" 2>&1); then
+    pass "vps-settings" "claude-agent's settings on $HOST: bypassPermissions, auto mode disabled"
+  else fail "vps-settings" "$HOST claude-agent settings.json is invalid, not bypass, or lets the app switch to auto ${out:0:160}"; fi
 fi
 
 [ "$fails" -eq 0 ] && echo "harness-selftest: all checks passed" || echo "harness-selftest: $fails FAIL"
