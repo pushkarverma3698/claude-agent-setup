@@ -145,6 +145,8 @@ def sync_refusal(repo, n, head, args):
 def check_merge_now(cmd, cwd):
     """The laptop's merge guard (--pr-only): read the PR's base before the command runs. No rewrite, so
     the laptop's permission prompts still see the command. Fails closed in a guarded repo."""
+    if names_merge_only(cmd):
+        return
     for n, margs in merge_calls(cmd):
         u = re.search(r"github\.com/([\w.-]+/[\w.-]+)/pull/\d+", n)
         repo = slug(u.group(1)) if u else repo_of(cmd, cwd)
@@ -205,6 +207,8 @@ def check_merge_now(cmd, cwd):
 def guard_merge(cmd, cwd, hook_file):
     """Prefix `gh pr merge` with a live base check: refuse unless the PR targets its repo's merge base.
     hook_file is token-guard.py itself: the wrapper pipes each PR body to `hook_file --check-body`."""
+    if names_merge_only(cmd):
+        return None
     calls = merge_calls(cmd)
     nums = [n for n, _ in calls]
     if not nums or "token-guard: merge refused" in cmd:
@@ -259,6 +263,7 @@ SEPARATORS = {";", "&&", "||", "|", "&", "(", ")", "\n"}
 
 def command_words(cmd):
     """Each simple command in cmd as its list of words (env assignments dropped); None when cmd does not parse."""
+    cmd = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?(.*?)\n.*?\n\s*\1\s*(?:\n|$)", r"\2\n", cmd, flags=re.S)  # heredoc bodies are text
     lex = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
     lex.whitespace_split = True
     try:
@@ -293,6 +298,26 @@ def check_routine_merge(cmd, cwd):
     words = command_words(cmd)
     if words is None:
         return  # allow-failopen: an unparsable command is left to the other rules
-    if any(is_merge(w) for w in words):
+    if any(is_merge(w) for w in words) or not names_merge_only(cmd):
         deny("a routine session merges only through `pr-automerge <n> -R <owner/repo>`: it checks CI and the PR "
              "body and merges, or prints exactly what is missing.")
+
+
+def names_merge_only(cmd):
+    """True when `gh pr merge` appears in cmd only as text (a commit message, a heredoc, a grep), never as a command.
+    T-96: the merge checks wrapped every command that named a merge, so writing about one was refused."""
+    words = command_words(cmd)
+    if words is None:
+        return False
+    for w in words:
+        if any(w[i:i + 3] == ["gh", "pr", "merge"] for i in range(len(w))):
+            return False  # as separate words anywhere: sudo -u x gh pr merge, timeout 60 gh pr merge, ...
+        if w[0].rsplit("/", 1)[-1] in RUNS_TEXT and any(MERGE_RX.search(x) for x in w):
+            return False  # bash -c '...', ssh host '...', eval: the text runs as a command
+        if any(("$(" in x or "`" in x) and MERGE_RX.search(x) for x in w):
+            return False  # a command substitution runs it
+    return True
+
+
+MERGE_RX = re.compile(r"\bgh\s+pr\s+merge\b")
+RUNS_TEXT = {"bash", "sh", "zsh", "dash", "eval", "ssh", "xargs", "su", "sudo", "env", "timeout", "nohup", "watch"}
