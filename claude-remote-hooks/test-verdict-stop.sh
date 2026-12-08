@@ -13,8 +13,10 @@ run() { # run <block|pass> <final message> <label>; the transcript is on stdin
   python3 "$H" <"$T/in.json" >/dev/null 2>"$T/err"; rc=$?
   case "$1" in
     block) [ $rc -eq 2 ] && grep -q 'Verdict: YES' "$T/err" ;;
+    ask) [ $rc -eq 2 ] && grep -q 'Decide it and carry on, or name the class' "$T/err" ;;
     pass) [ $rc -eq 0 ] && [ ! -s "$T/err" ] ;;
-  esac && echo "ok   $1  $3" || { echo "FAIL $1  $3 (rc=$rc)"; fail=1; }
+  # run sits at the end of a pipe (a subshell), so a variable set here would be lost: leave a file
+  esac && echo "ok   $1  $3" || { echo "FAIL $1  $3 (rc=$rc)"; : >"$T/failed"; }
 }
 edit() { user "fix it"; tool Edit '{"file_path":"a"}'; result; }
 
@@ -37,6 +39,51 @@ ACTIVE=true edit | ACTIVE=true run pass "still none" "stop_hook_active: one bloc
 { user "x"; tool Edit '{"file_path":"a"}'; result; printf '{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"x"}]}}\n'; } | run block "Done." "sidechain rows do not end the turn"
 { user "x"; echo 'not json'; tool Edit '{"file_path":"a"}'; result; } | run block "Done." "a corrupt row is skipped"
 
+# closing questions (T-85): decide and carry on, or name one of the 5 classes
+q() { user "go"; tool Read '{"file_path":"a"}'; result; }
+q | run ask "Two ways to do it:
+1. Keep the cron.
+2. Move to a timer.
+Which do you prefer?" "option menu"
+q | run ask "The fix is ready. Want me to open the PR?" "offer as a question"
+q | run ask "1. Keep it.
+2. Remove it.
+Tell me which one and I will start." "menu with no question mark"
+q | run ask "Done. If you want, I can add a warning too." "offer with no question mark"
+q | run ask "Which one: yes to all three, or not now? Default is yes." "question then a short tail on the same line"
+q | run ask "**Should I merge it?**" "bold question"
+q | run ask "Should I send the PR to review?" "the word send in a sentence names no class"
+q | run ask "Who is the buyer?
+My pick is founders.
+The other option is small shops." "question just above the closing lines"
+q | run pass "money: the VPS upsize costs 6 EUR a month. Should I order it?" "money: named"
+q | run pass "needs access: Vercel token. Can you add it?" "needs access: named"
+q | run pass "**Irreversible:** this drops 105 volumes. Delete them?" "bold irreversible: named"
+q | run pass "Draft is ready.
+1. send: reply to the customer from your inbox, yes or no?" "send: named in a numbered line"
+q | run pass "personal fact: your joining date at the last job?" "personal fact: named"
+q | run pass "Fixed the timer and ran it once." "no question"
+q | run pass "Why did it fail? The token had expired.
+I replaced the lookup.
+Ran it twice.
+Both runs passed." "a question early in the message is not the closing"
+q | run pass 'The log filter is `grep "ok?"` and the URL is https://x.test/a?b=1 now.' "question marks in code and URLs"
+q | run pass 'A reply ending in "Yes?" means the new code is live.' "a quoted question"
+q | run pass 'Run this:
+```
+echo "Should I?"
+```' "a question inside a code block"
+q | run pass "**Is the manual testing done?** No. Two cases are left." "his own question, restated and answered"
+ACTIVE=true q | ACTIVE=true run pass "Which one?" "one block only"
+{ edit; } | run ask "Pushed. Should I merge?
+Verdict: YES" "question above the verdict line"
+{ edit; } | run block "Pushed. Should I merge?" "work turn with a question and no verdict gets both reasons"
+{ edit; } | run ask "Pushed. Should I merge?" "...including the question reason"
+wrap() { q; tool mcp__ccd_turn__wrap_up "$1"; result; }
+wrap '{"recap":"Built.","ask":"Build T-16 here next?"}' | run ask "Built it." "app next-step box asks a question"
+wrap '{"recap":"Built.","ask":"money: order the bigger VPS?"}' | run pass "Built it." "app question names a class"
+wrap '{"recap":"Built."}' | run pass "Built it." "app recap with no question"
+
 # no last_assistant_message: falls back to the transcript's last text
 { edit; say "Done.
 Verdict: YES"; } >"$T/f.jsonl"
@@ -46,4 +93,5 @@ jq -n --arg t "$T/f.jsonl" '{hook_event_name:"Stop",transcript_path:$t}' | pytho
 printf 'not json' | python3 "$H" >/dev/null 2>&1; [ $? -eq 0 ] && echo "ok   pass  malformed input" || { echo "FAIL malformed input"; fail=1; }
 jq -n '{transcript_path:"/nope/x.jsonl",last_assistant_message:"x"}' | python3 "$H" >/dev/null 2>&1
 [ $? -eq 0 ] && echo "ok   pass  missing transcript" || { echo "FAIL missing transcript"; fail=1; }
+[ -e "$T/failed" ] && fail=1
 exit $fail
