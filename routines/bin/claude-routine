@@ -255,13 +255,11 @@ why="Claude's background service for the $(label_of "$profile") account is not r
 class=daemon
 bgd_ready "$profile"
 why="" need="" class=""
-# The shared clone must be clean: every routine run branches from it. Untracked files do not reach the worktree, so
-# they do not count (2026-11-06: an agent's stray pr-258-body.md kept oplify-api from starting for days, notifying hourly).
-[ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] || { class=dirty-clone; why="the shared clone $dir has uncommitted changes"; need="ask a Claude session to clean $dir (or commit the changes), then start the routine."; exit 75; }
-timeout 120 git -C "$dir" fetch --prune --quiet origin || echo "git fetch failed; the worktree may start from an older origin"
-if [ -n "${BASE:-}" ]; then ref=origin/$BASE; else ref=$(git -C "$dir" symbolic-ref --short refs/remotes/origin/HEAD); fi
+# Each run's worktree comes from a bare mirror of origin that nobody edits (routine-worktree mirror, T-97), so a stray
+# file in the shared clone $dir no longer stops a run (2026-11-06: one pr-258-body.md kept oplify-api down for days).
 wt="$W/$name"
-git -C "$dir" worktree add --detach "$wt" "$ref" >/dev/null 2>&1 || { class=worktree; why="git could not create the worktree $wt from $ref"; exit 1; }
+err=$(routine-worktree mirror "$dir" "$wt" "${BASE:-}" 2>&1); mrc=$?
+[ $mrc = 0 ] || { class=git; why="git could not make the worktree $wt: $(tr '\n' ' ' <<<"$err" | cut -c1-160)"; need="nothing unless it repeats; a repeat files a fix card."; exit 1; }
 cd "$wt"
 # claude --bg refuses an untrusted folder, and trust is stored per account. The worktree path is fixed, so this
 # is one entry per account (founder, 2026-10-26).

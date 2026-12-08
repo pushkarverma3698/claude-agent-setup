@@ -1,6 +1,10 @@
 #!/bin/bash
 # routine-worktree add <clone> <path> <branch> <base>   a fresh worktree of <clone> at <path> (under ~/work/wt) on <branch>
 #                                                       cut from <base> (e.g. origin/production); node_modules linked to the clone's
+# routine-worktree mirror <clone> <path> [<base>]      a detached worktree at <path> of origin/<base> (default: origin's HEAD
+#                                                       branch), made from a bare mirror of <clone>'s origin in ~/work/mirrors that
+#                                                       nobody edits, so stray files in the shared clone never stop a run (T-97).
+#                                                       Exit 3 with git's error when the mirror fetch fails.
 # routine-worktree clean <name>                         remove ~/work/wt/<name> and ~/work/wt/<name>-* (a run's lead and builders)
 # routine-worktree sweep <days> <dir>…                  remove each linked worktree (or /opt/review clone) that is older than
 #                                                       <days>, clean, and has no commit missing from GitHub (claude-clutter-clean)
@@ -10,7 +14,8 @@
 # GitHub is never removed: it is moved to ~/work/wt/kept-* and left for a person.
 set -euo pipefail
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
-W=/home/claude-agent/work/wt
+W=${ROUTINE_WT_ROOT:-/home/claude-agent/work/wt}
+M=${ROUTINE_MIRRORS:-/home/claude-agent/work/mirrors}
 stamp=$(date -u +%Y%m%d-%H%M)
 
 unsaved() { # unsaved <dir>: 0 = something here is not on GitHub (uncommitted files, or a commit GitHub does not have)
@@ -55,6 +60,26 @@ keep_aside() { # keep_aside <worktree dir>: out of the way of the next run, stil
 }
 
 case "${1:-}" in
+mirror)
+  [ $# -ge 3 ] && [ $# -le 4 ] || { echo "usage: routine-worktree mirror <clone> <path> [<base>]" >&2; exit 64; }
+  clone=$2 path=$3 base=${4:-}
+  case $path in "$W"/*) ;; *) echo "routine-worktree: path must be under $W" >&2; exit 64;; esac
+  url=$(git -C "$clone" remote get-url origin) || { echo "routine-worktree: $clone has no origin" >&2; exit 64; }
+  m="$M/$(basename "$clone").git"
+  if [ ! -d "$m" ]; then
+    mkdir -p "$M"; git init -q --bare "$m"
+    git -C "$m" remote add origin "$url"
+    git -C "$m" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+  fi
+  git -C "$m" remote set-url origin "$url"
+  err=$(timeout 300 git -C "$m" fetch --prune --quiet origin 2>&1) || { echo "routine-worktree: mirror fetch failed: $(tr '\n' ' ' <<<"$err" | cut -c1-200)" >&2; exit 3; }
+  if [ -z "$base" ]; then
+    base=$(git -C "$m" ls-remote --symref origin HEAD 2>/dev/null | sed -n 's|^ref: refs/heads/\(.*\)\tHEAD$|\1|p')
+    [ -n "$base" ] || base=$(git -C "$clone" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
+  fi
+  git -C "$m" worktree prune
+  git -C "$m" worktree add -q --detach "$path" "origin/$base"
+  ;;
 add)
   [ $# -eq 5 ] || { echo "usage: routine-worktree add <clone> <path> <branch> <base>" >&2; exit 64; }
   clone=$2 path=$3 branch=$4 base=$5
