@@ -1,0 +1,11 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+[Unit]
+Description=Monday weekly review, one Telegram (T-64)
+
+[Timer]
+# 07:00 IST is 01:30 UTC; off the half hour
+OnCalendar=Mon *-*-* 01:23:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

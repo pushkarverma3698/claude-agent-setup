@@ -83,6 +83,7 @@
 #
 #     routine-dispatch.timer            every 10 min: routines/bin/routine-dispatch starts DISPATCH=1 routines with ready rows
 #     account-check.timer               daily 01:07 UTC: routines/bin/account-check, one line per account into the journal and ledger
+#     routine-weekly.timer              Mondays 01:23 UTC (07:00 IST): routines/bin/routine-weekly, one review Telegram (T-64)
 #     routine-autodeploy.timer          every 5 min: routines/bin/routine-autodeploy compares origin/main of this repo and of the
 #                                       overlay with the last good deploy and, when either moved, runs this script ON the VPS
 #                                       (AGENT_RULES_HOST=local) from its own clean checkouts. After one manual run here, a merge
@@ -326,7 +327,7 @@ systemctl daemon-reload
 systemctl enable --now routine-sweep.timer >/dev/null 2>&1
 # VPS housekeeping timers, moved into git 2026-11-02 (they were enabled on the VPS before; arm = enable, and start with the
 # stamp at now, so a re-install never fires a catch-up run). Their files come from routines/bin and routines/systemd above.
-for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge routine-autodeploy routine-dispatch account-check; do arm "$t.timer"; done
+for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge routine-autodeploy routine-dispatch account-check routine-weekly; do arm "$t.timer"; done
 for t in ${OVERLAY_TIMERS:-}; do arm "$t"; echo "  $t (overlay) next: $(systemctl show -p NextElapseUSecRealtime --value "$t")"; done
 echo "  routine-sweep.timer next: $(systemctl show -p NextElapseUSecRealtime --value routine-sweep.timer)"
 settle() { # settle <timer unit> <paused 0|1> <routine name>: arm the timer, or with PAUSED=1 stop and disable it (the drop-in stays)

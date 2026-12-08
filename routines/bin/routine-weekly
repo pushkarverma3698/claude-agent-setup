@@ -1,0 +1,57 @@
+#!/bin/bash
+# routine-weekly [--dry-run]   (Mondays, routine-weekly.timer; agent-setup T-64)
+# One Telegram a week, at most 15 lines, instead of per-merge status messages. Per project (each conf in
+# $ROUTINE_CONF_DIR with TRACKER_REPO set and PAUSED not 1; one line per CODE_REPO+tracker pair):
+#   <project>: <n> PRs merged (last week <m>), <d> rows Done (<d'>), <b> blocked on you (oldest <age>)
+# then "Waiting on you" with up to 3 Blocked rows, oldest first, and at most one question: the oldest Blocked row,
+# which `tracker block` only allows for the 5 ask classes. No outcome number: the outcome-metric card (T-62) was
+# cancelled; add it here when a conf gains OUTCOME_CMD.
+# --dry-run prints the message and sends nothing. Env for tests: ROUTINE_CONF_DIR, WEEKLY_NOW (epoch).
+set -uo pipefail
+[ -n "${WEEKLY_NO_SUDO:-}" ] || [ "$(id -un)" = claude-agent ] || exec sudo -n -u claude-agent -H "$0" "$@"
+dry=0; [ "${1:-}" = --dry-run ] && dry=1
+D=${ROUTINE_CONF_DIR:-/etc/claude-routines}
+now=${WEEKLY_NOW:-$(date +%s)}
+iso() { date -u -d "@$1" +%FT%TZ 2>/dev/null || date -u -r "$1" +%FT%TZ; }
+w1=$(iso $((now - 7*86400))); w2=$(iso $((now - 14*86400))); nowi=$(iso "$now")
+age() { local t; t=$(date -u -d "$1" +%s 2>/dev/null) || { echo "?"; return; }; echo "$(( (now - t) / 86400 ))d"; }
+conf_val() { sed -n "s/^$2=//p" "$1" | tail -1 | tr -d '"'"'"; }
+
+lines=(); blocked=(); seen=" "
+for c in "$D"/*.conf; do
+  [ -f "$c" ] || continue
+  tr_repo=$(conf_val "$c" TRACKER_REPO); [ -n "$tr_repo" ] || continue
+  [ "$(conf_val "$c" PAUSED)" = 1 ] && continue
+  p=$(basename "$c" .conf); code=$(conf_val "$c" CODE_REPO)
+  key="$tr_repo:$(conf_val "$c" TRACKER_PATH):$code"; case "$seen" in *" $key "*) continue ;; esac; seen+="$key "
+  rows=$(tracker list --project "$p" --json 2>/dev/null) || { lines+=("$p: tracker unreadable"); continue; }
+  done1=$(jq --arg a "$w1" '[.[]|select(.status=="Done" and .updated>=$a)]|length' <<<"$rows")
+  done2=$(jq --arg a "$w2" --arg b "$w1" '[.[]|select(.status=="Done" and .updated>=$a and .updated<$b)]|length' <<<"$rows")
+  bl=$(jq -r '[.[]|select(.status=="Blocked")]|sort_by(.asked // .updated)|.[]|"\(.asked // .updated)\t\(.task)\t\(.title)"' <<<"$rows")
+  nb=0; [ -n "$bl" ] && nb=$(wc -l <<<"$bl")
+  m1="?"; m2="?"
+  if [ -n "$code" ]; then
+    m1=$(gh pr list -R "$code" --state merged --search "merged:>=${w1%%T*}" --limit 200 --json number -q length 2>/dev/null || echo "?")
+    m2=$(gh pr list -R "$code" --state merged --search "merged:${w2%%T*}..${w1%%T*}" --limit 200 --json number -q length 2>/dev/null || echo "?")
+  fi
+  l="$p: $m1 PRs merged (last week $m2), $done1 rows Done ($done2)"
+  if [ "$nb" -gt 0 ]; then l+=", $nb blocked on you (oldest $(age "$(head -1 <<<"$bl" | cut -f1)"))"; fi
+  lines+=("$l")
+  while IFS=$'\t' read -r t id title; do [ -n "$id" ] && blocked+=("$t"$'\t'"$p $id: ${title:0:70} ($(age "$t"))"); done <<<"$bl"
+done
+
+msg="Weekly review to ${nowi%%T*}"
+for l in "${lines[@]:0:10}"; do msg+=$'\n'"$l"; done
+[ ${#lines[@]} -gt 10 ] && msg+=$'\n'"+$(( ${#lines[@]} - 10 )) more projects"
+if [ ${#blocked[@]} -gt 0 ]; then
+  mapfile -t sorted < <(printf '%s\n' "${blocked[@]}" | LC_ALL=C sort | cut -f2)
+  msg+=$'\n'"Waiting on you:"
+  for b in "${sorted[@]:0:3}"; do msg+=$'\n'"- $b"; done
+  msg+=$'\n'"Question: ${sorted[0]%% (*}? (oldest ask; answer with tracker unblock)"
+else
+  msg+=$'\n'"Nothing waits on you."
+fi
+msg=$(head -15 <<<"$msg")
+if [ $dry = 1 ]; then printf '%s\n' "$msg"; exit 0; fi
+[[ "$(claude-notify "$msg" 2>&1)" == *sent* ]] || { echo "routine-weekly: send failed" >&2; exit 1; }
+echo "routine-weekly: sent ($(wc -l <<<"$msg") lines)"

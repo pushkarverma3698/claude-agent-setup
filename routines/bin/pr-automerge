@@ -136,7 +136,9 @@ for entry in $AUTOMERGE; do
   done
 done
 
-if [ ${#merged[@]} -gt 0 ]; then
+# Per-merge Telegram is off by default since T-64 (2026-12-08): merges fold into the Monday routine-weekly message.
+# PR_AUTOMERGE_NOTIFY=1 restores it. Held-PR notices (a fix he must make) still go out.
+if [ ${#merged[@]} -gt 0 ] && [ "${PR_AUTOMERGE_NOTIFY:-0}" = 1 ]; then
   msg="Auto-merged ${#merged[@]} PR(s) on green CI:"; for m in "${merged[@]}"; do msg+=$'\n'"- $m"; done
   claude-notify "$msg" >/dev/null 2>&1 || true
 fi
