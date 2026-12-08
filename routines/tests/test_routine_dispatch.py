@@ -27,7 +27,7 @@ class Dispatch(unittest.TestCase):
         (t / "tracker").write_text('#!/bin/bash\n'
             '[ "$1" = free-run ] && { echo "$*" >>"$FAKE_NEXT/freed.log"; cp "$FAKE_NEXT/${@: -1}.after" "$FAKE_NEXT/${@: -1}.json"; '
             'echo "freed T-1 (run $2)"; exit 0; }\ncat "$FAKE_NEXT/${@: -1}.json" 2>/dev/null || echo \'{"next":{"kind":"NONE"}}\'\n')
-        (t / "start").write_text('#!/bin/bash\necho "$1 $DISPATCH_PROFILE" >>"$FAKE_STARTS"\n')
+        (t / "start").write_text('#!/bin/bash\necho "$1 $DISPATCH_PROFILE${DISPATCH_ARG:+ $DISPATCH_ARG}" >>"$FAKE_STARTS"\n')
         (t / "notify").write_text('#!/bin/bash\necho "$1" >>"$FAKE_SENT"\n')
         for f in ("tracker", "start", "notify"):
             (t / f).chmod(0o755)
@@ -143,6 +143,18 @@ class Dispatch(unittest.TestCase):
         self.assertNotEqual(starts[0].split()[1], "main", out)
         self.run_dispatch()
         self.assertEqual(len((self.t / "next" / "freed.log").read_text().splitlines()), 1)   # once per run
+
+    def test_short_queue_gets_one_plan_run_a_day(self):
+        self.routine("a", "P1")   # 1 ready row (< 3)
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main"], out)   # no project-plan conf: no plan run
+        (self.t / "starts").unlink()
+        (self.t / "conf" / "project-plan.conf").write_text("PROFILE=main,alt,alt2\nREPO=x\nDISPATCH=arg\n")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main", "project-plan alt a"], out)
+        (self.t / "starts").unlink()
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main"], out)   # once a day per project
 
     def test_dry_run_starts_nothing(self):
         self.routine("a", "P0")

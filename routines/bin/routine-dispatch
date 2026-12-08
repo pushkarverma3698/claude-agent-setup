@@ -161,11 +161,33 @@ def ready(name):
         print(f"{name}: tracker next failed (exit {p.returncode}): {p.stderr.strip()[:160]}")
         return None
     d = json.loads(p.stdout)
+    READY_COUNT[name] = len(d.get("new") or []) + len(d.get("leftover") or [])
     nxt = d.get("next") or {}
     if nxt.get("kind") not in ("LEFTOVER", "NEW"):
         return None
     row = next((r for k in ("leftover", "new") for r in d.get(k) or [] if r.get("task") == nxt.get("task")), {})
     return (row.get("priority") or "P2", row.get("updated") or "", nxt["task"])
+
+
+READY_COUNT = {}
+PLAN = "project-plan"   # conf in the overlay; its skill files at most 3 cards aimed at the project's outcome metric (T-94)
+PLAN_BELOW = 3
+
+
+def plan_cands(names):
+    """Projects with fewer than PLAN_BELOW ready rows get one plan run a day, after every task run (lowest rank).
+    claude-routine passes DISPATCH_ARG (the project) to the plan session."""
+    pc = CONF_DIR / f"{PLAN}.conf"
+    if not pc.exists() or conf(pc).get("DISPATCH") != "arg" or conf(pc).get("PAUSED") == "1":
+        return []
+    today = datetime.date.today().isoformat()
+    out = []
+    for name in names:
+        n = READY_COUNT.get(name)
+        if n is None or n >= PLAN_BELOW or (STATE / f"dispatch-plan-{name}-{today}").exists():
+            continue
+        out.append(("P9", True, "", PLAN, f"plan {name} ({n} ready)", list(ACCOUNTS), name))
+    return out
 
 
 def main():
@@ -202,14 +224,16 @@ def main():
             continue
         if r:
             allowed = [a for a in (v.get("PROFILE") or ",".join(ACCOUNTS)).split(",") if a]
-            cands.append((r[0], name != "agent-setup", r[1], name, r[2], allowed))
+            cands.append((r[0], name != "agent-setup", r[1], name, r[2], allowed, ""))
         else:
             print(f"{name}: no ready row")
     cands.sort()
+    if PLAN not in busy_routines:
+        cands += plan_cands(sorted(READY_COUNT))[:1]   # one plan run at a time
     print(f"slots free {slots}, accounts free {accounts or 'none'}; "
           + "; ".join(f"{a}: {w}" for a, w in free.items() if w))
-    all_out_notice(free, [f"{c[3]} {c[4]}" for c in cands])
-    for prio, _, _, name, task, allowed in cands:
+    all_out_notice(free, [f"{c[3]} {c[4]}" for c in cands if not c[6]])
+    for prio, _, _, name, task, allowed, arg in cands:
         if slots <= 0:
             print(f"{name}: {task} {prio} waits, no free slot")
             continue
@@ -221,10 +245,13 @@ def main():
             print(f"would start {name} on {acct} for {task} {prio}")
         else:
             print(f"start {name} on {acct} for {task} {prio}")
-            rc = subprocess.run([START, name], env=dict(os.environ, DISPATCH_PROFILE=acct)).returncode
+            rc = subprocess.run([START, name], env=dict(os.environ, DISPATCH_PROFILE=acct, DISPATCH_ARG=arg)).returncode
             if rc:
                 print(f"{name}: claude-routine exit {rc}")
                 continue
+            if arg:
+                STATE.mkdir(parents=True, exist_ok=True)
+                (STATE / f"dispatch-plan-{arg}-{datetime.date.today().isoformat()}").touch()
         accounts.remove(acct)
         slots -= 1
     return 0
