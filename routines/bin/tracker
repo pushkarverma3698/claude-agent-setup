@@ -20,7 +20,9 @@ re-validates it (a claim on a row someone took meanwhile fails with exit 3 inste
 byte-for-byte except the rows a command changed. Config is <project>.conf (a bash fragment) found in $TRACKER_CONF_DIR,
 /etc/claude-routines or $AGENT_OVERLAY_DIR/claude-routines; keys are read in ../../README.md's tracker section.
 A row is HELD while it is active, has a holder and was updated less than LEASE_HOURS ago; an active row past that, or with
-no holder, is a LEFTOVER and must be taken (claim --resume) before any new task. Claiming also writes <git dir>/tracker-claim
+no holder, is a LEFTOVER and must be taken (claim --resume) before any new task, unless it is WAITING: its PR merged as
+"Part of" and that PR's Left names only a wait (deploy, prod, a live run, another task), so there is nothing to build yet.
+`next` lists it, it blocks no claim, verify-after-deploy closes it, and `reopen` after a failed check makes it a leftover. Claiming also writes <git dir>/tracker-claim
 in the worktree, which `check` (push hooks) reads to stop a session whose row someone else took over.
 MAX_BUILDERS (default 3, 0 = no cap) stops a NEW claim while that many rows are held; leftovers are never capped.
 A Not started row is READY only when its criteria column (CRITERIA_COL, default `Acceptance criteria` when the file has it)
@@ -685,6 +687,29 @@ def pr_refs(cfg, body):
     return closes, part, left
 
 
+# T-99: what a merged "Part of" PR's Left says when nothing is left to build; a build verb that opens a clause wins over it
+WAIT_LEFT = re.compile(r"\bafter\b[^.;]{0,20}\b(?:deploy|promotion|release)|\bpost-deploy|\buntil (?:the )?deploy|\bon prod\b"
+                       r"|\bprod (?:outcome|number|check)|\blive (?:row|run)\b|\bwait(?:s|ing)? (?:on|for)\b|\bneeds (?:[\w-]+[ :])?T-\d+", re.I)
+BUILD_LEFT = re.compile(r"(?:^|[.;:]\s+|\b(?:and|then)\s+)(?:add|build|create|finish|fix|implement|make|migrate|move|port|remove|wire|write)\b", re.I)
+
+
+def waits_only(left):
+    return bool(WAIT_LEFT.search(left)) and not BUILD_LEFT.search(left)
+
+
+def waiting_ids(t, prs):
+    """Ids of the leftovers whose row PR merged as "Part of" them with a Left that only waits (see the module docstring)."""
+    merged = {f"#{p['number']}": p for p in prs}
+    out = set()
+    for rec in t.rows():
+        pr = merged.get(t.get(rec, "PR"))
+        if pr and t.state(rec) == "leftover":
+            _, part, left = pr_refs(t.cfg, pr.get("body"))
+            if t.get(rec, t.cfg["ID_COL"]) in part and waits_only(left):
+                out.add(t.get(rec, t.cfg["ID_COL"]))
+    return out
+
+
 def branch_re(cfg, task):
     return re.compile(re.escape(cfg["BRANCH_FMT"]).replace(r"\{num\}", str(task_num(task))).replace(r"\{slug\}", "[^/]*"))
 
@@ -811,6 +836,9 @@ def cmd_next(cfg, a):
     for rec in sorted(t.rows(), key=t.order):
         if t.state(rec) in groups:
             groups[t.state(rec)].append(rec)
+    waiting = waiting_ids(t, prs)
+    groups["waiting"] = [r for r in groups["leftover"] if t.get(r, cfg["ID_COL"]) in waiting]
+    groups["leftover"] = [r for r in groups["leftover"] if t.get(r, cfg["ID_COL"]) not in waiting]
     groups["leftover"].sort(key=lambda r: parse_ts(t.get(r, "Updated")) or old)
     groups["held_wt"] = []
     hold_leftovers(t, cfg, groups, worktree_held(cfg.get("REPO_DIR")))
@@ -836,6 +864,8 @@ def cmd_next(cfg, a):
         print(f"AT CAP {len(capped)} of {cfg['cap']} builders: {', '.join(capped)}")
     for x in d["leftover"]:
         print(f"LEFTOVER {x['task']} | {x['title']} | {x['branch']} | {x['pr']} | {x['next_step']} | stale since {x['stale_since'] or 'unknown'}")
+    for x in d["waiting"]:
+        print(f"WAITING {x['task']} | {x['title']} | {x['pr']} | {x['next_step']}")
     for x in d["held"]:
         if x.get("reason"):
             print(f"HELD {x['task']} | worktree | skip: {x['reason']}")
@@ -890,6 +920,8 @@ def cmd_claim(cfg, a):
     if st == "notready":
         raise Fail(2, f"{task} is not ready: {notready_reason(t, rec)}")
     leftovers = [t.get(r, idc) for r in t.rows() if t.state(r) == "leftover"]
+    waiting = waiting_ids(t, merged_prs(cfg)) if leftovers else set()
+    leftovers = [x for x in leftovers if x not in waiting]
     if st == "new" and leftovers:  # a leftover held by unpushed worktree work is someone's live task, not ours to take
         holds = worktree_held(cfg.get("REPO_DIR"))
         leftovers = [x for x in leftovers if not any(task_in_branch(x, b) for b in holds)]
@@ -964,6 +996,8 @@ def cmd_claim(cfg, a):
             who = t2.get(rec2, "Holder") or "unknown"
             raise Fail(3, f"{task} was taken meanwhile ({s2}, holder {who}); branch {branch} stays claimed and shows up as a leftover in `tracker next`")
         t2.setmany(rec2, Status="Claimed", Holder=holder, Environment=env, Run=run, Branch=branch, Updated=stamp(), Blocker="")
+        if g(idc) in waiting:  # being built again: left on the merged PR, a run that dies would read as waiting and be stranded
+            t2.set(rec2, "PR", "")
         t2.add_cols([AGENT_COL])
         seen = [x.strip() for x in t2.get(rec2, AGENT_COL).split(",") if x.strip()]
         t2.set(rec2, AGENT_COL, ", ".join(seen + [agent] if agent not in seen else seen))  # a resume by another agent adds it
@@ -1324,20 +1358,25 @@ def cmd_unblock(cfg, a):
 
 
 def cmd_reopen(cfg, a):
-    """A Done, Parked or Cancelled row back in the queue. A Done row's branch is merged, so it starts over on a new one; a stopped row
-    with a branch is resumed from it."""
+    """A Done, Parked, Cancelled or waiting row back in the queue. A Done or waiting row's branch is merged, so it starts over on a new
+    one; a stopped row with a branch is resumed from it."""
     note = " ".join((a.note or "").split())
 
     def fn(t):
         rec = need_row(t, a.task)
         st = t.status(rec)
-        if st != "Done" and st not in STOPPED:
-            raise Fail(2, f"{a.task} is {st or 'empty'}, not Done, Parked or Cancelled")
+        waiting = st in ACTIVE and t.get(rec, cfg["ID_COL"]) in waiting_ids(t, merged_prs(cfg))
+        if st != "Done" and st not in STOPPED and not waiting:
+            raise Fail(2, f"{a.task} is {st or 'empty'}, not Done, Parked or Cancelled, and not waiting")
         append_note(t, rec, "Reopened", note)
+        if waiting:  # Updated is stamped so sync, which skips merges older than it, does not put the merged PR back
+            t.setmany(rec, Status="Building", Holder="", Environment="", Run="", Branch="", PR="", Updated=stamp())
+            return True, None
         if st == "Done":
             t.setmany(rec, Branch="", PR="")
         return True, requeue(t, rec)
-    print(requeued("reopened", a.task, *mutate(cfg, f"tracker: reopen {a.task} ({identity(cfg)[2]})", fn)[0]))
+    got = mutate(cfg, f"tracker: reopen {a.task} ({identity(cfg)[2]})", fn)[0]
+    print(requeued("reopened", a.task, *got) if got else f"reopened {a.task}: leftover, `next` offers it first")
 
 
 def stop_task(cfg, a, status):

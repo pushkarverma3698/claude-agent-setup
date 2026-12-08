@@ -1382,5 +1382,73 @@ class Asks(Sandbox):
         self.assertEqual(self.block("--default", "keep it", text="please verify the invoice layout", needs="stakeholder").returncode, 0)
 
 
+class WaitingAfterMerge(Sandbox):
+    """T-99, 2026-12-07 founderos-jobs: 7 rows whose PR merged as "Part of" with only a prod check or an outside dependency left
+    counted as leftovers, so every new claim was refused with "leftover first"."""
+    LEFT = "prod outcome (>= 316 boards per 24 h) is only provable after deploy."
+
+    def merged(self, left=None, task="T-101", **kw):
+        left = left or self.LEFT
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z",
+                                                                  "body": f"Part of {task}\nLeft: {left}\n"}]))
+        kw = {"status": "Building", "PR": "#13", "Next step": left, **kw}
+        self.put([row("T-101", **kw), row("T-102")])
+
+    def next(self):
+        r = self.tracker("next", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_waiting_row_is_listed_as_waiting_and_does_not_block_a_new_claim(self):
+        self.merged()
+        d = self.next()
+        self.assertEqual(([x["task"] for x in d["waiting"]], d["leftover"], d["next"]["task"]), (["T-101"], [], "T-102"))
+        self.assertIn(f"WAITING T-101 | Thing | #13 | {self.LEFT}", self.tracker("next").stdout)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Building")  # verify-after-deploy finds it by this, unchanged
+        r = self.tracker("claim", "T-102")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_real_left_lines_of_2026_12_07_wait(self):
+        waits_only = load_module().waits_only
+        for left in ("one live row answered end to end (needs other-app T-12)",
+                     "7-day prod outcome (no new blocked rows); checked after deploy. "
+                     "Two settings must be filled in the app.",
+                     '">= 60% resolve on prod over 7 days" can only be measured after deploy.',
+                     "re-measure after deploy", "waits on the 2027 figures being published"):
+            self.assertTrue(waits_only(left), left)
+        for left in ("wire up the webhook", "the UI half", "", "add the prod check after deploy",
+                     "route is built; wire the live row callback"):
+            self.assertFalse(waits_only(left), left)
+
+    def test_unbuilt_work_or_an_unmerged_pr_stays_a_leftover(self):
+        for kw in ({"left": "wire up the webhook"}, {"PR": "#14", "Updated": ago(9)}, {"task": "T-999"}):
+            self.merged(**kw)
+            self.assertEqual([x["task"] for x in self.next()["leftover"]], ["T-101"], kw)
+            self.assertEqual(self.tracker("claim", "T-102").returncode, 4, kw)
+
+    def test_claiming_a_waiting_row_drops_the_merged_pr_so_a_dead_run_is_a_leftover(self):
+        self.merged()
+        r = self.tracker("claim", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rows()["T-101"]["PR"], "")
+        got = self.rows()["T-101"]
+        self.put([row("T-101", status="Building", Branch=got["Branch"], Updated=ago(9), **{"Next step": got["Next step"]}), row("T-102")])
+        self.assertEqual([x["task"] for x in self.next()["leftover"]], ["T-101"])
+
+    def test_reopen_after_a_failed_prod_check_makes_it_a_leftover_again(self):
+        self.merged(Branch="feat/t101-thing")
+        r = self.tracker("reopen", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "reopened T-101: leftover, `next` offers it first")
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["Branch"], got["PR"]), ("Building", "", ""))
+        d = self.next()  # sync must not put the merged PR back
+        self.assertEqual(([x["task"] for x in d["leftover"]], d["waiting"], self.rows()["T-101"]["PR"]), (["T-101"], [], ""))
+
+    def test_reopen_still_refuses_an_active_row_that_is_not_waiting(self):
+        self.merged(left="wire up the webhook")
+        self.assertEqual(self.tracker("reopen", "T-101").returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
