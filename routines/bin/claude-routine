@@ -271,7 +271,10 @@ fi
 
 label="routine: $name $(TZ=UTC date '+%Y-%m-%d %H:%M') UTC"
 # GOAL in the conf: a separate small model decides when the run is done, instead of the lead stopping to report.
-task=$(cat "$prompt"); [ -z "$GOAL" ] || task="/goal $task Done when: $GOAL"
+task=$(cat "$prompt")
+# DISPATCH_ARG: routine-dispatch names the project a generic routine works on (project-plan, T-94).
+[ -z "${DISPATCH_ARG:-}" ] || { [[ "$DISPATCH_ARG" =~ ^[a-z0-9][a-z0-9-]*$ ]] && task="$task"$'\n\n'"Project: $DISPATCH_ARG"; }
+[ -z "$GOAL" ] || task="/goal $task Done when: $GOAL"
 # >>> start_job (the test runs this block against a fake claude)
 # 2026-11-30: a first run on an account sat on "stuck on a startup dialog" (job state.json detail), exit 0, no message.
 STUCK_WAIT=${STUCK_WAIT:-30}; STUCK_POLL=${STUCK_POLL:-3}

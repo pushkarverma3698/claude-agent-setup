@@ -27,6 +27,8 @@
 #                   stopped and disabled, and `claude-routine <name>` exits 0 at once. Unset or 0: runs as usual.
 #                   DISPATCH=1 (optional, needs TRACKER_REPO): no fixed timer; routine-dispatch (every 10 min) starts
 #                   it when `tracker next` has a ready row and a slot and an account are free (T-92).
+#                   DISPATCH=arg: no fixed timer and no tracker; routine-dispatch starts it with DISPATCH_ARG=<project>
+#                   (project-plan, T-94: a project with fewer than 3 ready rows, once a day).
 #                   GOAL="<what done looks like>, or stop after N turns" (optional): the session starts as
 #                   `/goal <prompt> Done when: <GOAL>`, so a small model, not the lead, decides when the run is done.
 #                   VERDICT=<group>, VERDICT_AT=HH:MM:SS (UTC), VERDICT_REPOS=("tag|owner/repo|bases" …),
@@ -127,7 +129,7 @@ for c in "$DEFS"/*.conf; do
     [[ "$PROFILE" =~ ^(main|alt|alt2)(,(main|alt|alt2))*$ ]] || { echo "routine $n: PROFILE must be main, alt, alt2 or a comma list of them" >&2; exit 1; }
     [[ -z "${MODE:-}" || "$MODE" == print ]] || { echo "routine $n: MODE must be empty or print" >&2; exit 1; }
     [[ -z "${PAUSED:-}" || "$PAUSED" =~ ^[01]$ ]] || { echo "routine $n: PAUSED must be empty, 0 or 1" >&2; exit 1; }
-    [[ -z "${DISPATCH:-}" || "$DISPATCH" =~ ^[01]$ ]] || { echo "routine $n: DISPATCH must be empty, 0 or 1" >&2; exit 1; }
+    [[ -z "${DISPATCH:-}" || "$DISPATCH" =~ ^([01]|arg)$ ]] || { echo "routine $n: DISPATCH must be empty, 0, 1 or arg" >&2; exit 1; }
     [[ "${DISPATCH:-0}" != 1 || -n "${TRACKER_REPO:-}" ]] || { echo "routine $n: DISPATCH=1 needs TRACKER_REPO" >&2; exit 1; }
     check_goal "$n" "${GOAL:-}" "${MODE:-}" "$DEFS/$n.md" || exit 1
     [[ -n "$REPO" && -n "$SCHEDULE" ]] || { echo "routine $n: REPO and SCHEDULE are required" >&2; exit 1; }
@@ -274,7 +276,7 @@ want="" vwant="" paused_units=""
 for c in /etc/claude-routines/*.conf; do
   [ -e "$c" ] || continue
   n=$(basename "$c" .conf); want="$want $n"
-  { read -r sched; read -r stz; read -r paused; } < <(bash -c 'source "$1"; printf "%s\n%s\n%s\n" "$SCHEDULE" "${SCHEDULE_TZ:-}" "$([ "${DISPATCH:-0}" = 1 ] && echo 1 || echo "${PAUSED:-0}")"' _ "$c")
+  { read -r sched; read -r stz; read -r paused; } < <(bash -c 'source "$1"; printf "%s\n%s\n%s\n" "$SCHEDULE" "${SCHEDULE_TZ:-}" "$([[ "${DISPATCH:-0}" =~ ^(1|arg)$ ]] && echo 1 || echo "${PAUSED:-0}")"' _ "$c")
   dropin=$(/usr/local/bin/routine-schedule --dropin "$sched" "$stz") || { echo "  routine $n: bad SCHEDULE '$sched'" >&2; exit 1; }
   sched_dropin "claude-routine@$n.timer" "$dropin"
   # DISPATCH=1 (T-92): routine-dispatch starts it when it has ready rows, so its fixed timer is off like a paused one.
