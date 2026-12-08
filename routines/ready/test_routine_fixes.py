@@ -413,7 +413,8 @@ class VerdictThreeFacts(unittest.TestCase):
         env = dict(os.environ, PATH=self.fake + ":" + os.environ["PATH"], FAKE=self.fake, ROUTINE_VERDICT_DEFS=self.defs,
                    ROUTINE_VERDICT_STATE=f"{self.d}/state", ROUTINE_VERDICT_NOTIFY=f"{self.fake}/notify",
                    ROUTINE_VERDICT_TRACKER=f"{self.fake}/tracker", ROUTINE_VERDICT_WORK=f"{self.d}/work",
-                   ROUTINE_VERDICT_PROFILE_ENV=f"{self.fake}/profile-env", ROUTINE_VERDICT_LEDGER=f"{self.d}/ledger.md")
+                   ROUTINE_VERDICT_PROFILE_ENV=f"{self.fake}/profile-env", ROUTINE_VERDICT_LEDGER=f"{self.d}/ledger.md",
+                   ROUTINE_VERDICT_RUNS=f"{self.d}/runs.jsonl")
         if dry:
             env["DRY_RUN"] = "1"
         r = subprocess.run([VERDICT, *args], capture_output=True, text=True, env=env)
@@ -530,6 +531,73 @@ class VerdictThreeFacts(unittest.TestCase):
         self.blocked_with_report("Picking T-12 now; Verdict line comes at the end.")
         _, sent = self.run_verdict()
         self.assertIn("1. Finished: no, paused on the Claude usage limit", sent)
+
+    def runs(self, *rows):
+        """Run-ledger lines (T-91): each row is (start_min_ago, end_min_ago or None, result)."""
+        write(f"{self.d}/runs.jsonl", "".join(json.dumps(
+            {"run": f"r{i}", "routine": "demo", "start": self.iso(s), "end": self.iso(e) if e is not None else None,
+             "result": res}) + "\n" for i, (s, e, res) in enumerate(rows)) + "not json\n")
+
+    def test_ledger_ended_run_is_finished_whatever_the_session_state(self):
+        # T-35: a run whose ledger line has ended reads as finished, though its session sits idle or blocked
+        for state, result in (("idle", "idle"), ("blocked", "blocked:needs-you"), ("waiting", "merged"), ("working", "done")):
+            with self.subTest(state=state):
+                self.conf()
+                self.set_session(state)
+                self.runs((300, 280, "merged"), (90, 40, result))
+                _, sent = self.run_verdict()
+                end = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=40)).strftime("%H:%M UTC")
+                self.assertIn(f"1. Finished: yes, ended {end}, took 0h 50m.", sent)
+                os.remove(f"{self.fake}/sent.txt")
+
+    def test_ledger_open_run_falls_back_to_the_session(self):
+        self.conf()
+        self.set_session("working")
+        self.runs((90, None, None))
+        _, sent = self.run_verdict()
+        self.assertIn("1. Finished: no, it is still working", sent)
+
+    def test_ledger_failed_run_says_why_and_asks_for_help(self):
+        self.conf()
+        self.set_session("done")
+        self.set_prs([self.pr(7, "feat: add widget")])
+        self.runs((90, 40, "failed:oom"))
+        _, sent = self.run_verdict()
+        self.assertIn("1. Finished: no, it failed (oom).", sent)
+        self.assertIn("did not run (it failed (oom))", sent)
+
+    def test_ledger_limit_is_paused(self):
+        self.conf()
+        self.set_session("done")
+        self.runs((90, 40, "blocked:limit"))
+        _, sent = self.run_verdict()
+        self.assertIn("1. Finished: no, paused on the Claude usage limit", sent)
+
+    def test_ledger_line_older_than_the_window_is_ignored(self):
+        self.conf()
+        self.set_session("blocked")
+        self.runs((40 * 60, 39 * 60, "merged"))
+        _, sent = self.run_verdict()
+        self.assertIn("1. Finished: no, paused on the Claude usage limit", sent)
+
+    def test_merged_pr_proof_ignores_checks_that_started_at_or_after_the_merge(self):
+        # T-47 (2026-12-04): the merge itself started a CI run; its failure (or cancel) was printed as the proof
+        self.conf()
+        p = self.pr(7, "feat: add widget")
+        merged = p["mergedAt"]
+        after = lambda m: (datetime.datetime.strptime(merged, "%Y-%m-%dT%H:%M:%SZ") + datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        p["statusCheckRollup"] += [
+            {"__typename": "CheckRun", "name": "ci", "workflowName": "test", "status": "COMPLETED", "conclusion": "FAILURE",
+             "startedAt": after(1), "completedAt": after(3)},
+            {"__typename": "CheckRun", "name": "lint", "workflowName": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
+             "startedAt": self.iso(200), "completedAt": self.iso(195)},
+            {"__typename": "CheckRun", "name": "lint", "workflowName": "test", "status": "COMPLETED", "conclusion": "CANCELLED",
+             "startedAt": merged, "completedAt": after(1)}]
+        self.set_prs([p])
+        _, sent = self.run_verdict()
+        self.assertIn("add widget: ci success", sent)
+        self.assertNotIn("failure", sent)
+        self.assertNotIn("cancelled", sent)
 
     def test_unreadable_tracker_is_a_needs_you_item_not_silence(self):
         self.conf("TRACKER_REPO=acme/tracker\n")
