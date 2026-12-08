@@ -54,7 +54,9 @@ merged() { grep -c "^$1 " "$FAKE/merged" 2>/dev/null || echo 0; }
 
 fresh feature; pr 1; run acme/app
 [ "$(cat "$FAKE/merged")" = "1 -R acme/app --squash --match-head-commit $SHA" ] && ok "green feature PR squash-merges, head pinned" || bad "feature: $(cat "$FAKE/merged" 2>/dev/null) | $(cat "$FAKE/out")"
-grep -q 'acme/app#1 beta <- feat/t1-x: feat 1' "$FAKE/notify" && ok "one Telegram lists the merge" || bad "notify: $(cat "$FAKE/notify" 2>/dev/null)"
+[ ! -f "$FAKE/notify" ] && ok "no per-merge Telegram by default (T-64: folds into routine-weekly)" || bad "notify: $(cat "$FAKE/notify")"
+fresh feature; pr 1; PR_AUTOMERGE_NOTIFY=1 run acme/app
+grep -q 'acme/app#1 beta <- feat/t1-x: feat 1' "$FAKE/notify" && ok "PR_AUTOMERGE_NOTIFY=1: one Telegram lists the merge" || bad "notify: $(cat "$FAKE/notify" 2>/dev/null)"
 [ $RC = 0 ] && ok "exit 0" || bad "exit $RC"
 
 # A CANCELLED run replaced by a later run of the same check does not block; anything else red still does.

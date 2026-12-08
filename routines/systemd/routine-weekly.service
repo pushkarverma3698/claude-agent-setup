@@ -1,0 +1,13 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# One Telegram a week: per project PRs merged, rows Done, rows blocked on the founder (routines/bin/routine-weekly, T-64).
+[Unit]
+Description=Weekly review of every routine project
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/routine-weekly
+TimeoutStartSec=10min
