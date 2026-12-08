@@ -1,0 +1,13 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# Starts tracker routines with DISPATCH=1 when they have ready rows and an account and a slot are free (routines/bin/routine-dispatch, T-92).
+[Unit]
+Description=Dispatch ready tracker work to free Claude accounts
+After=network-online.target claude-bgd@main.service claude-bgd@alt.service claude-bgd@alt2.service
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/routine-dispatch
+TimeoutStartSec=20min

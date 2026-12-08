@@ -1,0 +1,9 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+[Unit]
+Description=Every 10 min: start ready tracker routines on free accounts (T-92)
+
+[Timer]
+OnCalendar=*-*-* *:03/10:00
+
+[Install]
+WantedBy=timers.target
