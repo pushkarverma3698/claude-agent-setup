@@ -240,7 +240,23 @@ class Paused(unittest.TestCase):
         r, calls = self.settle(1)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, ["systemctl disable --now claude-routine@demo.timer"])
-        self.assertEqual(r.stdout.strip(), "claude-routine@demo.timer: paused (PAUSED=1 in demo.conf)")
+        self.assertEqual(r.stdout.strip(), "claude-routine@demo.timer: off (PAUSED=1 or DISPATCH=1 in demo.conf)")
+
+    def test_dispatch_one_turns_the_fixed_timer_off(self):
+        # T-92: the line that reads each conf's schedule reports a DISPATCH=1 routine as paused, so settle disables it.
+        import re
+        line = next(l for l in read(self.SETUP).splitlines() if "read -r paused" in l)
+        snippet = re.search(r"bash -c '(.*)' _ \"\$c\"", line).group(1)
+        d = tempfile.mkdtemp()
+        try:
+            for conf, want in (('SCHEDULE="01:30"\nDISPATCH=1\n', "1"), ('SCHEDULE="01:30"\n', "0"),
+                               ('SCHEDULE="01:30"\nPAUSED=1\nDISPATCH=0\n', "1")):
+                with open(f"{d}/c.conf", "w") as f:
+                    f.write(conf)
+                r = subprocess.run(["bash", "-c", snippet, "_", f"{d}/c.conf"], capture_output=True, text=True)
+                self.assertEqual(r.stdout.splitlines()[2], want, conf)
+        finally:
+            shutil.rmtree(d)
 
     def test_setup_arms_an_unpaused_timer(self):
         r, calls = self.settle(0)

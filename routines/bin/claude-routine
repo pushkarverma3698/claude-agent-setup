@@ -214,11 +214,16 @@ done
 
 # The first account with usage left (probe_ok), tried round-robin from the one after the last run's. A single profile is used as is.
 read -ra order <<<"$(rotate "$(cat "$L/last-profile" 2>/dev/null || true)" "${plist[@]}")"
+# routine-dispatch (T-92) already chose an account with headroom from the run ledger: use it as is, no probe.
+if [ -n "${DISPATCH_PROFILE:-}" ]; then
+  case ",$profiles," in *",$DISPATCH_PROFILE,"*) order=("$DISPATCH_PROFILE") ;;
+    *) echo "claude-routine: DISPATCH_PROFILE $DISPATCH_PROFILE is not in $profiles; ignored" >&2; DISPATCH_PROFILE= ;; esac
+fi
 for p in "${order[@]}"; do
   source /usr/local/bin/claude-profile-env "$p"
   # A token file Claude rejects: drop it (CLAUDE_PROFILE_NO_TOKEN, kept for the later sources) and use the login.
   profile_token_check || ! once_today "token-$p" || notify "$(title_of "$name") — you need to: make a new token for the $(label_of "$p") account (claude setup-token) and install it."$'\n'"Claude rejected its token, so the run used the account's login instead ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC})."
-  [ ${#plist[@]} -gt 1 ] || { profile=$p; break; }
+  [ ${#plist[@]} -gt 1 ] && [ -z "${DISPATCH_PROFILE:-}" ] || { profile=$p; break; }
   prc=0; probe_ok || prc=$?
   signin_warn "$p"
   if [ $prc = 0 ]; then profile=$p; break; fi

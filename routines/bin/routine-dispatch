@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""routine-dispatch [--dry-run]   (every 10 min, routine-dispatch.timer; T-92)
+
+Starts tracker routines when they have ready work, instead of one fixed timer slot a day per project. No model call.
+Each tick:
+  1. ready rows: for each /etc/claude-routines/<name>.conf with DISPATCH=1, TRACKER_REPO set and not PAUSED=1,
+     `tracker next --json --project <name>`; ready = next.kind LEFTOVER or NEW (NONE covers empty queue and builder cap).
+  2. accounts: main, alt, alt2, minus any with a live routine run (ledger line with no end, under 6 h old), a limit
+     result in the last DISPATCH_LIMIT_HOURS (5, the usage window), an auth or billing failure in the last hour, or
+     an interactive (phone, Mac) transcript written in the last 30 min. No haiku probe.
+  3. slots: DISPATCH_SLOTS (3: the VPS fits about 3 builder sessions in 7 GB) minus live routine runs.
+  4. order: P0 first, then agent-setup (it fixes the automation, so it keeps the first slot while it has ready
+     P0/P1 rows), then the oldest row. One start per free slot and free account, each on its own account:
+     `claude-routine <name>` with DISPATCH_PROFILE=<account>, which then skips its own probe.
+Routines without DISPATCH=1 keep their timer; supervisor, telegram-triage and agent-audit are never dispatched.
+Env (tests): DISPATCH_CONF_DIR, RUNS_FILE, DISPATCH_HOME, DISPATCH_TRACKER, DISPATCH_START, DISPATCH_SLOTS.
+Written by setup-claude-routines on the founder's laptop; edit it there.
+"""
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CONF_DIR = Path(os.environ.get("DISPATCH_CONF_DIR") or "/etc/claude-routines")
+LEDGER = Path(os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl")
+HOME = Path(os.environ.get("DISPATCH_HOME") or "/home/claude-agent")
+TRACKER = os.environ.get("DISPATCH_TRACKER") or "tracker"
+START = os.environ.get("DISPATCH_START") or "claude-routine"
+SLOTS = int(os.environ.get("DISPATCH_SLOTS") or 3)
+LIMIT_HOURS = float(os.environ.get("DISPATCH_LIMIT_HOURS") or 5)
+ACCOUNTS = ("main", "alt", "alt2")
+NEVER = {"supervisor", "telegram-triage", "agent-audit"}
+LIVE_MAX = 6 * 3600
+INTERACTIVE_MIN = 30 * 60
+
+
+def age(stamp):
+    try:
+        t = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        return (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds()
+    except ValueError:
+        return 10**9
+
+
+def conf(path):
+    """The conf's plain variables, read by bash so quoting and comments work as in claude-routine."""
+    keys = ("PROFILE", "REPO", "TRACKER_REPO", "PAUSED", "DISPATCH")
+    out = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; for k in ' + " ".join(keys)
+                          + '; do printf "%s=%s\\n" "$k" "${!k:-}"; done', "_", str(path)],
+                         capture_output=True, text=True).stdout
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def ledger():
+    try:
+        lines = LEDGER.read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            rows.append(r)
+    return rows
+
+
+def live_runs(rows):
+    return [r for r in rows if not r.get("end") and not r.get("result") and age(r.get("start")) < LIVE_MAX]
+
+
+def account_blocked(acct, rows):
+    """Why this account gets no run now, or ''."""
+    for r in rows:
+        if r.get("account") != acct:
+            continue
+        res, when = r.get("result") or "", r.get("end") or r.get("start")
+        if res.endswith(":limit") and age(when) < LIMIT_HOURS * 3600:
+            return f"limit hit {int(age(when) // 60)} min ago"
+        if res in ("failed:auth", "blocked:login", "failed:billing") and age(when) < 3600:
+            return f"{res} {int(age(when) // 60)} min ago"
+    cfg = HOME / (".claude" if acct == "main" else f".claude-{acct}") / "projects"
+    newest = 0.0
+    if cfg.is_dir():
+        for d in cfg.iterdir():
+            if "-work-wt-" in d.name or "-jobs-" in d.name:   # routine worktrees and job dirs are not people
+                continue
+            for f in d.glob("*.jsonl"):
+                newest = max(newest, f.stat().st_mtime)
+    if newest and time.time() - newest < INTERACTIVE_MIN:
+        return f"interactive session {int((time.time() - newest) // 60)} min ago"
+    return ""
+
+
+def ready(name):
+    """(priority, updated, task) of the routine's next row, or None."""
+    p = subprocess.run([TRACKER, "next", "--json", "--project", name], capture_output=True, text=True, timeout=300)
+    if p.returncode:
+        print(f"{name}: tracker next failed (exit {p.returncode}): {p.stderr.strip()[:160]}")
+        return None
+    d = json.loads(p.stdout)
+    nxt = d.get("next") or {}
+    if nxt.get("kind") not in ("LEFTOVER", "NEW"):
+        return None
+    row = next((r for k in ("leftover", "new") for r in d.get(k) or [] if r.get("task") == nxt.get("task")), {})
+    return (row.get("priority") or "P2", row.get("updated") or "", nxt["task"])
+
+
+def main():
+    dry = sys.argv[1:] == ["--dry-run"]
+    if sys.argv[1:] and not dry:
+        print("usage: routine-dispatch [--dry-run]", file=sys.stderr)
+        return 64
+    rows = ledger()
+    live = live_runs(rows)
+    busy_routines = {r.get("routine") for r in live}
+    free = {a: account_blocked(a, rows) for a in ACCOUNTS}
+    for r in live:
+        free[r.get("account")] = f"routine {r.get('routine')} is running"
+    accounts = [a for a in ACCOUNTS if a in free and not free[a]]
+    slots = max(0, SLOTS - len(live))
+    cands = []
+    for c in sorted(CONF_DIR.glob("*.conf")):
+        name, v = c.stem, conf(c)
+        if name in NEVER or v.get("DISPATCH") != "1" or not v.get("TRACKER_REPO") or v.get("PAUSED") == "1":
+            continue
+        if name in busy_routines:
+            print(f"{name}: a run is live")
+            continue
+        try:
+            r = ready(name)
+        except (subprocess.TimeoutExpired, ValueError) as e:
+            print(f"{name}: tracker next unreadable ({e})")
+            continue
+        if r:
+            allowed = [a for a in (v.get("PROFILE") or ",".join(ACCOUNTS)).split(",") if a]
+            cands.append((r[0], name != "agent-setup", r[1], name, r[2], allowed))
+        else:
+            print(f"{name}: no ready row")
+    cands.sort()
+    print(f"slots free {slots}, accounts free {accounts or 'none'}; "
+          + "; ".join(f"{a}: {w}" for a, w in free.items() if w))
+    for prio, _, _, name, task, allowed in cands:
+        if slots <= 0:
+            print(f"{name}: {task} {prio} waits, no free slot")
+            continue
+        acct = next((a for a in accounts if a in allowed), None)
+        if not acct:
+            print(f"{name}: {task} {prio} waits, no free account in {','.join(allowed)}")
+            continue
+        if dry:
+            print(f"would start {name} on {acct} for {task} {prio}")
+        else:
+            print(f"start {name} on {acct} for {task} {prio}")
+            rc = subprocess.run([START, name], env=dict(os.environ, DISPATCH_PROFILE=acct)).returncode
+            if rc:
+                print(f"{name}: claude-routine exit {rc}")
+                continue
+        accounts.remove(acct)
+        slots -= 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""routines/bin/routine-dispatch against fake confs, a fake tracker, a fake ledger and a fake claude-routine. No network.
+Usage: python3 routines/tests/test_routine_dispatch.py"""
+import datetime
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+DISPATCH = Path(__file__).resolve().parent.parent / "bin" / "routine-dispatch"
+
+
+def iso(minutes_ago):
+    t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes_ago)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Dispatch(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = self.t = Path(self.tmp.name)
+        for d in ("conf", "next", "home"):
+            (t / d).mkdir()
+        (t / "tracker").write_text('#!/bin/bash\ncat "$FAKE_NEXT/${@: -1}.json" 2>/dev/null || echo \'{"next":{"kind":"NONE"}}\'\n')
+        (t / "start").write_text('#!/bin/bash\necho "$1 $DISPATCH_PROFILE" >>"$FAKE_STARTS"\n')
+        for f in ("tracker", "start"):
+            (t / f).chmod(0o755)
+        self.env = dict(os.environ, DISPATCH_CONF_DIR=str(t / "conf"), RUNS_FILE=str(t / "runs.jsonl"),
+                        DISPATCH_HOME=str(t / "home"), DISPATCH_TRACKER=str(t / "tracker"),
+                        DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", FAKE_NEXT=str(t / "next"),
+                        FAKE_STARTS=str(t / "starts"))
+
+    def routine(self, name, prio=None, updated="2026-12-01T00:00Z", dispatch=1, profile="main,alt,alt2"):
+        (self.t / "conf" / f"{name}.conf").write_text(
+            f'PROFILE={profile}\nREPO={name}\nTRACKER_REPO=o/t\nDISPATCH={dispatch}\n')
+        if prio:
+            (self.t / "next" / f"{name}.json").write_text(json.dumps(
+                {"next": {"kind": "NEW", "task": f"T-{name}"},
+                 "new": [{"task": f"T-{name}", "priority": prio, "updated": updated}], "leftover": []}))
+
+    def ledger(self, *rows):
+        (self.t / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def run_dispatch(self, *a):
+        p = subprocess.run([str(DISPATCH), *a], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        try:
+            starts = (self.t / "starts").read_text().splitlines()
+        except FileNotFoundError:
+            starts = []
+        return starts, p.stdout
+
+    def test_two_highest_start_on_two_free_accounts(self):
+        self.routine("low", "P2")
+        self.routine("top", "P0")
+        self.routine("mid", "P1")
+        self.ledger({"run": "x", "start": iso(60), "end": iso(30), "account": "alt2", "result": "failed:limit"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["top main", "mid alt"], out)
+        self.assertIn("low: T-low P2 waits, no free slot", out)
+
+    def test_limit_skipped_until_reset(self):
+        self.routine("a", "P1")
+        self.ledger({"run": "x", "start": iso(400), "end": iso(360), "account": "main", "result": "failed:limit"},
+                    {"run": "y", "start": iso(100), "end": iso(90), "account": "alt", "result": "blocked:limit"})
+        starts, _ = self.run_dispatch()
+        self.assertEqual(starts, ["a main"])   # main's limit is past the 5 h window, alt's is not
+
+    def test_no_ready_row_no_session(self):
+        self.routine("a")
+        self.routine("b")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [])
+        self.assertIn("a: no ready row", out)
+
+    def test_live_run_takes_slot_account_and_routine(self):
+        self.routine("a", "P0")
+        self.routine("b", "P1")
+        self.ledger({"run": "x", "start": iso(20), "end": None, "result": None, "routine": "a", "account": "main"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["b alt"], out)   # 2 slots - 1 live; main busy; a already running
+
+    def test_interactive_session_and_profile_limits(self):
+        self.routine("a", "P0", profile="main,alt")
+        p = self.t / "home" / ".claude" / "projects" / "-home-claude-agent-work"
+        p.mkdir(parents=True)
+        (p / "s.jsonl").write_text("{}\n")
+        wt = self.t / "home" / ".claude-alt" / "projects" / "-home-claude-agent-work-wt-a"
+        wt.mkdir(parents=True)
+        (wt / "s.jsonl").write_text("{}\n")   # a routine worktree is not a person
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a alt"], out)
+
+    def test_agent_setup_first_within_priority_and_skips(self):
+        self.routine("older", "P1", updated="2026-11-01T00:00Z")
+        self.routine("agent-setup", "P1", updated="2026-12-07T00:00Z")
+        self.routine("supervisor", "P0")
+        self.routine("timer-only", "P0", dispatch=0)
+        self.env["DISPATCH_SLOTS"] = "1"
+        starts, _ = self.run_dispatch()
+        self.assertEqual(starts, ["agent-setup main"])
+
+    def test_dry_run_starts_nothing(self):
+        self.routine("a", "P0")
+        starts, out = self.run_dispatch("--dry-run")
+        self.assertEqual(starts, [])
+        self.assertIn("would start a on main for T-a P0", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
