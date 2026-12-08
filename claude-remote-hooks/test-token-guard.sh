@@ -382,19 +382,19 @@ printf '%s' '{"repos":{"acme/widgets":{"bases":["main"],"branch":"^task/w("},"ac
 TOKEN_GUARD_POLICY="$T/badrx.json" d allow "" "task acme/widgets#9, new" "entry with a broken regex dropped, hook does not crash" --pr-only
 TOKEN_GUARD_POLICY="$T/badrx.json" d allow "" "task acme/quote#9, new" "entry with a quote in a base dropped" --pr-only
 TOKEN_GUARD_POLICY="$T/nope.json" d allow "" "task acme/widgets#9, new" "repo absent from every policy untouched" --pr-only
-# no waiting inside a session (2026-11-04): both machines
+# waits are not the guard's business (T-96, 2026-12-08): the harness runs long commands in the background itself
 w() { jq -cn --arg c "$1" --argjson bg "${2:-false}" '{hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:$c,run_in_background:$bg}}'; }
 for a in "" --pr-only; do
   H_ARGS=$a
   wr() { out=$(printf '%s' "$2" | python3 "$H" $H_ARGS 2>/dev/null); rc=$?
     { [ "$1" = deny ] && [ $rc -eq 2 ]; } || { [ "$1" = allow ] && [ $rc -eq 0 ]; } && echo "ok   $1  $3 ${H_ARGS}" || { echo "FAIL $1  $3 ${H_ARGS} (rc=$rc)"; fail=1; }; }
-  wr deny  "$(w 'sleep 60')" "sleep 60"
-  wr deny  "$(w 'sleep 5m')" "sleep 5m"
-  wr deny  "$(w 'sleep 40; curl x; sleep 40')" "sleeps add up"
-  wr deny  "$(w 'gh pr checks 12 --watch --fail-fast')" "gh pr checks --watch"
-  wr deny  "$(w 'gh pr checks 12 -R a/b --watch > /tmp/x 2>&1')" "gh pr checks --watch to a file, still foreground"
-  wr deny  "$(w 'gh run watch 99 --exit-status')" "gh run watch"
-  wr deny  "$(w 'until gh pr checks 3; do sleep 20; done')" "poll loop with a short sleep"
+  wr allow "$(w 'sleep 60')" "sleep 60"
+  wr allow "$(w 'sleep 5m')" "sleep 5m"
+  wr allow "$(w 'sleep 40; curl x; sleep 40')" "sleeps add up"
+  wr allow "$(w 'gh pr checks 12 --watch --fail-fast')" "gh pr checks --watch"
+  wr allow "$(w 'gh pr checks 12 -R a/b --watch > /tmp/x 2>&1')" "gh pr checks --watch to a file, still foreground"
+  wr allow "$(w 'gh run watch 99 --exit-status')" "gh run watch"
+  wr allow "$(w 'until gh pr checks 3; do sleep 20; done')" "poll loop with a short sleep"
   wr allow "$(w 'gh pr checks 12 --watch --fail-fast > /tmp/x 2>&1' true)" "CI watch in the background"
   wr allow "$(w 'sleep 600' true)" "long sleep in the background"
   wr allow "$(w 'sleep 600 && curl x &')" "detached with a trailing &"
@@ -507,5 +507,18 @@ rt deny "gh api -X PUT repos/solo-co/solo/pulls/5/merge" "routine: api merge ref
 rt pass "git commit -m 'docs: say gh pr merge is refused'" "routine: commit message naming a merge passes"
 rt pass "grep -n 'gh pr merge' notes.md" "routine: grep for a merge passes"
 rt pass "pr-automerge 5 -R solo-co/solo" "routine: pr-automerge passes"
+unset TOKEN_GUARD_ROUTINE_ROOT
+# T-96 part 2: text that names a merge is not a merge; real merges still get the checks
+m="gh pr merge"
+run allow "$(b "git commit -m 'docs: why $m is refused'")" "commit message naming a merge: no merge wrapper"
+run allow "$(b "cat > n.md <<'EOF'
+$m 5
+EOF")" "heredoc naming a merge: no merge wrapper"
+run wrap  "$(bc "$T/wt-none" "sudo -u x $m 5 -R solo-co/solo --squash")" "merge behind sudo -u still wrapped"
+head -c 40000 /dev/urandom | tr -c 'x' '\n' >"$T/shot.png"
+run allow "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$T\",\"tool_input\":{\"file_path\":\"$T/shot.png\"}}" "PNG read is not counted as lines"
+export TOKEN_GUARD_ROUTINE_ROOT="$T/wt"
+rt deny "bash -c '$m 5 -R solo-co/solo'" "routine: merge inside bash -c refused"
+rt deny "x=\$($m 5 -R solo-co/solo)" "routine: merge in a command substitution refused"
 unset TOKEN_GUARD_ROUTINE_ROOT
 exit $fail

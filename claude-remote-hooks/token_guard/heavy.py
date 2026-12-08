@@ -3,7 +3,7 @@ in the same shell, so `cd` and exit codes survive. Only a command word counts: `
 that says `npm test` must not wait behind a test run. Hidden in `bash -c '...'` or `ssh host '...'` it is not seen."""
 import re
 
-from .waits import code_only
+from .common import code_only
 
 SLOT = "/usr/local/bin/heavy-slot"
 HEAVY = re.compile(
