@@ -29,6 +29,7 @@ cat >"$T/bin/runs" <<'EOS'
 echo "$*" >>"$FAKE/runs.log"; exit "$(cat "$FAKE/runs_rc" 2>/dev/null || echo 0)"
 EOS
 command -v timeout >/dev/null || printf '#!/bin/bash\nshift; exec "$@"\n' >"$T/bin/timeout"   # macOS has none
+printf '#!/bin/bash\ncat >>"${FC_IN:-/dev/null}"\n' >"$T/bin/failure-classes"; printf '#!/bin/bash\nexit 0\n' >"$T/bin/journalctl"
 cat >"$T/claude" <<'EOS'
 #!/bin/bash
 [ "$1 $2 $3" = "agents --json --all" ] && cat "$FAKE/agents.json"

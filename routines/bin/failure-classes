@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""failure-classes: turn repeated run failures into one fix card per class (T-93).
+
+  failure-classes [--dry-run] [--state FILE] [--project agent-setup] < lines
+  failure-classes --classify < lines        print "<class>\t<line>" only; files nothing
+
+Each input line is one failure: a journal line (`journalctl -o short-iso`, so it starts with its time) or a ledger row
+rendered by routine-sweep as "<end ISO> <routine> <result>: <why>". Each line gets a class (table below; first match wins;
+no match is 'unclassified'). The state file keeps every event for 14 days, so a line seen twice (overlapping sweeps) counts
+once. For each class:
+  - 2nd event within 7 days: one agent-setup card, P1 (`tracker add`), with the raw lines;
+  - every later event: a note on that card with the date and the 7-day count (`tracker note`);
+  - 5th event within 7 days: the card goes to P0 (`tracker set`), once.
+Nothing is sent to Telegram; the cards reach the founder in the Monday review.
+Expected events are not failures and are dropped: an account at its usage limit (the dispatcher moves on, T-92/T-98).
+Env (tests): FAILURE_STATE, FAILURE_TRACKER (tracker command), FAILURE_NOW (epoch).
+Written by setup-claude-routines on the founder's laptop; edit it there.
+"""
+import hashlib, json, os, re, subprocess, sys, time
+from datetime import datetime, timezone
+
+IGNORE = re.compile(r"failed:limit|usage limit|out of (extra )?usage|hit (your|the) limit", re.I)
+CLASSES = [  # (class or template with \1, pattern)
+    (r"guard-deny:\1", r"BLOCKED by ([a-z0-9-]+)"),
+    ("guard-deny:permission", r"Permission to use .* (has been )?denied"),
+    ("ci-billing", r"failed:billing|billing|spending limit|payment (is )?required|recent account payments"),
+    ("gh-quota", r"API rate limit|secondary rate limit|rate limit exceeded|gh.*quota"),
+    ("commitlint", r"commitlint"),
+    ("apify-token", r"apify"),
+    ("auth-expired", r"failed:auth|signed out|not logged in|please run /login|401|invalid (api )?(key|token)|token (has )?expired"),
+    ("probe", r"probe|no (claude )?account .*answered|skipp(ing|ed) .*account"),
+    ("dirty-clone", r"dirty|uncommitted changes|refus\w+ .*clone"),
+    (r"ci-red:\1", r"CI red: ([A-Za-z0-9 _./-]+?)(?: on | \(|$)"),
+    ("test-flaky", r"flaky|timed out|timeout"),
+    ("access", r"blocked:access|needs sudo|no access"),
+    ("did-not-start", r"did not start|not started"),
+]
+TS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
+WEEK, KEEP = 7 * 86400, 14 * 86400
+
+
+def slug(s):
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:40]
+
+
+def classify(line):
+    if IGNORE.search(line):
+        return None
+    for name, pat in CLASSES:
+        m = re.search(pat, line, re.I)
+        if m:
+            return name.replace("\\1", slug(m.group(1))) if "\\1" in name else name
+    return "unclassified"
+
+
+def when(line, now):
+    m = TS.match(line)
+    if not m:
+        return now
+    return datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+
+
+def main(argv):
+    dry = "--dry-run" in argv
+    project = argv[argv.index("--project") + 1] if "--project" in argv else "agent-setup"
+    state_path = argv[argv.index("--state") + 1] if "--state" in argv else os.environ.get(
+        "FAILURE_STATE", os.path.expanduser("~/.cache/failure-classes/state.json"))
+    tracker = os.environ.get("FAILURE_TRACKER", "tracker").split()
+    now = float(os.environ.get("FAILURE_NOW") or time.time())
+    lines = [l.rstrip("\n") for l in sys.stdin if l.strip()]
+    if "--classify" in argv:
+        for l in lines:
+            print(f"{classify(l) or 'ignored'}\t{l}")
+        return 0
+    try:
+        st = json.load(open(state_path))
+    except (OSError, ValueError):
+        st = {"seen": {}, "classes": {}}
+    for h, t in list(st["seen"].items()):
+        if now - t > KEEP:
+            del st["seen"][h]
+    rc = 0
+
+    def run(*args):
+        cmd = tracker + [args[0], "--project", project, *args[1:]]
+        if dry:
+            print("would run:", " ".join(cmd))
+            return ""
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        if p.returncode:
+            raise RuntimeError(f"{' '.join(cmd[:3])} failed: {(p.stderr or p.stdout).strip()[-200:]}")
+        return p.stdout
+
+    for line in lines:
+        cls = classify(line)
+        if not cls:
+            continue
+        h = hashlib.sha1(line.encode()).hexdigest()[:16]
+        if h in st["seen"]:
+            continue
+        t = when(line, now)
+        c = st["classes"].setdefault(cls, {"task": None, "p0": False, "events": []})
+        c["events"] = [e for e in c["events"] if now - e["t"] <= KEEP] + [{"t": t, "line": line[:300]}]
+        n = sum(1 for e in c["events"] if now - e["t"] <= WEEK)
+        day = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
+        try:
+            if n >= 2 and not c["task"]:
+                raw = "\n".join(f"  {e['line']}" for e in c["events"][-5:])
+                notes = (f"Problem: run failure class '{cls}' repeated {n} times in 7 days; nothing fixes a repeat by itself.\n"
+                         f"Raw lines:\n{raw}\n"
+                         f"Done when: the cause is fixed and the class does not appear for 7 days.\n"
+                         f"Source: failure-classes (T-93); each further repeat adds a note here.")
+                out = run("add", "--type", "bug", "--priority", "P0" if n >= 5 else "P1", "--notes", notes,
+                          f"Repeated run failure: {cls}")
+                m = re.search(r"T-\d+", out)
+                c["task"] = m.group(0) if m else ("T-dry" if dry else None)
+                c["p0"] = n >= 5
+                print(f"failure-classes: {cls}: {n} in 7 d, filed {c['task']}")
+            elif c["task"]:
+                run("note", c["task"], f"repeat {day}: {n} in 7 d ({cls}): {line[:200]}")
+                if n >= 5 and not c["p0"]:
+                    run("set", c["task"], "--field", "Priority", "--value", "P0")
+                    c["p0"] = True
+                print(f"failure-classes: {cls}: {n} in 7 d, noted {c['task']}")
+            else:
+                print(f"failure-classes: {cls}: first in 7 d")
+        except RuntimeError as e:  # leave the line unseen, so the next sweep tries again
+            c["events"].pop()
+            print(f"failure-classes: {e}", file=sys.stderr)
+            rc = 1
+            continue
+        st["seen"][h] = t
+    if not dry:
+        os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
+        tmp = state_path + ".tmp"
+        json.dump(st, open(tmp, "w"))
+        os.replace(tmp, state_path)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

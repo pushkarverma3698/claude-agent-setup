@@ -1,0 +1,38 @@
+#!/bin/bash
+# Tests routines/bin/failure-classes with a fake tracker. No network.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd); FC="$HERE/../bin/failure-classes"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+cat >"$T/tracker" <<'X'
+#!/bin/bash
+echo "$*" >>"$CALLS"; [ "$1" = add ] && echo "added T-900"; exit 0
+X
+chmod +x "$T/tracker"
+export CALLS="$T/calls" FAILURE_TRACKER="$T/tracker" FAILURE_STATE="$T/st.json" FAILURE_NOW=$(date -u -d 2026-12-07T12:00:00 +%s)
+fail=0; ok() { echo "ok  $1"; }; no() { echo "FAIL $1"; fail=1; }
+cls() { printf '%s\n' "$1" | python3 "$FC" --classify | cut -f1; }
+for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: probe said signed in? no account answered" \
+         "apify-token|2026-12-01T01:00:00 founderos-jobs failed:unknown: Job sweep failed: Apify token invalid" \
+         "commitlint|commitlint: subject may not be empty" \
+         "ci-billing|2026-12-01T01:00:00 x failed:billing: recent account payments have failed" \
+         "gh-quota|API rate limit exceeded for user" \
+         "guard-deny:token-guard|BLOCKED by token-guard: foreground CI watch" \
+         "ci-red:promotion-gate|CI red: Promotion gate on beta" \
+         "auth-expired|2026-12-01T01:00:00 bh failed:auth: signed out" \
+         "ignored|2026-12-01T01:00:00 bh failed:limit: usage limit" \
+         "unclassified|something odd happened"; do
+  want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"
+done
+l() { printf '2026-12-0%sT0%s:00:00 founderos-jobs failed:unknown: Job sweep failed: Apify token invalid\n' "$1" "$1"; }
+l 1 | python3 "$FC" >/dev/null; [ ! -s "$CALLS" ] && ok "1st: no card" || no "1st filed"
+l 2 | python3 "$FC" >/dev/null; [ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q "P1" "$CALLS" && ok "2nd: one P1 card" || no "2nd: $(cat "$CALLS")"
+l 2 | python3 "$FC" >/dev/null; [ "$(grep -cE "^(add|note)" "$CALLS")" = 1 ] && ok "same line again: ignored" || no "dup counted"
+l 3 | python3 "$FC" >/dev/null; [ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q '^note --project agent-setup T-900 repeat 2026-12-03: 3 in 7 d' "$CALLS" && ok "3rd: note, no new card" || no "3rd: $(cat "$CALLS")"
+{ l 4; l 5; } | python3 "$FC" >/dev/null; [ "$(grep -c '^set .*P0' "$CALLS")" = 1 ] && ok "5th: P0 once" || no "5th: $(cat "$CALLS")"
+l 6 | python3 "$FC" >/dev/null; [ "$(grep -c '^set' "$CALLS")" = 1 ] && ok "6th: no 2nd P0 set" || no "6th"
+: >"$CALLS"; printf '2026-11-20T01:00:00 x commitlint failed\n2026-12-07T01:00:00 x commitlint failed\n' | python3 "$FC" >/dev/null
+[ ! -s "$CALLS" ] && ok "repeats 17 days apart: no card" || no "old repeat filed"
+printf '2026-12-07T02:00:00 x commitlint failed\n' | FAILURE_TRACKER=false python3 "$FC" >/dev/null 2>&1; r=$?
+printf '2026-12-07T02:00:00 x commitlint failed\n' | python3 "$FC" >/dev/null
+[ $r = 1 ] && grep -q '^add' "$CALLS" && ok "tracker failure: exit 1, retried next time" || no "retry r=$r $(cat "$CALLS")"
+exit $fail
