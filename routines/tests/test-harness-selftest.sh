@@ -72,4 +72,14 @@ tr6 old 2026-12-08T06:52:00Z auto
 PATH="$T/bin:$PATH" chk fail "a session recorded auto after the sync (pre-sync process still live)" --only 6 --remote
 tr6 old 2026-12-08T07:30:00Z bypassPermissions
 PATH="$T/bin:$PATH" chk pass "that session resumed in bypass after a restart" --only 6 --remote
+# check 7: VPS hooks match origin/main of the guard repo (HS_HOST=localhost runs the remote side here)
+git init -q -b main "$T/up7"; mkdir -p "$T/up7/claude-remote-hooks/token_guard" "$T/hooks7/token_guard"
+echo a >"$T/up7/claude-remote-hooks/token-guard.py"; echo b >"$T/up7/claude-remote-hooks/token_guard/rm.py"
+git -C "$T/up7" add -A; git -C "$T/up7" -c user.email=t@t -c user.name=t commit -qm a; git clone -q "$T/up7" "$T/c7"
+cp "$T/up7/claude-remote-hooks/token-guard.py" "$T/hooks7/"
+HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk fail "VPS lacks token_guard/rm.py from origin/main" --only 7 --guard-dir "$T/c7/claude-remote-hooks"
+cp "$T/up7/claude-remote-hooks/token_guard/rm.py" "$T/hooks7/token_guard/"
+HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk pass "VPS hooks match origin/main" --only 7 --guard-dir "$T/c7/claude-remote-hooks"
+echo c >"$T/up7/claude-remote-hooks/token_guard/rm.py"; git -C "$T/up7" -c user.email=t@t -c user.name=t commit -qam b
+HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk fail "origin/main moved on, VPS (and the clone) did not" --only 7 --guard-dir "$T/c7/claude-remote-hooks"
 exit $fail
