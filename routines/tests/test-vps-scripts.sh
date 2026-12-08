@@ -43,6 +43,7 @@ m=755; while [ $# -gt 2 ]; do case "$1" in -m) m=$2; shift 2;; -o|-g) echo "owne
 mkdir -p "$(dirname "$2")" && cp "$1" "$2" && chmod "$m" "$2"
 EOS
 printf '#!/bin/bash\nexit 0\n' >"$T/bin/chown"   # not root; claude-agent does not exist here
+printf '#!/bin/bash\necho "usermod $*" >>"$CALLS"\n' >"$T/bin/usermod"; chmod +x "$T/bin/usermod"
 chmod +x "$T/bin/"*
 
 printf 'AGENT_RULES_HOST=fake\n' >"$T/env"
