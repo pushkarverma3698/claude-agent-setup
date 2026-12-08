@@ -12,8 +12,11 @@ Each tick:
   4. order: P0 first, then agent-setup (it fixes the automation, so it keeps the first slot while it has ready
      P0/P1 rows), then the oldest row. One start per free slot and free account, each on its own account:
      `claude-routine <name>` with DISPATCH_PROFILE=<account>, which then skips its own probe.
+  5. every account out of usage with work waiting: one Telegram line per UTC day with the earliest reset; the first
+     tick after it starts the work (T-98). A run that ends on a limit marks its account out for 5 h, so its leftover
+     row goes to the next account once the row's lease ends.
 Routines without DISPATCH=1 keep their timer; supervisor, telegram-triage and agent-audit are never dispatched.
-Env (tests): DISPATCH_RUNS, DISPATCH_CONF_DIR, RUNS_FILE, DISPATCH_HOME, DISPATCH_TRACKER, DISPATCH_START, DISPATCH_SLOTS.
+Env (tests): DISPATCH_RUNS, DISPATCH_NOTIFY, DISPATCH_STATE, DISPATCH_CONF_DIR, RUNS_FILE, DISPATCH_HOME, DISPATCH_TRACKER, DISPATCH_START, DISPATCH_SLOTS.
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
 import datetime
@@ -30,6 +33,8 @@ HOME = Path(os.environ.get("DISPATCH_HOME") or "/home/claude-agent")
 TRACKER = os.environ.get("DISPATCH_TRACKER") or "tracker"
 START = os.environ.get("DISPATCH_START") or "claude-routine"
 RUNS = os.environ.get("DISPATCH_RUNS") or "runs"
+NOTIFY = os.environ.get("DISPATCH_NOTIFY") or "claude-notify"
+STATE = Path(os.environ.get("DISPATCH_STATE") or "/home/claude-agent/.cache/claude-routine")
 SLOTS = int(os.environ.get("DISPATCH_SLOTS") or 3)
 LIMIT_HOURS = float(os.environ.get("DISPATCH_LIMIT_HOURS") or 5)
 ACCOUNTS = ("main", "alt", "alt2")
@@ -76,15 +81,17 @@ def live_runs(rows):
 
 
 def account_blocked(acct, rows):
-    """Why this account gets no run now, or ''."""
-    for r in rows:
-        if r.get("account") != acct:
-            continue
+    """Why this account gets no run now, or ''. The account's newest ended run decides (an account-check `done`
+    after a limit means the window reset early)."""
+    for r in reversed(rows):
         res, when = r.get("result") or "", r.get("end") or r.get("start")
+        if r.get("account") != acct or not res:
+            continue
         if res.endswith(":limit") and age(when) < LIMIT_HOURS * 3600:
-            return f"limit hit {int(age(when) // 60)} min ago"
+            return f"limit hit {int(age(when) // 60)} min ago, resets ~{reset_at(when)}"
         if res in ("failed:auth", "blocked:login", "failed:billing") and age(when) < 3600:
             return f"{res} {int(age(when) // 60)} min ago"
+        break
     cfg = HOME / (".claude" if acct == "main" else f".claude-{acct}") / "projects"
     newest = 0.0
     if cfg.is_dir():
@@ -96,6 +103,30 @@ def account_blocked(acct, rows):
     if newest and time.time() - newest < INTERACTIVE_MIN:
         return f"interactive session {int((time.time() - newest) // 60)} min ago"
     return ""
+
+
+def reset_at(when):
+    """HH:MM UTC when a limit hit at <when> has reset (the 5 h usage window)."""
+    t = datetime.datetime.fromisoformat(str(when).replace("Z", "+00:00")) + datetime.timedelta(hours=LIMIT_HOURS)
+    return t.strftime("%H:%M UTC")
+
+
+def all_out_notice(free, waiting):
+    """Every account is out of usage and work is waiting: one Telegram line per UTC day with the earliest reset.
+    Nothing has to be scheduled: the first tick after the reset starts the work (T-98)."""
+    if not waiting or not all("limit hit" in (free.get(a) or "") for a in ACCOUNTS):
+        return
+    marker = STATE / f"dispatch-all-out-{datetime.date.today().isoformat()}"
+    if marker.exists():
+        return
+    STATE.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    # the oldest hit resets first; comparing minutes, not clock strings, keeps this right across midnight
+    first = max((int(free[a].split("limit hit ")[1].split()[0]), free[a].rsplit("~", 1)[1]) for a in ACCOUNTS)[1]
+    msg = (f"Routines — nothing needed from you.\nAll 3 Claude accounts are out of usage; {len(waiting)} ready task(s) "
+           f"wait ({', '.join(waiting[:3])}). They start by themselves after the earliest reset, ~{first}.")
+    subprocess.run([NOTIFY, msg], capture_output=True, timeout=120)
+    print(f"all accounts out; notified, earliest reset ~{first}")
 
 
 def ready(name):
@@ -151,6 +182,7 @@ def main():
     cands.sort()
     print(f"slots free {slots}, accounts free {accounts or 'none'}; "
           + "; ".join(f"{a}: {w}" for a, w in free.items() if w))
+    all_out_notice(free, [f"{c[3]} {c[4]}" for c in cands])
     for prio, _, _, name, task, allowed in cands:
         if slots <= 0:
             print(f"{name}: {task} {prio} waits, no free slot")

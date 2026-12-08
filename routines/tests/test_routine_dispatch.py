@@ -26,12 +26,13 @@ class Dispatch(unittest.TestCase):
             (t / d).mkdir()
         (t / "tracker").write_text('#!/bin/bash\ncat "$FAKE_NEXT/${@: -1}.json" 2>/dev/null || echo \'{"next":{"kind":"NONE"}}\'\n')
         (t / "start").write_text('#!/bin/bash\necho "$1 $DISPATCH_PROFILE" >>"$FAKE_STARTS"\n')
-        for f in ("tracker", "start"):
+        (t / "notify").write_text('#!/bin/bash\necho "$1" >>"$FAKE_SENT"\n')
+        for f in ("tracker", "start", "notify"):
             (t / f).chmod(0o755)
         self.env = dict(os.environ, DISPATCH_CONF_DIR=str(t / "conf"), RUNS_FILE=str(t / "runs.jsonl"),
                         DISPATCH_HOME=str(t / "home"), DISPATCH_TRACKER=str(t / "tracker"),
-                        DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", DISPATCH_RUNS="true", FAKE_NEXT=str(t / "next"),
-                        FAKE_STARTS=str(t / "starts"))
+                        DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", DISPATCH_RUNS="true", DISPATCH_STATE=str(t / "state"), DISPATCH_NOTIFY=str(t / "notify"), FAKE_NEXT=str(t / "next"),
+                        FAKE_STARTS=str(t / "starts"), FAKE_SENT=str(t / "sent"))
 
     def routine(self, name, prio=None, updated="2026-12-01T00:00Z", dispatch=1, profile="main,alt,alt2"):
         (self.t / "conf" / f"{name}.conf").write_text(
@@ -102,6 +103,27 @@ class Dispatch(unittest.TestCase):
         self.env["DISPATCH_SLOTS"] = "1"
         starts, _ = self.run_dispatch()
         self.assertEqual(starts, ["agent-setup main"])
+
+    def test_all_out_one_notice_with_earliest_reset(self):
+        self.routine("a", "P0")
+        self.ledger(*({"run": a, "start": iso(m + 5), "end": iso(m), "account": a, "result": "failed:limit"}
+                      for a, m in (("main", 60), ("alt", 200), ("alt2", 10))))
+        for _ in range(2):
+            starts, out = self.run_dispatch()
+        self.assertEqual(starts, [])
+        sent = (self.t / "sent").read_text()
+        self.assertEqual(sent.count("All 3 Claude accounts are out of usage"), 1, sent)   # once per day
+        want = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=200)
+                + datetime.timedelta(hours=5)).strftime("%H:%M")
+        self.assertIn(f"~{want} UTC", sent)   # alt, the oldest limit hit, resets first
+
+    def test_newer_ok_after_limit_frees_the_account(self):
+        self.routine("a", "P0", profile="main")
+        self.ledger({"run": "x", "start": iso(65), "end": iso(60), "account": "main", "result": "failed:limit"},
+                    {"run": "y", "start": iso(10), "end": iso(10), "account": "main", "result": "done",
+                     "routine": "account-check"})
+        starts, _ = self.run_dispatch()
+        self.assertEqual(starts, ["a main"])
 
     def test_dry_run_starts_nothing(self):
         self.routine("a", "P0")

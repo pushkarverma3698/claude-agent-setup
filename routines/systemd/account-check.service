@@ -1,0 +1,13 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# One line per Claude account (signed in, usage, billing) into the journal and the run ledger (routines/bin/account-check, T-98).
+[Unit]
+Description=Check every Claude account (sign-in, usage, billing)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/account-check
+TimeoutStartSec=10min

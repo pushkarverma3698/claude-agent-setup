@@ -1,0 +1,30 @@
+#!/bin/bash
+# account-check [--no-ledger]   (daily, account-check.timer; T-98)
+# One line per Claude account (main, alt, alt2): signed in, usage left, billing, and the sign-in end date when Claude
+# warns about it. One haiku call per account, read with claude-routine's own probe_verdict. Each result goes into the
+# run ledger as routine "account-check" (done | failed:limit | failed:auth | failed:billing | failed:unknown), so
+# routine-dispatch (T-92) skips an account that is out until its window resets, with no probe of its own.
+# Env (tests): ACCOUNT_CHECK_ROUTINE (the claude-routine file), ACCOUNT_CHECK_PROFILES, ACCOUNT_CHECK_ENV (claude-profile-env).
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+set -uo pipefail
+[ "$(id -un)" = claude-agent ] || [ -n "${ACCOUNT_CHECK_ENV:-}" ] || exec sudo -n -u claude-agent -H "$0" "$@"
+src=${ACCOUNT_CHECK_ROUTINE:-$(command -v claude-routine || echo /usr/local/bin/claude-routine)}
+eval "$(sed -n '/^probe_verdict() {/,/^}/p' "$src")"
+declare -F probe_verdict >/dev/null || { echo "account-check: probe_verdict not found in $src" >&2; exit 70; }
+ledger=1; [ "${1:-}" = --no-ledger ] && ledger=0
+for p in ${ACCOUNT_CHECK_PROFILES:-main alt alt2}; do
+  ( source "${ACCOUNT_CHECK_ENV:-/usr/local/bin/claude-profile-env}" "$p"
+    ans=$(cd /tmp && timeout 120 "$claude" -p --model haiku "Reply with the single word ok" </dev/null 2>&1 || true)
+    v=$(probe_verdict "$ans")
+    ends=$(printf '%s\n' "$ans" | grep -io -m1 'sign-in ends.*' | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | head -1 || true)
+    case $v in
+      ok)      line="signed-in yes, usage yes, billing ok"; res=done ;;
+      limit)   line="signed-in yes, usage NO (window resets within 5 h), billing ok"; res=failed:limit ;;
+      auth)    line="signed-in NO (run /login), usage ?, billing ?"; res=failed:auth ;;
+      billing) line="signed-in yes, usage ?, billing PAST DUE"; res=failed:billing ;;
+      *)       line="no usable answer (empty, overloaded or timeout)"; res=failed:unknown ;;
+    esac
+    echo "$p: $line${ends:+, sign-in ends $ends}"
+    [ $ledger = 0 ] || runs add --routine account-check --project accounts --account "$p" --model haiku --result "$res" \
+      --why "$(printf '%s' "$ans" | tr '\n' ' ' | cut -c1-120)" >/dev/null 2>&1 || echo "account-check: ledger not written for $p" >&2 )
+done
