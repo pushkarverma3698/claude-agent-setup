@@ -1450,5 +1450,28 @@ class WaitingAfterMerge(Sandbox):
         self.assertEqual(self.tracker("reopen", "T-101").returncode, 2)
 
 
+class FreeRun(Sandbox):
+    """T-104: a run that ended on a limit frees its held rows at once, so the dispatcher restarts them on another account."""
+
+    def test_80_free_run_releases_only_the_dead_runs_rows(self):
+        dead = "9e88fcc3-420a-4c2b-99f3-9da59ebf3a15"
+        self.put([row("T-101", status="Building", Holder=f"vps:{dead}:abc", Environment="vps", Run=dead, Branch="feat/t101-x",
+                      Updated=ago(0.5), **{"Next step": "write tests"}),
+                  row("T-102", status="Building", Holder="vps:11112222-aaaa:def", Environment="vps", Run="11112222-aaaa",
+                      Branch="feat/t102-y", Updated=ago(0.5))])
+        self.assertIn("HELD", self.tracker("next").stdout)
+        r = self.tracker("free-run", "9e88fcc3", "--why", "failed:limit")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "freed T-101 (run 9e88fcc3)")
+        got = self.rows()
+        self.assertEqual((got["T-101"]["Holder"], got["T-101"]["Run"], got["T-101"]["Status"], got["T-101"]["Branch"]),
+                         ("", "", "Building", "feat/t101-x"))
+        self.assertIn("run 9e88fcc3 ended (failed:limit); resume: write tests", got["T-101"]["Next step"])
+        self.assertEqual(got["T-102"]["Run"], "11112222-aaaa")
+        self.assertIn("LEFTOVER T-101", self.tracker("next").stdout)
+        self.assertEqual(self.tracker("free-run", "9e88fcc3").stdout.strip(), "freed nothing (run 9e88fcc3)")
+        self.assertEqual(self.tracker("free-run", "../x").returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

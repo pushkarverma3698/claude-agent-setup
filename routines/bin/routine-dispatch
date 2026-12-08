@@ -76,6 +76,31 @@ def ledger():
     return rows
 
 
+def free_dead_runs(rows, dry):
+    """A run that ended on a limit, sign-out or billing error in the last 2 h frees its held rows (`tracker free-run`, T-104),
+    so this tick sees them as leftovers and starts the routine on a free account. Once per run (marker in STATE)."""
+    for r in rows:
+        res, run, name = r.get("result") or "", r.get("run") or "", r.get("routine") or ""
+        if not (res in ("failed:limit", "failed:auth", "failed:billing") and run and name and r.get("tasks")
+                and age(r.get("end")) < 2 * 3600):
+            continue
+        mark = STATE / f"dispatch-freed-{run}"
+        if mark.exists():
+            continue
+        if dry:
+            print(f"would free run {run} of {name} ({res})")
+            continue
+        try:
+            p = subprocess.run([TRACKER, "free-run", run, "--why", res, "--project", name], capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"{name}: free-run {run} failed ({e})")
+            continue
+        print(f"{name}: {(p.stdout or p.stderr).strip()[-200:]}")
+        if p.returncode == 0:
+            STATE.mkdir(parents=True, exist_ok=True)
+            mark.touch()
+
+
 def live_runs(rows):
     return [r for r in rows if not r.get("end") and not r.get("result") and age(r.get("start")) < LIVE_MAX]
 
@@ -154,6 +179,7 @@ def main():
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"runs close failed ({e}); live runs may be over-counted")
     rows = ledger()
+    free_dead_runs(rows, dry)
     live = live_runs(rows)
     busy_routines = {r.get("routine") for r in live}
     free = {a: account_blocked(a, rows) for a in ACCOUNTS}

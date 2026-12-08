@@ -1225,6 +1225,25 @@ def cmd_release(cfg, a):
     print(f"released {a.task}" + (": branch kept (it carries work), row is a leftover" if kept else ""))
 
 
+def cmd_free_run(cfg, a):
+    """free-run <job>: a run that ended on a limit, sign-out or billing error (the ledger says so) holds no row any more.
+    Its held rows (Run starts with the job id: a routine's Run is its session id, which begins with the job id) lose the
+    holder, so `next` lists them as leftovers at once instead of after LEASE_HOURS (T-104). Status, branch and PR stay.
+    Rows of any other run are untouched; holder_guard does not apply, because the holder is the dead run itself."""
+    job = a.job.strip()
+    if not re.fullmatch(r"[0-9a-f]{8,}(-[0-9a-f-]+)?", job):
+        raise Fail(2, f"free-run needs a job or session id (8+ hex), not {job!r}")
+
+    def fn(t):
+        hit = [r for r in t.rows() if t.state(r) == "held" and t.get(r, "Run").startswith(job)]
+        for r in hit:
+            t.setmany(r, Holder="", Environment="", Run="", Updated="",
+                      Next_step=(f"run {job[:8]} ended ({a.why or 'dead'}); resume: " + t.get(r, "Next step")))
+        return bool(hit), [t.get(r, cfg["ID_COL"]) for r in hit]
+    freed, _ = mutate(cfg, f"tracker: free-run {job[:8]} ({identity(cfg)[2]})", fn)
+    print("freed " + (", ".join(freed) if freed else "nothing") + f" (run {job[:8]})")
+
+
 NOTES_COLS = ["Notes", "Description", "Details", "Acceptance criteria"]  # tried in this order when the conf sets no NOTES_COL
 
 
@@ -1548,6 +1567,8 @@ def main(argv=None):
     d = add("done")
     d.add_argument("task"), d.add_argument("--pr", required=True)
     add("release").add_argument("task")
+    fr = add("free-run")
+    fr.add_argument("job"), fr.add_argument("--why")
     add("check").add_argument("task", nargs="?")
     n = add("add")
     n.add_argument("title"), n.add_argument("--notes"), n.add_argument("--dry-run", action="store_true")
@@ -1580,7 +1601,7 @@ def main(argv=None):
             cmd_needs(args)
             return 0
         cfg = load_conf(args)
-        globals()["cmd_" + args.cmd](cfg, args)
+        globals()["cmd_" + args.cmd.replace("-", "_")](cfg, args)
         return 0
     except Fail as e:
         log(str(e))
