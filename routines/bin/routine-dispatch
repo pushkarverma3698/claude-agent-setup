@@ -121,7 +121,8 @@ def all_out_notice(free, waiting):
         return
     STATE.mkdir(parents=True, exist_ok=True)
     marker.touch()
-    first = min(free[a].rsplit("~", 1)[1] for a in ACCOUNTS)
+    # the oldest hit resets first; comparing minutes, not clock strings, keeps this right across midnight
+    first = max((int(free[a].split("limit hit ")[1].split()[0]), free[a].rsplit("~", 1)[1]) for a in ACCOUNTS)[1]
     msg = (f"Routines — nothing needed from you.\nAll 3 Claude accounts are out of usage; {len(waiting)} ready task(s) "
            f"wait ({', '.join(waiting[:3])}). They start by themselves after the earliest reset, ~{first}.")
     subprocess.run([NOTIFY, msg], capture_output=True, timeout=120)
