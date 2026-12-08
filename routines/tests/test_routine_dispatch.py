@@ -24,7 +24,9 @@ class Dispatch(unittest.TestCase):
         t = self.t = Path(self.tmp.name)
         for d in ("conf", "next", "home"):
             (t / d).mkdir()
-        (t / "tracker").write_text('#!/bin/bash\ncat "$FAKE_NEXT/${@: -1}.json" 2>/dev/null || echo \'{"next":{"kind":"NONE"}}\'\n')
+        (t / "tracker").write_text('#!/bin/bash\n'
+            '[ "$1" = free-run ] && { echo "$*" >>"$FAKE_NEXT/freed.log"; cp "$FAKE_NEXT/${@: -1}.after" "$FAKE_NEXT/${@: -1}.json"; '
+            'echo "freed T-1 (run $2)"; exit 0; }\ncat "$FAKE_NEXT/${@: -1}.json" 2>/dev/null || echo \'{"next":{"kind":"NONE"}}\'\n')
         (t / "start").write_text('#!/bin/bash\necho "$1 $DISPATCH_PROFILE" >>"$FAKE_STARTS"\n')
         (t / "notify").write_text('#!/bin/bash\necho "$1" >>"$FAKE_SENT"\n')
         for f in ("tracker", "start", "notify"):
@@ -124,6 +126,23 @@ class Dispatch(unittest.TestCase):
                      "routine": "account-check"})
         starts, _ = self.run_dispatch()
         self.assertEqual(starts, ["a main"])
+
+    def test_dead_run_rows_freed_and_restarted_on_another_account(self):
+        self.routine("a")   # its row is HELD by the dead run: nothing ready yet
+        (self.t / "next" / "a.after").write_text(json.dumps(
+            {"next": {"kind": "LEFTOVER", "task": "T-1"}, "new": [], "leftover": [{"task": "T-1", "priority": "P1", "updated": ""}]}))
+        self.ledger({"run": "abc12345", "routine": "a", "tasks": ["T-1"], "start": iso(50), "end": iso(5), "account": "main",
+                     "result": "failed:limit"},
+                    {"run": "old11111", "routine": "a", "tasks": ["T-1"], "start": iso(500), "end": iso(400), "account": "alt",
+                     "result": "failed:limit"},
+                    {"run": "ok222222", "routine": "a", "tasks": ["T-1"], "start": iso(50), "end": iso(5), "account": "alt2",
+                     "result": "done"})
+        starts, out = self.run_dispatch()
+        self.assertEqual((self.t / "next" / "freed.log").read_text(), "free-run abc12345 --why failed:limit --project a\n")
+        self.assertEqual(len(starts), 1, out)
+        self.assertNotEqual(starts[0].split()[1], "main", out)
+        self.run_dispatch()
+        self.assertEqual(len((self.t / "next" / "freed.log").read_text().splitlines()), 1)   # once per run
 
     def test_dry_run_starts_nothing(self):
         self.routine("a", "P0")
