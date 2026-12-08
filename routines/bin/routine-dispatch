@@ -105,9 +105,9 @@ def live_runs(rows):
     return [r for r in rows if not r.get("end") and not r.get("result") and age(r.get("start")) < LIVE_MAX]
 
 
-def account_blocked(acct, rows):
+def account_blocked(acct, rows, interactive=True):
     """Why this account gets no run now, or ''. The account's newest ended run decides (an account-check `done`
-    after a limit means the window reset early)."""
+    after a limit means the window reset early). interactive=False skips the busy-person check (--account-out)."""
     for r in reversed(rows):
         res, when = r.get("result") or "", r.get("end") or r.get("start")
         if r.get("account") != acct or not res:
@@ -117,6 +117,8 @@ def account_blocked(acct, rows):
         if res in ("failed:auth", "blocked:login", "failed:billing") and age(when) < 3600:
             return f"{res} {int(age(when) // 60)} min ago"
         break
+    if not interactive:
+        return ""
     cfg = HOME / (".claude" if acct == "main" else f".claude-{acct}") / "projects"
     newest = 0.0
     if cfg.is_dir():
@@ -191,9 +193,15 @@ def plan_cands(names):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--account-out":
+        # T-105: claude-handover asks whether an account is out (limit, sign-in, billing) per the ledger.
+        why = account_blocked(sys.argv[2], ledger(), interactive=False)
+        if why:
+            print(why)
+        return 1 if why else 0
     dry = sys.argv[1:] == ["--dry-run"]
     if sys.argv[1:] and not dry:
-        print("usage: routine-dispatch [--dry-run]", file=sys.stderr)
+        print("usage: routine-dispatch [--dry-run | --account-out <main|alt|alt2>]", file=sys.stderr)
         return 64
     # End the runs that finished since routine-sweep's last hourly close, so their slot and account count as free.
     try:
