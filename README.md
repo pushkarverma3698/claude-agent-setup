@@ -86,6 +86,16 @@ cp ~/.claude/hooks/routine-policy.json ~/.claude/hooks/routine-policy.defaults.j
 2. Keep your private routine confs in an overlay directory (`AGENT_OVERLAY_DIR`). `examples/claude-routines/` shows the layout.
 3. Run `./routine-policy --install` (writes the guard policy to the laptop and over ssh to `AGENT_RULES_HOST`; it fails without a reachable host), then `./setup-claude-routines`.
 
+## Run ledger
+
+`/var/lib/claude-routines/runs.jsonl` holds one JSON line per routine run: `claude-routine` adds it when the run starts, `routine-sweep` fills in the end state hourly (a new start of the same routine does it first). Fields and result classes are in `runs --help`.
+
+```bash
+runs --since 7d                      # runs and tokens per project and result
+runs --since 24h --by routine,account
+runs where                           # open runs, and each routine's last result
+```
+
 ## Tests
 
 ```bash
@@ -96,6 +106,7 @@ cp ~/.claude/hooks/routine-policy.json ~/.claude/hooks/routine-policy.defaults.j
 python3 routines/ready/test_claim_branch.py
 python3 routines/ready/test_tracker.py
 python3 routines/ready/test_telegram_log.py
+python3 routines/tests/test_runs.py
 python3 routines/ready/test_routine_fixes.py   # some cases need GNU tools (run on Linux)
 ```
 

@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""runs — the run ledger: one JSON line per routine run in /var/lib/claude-routines/runs.jsonl (T-91).
+
+  runs [--since 7d] [--by project,result]   table: runs and tokens per group
+  runs where                                live runs, then each routine's last ended run
+  runs start --routine R --project P --account A --model M --job ID --state-file F    (claude-routine, on start)
+  runs add --routine R --project P --result X [--account A --model M --why TEXT]      (a run with no session)
+  runs close [--routine R] [--final]        fill in ended runs from jobs/<id>/state.json (routine-sweep, hourly)
+                                            --final: the jobs are about to be removed, so end them now
+
+Line fields (readers must ignore ones they do not know):
+  run        job id (made up for a run that never had a session)
+  start,end  UTC ISO times; end is null while the run is open
+  routine, project (the conf's REPO), account (main|alt|alt2|null), model
+  tasks      tracker ids the run claimed, beat, finished or blocked
+  tokens_in  input tokens, cache reads and writes included; tokens_out. Lead and subagents.
+  result     null while open, else merged | pr-open | done | idle | blocked:<class> | failed:<class>
+             done = no PR, but a commit, push or tracker change; idle = none of those
+             blocked: login | limit | access | approval | needs-you
+             failed:  oom | auth | limit | error | stalled | unknown | no-account | start | lock | daemon |
+                      dirty-clone | worktree | print
+  prs        PR urls        why  the run's own short reason        unit  only with failed:oom
+  state_file, oom_kills     internal, for `close`
+
+A closed line is re-read for 48 h while its state.json exists (a blocked run can resume), and a pr-open one is
+re-checked on GitHub for 7 days (pr-automerge merges after the run ended).
+Env (tests): RUNS_FILE, RUNS_CGROUP.
+"""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+LEDGER = Path(os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl")
+CGROUP = Path(os.environ.get("RUNS_CGROUP") or "/sys/fs/cgroup/claude.slice")
+START_GRACE = 10 * 60        # a run this young may not have written state.json yet
+BLOCKED_IDLE = 30 * 60       # same as claude-session-reaper's ROUTINE_IDLE_MIN
+STALLED_IDLE = 6 * 3600      # "working" with nothing written for this long is dead
+REREAD, RECHECK_PR = 48 * 3600, 7 * 86400
+
+TASK = re.compile(r"\btracker\s+(?:claim|beat|done|block)\s+(?:--[\w-]+(?:=|\s+)\S+\s+)*(T-\d+)")
+CHANGE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+(?:commit|push)\b|"
+                    r"\btracker\s+(?:add|note|claim|beat|done|block|unblock|release|park|cancel|reopen|set)\b")
+BLOCKED = (("login", r"/login|sign.?in|oauth"), ("limit", r"usage limit|session limit|weekly limit|hit your"),
+           ("access", r"sudo|permission|access|token|secret|credential|api key|\.env"),
+           ("approval", r"approv|decid|decision|confirm|release ok|review"))
+FAILED = (("auth", r"/login|oauth|authenticat|invalid api key"), ("limit", r"usage limit|session limit|hit your"))
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def age(stamp):
+    """Seconds since an ISO time; very old when missing or unreadable."""
+    try:
+        return (now() - datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds()
+    except (AttributeError, ValueError, TypeError):
+        return 10**9
+
+
+def read_lines():
+    """[(raw line, row or None)]. A line that is not a JSON object is kept as it is."""
+    try:
+        raw = LEDGER.read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in raw:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        out.append((line, row if isinstance(row, dict) else None))
+    return out
+
+
+def rows():
+    return [r for _, r in read_lines() if r]
+
+
+@contextlib.contextmanager
+def locked():
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{LEDGER}.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def append(row):
+    with locked(), open(LEDGER, "a") as f:
+        os.fchmod(f.fileno(), 0o644)
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def oom_kills(unit):
+    try:
+        text = (CGROUP / unit / "memory.events").read_text()
+    except OSError:
+        return None
+    m = re.search(r"^oom_kill (\d+)$", text, re.M)
+    return int(m.group(1)) if m else None
+
+
+def unit_of(account):
+    return f"claude-bgd@{account}.service"
+
+
+def new_row(a, **more):
+    return {"run": getattr(a, "job", None) or uuid.uuid4().hex[:8], "start": iso(now()), "end": None,
+            "routine": a.routine, "project": a.project, "tasks": [], "account": a.account or None,
+            "model": a.model or None, "tokens_in": None, "tokens_out": None, "result": None, "prs": [], "why": None,
+            **more}
+
+
+def json_lines(path):
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict):
+                    yield d
+    except OSError:
+        return
+
+
+def transcript_facts(path):
+    """Tokens, model, tasks, whether anything changed, and the newest record time: lead and subagents."""
+    usage, tasks, changed, model, newest = {}, [], False, None, ""
+    if not path:
+        return {}
+    lead = Path(path)
+    for f in [lead, *sorted((lead.with_suffix("") / "subagents").glob("*.jsonl"))]:
+        for d in json_lines(f):
+            newest = max(newest, str(d.get("timestamp") or ""))
+            m = d.get("message")
+            if not isinstance(m, dict):
+                continue
+            u = m.get("usage")
+            if isinstance(u, dict):   # one message spans several records: count it once, at its largest
+                tin = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+                old = usage.get(m.get("id"), (0, 0))
+                usage[m.get("id")] = (max(old[0], tin), max(old[1], u.get("output_tokens") or 0))
+                if f == lead and str(m.get("model") or "").startswith("claude"):
+                    model = m["model"]
+            content = m.get("content")
+            for c in content if isinstance(content, list) else []:
+                if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") == "Bash":
+                    cmd = str((c.get("input") or {}).get("command") or "")
+                    changed = changed or bool(CHANGE.search(cmd))
+                    tasks += [t for t in TASK.findall(cmd) if t not in tasks]
+    if not usage:
+        return {"last": newest}
+    return {"tokens_in": sum(v[0] for v in usage.values()), "tokens_out": sum(v[1] for v in usage.values()),
+            "model": model, "tasks": tasks, "changed": changed, "last": newest}
+
+
+def pr_state(url):
+    try:
+        p = subprocess.run(["gh", "pr", "view", url, "--json", "state"], capture_output=True, text=True, timeout=30)
+        return json.loads(p.stdout)["state"] if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
+        return None
+
+
+def classify(classes, text, default):
+    return next((name for name, rx in classes if re.search(rx, text, re.I)), default)
+
+
+def oom(row):
+    """The account's daemon unit counted a new OOM kill since this run started (a sibling run's counts too)."""
+    unit = unit_of(row.get("account"))
+    before, after = row.get("oom_kills"), oom_kills(unit)
+    return unit if before is not None and after is not None and after > before else None
+
+
+def before_stop(st, state_file):
+    """claude-session-reaper's `claude stop` turns blocked and working into "stopped" and drops the reason:
+    return st as it was before, from the timeline."""
+    if st.get("state") != "stopped":
+        return st
+    seen = [d for d in json_lines(Path(state_file).parent / "timeline.jsonl") if d.get("state") not in (None, "stopped")]
+    if not seen:
+        return {**st, "state": "blocked" if st.get("needs") else None}
+    return {**st, "state": seen[-1]["state"], "detail": seen[-1].get("detail")}
+
+
+def evaluate(row, final):
+    """The fields to change on this row, or None."""
+    sf = row.get("state_file")
+    closed = row.get("end") is not None
+    st = None
+    if sf and (not closed or age(row.get("start")) < REREAD):
+        with contextlib.suppress(OSError, ValueError):
+            st = json.loads(Path(sf).read_text())
+
+    if not isinstance(st, dict):
+        if closed:
+            if row.get("result") == "pr-open" and age(row.get("start")) < RECHECK_PR:
+                if any(pr_state(u) == "MERGED" for u in row.get("prs") or []):
+                    return {"result": "merged"}
+            return None
+        if not final and age(row.get("start")) < START_GRACE:
+            return None
+        unit = oom(row)
+        return {"end": iso(now()), "result": "failed:oom" if unit else "failed:unknown", **({"unit": unit} if unit else {})}
+
+    facts = transcript_facts(st.get("linkScanPath"))
+    last = facts.get("last") or st.get("updatedAt")
+    idle = age(last)
+    stopped = st.get("state") == "stopped"
+    st = before_stop(st, sf)
+    state = st.get("state")
+    ended = (final or stopped or state in ("done", "failed")
+             or (state == "blocked" and idle >= BLOCKED_IDLE) or idle >= STALLED_IDLE)
+    if not ended:
+        return {"end": None, "result": None} if closed else None
+
+    prs = [c["href"] for c in st.get("children") or [] if isinstance(c, dict) and c.get("kind") == "pr" and c.get("href")]
+    states = [pr_state(u) for u in prs]
+    why = str(st.get("needs") or st.get("detail") or "")
+    text = f"{st.get('needs') or ''} {st.get('detail') or ''}"
+    unit = None
+    if "MERGED" in states or row.get("result") == "merged":   # a merge stays one when gh cannot be asked
+        result = "merged"
+    elif state == "blocked":
+        result = "blocked:" + classify(BLOCKED, text, "needs-you")
+    elif state == "done":
+        # an unreadable PR counts as open; it is re-checked later
+        result = "pr-open" if any(s in ("OPEN", None) for s in states) else ("done" if facts.get("changed") or prs else "idle")
+    else:
+        unit = row.get("unit") if closed else oom(row)   # a later kill in the same unit is another run's
+        default = "error" if state == "failed" else "stalled" if state == "working" else "unknown"
+        result = "failed:oom" if unit else "failed:" + classify(FAILED, text, default)
+
+    out = {"end": row["end"] if closed else (last or iso(now())), "result": result, "prs": prs,
+           "why": " ".join(why.split())[:200] or None}
+    for k in ("tokens_in", "tokens_out", "model", "tasks"):
+        if facts.get(k):
+            out[k] = facts[k]
+    if unit:
+        out["unit"] = unit
+    return out
+
+
+def close(a):
+    changes = {}
+    for row in rows():   # outside the lock: gh and transcripts are slow
+        if a.routine and row.get("routine") != a.routine:
+            continue
+        try:
+            new = evaluate(row, a.final)
+        except Exception as e:   # one odd run must not leave every other one open
+            print(f"runs: could not close {row.get('run')}: {e!r}", file=sys.stderr)
+            continue
+        if new and any(row.get(k) != v for k, v in new.items()):
+            changes[(row.get("run"), row.get("start"))] = new
+    if not changes:
+        return
+    with locked():
+        tmp = Path(f"{LEDGER}.new")
+        with open(tmp, "w") as f:
+            for raw, row in read_lines():
+                new = row and changes.get((row.get("run"), row.get("start")))
+                f.write((json.dumps({**row, **new}, ensure_ascii=False) if new else raw) + "\n")
+        os.chmod(tmp, 0o644)   # `runs` and `runs where` are read by other users too
+        os.replace(tmp, LEDGER)
+    print(f"runs: updated {len(changes)} run(s)")
+
+
+def table(header, body):
+    cells = [header, *[[str(c) for c in r] for r in body]]
+    width = [max(len(r[i]) for r in cells) for i in range(len(header))]
+    for r in cells:
+        print("  ".join(c.ljust(w) for c, w in zip(r, width)).rstrip())
+
+
+def report(a):
+    m = re.fullmatch(r"(\d+)([dh])", a.since)
+    if not m:
+        sys.exit("runs: --since takes 7d or 12h")
+    window = int(m.group(1)) * (86400 if m.group(2) == "d" else 3600)
+    keys = a.by.split(",")
+    groups = {}
+    for r in rows():
+        if age(r.get("start")) > window:
+            continue
+        r = {**r, "result": r.get("result") or "running"}
+        g = groups.setdefault(tuple(str(r.get(k) or "-") for k in keys), [0, 0, 0])
+        g[0] += 1
+        g[1] += r.get("tokens_in") or 0
+        g[2] += r.get("tokens_out") or 0
+    if not groups:
+        print(f"runs: no runs in the last {a.since}")
+        return
+    table([*keys, "runs", "tokens_in", "tokens_out"], [[*k, *v] for k, v in sorted(groups.items())])
+
+
+def where():
+    live, last = [], {}
+    for r in rows():
+        if r.get("end") is None:
+            live.append(r)
+        else:
+            last[r.get("routine")] = r
+    body = [["running", r.get("routine"), r.get("start"), r.get("account") or "-", "", r.get("why") or ""] for r in live]
+    body += [["last", n, r.get("end"), r.get("account") or "-", r.get("result"), r.get("why") or ""]
+             for n, r in sorted(last.items(), key=lambda x: str(x[0]))]
+    if not body:
+        print("runs: the ledger is empty")
+        return
+    table(["", "routine", "since/ended", "account", "result", "why"], body)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="runs", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--since", default="7d")
+    p.add_argument("--by", default="project,result")
+    sub = p.add_subparsers(dest="cmd")
+    for name in ("start", "add"):
+        s = sub.add_parser(name)
+        s.add_argument("--routine", required=True)
+        s.add_argument("--project", required=True)
+        s.add_argument("--account")
+        s.add_argument("--model")
+        if name == "start":
+            s.add_argument("--job")
+            s.add_argument("--state-file")
+        else:
+            s.add_argument("--result", required=True)
+            s.add_argument("--why")
+    s = sub.add_parser("close")
+    s.add_argument("--routine")
+    s.add_argument("--final", action="store_true")
+    sub.add_parser("where")
+    a = p.parse_args()
+
+    if a.cmd == "start":
+        append(new_row(a, state_file=a.state_file, oom_kills=oom_kills(unit_of(a.account))))
+    elif a.cmd == "add":
+        row = new_row(a, result=a.result, why=a.why)
+        row["end"] = row["start"]
+        append(row)
+    elif a.cmd == "close":
+        close(a)
+    elif a.cmd == "where":
+        where()
+    else:
+        report(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -24,6 +24,11 @@ cat >"$T/bin/claude-notify" <<'EOS'
 if [ $# -gt 0 ]; then printf '%s\n----\n' "$1" >>"$FAKE/notify"; else cat >>"$FAKE/notify"; echo ----  >>"$FAKE/notify"; fi
 echo sent
 EOS
+cat >"$T/bin/runs" <<'EOS'
+#!/bin/bash
+echo "$*" >>"$FAKE/runs.log"; exit "$(cat "$FAKE/runs_rc" 2>/dev/null || echo 0)"
+EOS
+command -v timeout >/dev/null || printf '#!/bin/bash\nshift; exec "$@"\n' >"$T/bin/timeout"   # macOS has none
 cat >"$T/claude" <<'EOS'
 #!/bin/bash
 [ "$1 $2 $3" = "agents --json --all" ] && cat "$FAKE/agents.json"
@@ -60,6 +65,14 @@ grep -q -- '--conf' "$FAKE/tracker.log" && ok "tracker is asked with --conf" || 
 # 1b. a live lead: claude-routine itself skips (slot_busy) and says why; the sweep passes that reason on and does not fail
 fresh a2; echo "$LEFT" >"$FAKE/next.json"; echo 'claude-routine: slot skipped, proj run e1dfd548 (main) is still working (last record 3 min ago); it is left alone' >"$FAKE/routine_out"; sweep
 [ "$RC" = 0 ] && grep -q 'slot skipped, proj run e1dfd548' "$FAKE/out" && ok "live lead: skip reason printed, exit 0" || bad "live lead: rc=$RC out=$(cat "$FAKE/out")"
+
+# 1c. run ledger: closed once per sweep, never on --dry-run, and a failing close does not stop the starts
+fresh a3; echo "$LEFT" >"$FAKE/next.json"; sweep
+[ "$(lines runs.log '^close$')" = 1 ] && ok "sweep closes the run ledger once" || bad "ledger close: $(cat "$FAKE/runs.log" 2>/dev/null) out=$(cat "$FAKE/out")"
+fresh a4; sweep --dry-run
+[ ! -e "$FAKE/runs.log" ] && ok "--dry-run leaves the ledger alone" || bad "dry-run ledger: $(cat "$FAKE/runs.log")"
+fresh a5; echo "$LEFT" >"$FAKE/next.json"; echo 1 >"$FAKE/runs_rc"; sweep
+[ "$RC" != 0 ] && [ "$(lines started '^proj$')" = 1 ] && ok "failed ledger close: still starts, exit non-zero" || bad "ledger rc: rc=$RC out=$(cat "$FAKE/out")"
 
 # 2. nothing left over (new work is the routine's own schedule) -> no start
 fresh b; sweep

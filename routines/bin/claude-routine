@@ -148,13 +148,25 @@ dir=/home/claude-agent/work/$repo
 # starts says why; the started message goes out once `claude --bg` has taken the job.
 model=default; args=("$@")
 for i in "${!args[@]}"; do if [ "${args[$i]}" = --model ]; then model=${args[$((i+1))]:-default}; fi; done
-started=0 why="" need="" nl=$'\n'
+started=0 why="" need="" class="" profile="" nl=$'\n'
+# >>> ledger (the test runs this block against the real `runs`)
+# The run ledger (T-91, format in `runs`). It records the run and never stops one: a failed write is one journal line.
+ledger() { timeout 300 runs "$@" 2>&1 || echo "claude-routine: run ledger not written (runs $1)"; }
+ledger_start() {
+  local id="" st="" i
+  for i in 1 2 3; do id=$(job_id) && [ -n "$id" ] && break; sleep "${STUCK_POLL:-3}"; done
+  [ -z "$id" ] || st="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/jobs/$id/state.json"
+  ledger start --routine "$name" --project "$repo" --account "$profile" --model "$model" ${id:+--job "$id"} ${st:+--state-file "$st"}
+}
+ledger_add() { ledger add --routine "$name" --project "$repo" --account "$profile" --model "$model" --result "$1" --why "${2:-}"; }
+# <<< ledger
 trap 'rc=$?; if [ $rc -ne 0 ] && [ "$started" = 0 ]; then
+  ledger_add "failed:${class:-start}" "$why"
   if ! once_today notstarted; then logger -t claude-routine "$name did not start again (exit $rc): ${why:-failed before starting}; Telegram already sent today" 2>/dev/null || true
   else notify "$(title_of "$name") — ${need:+you need to: $need}${need:-nothing needed from you unless it fails again tomorrow.}${nl}It did not start today ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC}): ${why:-it failed before starting (exit $rc)}. Next try: its next scheduled run."; fi; fi' EXIT
 
 exec 9>"$L/$name.lock"
-flock -w 200 9 || { why="the previous run was still being restarted and held it up for over 3 minutes"; need="start it again by hand from the Claude app if you want it today."; exit 75; }
+flock -w 200 9 || { class=lock; why="the previous run was still being restarted and held it up for over 3 minutes"; need="start it again by hand from the Claude app if you want it today."; exit 75; }
 
 # Worktrees (2026-10-27): the lead runs in ~/work/wt/<name>, its builders in ~/work/wt/<name>-<task> (their own
 # `git worktree add`). Builders push after every commit, so a clean worktree with nothing unpushed holds nothing
@@ -176,6 +188,8 @@ for p in "${plist[@]}"; do
     if [ -f "$st" ] && [ -f "$f" ] && slot_busy "$name" "$p" "$id" "$st" "$f"; then exit 0; fi
   done
 done
+# `claude rm` deletes state.json, so the ledger reads the previous runs' end state first.
+ledger close --routine "$name" --final
 for p in "${plist[@]}"; do
   source /usr/local/bin/claude-profile-env "$p"
   for id in $(cd "$dir" && "$claude" agents --json --all 2>/dev/null | jq -r --arg p "routine: $name " \
@@ -199,7 +213,6 @@ for w in "$W/$name" "$W/$name"-*; do
 done
 
 # The first account with usage left (probe_ok), tried round-robin from the one after the last run's. A single profile is used as is.
-profile=""
 read -ra order <<<"$(rotate "$(cat "$L/last-profile" 2>/dev/null || true)" "${plist[@]}")"
 for p in "${order[@]}"; do
   source /usr/local/bin/claude-profile-env "$p"
@@ -213,7 +226,7 @@ for p in "${order[@]}"; do
   [ "$probe_why" != billing ] || ! once_today "billing-$p" || notify "$(title_of "$name") — you need to: pay or renew the Claude subscription of the $(label_of "$p") account."$'\n'"Claude says its payment is past due, so the run skipped it ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC})."
   [ "$probe_why" != auth ] || ! once_today "auth-$p" || notify "$(title_of "$name") — you need to: run /login for the $(label_of "$p") account in the Claude app or on the server."$'\n'"Its login expired, so the run skipped it ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC})."
 done
-[ -n "$profile" ] || { why="no Claude account answered with usage left (out of usage, signed out or overloaded; see the journal)"; need="nothing now. Start it by hand once an account has usage again, if you want it before the next scheduled run.";  echo "claude-routine: $name not started, no account ($profiles) answered with usage left" >&2; exit 75; }
+[ -n "$profile" ] || { class=no-account; why="no Claude account answered with usage left (out of usage, signed out or overloaded; see the journal)"; need="nothing now. Start it by hand once an account has usage again, if you want it before the next scheduled run.";  echo "claude-routine: $name not started, no account ($profiles) answered with usage left" >&2; exit 75; }
 [ ${#plist[@]} -lt 2 ] || echo "$profile" >"$L/last-profile"
 source /usr/local/bin/claude-profile-env "$profile"
 if [ "$MODE" = print ]; then
@@ -223,24 +236,27 @@ if [ "$MODE" = print ]; then
   rc=0; out=$(timeout 600 "$claude" -p "$@" -- "$(cat "$prompt")" </dev/null 2>"$err") || rc=$?
   if [ $rc -eq 0 ] && [ -n "${out//[[:space:]]/}" ] && [[ "${out,,}" != *"hit your"*limit* ]]; then
     printf '%s\n' "$out"
+    ledger_add done
     printf '%s' "$out" | CLAUDE_NOTIFY_SRC="routine:$name" /usr/local/bin/claude-notify
     exit 0
   fi
   detail=$(printf '%s %s' "$out" "$(cat "$err")" | tr '\n' ' ' | cut -c1-200)
   echo "claude-routine: $name print run failed (exit $rc): $detail" >&2
+  ledger_add failed:print "$detail"
   notify "$(title_of "$name") — nothing needed from you unless it happens again tomorrow."$'\n'"It ran ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC}) but sent no report. Error: $(cut -c1-100 <<<"${detail:-no output}")"
   exit 1
 fi
 why="Claude's background service for the $(label_of "$profile") account is not running on the server"; need="ask in a Claude session to restart the service claude-bgd@$profile."
+class=daemon
 bgd_ready "$profile"
-why="" need=""
+why="" need="" class=""
 # The shared clone must be clean: every routine run branches from it. Untracked files do not reach the worktree, so
 # they do not count (2026-11-06: an agent's stray pr-258-body.md kept oplify-api from starting for days, notifying hourly).
-[ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] || { why="the shared clone $dir has uncommitted changes"; need="ask a Claude session to clean $dir (or commit the changes), then start the routine."; exit 75; }
+[ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] || { class=dirty-clone; why="the shared clone $dir has uncommitted changes"; need="ask a Claude session to clean $dir (or commit the changes), then start the routine."; exit 75; }
 timeout 120 git -C "$dir" fetch --prune --quiet origin || echo "git fetch failed; the worktree may start from an older origin"
 if [ -n "${BASE:-}" ]; then ref=origin/$BASE; else ref=$(git -C "$dir" symbolic-ref --short refs/remotes/origin/HEAD); fi
 wt="$W/$name"
-git -C "$dir" worktree add --detach "$wt" "$ref" >/dev/null 2>&1 || { why="git could not create the worktree $wt from $ref"; exit 1; }
+git -C "$dir" worktree add --detach "$wt" "$ref" >/dev/null 2>&1 || { class=worktree; why="git could not create the worktree $wt from $ref"; exit 1; }
 cd "$wt"
 # claude --bg refuses an untrusted folder, and trust is stored per account. The worktree path is fixed, so this
 # is one entry per account (founder, 2026-10-26).
@@ -281,6 +297,7 @@ start_job() {
 # <<< start_job
 start_job "$@"
 started=1
+ledger_start
 # 2026-10-27u: no "started" Telegram; the run's own "picked N tasks" message is the first one (a failed start still notifies via the EXIT trap).
 logger -t claude-routine "$name: started on $(label_of "$profile")" 2>/dev/null || true
 printf '%s\n' "$out" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | grep -m1 backgrounded || true

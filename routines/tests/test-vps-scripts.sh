@@ -26,6 +26,7 @@ case "$cmd" in
         -e "s#/etc/claude-routines#$ROOT/etc/claude-routines#g" -e "s#/etc/claude-tokens#$ROOT/etc/claude-tokens#g" -e "s#/home/claude-agent#$ROOT/home/claude-agent#g" \
         -e "s#/var/lib/systemd#$ROOT/var/lib/systemd#g" -e "s#/etc/needrestart#$ROOT/etc/needrestart#g" \
         -e "s#/var/log/telegram#$ROOT/var/log/telegram#g" \
+        -e "s#/var/lib/claude-routines#$ROOT/var/lib/claude-routines#g" \
         -e 's#"${rearm\[@\]}"#${rearm[@]+"${rearm[@]}"}#' |   # bash 3.2 (macOS) trips on an empty array under set -u; the VPS has bash 5
      eval "${cmd#sudo -n }" ;;
   *) cat >/dev/null ;;
@@ -130,6 +131,7 @@ echo c >"$G/other/claude-routines/x.conf" && gc "$G/other" commit -qam newer && 
 [ "$(ROUTINES_ALLOW_UNMERGED=1 grc "$w/claude-routines" .)" = 0 ] && ok "guard: ROUTINES_ALLOW_UNMERGED=1 installs a branch on purpose" || bad "guard ignored ROUTINES_ALLOW_UNMERGED"
 [ "$(grc "$T/defs" .)" = 0 ] && ok "guard: a folder outside git is skipped" || bad "guard refused a non-git folder"
 [ -d "$R/var/log/telegram" ] && ok "telegram log folder made" || bad "no /var/log/telegram"
+[ -d "$R/var/lib/claude-routines" ] && ok "run ledger folder made" || bad "no /var/lib/claude-routines"
 # claude-disk-guard: fake df reports free MB from a file; each fake prune "frees" a set amount and logs itself
 D="$T/dg"; mkdir -p "$D/bin"; dg="$REPO/routines/bin/claude-disk-guard"
 cat >"$D/bin/df" <<'X'
