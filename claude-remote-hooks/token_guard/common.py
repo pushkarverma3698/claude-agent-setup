@@ -16,11 +16,16 @@ def deny(msg):
     sys.exit(2)
 
 
+BINARY_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".ico", ".bmp"}
+
+
 def count_lines(path, cwd):
     p = path if os.path.isabs(path) else os.path.join(cwd, os.path.expanduser(path))
     try:
         if not os.path.isfile(p):
             return None
+        if os.path.splitext(p)[1].lower() in BINARY_EXT:
+            return None  # an image or PDF is not read as lines (T-96: PNG bytes were counted as lines and refused)
         if os.path.getsize(p) > 2_000_000:
             return 10**9
         with open(p, "rb") as f:
@@ -72,3 +77,9 @@ def head_of(cmd, cwd, args=None):
                               capture_output=True, text=True, timeout=2).stdout.strip()
     except Exception:
         return ""  # allow-failopen: an unknown head is refused below (fail closed)
+
+
+def code_only(cmd):
+    """cmd without heredoc bodies and quoted strings."""
+    cmd = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?.*?\n\s*\1\s*(?:\n|$)", "\n", cmd, flags=re.S)
+    return re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"", "''", cmd)
