@@ -86,7 +86,8 @@ sync_skills() {
   echo "== routine skills -> $SKILLS_DEST"
   [ -d "$OVERLAY/routines/skills" ] || { echo "routine-autodeploy: no $OVERLAY/routines/skills"; return 1; }
   mkdir -p "$SKILLS_DEST"
-  rsync -a --delete --exclude .DS_Store --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$OVERLAY/routines/skills/" "$SKILLS_DEST/" || return 1
+  # --checksum: a same-size edit pulled in the same second as the last copy has a matching size+mtime and would be skipped.
+  rsync -a --checksum --delete --exclude .DS_Store --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$OVERLAY/routines/skills/" "$SKILLS_DEST/" || return 1
   [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$SKILLS_DEST"
 }
 # local = run the installer on this machine (no ssh hop). NOTIFY_ENV_SRC is unset on purpose: /etc/claude-notify.env
