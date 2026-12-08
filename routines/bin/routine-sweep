@@ -7,6 +7,7 @@
 #     routine's lead is still working (live_run, a record under 45 min old) and which probes the account when PROFILE
 #     is a comma list. Not repeated here. New work stays with the routine's own SCHEDULE.
 #   - run ledger: `runs close` once per sweep writes the end state of finished runs (`runs --help`).
+#   - hook drift (T-39): harness-selftest check 7 on this host; one Telegram per claude-agent-setup origin/main sha.
 #   - Blocked rows: not sent here. `tracker block` sends the first notice and routine-verdict lists them daily under
 #     "Needs you" (2026-11-07: the daily re-send here was 66 messages a week, the same row reaching him up to 4 ways a day).
 # --dry-run prints each decision and starts, sends and writes nothing (`tracker next` still repairs tracker drift, as always).
@@ -79,6 +80,14 @@ failures() {
   journalctl -t claude-routine --since "-2h" --no-pager -o short-iso 2>/dev/null | grep -E 'did not start|not started|failed|skip.*account|BLOCKED by' || true
 }
 if [ $dry = 1 ]; then failures | failure-classes --dry-run; else failures | timeout 300 failure-classes || { say "failure-classes failed (exit $?)" >&2; rc=1; }; fi
+# Hook drift (T-39): /opt/agent-rules/hooks must match claude-agent-setup origin/main. One Telegram per origin/main sha.
+G=${SWEEP_GUARD_DIR:-/home/claude-agent/work/claude-agent-setup/claude-remote-hooks}
+if command -v harness-selftest >/dev/null && [ -d "$G" ]; then
+  if ! out=$(HS_HOST=localhost timeout 120 harness-selftest --only 7 --guard-dir "$G" 2>&1); then
+    sha=$(git -C "$G" rev-parse --short origin/main 2>/dev/null || echo unknown)
+    notify "hooks-drift-$sha" "VPS hooks differ from claude-agent-setup origin/main $sha. Run sync-agent-rules from an up-to-date laptop checkout. $(grep '^FAIL' <<<"$out" | cut -c1-300)"
+  fi
+fi
 for c in "$D"/*.conf; do sweep_one "$c" || rc=1; done
 [ $dry = 1 ] || find "$S" -type f -mtime +30 -delete 2>/dev/null || true
 exit $rc

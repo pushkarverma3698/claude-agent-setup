@@ -11,8 +11,10 @@
 #                phone sessions to auto over the server's launch flag)
 #   6 sessions   (--remote only) no claude-agent session transcript whose last recorded mode is auto, recorded after
 #                those settings were written (a session process started before the sync keeps running in auto until it restarts)
+#   7 hooks-drift (--remote only) $HOST:$HS_HOOKS_DIR (/opt/agent-rules/hooks) token-guard.py + token_guard/*.py match this repo's
+#                origin/main (T-39: merged guard changes sat unsynced for days because the laptop clone was behind)
 #
-# Usage: harness-selftest [--only 1,2,3,4,5,6] [--remote] [--settings FILE]... [--claude-dir DIR]
+# Usage: harness-selftest [--only 1,2,3,4,5,6,7] [--remote] [--settings FILE]... [--claude-dir DIR]
 #                         [--sync-script FILE] [--guard-dir DIR] [--host HOST]
 # Env (flags win): HS_CLAUDE_DIR (~/.claude)  HS_SYNC_SCRIPT (~/Projects/scripts/ai-tools/agent-overlay/sync-agent-rules)
 #                  HS_GUARD_DIR (claude-remote-hooks next to this script's repo)  HS_HOST (founderos-vps)
@@ -23,21 +25,22 @@ CLAUDE_DIR="${HS_CLAUDE_DIR:-$HOME/.claude}"
 SYNC="${HS_SYNC_SCRIPT:-$HOME/Projects/scripts/ai-tools/agent-overlay/sync-agent-rules}"
 GUARD_DIR="${HS_GUARD_DIR:-$here/../../claude-remote-hooks}"
 HOST="${HS_HOST:-founderos-vps}"
-ONLY="1,2,3,4"; REMOTE=0; EXTRA=()
+ONLY="1,2,3,4"; ONLY_SET=0; REMOTE=0; EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --only) ONLY="${2:?}"; shift 2 ;;
+    --only) ONLY="${2:?}"; ONLY_SET=1; shift 2 ;;
     --remote) REMOTE=1; shift ;;
     --settings) EXTRA+=("${2:?}"); shift 2 ;;
     --claude-dir) CLAUDE_DIR="${2:?}"; shift 2 ;;
     --sync-script) SYNC="${2:?}"; shift 2 ;;
     --guard-dir) GUARD_DIR="${2:?}"; shift 2 ;;
     --host) HOST="${2:?}"; shift 2 ;;
-    -h|--help) sed -n 2,15p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,17p "$0"; exit 0 ;;
     *) echo "harness-selftest: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-[ "$REMOTE" = 1 ] && ONLY="$ONLY,5,6"
+# an explicit --only keeps its own list (plus 5,6 as before); the bare --remote run adds the drift check too
+[ "$REMOTE" = 1 ] && ONLY="$ONLY,5,6" && [ "$ONLY_SET" = 0 ] && ONLY="$ONLY,7"
 want() { case ",$ONLY," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 fails=0
 pass() { echo "PASS  $1: $2"; }
@@ -151,6 +154,22 @@ for r,t in sorted(bad.items()): print(os.path.basename(r)[:8],"auto at",t[:16])
   if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "sudo -n -u claude-agent python3 -I -" <<<"$py" 2>&1) && [ -z "$out" ]; then
     pass "vps-sessions" "no session on $HOST recorded auto mode after the settings that disable it"
   else fail "vps-sessions" "$HOST session(s) in auto after the sync, restart them: $(tr "\n" " " <<<"${out:0:200}")"; fi
+fi
+
+if want 7; then
+  # hosts "localhost" runs the remote side here (the VPS checking itself)
+  repo="$(git -C "$GUARD_DIR" rev-parse --show-toplevel 2>/dev/null)"
+  if [ -z "$repo" ] || ! git -C "$repo" fetch -q origin main 2>/dev/null; then fail "hooks-drift" "cannot fetch origin main in ${repo:-$GUARD_DIR}"
+  else
+    want_l=$(git -C "$repo" ls-tree -r --name-only origin/main -- claude-remote-hooks/token-guard.py claude-remote-hooks/token_guard \
+      | grep -E '\.py$' | while read -r f; do printf '%s  %s\n' "$(git -C "$repo" show "origin/main:$f" | sha256sum | cut -c1-64)" "${f#claude-remote-hooks/}"; done | LC_ALL=C sort)
+    sh7='cd "'"${HS_HOOKS_DIR:-/opt/agent-rules/hooks}"'" && { ls token-guard.py; find token_guard -name "*.py" -not -path "*/__pycache__/*"; } | LC_ALL=C sort | xargs sha256sum'
+    if [ "$HOST" = localhost ]; then have=$(sh -c "$sh7" 2>&1); else have=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$sh7" 2>&1); fi
+    rc7=$?; have=$(LC_ALL=C sort <<<"$have")
+    if [ $rc7 -ne 0 ]; then fail "hooks-drift" "could not read $HOST hooks: $(tr "\n" " " <<<"${have:0:160}")"
+    elif [ "$want_l" = "$have" ]; then pass "hooks-drift" "$HOST:/opt/agent-rules/hooks matches origin/main ($(wc -l <<<"$want_l") files)"
+    else fail "hooks-drift" "$HOST:/opt/agent-rules/hooks differs from origin/main, run sync-agent-rules from an up-to-date checkout: $(diff <(awk '{print $1" "$2}' <<<"$want_l") <(awk '{print $1" "$2}' <<<"$have") | grep '^[<>]' | awk '{print $1 $3}' | sort -u | tr '\n' ' ' | cut -c1-200)"; fi
+  fi
 fi
 
 [ "$fails" -eq 0 ] && echo "harness-selftest: all checks passed" || echo "harness-selftest: $fails FAIL"
