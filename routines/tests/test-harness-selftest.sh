@@ -55,4 +55,21 @@ vps '{"permissions":{"defaultMode":"bypassPermissions","disableAutoMode":"disabl
 vps '{"permissions":{"defaultMode":"bypassPermissions"}}' fail "app can switch a VPS session to auto (T-61)"
 vps '{"permissions":{"defaultMode":"auto","disableAutoMode":"disable"}}' fail "VPS default mode is not bypass"
 vps '{"permissions": ' fail "VPS settings.json invalid"
+# check 5 covers every account home (main, alt, alt2), not only ~/.claude
+ok='{"permissions":{"defaultMode":"bypassPermissions","disableAutoMode":"disable"}}'
+echo "$ok" >"$T/vps/.claude/settings.json"; mkdir -p "$T/vps/.claude-alt"
+echo '{"permissions":{"defaultMode":"bypassPermissions"}}' >"$T/vps/.claude-alt/settings.json"
+PATH="$T/bin:$PATH" chk fail "alt account lets the app switch to auto" --only 5 --remote
+echo "$ok" >"$T/vps/.claude-alt/settings.json"
+PATH="$T/bin:$PATH" chk pass "main and alt both bypass, auto disabled" --only 5 --remote
+# check 6: no session recorded auto mode after the settings that disable it were written
+mkdir -p "$T/vps/.claude/projects/p"; ln -s ../.claude/projects "$T/vps/.claude-alt/projects"
+touch -d '2026-12-08 05:00Z' "$T/vps/.claude/settings.json" "$T/vps/.claude-alt/settings.json"
+tr6() { printf '{"timestamp":"%s","permissionMode":"%s"}\n' "$2" "$3" >>"$T/vps/.claude/projects/p/$1.jsonl"; }
+tr6 old 2026-12-07T16:00:00Z auto; tr6 new 2026-12-08T06:00:00Z bypassPermissions
+PATH="$T/bin:$PATH" chk pass "auto only before the settings took effect" --only 6 --remote
+tr6 old 2026-12-08T06:52:00Z auto
+PATH="$T/bin:$PATH" chk fail "a session recorded auto after the sync (pre-sync process still live)" --only 6 --remote
+tr6 old 2026-12-08T07:30:00Z bypassPermissions
+PATH="$T/bin:$PATH" chk pass "that session resumed in bypass after a restart" --only 6 --remote
 exit $fail

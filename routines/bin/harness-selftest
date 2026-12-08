@@ -6,10 +6,13 @@
 #   2 remote     every skill in sync-agent-rules' REMOTE_SKILLS is a directory with SKILL.md (a removed skill broke sync)
 #   3 symlinks   every ~/.claude/skills/* symlink resolves
 #   4 guard      token_guard still lets a chore/promote-* merge into main through, as the ship skill says Claude does
-#   5 remote     (--remote only) ssh founderos-vps: claude-agent's settings.json is valid JSON, defaults to bypass and
-#                disables auto mode (T-61: the app switched phone sessions to auto over the server's launch flag)
+#   5 remote     (--remote only) ssh founderos-vps: every claude-agent account home (.claude, .claude-alt, .claude-alt2)
+#                has a valid settings.json that defaults to bypass and disables auto mode (T-61: the app switched
+#                phone sessions to auto over the server's launch flag)
+#   6 sessions   (--remote only) no claude-agent session transcript whose last recorded mode is auto, recorded after
+#                those settings were written (a session process started before the sync keeps running in auto until it restarts)
 #
-# Usage: harness-selftest [--only 1,2,3,4,5] [--remote] [--settings FILE]... [--claude-dir DIR]
+# Usage: harness-selftest [--only 1,2,3,4,5,6] [--remote] [--settings FILE]... [--claude-dir DIR]
 #                         [--sync-script FILE] [--guard-dir DIR] [--host HOST]
 # Env (flags win): HS_CLAUDE_DIR (~/.claude)  HS_SYNC_SCRIPT (~/Projects/scripts/ai-tools/agent-overlay/sync-agent-rules)
 #                  HS_GUARD_DIR (claude-remote-hooks next to this script's repo)  HS_HOST (founderos-vps)
@@ -34,7 +37,7 @@ while [ $# -gt 0 ]; do
     *) echo "harness-selftest: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-[ "$REMOTE" = 1 ] && ONLY="$ONLY,5"
+[ "$REMOTE" = 1 ] && ONLY="$ONLY,5,6"
 want() { case ",$ONLY," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 fails=0
 pass() { echo "PASS  $1: $2"; }
@@ -107,11 +110,44 @@ GH
   fi
 fi
 
+ACCOUNTS='.claude .claude-alt .claude-alt2'
 if want 5; then
-  q='.permissions.defaultMode == \"bypassPermissions\" and .permissions.disableAutoMode == \"disable\"'
-  if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "sudo -n -u claude-agent sh -c 'jq -e \"$q\" ~/.claude/settings.json >/dev/null'" 2>&1); then
-    pass "vps-settings" "claude-agent's settings on $HOST: bypassPermissions, auto mode disabled"
-  else fail "vps-settings" "$HOST claude-agent settings.json is invalid, not bypass, or lets the app switch to auto ${out:0:160}"; fi
+  # sent on stdin so no quoting crosses ssh; .claude is required, alt homes are checked when they exist
+  sh5='for a in '"$ACCOUNTS"'; do
+  [ "$a" != .claude ] && [ ! -d "$HOME/$a" ] && continue
+  jq -e '"'"'.permissions.defaultMode == "bypassPermissions" and .permissions.disableAutoMode == "disable"'"'"' "$HOME/$a/settings.json" >/dev/null 2>&1 || echo "$a"
+done'
+  if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "sudo -n -u claude-agent sh -s" <<<"$sh5" 2>&1) && [ -z "$out" ]; then
+    pass "vps-settings" "claude-agent's settings on $HOST (every account): bypassPermissions, auto mode disabled"
+  else fail "vps-settings" "$HOST settings.json invalid, not bypass, or lets the app switch to auto: $(echo ${out:0:160})"; fi
+fi
+
+if want 6; then
+  # Python on the VPS: cutoff = newest settings.json that disables auto; any transcript line with
+  # last recorded permissionMode is auto, stamped after it, is a session still in auto.
+  py='import glob,json,os,datetime as d
+H=os.path.expanduser("~"); acc=[os.path.join(H,a) for a in "'"$ACCOUNTS"'".split()]
+st=[os.path.join(a,"settings.json") for a in acc]
+st=[f for f in st if os.path.isfile(f) and "disableAutoMode" in open(f).read()]
+if not st: print("ERR no settings disable auto mode"); raise SystemExit
+cut=max(os.path.getmtime(f) for f in st); seen=set(); bad={}
+for a in acc:
+  for f in glob.glob(os.path.join(a,"projects","**","*.jsonl"),recursive=True):
+    r=os.path.realpath(f)
+    if r in seen or os.path.getmtime(r)<cut: continue
+    seen.add(r)
+    last=None
+    for l in open(r,errors="ignore"):
+      if "permissionMode" not in l: continue
+      try: j=json.loads(l)
+      except Exception: continue
+      if j.get("permissionMode"): last=(j["permissionMode"],j.get("timestamp",""))
+    if last and last[0]=="auto" and last[1] and d.datetime.fromisoformat(last[1].replace("Z","+00:00")).timestamp()>cut: bad[r]=last[1]
+for r,t in sorted(bad.items()): print(os.path.basename(r)[:8],"auto at",t[:16])
+'
+  if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "sudo -n -u claude-agent python3 -I -" <<<"$py" 2>&1) && [ -z "$out" ]; then
+    pass "vps-sessions" "no session on $HOST recorded auto mode after the settings that disable it"
+  else fail "vps-sessions" "$HOST session(s) in auto after the sync, restart them: $(echo ${out:0:200})"; fi
 fi
 
 [ "$fails" -eq 0 ] && echo "harness-selftest: all checks passed" || echo "harness-selftest: $fails FAIL"
