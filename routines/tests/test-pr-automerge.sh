@@ -38,7 +38,8 @@ cat >"$T/policy.json" <<'EOS'
 EOS
 
 SHA=0123456789abcdef0123456789abcdef01234567
-GREEN='[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"SKIPPED"}]'
+REVIEW='{"__typename":"StatusContext","context":"routine/review","state":"SUCCESS"}'   # T-114: the rollup is the head commit's, so a status on an older sha is not in it
+GREEN='[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"SKIPPED"},{"__typename":"StatusContext","context":"routine/review","state":"SUCCESS"}]'
 fresh() { FAKE="$T/$1"; export FAKE; mkdir -p "$FAKE/prs"; }
 # pr <n> [jq overrides]: writes a green, clean, non-draft feature PR into beta, then applies the overrides
 pr() {
@@ -60,7 +61,7 @@ grep -q 'acme/app#1 beta <- feat/t1-x: feat 1' "$FAKE/notify" && ok "PR_AUTOMERG
 [ $RC = 0 ] && ok "exit 0" || bad "exit $RC"
 
 # A CANCELLED run replaced by a later run of the same check does not block; anything else red still does.
-fresh superseded; pr 31 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:05:00Z"}]'; run acme/app
+fresh superseded; pr 31 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:05:00Z"},'"$REVIEW"']'; run acme/app
 [ "$(cat "$FAKE/merged" 2>/dev/null)" = "31 -R acme/app --squash --match-head-commit $SHA" ] && ok "superseded cancelled run ignored: merged" || bad "superseded cancelled run ignored: merged: $(cat "$FAKE/out")"
 fresh newestcancel; pr 32 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-02T10:05:00Z"}]'; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "newest run cancelled: not merged" || bad "newest run cancelled: not merged: $(cat "$FAKE/out")"
@@ -139,5 +140,21 @@ fresh one_sha; pr 36; run "" 36 -R acme/app --sha 0123456
 [ $RC = 0 ] && [ -f "$FAKE/merged" ] && ok "one PR: --sha matching the head merges" || bad "sha ok: $RC $(cat "$FAKE/out")"
 fresh one_moved; pr 37; run "" 37 -R acme/app --sha fffffff
 [ $RC = 1 ] && [ ! -f "$FAKE/merged" ] && grep -q "is not the reviewed fffffff" "$FAKE/out" && ok "one PR: head moved since review: refused" || bad "sha moved: $RC $(cat "$FAKE/out")"
+
+# T-114: a work PR into bases[0] merges only with commit status routine/review = success on its head sha.
+fresh norev; pr 40 '.statusCheckRollup |= map(select(.context != "routine/review"))'; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "acme/app#40: no review on $SHA" "$FAKE/out" && ok "no review status: skipped with \"no review on <sha>\"" || bad "norev: $(cat "$FAKE/merged" 2>/dev/null) | $(cat "$FAKE/out")"
+fresh revok; pr 41; run acme/app
+[ "$(merged 41)" = 1 ] && ok "review status on the head sha: merges" || bad "revok: $(cat "$FAKE/out")"
+fresh revold; pr 42 '.statusCheckRollup |= map(select(.context != "routine/review"))'; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "no review on $SHA" "$FAKE/out" && ok "review status only on an older sha (not in the head rollup): skipped" || bad "revold: $(cat "$FAKE/out")"
+fresh revpend; pr 43 '(.statusCheckRollup[] | select(.context == "routine/review") | .state) = "PENDING"'; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "review status pending: not merged" || bad "revpend merged"
+fresh revpromo; pr 44 '.baseRefName = "main" | .headRefName = "chore/promote-x" | .statusCheckRollup |= map(select(.context != "routine/review"))'; run acme/app:promote
+[ "$(merged 44)" = 1 ] && ok "promotion without review status: merges (exempt)" || bad "revpromo: $(cat "$FAKE/out")"
+fresh revsync; pr 45 '.headRefName = "main" | .statusCheckRollup |= map(select(.context != "routine/review"))'; run acme/app
+[ "$(merged 45)" = 1 ] && ok "main -> beta sync without review status: merges (exempt)" || bad "revsync: $(cat "$FAKE/out")"
+fresh revone; pr 46 '.statusCheckRollup |= map(select(.context != "routine/review"))'; run "" 46 -R acme/app --sha 0123456
+[ ! -f "$FAKE/merged" ] && [ $RC = 1 ] && grep -q "no review on $SHA" "$FAKE/out" && ok "one PR (--sha): no review status refused, exit 1" || bad "revone: $RC $(cat "$FAKE/out")"
 
 echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }
