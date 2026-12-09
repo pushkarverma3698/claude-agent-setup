@@ -1450,6 +1450,73 @@ class WaitingAfterMerge(Sandbox):
         self.assertEqual(self.tracker("reopen", "T-101").returncode, 2)
 
 
+class WaitNotPark(Sandbox):
+    """T-110, 2026-12-09: nine agent-setup rows were Parked after their code merged, with the prod check written in Left or the
+    Blocker. verify-after-deploy only read In review and no one owned the checks. `wait` files the check with its date, `park`
+    refuses a merged row, `waiting` lists them across projects and `done` closes one nobody holds on its merged PR."""
+
+    def setUp(self):
+        super().setUp()
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z",
+                                                                  "body": "Part of T-101\nLeft: 7-day ledger proof after deploy\n"}]))
+
+    def waiting(self, *extra):
+        r = self.tracker("waiting", "--json", *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [x for x in json.loads(r.stdout) if x.get("project") == "proj-a"]
+
+    def test_110a_park_refuses_a_merged_row_and_names_the_wait_command(self):
+        self.put([row("T-101", status="Building", Branch="feat/t101-thing", PR="#13", Updated=ago(30)), row("T-102", PR="#14")])
+        r = self.tracker("park", "T-101", "--note", "waits on the ledger")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('tracker wait T-101 --pr 13 --check "7-day ledger proof after deploy"', r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Building")
+        r = self.tracker("park", "T-101", "--note", "after the launch", "--founder-said", "park it till January")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(self.rows()["T-101"]["Blocker"], r"^parked \d{4}-\d\d-\d\d: after the launch \(founder: park it till January\)$")
+        self.assertEqual(self.tracker("park", "T-102", "--note", "later").returncode, 0)  # no merged PR: an ordinary park
+
+    def test_110b_wait_files_the_check_with_its_date_and_frees_the_slot(self):
+        self.put([row("T-101", status="Parked", Branch="feat/t101-thing", PR="#13", Blocker="parked 2026-12-08: waits on 7 days"), row("T-102")])
+        r = self.tracker("wait", "T-101", "--pr", "13", "--check", "runs/day >= 3 in the ledger", "--from", "2099-01-02")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "waiting T-101: verify-after-deploy runs the check from 2099-01-02"), r.stderr)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["Holder"], got["Branch"], got["Blocker"], got["PR"]), ("Waiting", "", "", "", "#13"))
+        self.assertEqual(got["Next step"], "verify after deploy: from 2099-01-02: runs/day >= 3 in the ledger")
+        d = json.loads(self.tracker("next", "--json").stdout)
+        self.assertEqual(([w["task"] for w in d["waiting"]], d["leftover"], d["next"]["task"]), (["T-101"], [], "T-102"))
+        self.assertEqual([(x["task"], x["due"], x["from"], x["check"]) for x in self.waiting()], [("T-101", False, "2099-01-02", "runs/day >= 3 in the ledger")])
+        self.assertEqual(self.waiting("--due"), [])
+        self.assertIn("WAITING proj-a T-101 | from 2099-01-02 | #13 | Thing | runs/day >= 3 in the ledger", self.tracker("waiting").stdout)
+
+    def test_110c_wait_refuses_an_unmerged_pr_a_bad_date_and_a_done_row(self):
+        self.put([row("T-101", status="Building", PR="#14"), row("T-102", status="Done", PR="#13")])
+        for args, msg in ((["T-101", "--pr", "14"], "not a merged PR"), (["T-101", "--pr", "13", "--from", "12-11"], "YYYY-MM-DD"),
+                          (["T-102", "--pr", "13"], "is Done")):
+            r = self.tracker("wait", *args, "--check", "x")
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn(msg, r.stderr)
+
+    def test_110d_waiting_lists_a_due_row_and_an_old_parked_merged_row(self):
+        self.put([row("T-101", status="Waiting", PR="#13", Updated=ago(1), **{"Next step": "verify after deploy: from 2020-01-01: rows > 0"}),
+                  row("T-103", status="Parked", PR="#13", Blocker="parked 2026-12-08: 7-day check"), row("T-104", status="Parked", Blocker="parked: later")])
+        got = {x["task"]: (x["kind"], x["due"], x["check"]) for x in self.waiting("--due")}
+        self.assertEqual(got, {"T-101": ("waiting", True, "rows > 0"), "T-103": ("parked", True, "7-day ledger proof after deploy")})
+        self.assertIn("PARKED (re-file: tracker wait) proj-a T-103 | due | #13", self.tracker("waiting").stdout)
+
+    def test_110e_done_closes_an_unheld_waiting_row_only_on_a_merged_pr(self):
+        self.put([row("T-101", status="Waiting", PR="#13", **{"Next step": "verify after deploy: from 2020-01-01: rows > 0"}),
+                  row("T-102", status="Building", Holder="someone:run:x", Updated=ago(1))])
+        r = self.tracker("done", "T-101", "--pr", "14")
+        self.assertEqual(r.returncode, 5)
+        self.assertIn("not a merged PR", r.stderr)
+        r = self.tracker("done", "T-101", "--pr", "13")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["Next step"], got["PR"]), ("Done", "", "#13"))
+        self.assertEqual(self.tracker("done", "T-102", "--pr", "13").returncode, 5)  # someone else's live row stays theirs
+
+
 class StaleBlocked(Sandbox):
     """T-108, 2026-12-09: rows stayed Blocked after the task they waited on closed (a dependency written as a block), after his
     answer was added as a note, and after the code merged with only a check left. A card was even filed Blocked by its own quote."""

@@ -23,7 +23,7 @@ The tracker (a CSV in its own repo, driven by the `tracker` tool) is the only re
    - `--needs stakeholder --default "<what stays as it is>"`: someone else's decision. It waits.
    Never ask him to test, time, schedule, run, verify, check or wait for a deploy: do it yourself on the real path and record the numbers (the tool refuses it).
    It marks the row and sends the notification at once. Asking again does not restart the clock. Then run `tracker next` for other work.
-6. After the PR is reviewed and merged: `tracker done T-12 --pr 34`.
+6. After the PR is reviewed and merged: `tracker done T-12 --pr 34`. If the PR merged as `Part of` and what is left is a check that needs prod time (a 7-day ledger, the next cron, the first Monday message), the row is not Parked: `tracker wait T-12 --pr 34 --check "<the read-only check and its target>" --from <YYYY-MM-DD>`. Status becomes Waiting, the slot frees, and the daily verify-after-deploy run takes it from that date: it runs the check, then `tracker done` or `tracker reopen` with the numbers. `tracker waiting [--due]` lists them across projects. `tracker park` refuses a row whose PR merged.
 7. Abandoning the task: `tracker release T-12`. An untouched claim goes back to the queue; a branch that carries work stays as a leftover.
 
 ## Task types
@@ -100,4 +100,4 @@ Triggers: "park T-303", "T-303: later", "cancel T-210", "drop it", "reopen T-155
 - `tracker reopen T-155 [--note "<what he said>"]`: a Parked, Cancelled or Done task comes back. With a branch it is a leftover (resumed first); without one it is Not started. Reopening a Done task clears its Branch and PR, so the next build starts fresh.
 - `tracker set T-404 --field "Next step" --value "<text>"`: one cell of any column except the id, Status and the lease columns (Holder, Environment, Run, Updated). Status changes only through a command.
 
-Park or cancel only on his word; a task you cannot build is `tracker block`. Reply in one line with what it printed.
+Park or cancel only on his word; a task you cannot build is `tracker block`; a merged task waiting on a prod check is `tracker wait` (step 6). A merged row parks only with `--founder-said "<his words>"`. Reply in one line with what it printed.
