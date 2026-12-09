@@ -20,7 +20,8 @@ cat >"$T/bin/gh" <<'EOS'
 d="$FAKE/$(for a in "$@"; do [ "$p" = -R ] && echo "${a//\//_}"; p=$a; done)"
 case "$1 $2" in
   "pr list") [ -f "$FAKE/list-fails" ] && exit 1; [ -d "$d" ] || { echo '[]'; exit 0; }; jq -s . "$d"/*.json ;;
-  "pr view") [ -f "$FAKE/view-fails" ] && exit 1; cat "$d/$3.json" ;;
+  "pr view") [ -f "$FAKE/view-fails" ] && exit 1
+             [ -f "$FAKE/merge-view-fails" ] && [ "${*: -1}" = mergeCommit ] && exit 1; cat "$d/$3.json" ;;
   "run list") cat "$FAKE/runs.json" 2>/dev/null || echo '[]' ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
 esac
@@ -154,6 +155,12 @@ clear; pr acme/api 7 production chore/promote-x $SHA "$green"; tick; ID=$(idof "
 echo '[{"workflowName":"deploy","status":"completed","conclusion":"failure","event":"push","url":"https://github.com/x/actions/runs/9"}]' >"$FAKE/runs.json"
 R=$(bash "$DW" tap t6 "$ID" go)
 grep -qi "deploy failed" <<<"$R" && ok "failed deploy: result says failed with the run" || bad "failed deploy: $R"
+
+# --- 7b. merged, but GitHub does not give the merge commit: no follow-up is promised that never comes
+clear; pr acme/api 7 production chore/promote-x $SHA "$green"; tick; ID=$(idof "acme/api#7@$SHA"); touch "$FAKE/merge-view-fails"
+R=$(bash "$DW" tap t6b "$ID" go); rm -f "$FAKE/merge-view-fails"
+[ "$(jq -r .ok <<<"$R")" = true ] && grep -q "gh run list -R acme/api" <<<"$R" && ! grep -qi "one more message" <<<"$R" \
+  && ok "merge commit unknown: says how to check the deploy, promises no message" || bad "merge commit unknown: $R"
 
 # --- 8. unknown card, typed answer, unreadable PR
 clear

@@ -192,7 +192,9 @@ tap() {
           case "$st" in
             live\ *) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod, and the deploy finished: it is live (${st#live }).") ;;
             failed\ *) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod, but the deploy failed: ${st#failed }. Look at it now.") ;;
-            *) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. Deploy not confirmed yet: you get one more message when it is live or fails.")
+            *) if [ -z "$merge" ]; then   # no merge commit from GitHub: nothing to follow, so promise no message
+                 r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. GitHub did not give the merge commit, so the deploy is not followed. Check: gh run list -R $repo")
+               else r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. Deploy not confirmed yet: you get one more message when it is live or fails."); fi
                [ -z "$merge" ] || write "$S/deploys.json" "$(jq -c --arg repo "$repo" --argjson n "$n" --arg s7 "$sha7" --arg m "$merge" --argjson t "$(now)" \
                  '. + [{repo:$repo, n:$n, sha7:$s7, merge:$m, at:$t}]' <<<"$(load deploys.json '[]')")" ;;
           esac
