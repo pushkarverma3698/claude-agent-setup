@@ -1527,6 +1527,18 @@ class StaleBlocked(Sandbox):
             self.assertEqual(self.block(text).returncode, 0)
             self.assertEqual(self.rows()["T-101"]["Status"], "Blocked", text)
 
+    def test_108f_only_an_access_check_is_routed_a_send_or_data_question_stays_his(self):
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z",
+                                                                  "body": "Part of T-101\nLeft: wire the cron\n"}]))
+        for cls, why, text in (("send", "send", "confirm the email text before I send it to the client"),
+                               ("irreversible", "data", "confirm I can drop the old jobs table"),
+                               ("personal", "personal", "confirm which name goes on the invoice")):
+            self.put([row("T-101", status="Building", Branch="feat/t101-thing", PR="#13")], header=self.ASK)
+            r = self.tracker("block", "T-101", text, "--needs", "founder", "--class", cls, "--default", "wait", "--why", why)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("verify-after-deploy", r.stdout, cls)
+            self.assertEqual(self.rows()["T-101"]["Status"], "Blocked", cls)
+
     def test_108e_add_ignores_a_gate_in_single_quotes(self):
         self.put([row("T-101", **{"Acceptance criteria": "x"})], header=HEADER + ["Acceptance criteria"])
         r = self.tracker("add", "--type", "chore", "Quoted", "--notes", "Make `block` refuse text like 'needs stakeholder: approve T-3'. Done when it is refused")
