@@ -13,6 +13,10 @@
       --label Answer on a Blocked row unblocks it in the same write
   tracker projects [--json]   every project conf with a tracker: name | code repo | base | tracker file (no --project)
   tracker park|cancel T-NNN --note TXT   his call to stop a task (not Blocked: `next` skips it) | reopen T-NNN [--note TXT]
+      park refuses a row whose PR merged (its check is `wait`); `--founder-said "<his words>"` parks it anyway
+  tracker wait T-NNN --pr N --check "<the check>" [--from YYYY-MM-DD]   the code merged and only a check on prod is left: Status
+      Waiting, no holder, Next step `verify after deploy: from <date>: <check>`; verify-after-deploy runs it on or after that date
+  tracker waiting [--json] [--due]   every waiting row of every project (or --project) with its check date: the verify sweep's list
   every command takes --project NAME (or $TRACKER_PROJECT) or --conf PATH.
 
 Phone, laptop and VPS routine run the same commands; only this tool writes the CSV, through `gh api` (the contents API),
@@ -23,7 +27,9 @@ byte-for-byte except the rows a command changed. Config is <project>.conf (a bas
 A row is HELD while it is active, has a holder and was updated less than LEASE_HOURS ago; an active row past that, or with
 no holder, is a LEFTOVER and must be taken (claim --resume) before any new task, unless it is WAITING: its PR merged as
 "Part of" and that PR's Left names only a wait (deploy, prod, a live run, another task), so there is nothing to build yet.
-`next` lists it, it blocks no claim, verify-after-deploy closes it, and `reopen` after a failed check makes it a leftover. Claiming also writes <git dir>/tracker-claim
+`next` lists it, it blocks no claim, verify-after-deploy closes it (`done --pr N` on an unheld row whose PR merged), and `reopen`
+after a failed check makes it a leftover. `wait` files one by hand; nothing built is ever Parked (T-110, 2026-12-09: nine
+agent-setup rows were Parked after their code merged, and no one ran their checks). Claiming also writes <git dir>/tracker-claim
 in the worktree, which `check` (push hooks) reads to stop a session whose row someone else took over.
 MAX_BUILDERS (default 3, 0 = no cap) stops a NEW claim while that many rows are held; leftovers are never capped.
 A Not started row is READY only when its criteria column (CRITERIA_COL, default `Acceptance criteria` when the file has it)
@@ -356,7 +362,7 @@ class Table:
             ts = parse_ts(self.get(rec, "Updated"))
             young = ts is not None and now() - ts < self.cfg["lease"]
             # an empty holder with a branch is a claim whose row write crashed (see reconcile): held until the lease passes
-            if young and (self.get(rec, "Holder") or self.get(rec, "Branch")):
+            if young and (self.get(rec, "Holder") or (self.get(rec, "Branch") and st != "Waiting")):
                 return "held"
             # a stale row whose deps are open cannot be finished yet: as a leftover it would jump the queue on every `next`
             return "notready" if self.deps_unmet(rec) else "leftover"
@@ -1197,7 +1203,18 @@ def cmd_beat(cfg, a):
 
 
 def cmd_done(cfg, a):
-    holder_cmd(cfg, a, "done", lambda t, rec: t.setmany(rec, Status="Done", PR=f"#{a.pr.lstrip('#')}"))
+    pr = f"#{a.pr.lstrip('#')}"
+    t0 = fetch(cfg)[1]
+    unheld = not t0.get(need_row(t0, a.task), "Holder")
+    # T-110: verify-after-deploy closes a waiting row nobody holds, but only on a merged PR: an unheld row is not a free close
+    if unheld and pr not in {f"#{p['number']}" for p in merged_prs(cfg)}:
+        raise Fail(5, f"{a.task} has no holder and {pr} is not a merged PR of {cfg['CODE_REPO']}: claim it, or pass the merged PR")
+
+    def edit(t, rec):
+        t.setmany(rec, Status="Done", PR=pr)
+        if not t.get(rec, "Holder"):
+            t.setmany(rec, **{"Next step": "", "Blocker": ""})
+    holder_cmd(cfg, a, "done", edit, allow_unheld=unheld)
     print(f"done {a.task}")
 
 
@@ -1488,6 +1505,16 @@ def cmd_reopen(cfg, a):
     print(requeued("reopened", a.task, *got) if got else f"reopened {a.task}: leftover, `next` offers it first")
 
 
+def merged_check(t, rec, prs):
+    """T-110: the row's PR merged, so what is left is a check, not a pause: (pr, check text) or None."""
+    pr = next((p for p in prs if f"#{p['number']}" == t.get(rec, "PR")), None)
+    if not pr:
+        return None
+    _, part, left = pr_refs(t.cfg, pr.get("body"))
+    nxt = t.get(rec, "Next step")
+    return t.get(rec, "PR"), (nxt[len(VERIFY_NEXT):] if nxt.startswith(VERIFY_NEXT) else left or nxt or t.get(rec, "Blocker"))
+
+
 def stop_task(cfg, a, status):
     """park/cancel: his call to stop a task, whoever holds it. The holder is cleared, so its builder's push hook (`check`) stops it;
     the branch, PR and Next step stay for `reopen`. The reason goes in Blocker, which a stopped row has no other use for."""
@@ -1495,14 +1522,99 @@ def stop_task(cfg, a, status):
     if not note:
         raise Fail(2, f"tracker {a.cmd} needs --note: why it stops")
 
+    said = " ".join((getattr(a, "founder_said", "") or "").split())
+    prs = merged_prs(cfg) if status == "Parked" and not said else []
+
     def fn(t):
         rec = need_row(t, a.task)
         if t.status(rec) == "Done":
             raise Fail(2, f"{a.task} is Done: nothing to stop")
-        t.setmany(rec, Status=status, Holder="", Environment="", Run="", Blocker=f"{status.lower()} {stamp()[:10]}: {note}", Updated=stamp())
+        mc = merged_check(t, rec, prs)
+        if mc:
+            raise Fail(2, f"{a.task}'s PR {mc[0]} merged: what is left is a check, so it waits instead of parking. Run "
+                          f"`tracker wait {a.task} --pr {mc[0].lstrip('#')} --check \"{mc[1] or '<the check>'}\" --from <YYYY-MM-DD>`. "
+                          "Park it only when the founder said so: --founder-said \"<his words>\"")
+        why = f"{note} (founder: {said})" if said else note
+        t.setmany(rec, Status=status, Holder="", Environment="", Run="", Blocker=f"{status.lower()} {stamp()[:10]}: {why}", Updated=stamp())
         return True, None
     mutate(cfg, f"tracker: {a.cmd} {a.task} ({identity(cfg)[2]})", fn)
     print(f"{status.lower()} {a.task}")
+
+
+FROM = re.compile(r"^" + re.escape(VERIFY_NEXT) + r"from (\d{4}-\d\d-\d\d): ")
+
+
+def check_from(next_step):
+    """The date a waiting row's check may run, from `verify after deploy: from YYYY-MM-DD: ...`; None means now."""
+    m = FROM.match(next_step or "")
+    return m.group(1) if m else None
+
+
+def cmd_wait(cfg, a):
+    """T-110: the code merged and only a check on prod is left. The row waits (no holder, no cap slot) for verify-after-deploy."""
+    check = " ".join(a.check.split())
+    if not check:
+        raise Fail(2, "tracker wait needs --check: the read-only check that proves it on prod")
+    day = a.date or stamp()[:10]
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d", day):
+        raise Fail(2, f"--from takes YYYY-MM-DD, not {day!r}")
+    pr = f"#{a.pr.lstrip('#')}"
+    if pr not in {f"#{p['number']}" for p in merged_prs(cfg)}:
+        raise Fail(2, f"{pr} is not a merged PR of {cfg['CODE_REPO']}: unmerged work is a leftover to finish, not a wait")
+
+    def fn(t):
+        rec = need_row(t, a.task)
+        if t.status(rec) in ("Done", "Cancelled"):
+            raise Fail(2, f"{a.task} is {t.status(rec)}: reopen it first")
+        for c in ASK_COLS:
+            if t.index(c) >= 0:
+                t.set(rec, c, "")
+        t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=pr, Updated=stamp(),
+                  **{"Next step": f"{VERIFY_NEXT}from {day}: {check}"})
+        return True, None
+    mutate(cfg, f"tracker: wait {a.task} ({identity(cfg)[2]})", fn)
+    print(f"waiting {a.task}: verify-after-deploy runs the check from {day}")
+
+
+def cmd_waiting(a):
+    """Every row whose code merged and whose check is open, of every project: the verify-after-deploy sweep's list (read-only).
+    A Parked row with a merged PR is listed too (kind parked): it predates `wait` and must be re-filed."""
+    out, today = [], stamp()[:10]
+    for name, path in project_confs(a):
+        try:
+            cfg = load_conf(argparse.Namespace(conf=path, project=name))
+            t, prs = fetch(cfg)[1], merged_prs(cfg)
+        except Fail as e:  # one unreadable tracker must not hide the others
+            log(f"{name}: {e}")
+            out.append({"project": name, "error": str(e)})
+            continue
+        apply_sync(t, prs)  # in memory only: a just-merged Part-of PR counts before the next write
+        wids = waiting_ids(t, prs)
+        for rec in t.rows():
+            tid, st = t.get(rec, cfg["ID_COL"]), t.status(rec)
+            mc = merged_check(t, rec, prs) if st == "Parked" else None
+            if tid not in wids and not mc:
+                continue
+            nxt = t.get(rec, "Next step")
+            day = check_from(nxt)
+            check = FROM.sub("", nxt) if day else (nxt[len(VERIFY_NEXT):] if nxt.startswith(VERIFY_NEXT) else (mc[1] if mc else nxt))
+            out.append({"project": name, "task": tid, "title": t.get(rec, cfg["TITLE_COL"]), "status": st, "pr": t.get(rec, "PR"),
+                        "kind": "parked" if mc else "waiting", "from": day or "", "due": not day or day <= today, "check": check})
+    if a.due:
+        out = [x for x in out if x.get("error") or x["due"]]
+    out.sort(key=lambda x: (not x.get("error"), x.get("from", ""), x.get("project", ""), task_num(x.get("task", "T-0"))))
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return
+    for x in out:
+        if x.get("error"):
+            print(f"ERROR {x['project']} | tracker could not be read: {x['error']}")
+            continue
+        when = ("due" + (f" since {x['from']}" if x["from"] else "")) if x["due"] else f"from {x['from']}"
+        tag = "PARKED (re-file: tracker wait)" if x["kind"] == "parked" else "WAITING"
+        print(f"{tag} {x['project']} {x['task']} | {when} | {x['pr']} | {x['title']} | {x['check']}")
+    if not out:
+        print("nothing waits on a check")
 
 
 def cmd_park(cfg, a):
@@ -1681,6 +1793,12 @@ def main(argv=None):
     for name in ("park", "cancel"):
         x = add(name)
         x.add_argument("task"), x.add_argument("--note", required=True)
+    sub.choices["park"].add_argument("--founder-said", help="his words asking to park a row whose PR merged")
+    wt = add("wait")
+    wt.add_argument("task"), wt.add_argument("--pr", required=True), wt.add_argument("--check", required=True)
+    wt.add_argument("--from", dest="date", help="YYYY-MM-DD: the first day the check can pass (default today)")
+    wg = add("waiting")
+    wg.add_argument("--json", action="store_true"), wg.add_argument("--due", action="store_true", help="only rows whose date has come")
     o = add("reopen")
     o.add_argument("task"), o.add_argument("--note")
     add("projects").add_argument("--json", action="store_true")
@@ -1690,8 +1808,8 @@ def main(argv=None):
             return cmd_check(args)
         if args.cmd == "projects":
             return cmd_projects(args)
-        if args.cmd == "needs":
-            cmd_needs(args)
+        if args.cmd in ("needs", "waiting"):
+            globals()["cmd_" + args.cmd](args)
             return 0
         cfg = load_conf(args)
         globals()["cmd_" + args.cmd.replace("-", "_")](cfg, args)
