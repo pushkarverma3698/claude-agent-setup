@@ -19,7 +19,7 @@ cat >"$T/bin/gh" <<'EOS'
 #!/bin/bash
 d="$FAKE/$(for a in "$@"; do [ "$p" = -R ] && echo "${a//\//_}"; p=$a; done)"
 case "$1 $2" in
-  "pr list") [ -f "$FAKE/list-fails" ] && exit 1; jq -s . "$d"/*.json ;;
+  "pr list") [ -f "$FAKE/list-fails" ] && exit 1; [ -d "$d" ] || { echo '[]'; exit 0; }; jq -s . "$d"/*.json ;;
   "pr view") [ -f "$FAKE/view-fails" ] && exit 1; cat "$d/$3.json" ;;
   "run list") cat "$FAKE/runs.json" 2>/dev/null || echo '[]' ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
@@ -62,7 +62,7 @@ pr() {
 clear() { rm -rf "$FAKE"; mkdir -p "$FAKE"; rm -rf "$T/state"; mkdir -p "$T/state"; }
 tick() { bash "$DW" tick >"$T/out" 2>&1; }
 ncards() { jq '.cards | length' "$T/state/cards.json" 2>/dev/null || echo "-"; }
-lines() { [ -f "$FAKE/$1" ] && grep -c . "$FAKE/$1" || echo 0; }
+lines() { [ -f "$FAKE/$1" ] || { echo 0; return; }; grep -c . "$FAKE/$1"; }
 idof() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-10; }
 
 # --- 1. ready + green -> one card, all the parts the founder needs
@@ -78,6 +78,7 @@ Q=$(jq -r .question <<<"$C")
 for want in "acme/api" "the invoice export" "stop double charge" "2 of 2" "e2e-staging" "push notifications on a real phone" "Razorpay webhook" "https://github.com/x/pull/7"; do
   grep -qF -- "$want" <<<"$Q" && ok "question has: $want" || bad "question lacks '$want': $Q"
 done
+grep -q "## NOT VERIFIED" <<<"$Q" && bad "a NOT VERIFIED heading is listed as an item" || ok "NOT VERIFIED headings are left out"
 grep -q "wip" <<<"$Q" && bad "a commit that is not a merged PR is listed" || ok "only merged PRs are listed"
 [ "$(jq -r .project <<<"$C")" = promote ] && [ "$(jq -r .read "$T/state/cards.json")" = true ] && ok "project promote, read=true" || bad "project/read"
 tick; [ "$(ncards)" = 1 ] && [ "$(jq -r '.cards[0].id' "$T/state/cards.json")" = "$ID" ] && ok "second tick: same single card" || bad "second tick changed cards"
@@ -98,7 +99,7 @@ for case in draft red pending behind label feature nonpromo; do
   tick; [ "$(ncards)" = 0 ] && ok "no card: $case" || bad "card for $case: $(ncards)"
 done
 clear; pr acme/api 7 production beta $SHA "$green"; tick
-[ "$(ncards)" = 1 ] && ok "head == BASE counts as a promotion" || bad "head==BASE: $(ncards)"
+[ "$(ncards)" = 0 ] && ok "head == BASE: no card (pr-automerge promotes only chore/promote-*)" || bad "head==BASE: $(ncards)"
 clear; pr acme/solo 3 main chore/promote-x $SHA "$green"; tick
 [ "$(ncards)" = 0 ] && ok "BASE == PROD_BRANCH: no promotion step" || bad "solo repo got a card"
 clear; pr acme/api 7 production chore/promote-x $SHA "$green"; touch "$FAKE/list-fails"; tick
@@ -116,7 +117,7 @@ pr acme/web 4 main chore/promote-x $SHA2 "$green"; tick
 clear; pr acme/api 7 production chore/promote-x $SHA "$green"; tick; ID=$(idof "acme/api#7@$SHA")
 echo '[{"workflowName":"deploy","status":"completed","conclusion":"success","event":"push","url":"https://github.com/x/actions/runs/9"}]' >"$FAKE/runs.json"
 R=$(bash "$DW" tap tap1 "$ID" go)
-[ "$(lines automerge)" = 1 ] && grep -q "^tap=1 7 -R acme/api --sha $SHA\$" "$FAKE/automerge" && ok "go: pr-automerge 7 -R acme/api --sha <card sha>, founder-tap flag set" || bad "automerge call: $(cat "$FAKE/automerge" 2>/dev/null)"
+[ "$(lines automerge)" = 1 ] && grep -q "^tap=tap1 7 -R acme/api --sha $SHA\$" "$FAKE/automerge" && ok "go: pr-automerge 7 -R acme/api --sha <card sha>, tap id passed for pr-automerge to check" || bad "automerge call: $(cat "$FAKE/automerge" 2>/dev/null)"
 [ "$(jq -r .ok <<<"$R")" = true ] && grep -qi "live" <<<"$R" && grep -q "0123456" <<<"$R" && ok "go: result says merged and live, with the sha" || bad "go result: $R"
 R2=$(bash "$DW" tap tap1 "$ID" go)
 [ "$(lines automerge)" = 1 ] && [ "$R" = "$R2" ] && ok "same tap id twice: merged once, same answer" || bad "tap repeated: $(lines automerge) / $R2"
@@ -143,7 +144,7 @@ R=$(bash "$DW" tap t4 "$ID" go)
 [ "$(jq -r .ok <<<"$R")" = false ] && grep -q "merge state BLOCKED" <<<"$R" && ok "pr-automerge refusal is passed on in words" || bad "refusal: $R"
 rm "$FAKE/am-fail" "$FAKE/am-out"; echo '[]' >"$FAKE/runs.json"
 R=$(bash "$DW" tap t5 "$ID" go)
-[ "$(jq -r .ok <<<"$R")" = true ] && grep -q "deploy not confirmed" <<<"$R" && ok "merged, no deploy run seen yet: says so" || bad "unconfirmed: $R"
+[ "$(jq -r .ok <<<"$R")" = true ] && grep -qi "deploy not confirmed" <<<"$R" && ok "merged, no deploy run seen yet: says so" || bad "unconfirmed: $R"
 echo '[{"workflowName":"deploy","status":"in_progress","conclusion":"","event":"push","url":"u"}]' >"$FAKE/runs.json"; : >"$FAKE/notify"
 bash "$DW" tick >/dev/null 2>&1; [ "$(lines notify)" = 0 ] && ok "deploy still running: no message yet" || bad "early notify"
 echo '[{"workflowName":"deploy","status":"completed","conclusion":"success","event":"push","url":"https://github.com/x/actions/runs/9"}]' >"$FAKE/runs.json"

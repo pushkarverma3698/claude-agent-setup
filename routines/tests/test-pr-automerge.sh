@@ -140,4 +140,22 @@ fresh one_sha; pr 36; run "" 36 -R acme/app --sha 0123456
 fresh one_moved; pr 37; run "" 37 -R acme/app --sha fffffff
 [ $RC = 1 ] && [ ! -f "$FAKE/merged" ] && grep -q "is not the reviewed fffffff" "$FAKE/out" && ok "one PR: head moved since review: refused" || bad "sha moved: $RC $(cat "$FAKE/out")"
 
+# Founder tap (T-110): AUTOMERGE_FOUNDER_TAP grants :promote only with his tap line in a taps.jsonl this user cannot write.
+CID=$(printf '%s' "acme/app#38@$SHA" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-10)
+taps() { printf '%s\n' "$@" >"$FAKE/taps.jsonl"; chmod 444 "$FAKE/taps.jsonl"; }
+tap_run() { AUTOMERGE_TAPS="$FAKE/taps.jsonl" AUTOMERGE_FOUNDER_TAP="$1" run "" 38 -R acme/app --sha "${2:-$SHA}"; }
+promo38() { pr 38 '.baseRefName = "main" | .headRefName = "chore/promote-x" | .body = ""'; }
+fresh tap_ok; promo38; taps 'half' "{\"tapId\":\"k1\",\"cardId\":\"$CID\",\"key\":\"go\"}"; tap_run k1
+[ "$(cat "$FAKE/merged" 2>/dev/null)" = "38 -R acme/app --merge --match-head-commit $SHA" ] && ok "founder tap: promotion merges without :promote in AUTOMERGE" || bad "tap ok: $RC $(cat "$FAKE/out")"
+fresh tap_none; promo38; taps "{\"tapId\":\"k1\",\"cardId\":\"$CID\",\"key\":\"go\"}"; tap_run k2
+[ $RC = 1 ] && [ ! -f "$FAKE/merged" ] && grep -q "no founder tap k2" "$FAKE/out" && ok "founder tap: unknown tap id refused" || bad "tap none: $RC $(cat "$FAKE/out")"
+fresh tap_hold; promo38; taps "{\"tapId\":\"k1\",\"cardId\":\"$CID\",\"key\":\"hold\"}"; tap_run k1
+[ $RC = 1 ] && [ ! -f "$FAKE/merged" ] && ok "founder tap: a Hold tap does not promote" || bad "tap hold: $RC $(cat "$FAKE/out")"
+fresh tap_card; promo38; taps "{\"tapId\":\"k1\",\"cardId\":\"0000000000\",\"key\":\"go\"}"; tap_run k1
+[ $RC = 1 ] && [ ! -f "$FAKE/merged" ] && ok "founder tap: a tap on another card (PR or sha) does not promote" || bad "tap card: $RC $(cat "$FAKE/out")"
+fresh tap_short; promo38; taps "{\"tapId\":\"k1\",\"cardId\":\"$CID\",\"key\":\"go\"}"; tap_run k1 0123456
+[ $RC = 1 ] && [ ! -f "$FAKE/merged" ] && ok "founder tap: needs the full sha" || bad "tap short: $RC $(cat "$FAKE/out")"
+fresh tap_w; promo38; taps "{\"tapId\":\"k1\",\"cardId\":\"$CID\",\"key\":\"go\"}"; chmod 644 "$FAKE/taps.jsonl"; tap_run k1
+[ $RC = 1 ] && [ ! -f "$FAKE/merged" ] && ok "founder tap: a taps file this user can write proves nothing" || bad "tap writable: $RC $(cat "$FAKE/out")"
+
 echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }

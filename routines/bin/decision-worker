@@ -2,7 +2,7 @@
 # decision-worker tick                      (every 3 min, decision-worker.timer, T-110)
 # decision-worker tap <tapId> <cardId> <key>   one JSON line {"ok":bool,"text":"a full sentence"}; called by decision-bridge
 # The promotion half of the founder's Telegram decision cards. A repo whose conf says PROMOTE=tap has a promotion PR
-# (open into PROD_BRANCH, head chore/promote-* or head == BASE) that is ready: not a draft, CLEAN, every check green, no hold label.
+# (open into PROD_BRANCH, head chore/promote-*: the only head pr-automerge promotes) that is ready: not a draft, CLEAN, every check green, no hold label.
 # Then ONE card goes to the founder: the repo, the merged PRs it carries, the checks and staging E2E, the NOT VERIFIED lines of
 # the PR body, the PR link, and [Promote to prod] [Hold]. A PROMOTE=auto repo gets one info Telegram and no button.
 #   tick   reads every /etc/claude-routines/*.conf (CODE_REPO BASE PROD_BRANCH PROMOTE), writes $DW_DIR/cards.json (atomic).
@@ -10,8 +10,8 @@
 #          two writers never fight over feed.json). Card id = first 10 hex of sha256("repo#n@headsha"): a moved head is a new card.
 #          Also checks the deploys of PRs merged by a tap, and sends one Telegram when each turns live or failed.
 #   tap    go: re-read the PR; head != the card's sha -> refuse, nothing merged, and the card is rebuilt for the new head;
-#          else `pr-automerge <n> -R <repo> --sha <sha on the card>` (AUTOMERGE_FOUNDER_TAP=1: the tap is the opt-in that
-#          :promote is for the hourly run). Then up to DW_DEPLOY_WAIT s for the deploy run. The bot edits a card once, so a deploy
+#          else `pr-automerge <n> -R <repo> --sha <sha on the card>` with AUTOMERGE_FOUNDER_TAP=<tapId>: pr-automerge finds
+#          that tap in the bot's taps.jsonl (which this user cannot write) and only then promotes, so no session can fake it. Then up to DW_DEPLOY_WAIT s for the deploy run. The bot edits a card once, so a deploy
 #          that is not known by then is reported as "deploy not confirmed" and the later outcome arrives as one Telegram.
 #          hold: nothing merged; remembered for that sha, a new commit asks again. A tap id is answered once (done.json).
 # Only the founder's own Telegram user can tap: the bot half (FounderOS src/gateway/decision-loop.ts, isFounderDm) enforces it.
@@ -19,6 +19,7 @@
 # Overrides for the tests: DW_DIR DW_CONF_DIR DW_AUTOMERGE DW_DEPLOY_WAIT (s, default 60) DW_DEPLOY_POLL (s, default 10)
 # DW_DEPLOY_TTL (s, default 7200: how long an unconfirmed deploy is followed). Written by setup-claude-routines; edit it in the repo.
 set -uo pipefail
+case ":$PATH:" in *:/usr/local/bin:*) ;; *) PATH=$PATH:/usr/local/bin ;; esac   # cron (decision-bridge) has a short PATH
 S=${DW_DIR:-$HOME/.local/state/decision-worker}
 CONF_DIR=${DW_CONF_DIR:-/etc/claude-routines}
 AM=${DW_AUTOMERGE:-pr-automerge}
@@ -66,7 +67,7 @@ card_question() {   # card_question <repo> <prod> <pr json>
   titles=$(carried "$pr"); total=$(grep -c . <<<"$titles")
   e2e=$(jq -r '[.[] | select((.name // .context // "") | test("e2e|staging|smoke"; "i"))
                 | "\(.name // .context): \(if .__typename == "StatusContext" then (.state | ascii_downcase) else (.conclusion | ascii_downcase) end)"] | join(", ")' <<<"$rollup")
-  nv=$(jq -r '.body // ""' <<<"$pr" | grep -i "NOT VERIFIED" | sed -E 's/^[[:space:]]*[-*][[:space:]]*//' | head -5)
+  nv=$(jq -r '.body // ""' <<<"$pr" | grep -i "NOT VERIFIED" | grep -v "^[[:space:]]*#" | sed -E 's/^[[:space:]]*[-*][[:space:]]*//' | head -5)
   {
     echo "Promote $repo to $prod? PR #$n is ready: $(jq -r .headRefName <<<"$pr") into $prod."
     if [ "$total" -gt 0 ]; then
@@ -91,7 +92,7 @@ build_cards() {
     [ "$promote" = tap ] || [ "$promote" = auto ] || continue
     case "$seen" in *" $repo "*) continue ;; esac; seen+="$repo "
     list=$(gh pr list -R "$repo" --base "$prod" --state open --limit 30 \
-      --json number,title,url,isDraft,headRefName,headRefOid,mergeStateStatus,labels,body,statusCheckRollup,commits 2>/dev/null) \
+      --json number,title,url,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,labels,body,statusCheckRollup,commits 2>/dev/null) \
       || { say "$repo: gh pr list failed; its cards are left alone" >&2; read=false; continue; }
     while IFS= read -r pr; do
       [ -n "$pr" ] || continue
@@ -112,7 +113,7 @@ build_cards() {
                buttons:[{key:"go", label:"Promote to prod"}, {key:"hold", label:"Hold"}]}]' <<<"$cards")
       known=$(jq -c --arg id "$id" --arg repo "$repo" --argjson n "$n" --arg sha "$sha" --arg prod "$prod" --argjson t "$(now)" \
         '.[$id] = {repo:$repo, n:$n, sha:$sha, prod:$prod, at:$t}' <<<"$known")
-    done < <(jq -c --arg base "$base" '.[] | select(.headRefName | startswith("chore/promote-") or . == $base)' <<<"$list")
+    done < <(jq -c --arg prod "$prod" '.[] | select(.baseRefName == $prod and (.headRefName | startswith("chore/promote-")))' <<<"$list")
   done
   known=$(jq -c --argjson cut "$(($(now) - KEEP))" 'with_entries(select(.value.at > $cut))' <<<"$known")
   write "$S/known.json" "$known"
@@ -157,8 +158,8 @@ remember() { # remember <tapId> <result json>
 }
 
 tap() {
-  local tapId=$1 cardId=$2 key=$3 prev k repo n sha prod pr pstate head out s r merge sha7 st deadline
-  [[ "$tapId" =~ ^[0-9a-f]+$ && "$cardId" =~ ^[0-9a-f]{10}$ && "$key" =~ ^[a-z0-9]{1,8}$ ]] || { result false "Nothing was done: that answer was not understood."; return; }
+  local tapId=$1 cardId=$2 key=$3 why prev k repo n sha prod pr pstate head out s r merge sha7 st deadline
+  [[ "$tapId" =~ ^[A-Za-z0-9_-]{1,64}$ && "$cardId" =~ ^[0-9a-f]{10}$ && "$key" =~ ^[a-z0-9]{1,8}$ ]] || { result false "Nothing was done: that answer was not understood."; return; }
   lock -w 60 || { say "could not take the lock" >&2; return 75; }
   prev=$(jq -c --arg t "$tapId" '.[$t] // empty | {ok, text}' <<<"$(load done.json '{}')")
   [ -z "$prev" ] || { echo "$prev"; return; }
@@ -178,9 +179,10 @@ tap() {
         build_cards
         r=$(result false "Nothing was merged: $repo promotion #$n got a new commit (${sha7} to ${head:0:7}) after this card was shown. A new card for the new commit comes once its checks are green.")
       else
-        out=$(AUTOMERGE_FOUNDER_TAP=1 "$AM" "$n" -R "$repo" --sha "$sha" 2>&1); s=$?
+        out=$(AUTOMERGE_FOUNDER_TAP="$tapId" "$AM" "$n" -R "$repo" --sha "$sha" 2>&1); s=$?
         if [ $s != 0 ]; then
-          r=$(result false "Nothing was merged: $(tail -n 1 <<<"$out" | sed -E "s/^pr-automerge: ($repo#$n: )?//" | cut -c1-200)")
+          why=$(tail -n 1 <<<"$out"); why=${why#pr-automerge: }; why=${why#"$repo#$n: "}
+          r=$(result false "Nothing was merged: ${why:0:200}")
         else
           merge=$(jq -r '.mergeCommit.oid // empty' <<<"$(gh pr view "$n" -R "$repo" --json mergeCommit 2>/dev/null)")
           deadline=$(($(now) + WAIT)); st=pending

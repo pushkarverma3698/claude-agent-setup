@@ -1,0 +1,14 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# One pass (routines/bin/decision-worker tick): a ready promotion PR becomes one Telegram card with a Promote button,
+# and a promotion merged by a tap gets one message when its deploy is live or failed. decision-bridge shows the cards.
+[Unit]
+Description=Promotion cards: ready promotion PRs and the deploys of tapped ones
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/decision-worker tick
+TimeoutStartSec=10min

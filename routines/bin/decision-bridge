@@ -7,6 +7,7 @@ The jobs bot (FounderOS src/gateway/decision-*.ts) runs as another user, shows t
   2. writes the waiting questions to feed.json (every REFRESH s, and right after a tap).
 
 Shared folder (DECISIONS_DIR, made here: group `users`, setgid): feed.json (worker), taps.jsonl (bot, read only here), cards.json (bot).
+Promotion cards (T-110): decision-worker's cards.json joins the feed, and a tap on one runs `decision-worker tap`.
 Own state: ~/.local/state/decision-bridge.json. `--once-dry` prints the cards and the questions that get none, and changes nothing.
 Only a question he can read on a phone becomes a card (PLAIN rules); the rest stay in `tracker needs`.
 """
@@ -33,6 +34,12 @@ TAP_MAX_AGE = 7 * 86400  # s: an older tap is never applied
 KEEP_RESULT = 2 * 86400  # s a result stays in feed.json
 KEEP_HANDLED = 60 * 86400  # s a handled tap id is remembered; longer than TAP_MAX_AGE, so none is applied twice
 TIMEOUT = 120            # s for one tracker call
+# Promotion cards (T-110) come from decision-worker, which writes them to its cards.json; a tap on one runs
+# `decision-worker tap`. Its cards carry the PR link and repo by design, so the PLAIN rules do not apply to them.
+WORKER = os.environ.get("DECISION_WORKER_BIN", "/usr/local/bin/decision-worker")  # cron's PATH has no /usr/local/bin
+WORKER_CARDS = os.environ.get("DECISION_WORKER_CARDS", os.path.expanduser("~/.local/state/decision-worker/cards.json"))
+WORKER_STALE = 30 * 60   # s: older worker cards are not shown (the worker timer has stopped)
+WORKER_TIMEOUT = 300     # s for one worker tap: the merge plus up to a minute of waiting for the deploy
 
 # Same idea as founderos-app's content gate: what he cannot act on from a phone.
 PLAIN = [re.compile(p) for p in (
@@ -157,7 +164,20 @@ def collect():
             ticking = clean(row.get("reversible")).lower() == "yes" and bool(row.get("default"))
             ready.append(((not ticking, row.get("asked") or "9"), card))
     ready.sort(key=lambda x: x[0])
-    return [c for _, c in ready], actions, read, skipped
+    cards = [c for _, c in ready]
+    try:
+        w = read_json(WORKER_CARDS, None)
+    except ValueError as e:
+        w = None
+        log(f"worker cards not read: {e}")
+    if isinstance(w, dict) and time.time() - w.get("generatedAt", 0) / 1000 < WORKER_STALE:
+        if w.get("read"):
+            read.append("promote")
+        for c in w.get("cards", []):
+            cards.insert(0, c)  # a release waiting on one tap goes first
+            actions[c["id"]] = {"project": "promote", "worker": True, "question": c["question"],
+                                "actions": {b["key"]: None for b in c["buttons"]}}
+    return cards, actions, read, skipped
 
 
 def read_taps():
@@ -190,6 +210,8 @@ def apply_tap(tap, known, now, started):
     card = known.get(tap["cardId"])
     if not card or now - tap["at"] > TAP_MAX_AGE:
         return {"ok": False, "text": "Nothing was saved: this question is too old. Answer it in a session."}
+    if card.get("worker"):
+        return worker_tap(tap, card, now)
     if tap.get("key") is None:
         verb, answer = "unblock", clean(tap.get("note"))
         if not answer:
@@ -221,6 +243,25 @@ def apply_tap(tap, known, now, started):
     log(f"tap {tap['tapId']}: {verb} {card['project']} {card['task']}")
     after = "The task is parked; nothing is built." if verb == "park" else "The task is back in the queue with your answer."
     return {"ok": True, "text": f"Saved: {answer.rstrip('.')}. {after}"}
+
+
+def worker_tap(tap, card, now):
+    """A tap on a promotion card: decision-worker merges or refuses and says which. None = try again next minute."""
+    if tap.get("key") not in card["actions"]:
+        return {"ok": False, "text": "Nothing was done: tap Promote to prod or Hold on this card."}
+    late = now - tap["at"] > GIVE_UP
+    try:
+        r = subprocess.run([WORKER, "tap", str(tap["tapId"]), tap["cardId"], tap["key"]],
+                           capture_output=True, text=True, timeout=WORKER_TIMEOUT)
+        res = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else None
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        log(f"tap {tap['tapId']}: decision-worker: {e}")
+        res = None
+    if res is None or not isinstance(res.get("ok"), bool) or not isinstance(res.get("text"), str):
+        log(f"tap {tap['tapId']}: decision-worker gave no answer; retried next minute")
+        return {"ok": False, "text": "Nothing was merged: GitHub could not be reached. Tap again later."} if late else None
+    log(f"tap {tap['tapId']}: promotion {tap['key']}: {res['text'][:120]}")
+    return {"ok": res["ok"], "text": res["text"]}
 
 
 def mark_started(tap_id, on=True):
@@ -265,7 +306,11 @@ def main():
         handled[tap["tapId"]] = {**res, "at": now}
         write_json(STATE, state, 0o600)
         applied = True
-    if applied or now - state.get("fed", 0) >= REFRESH:
+    try:
+        worker_new = os.path.getmtime(WORKER_CARDS) > state.get("fed", 0)
+    except OSError:
+        worker_new = False
+    if applied or worker_new or now - state.get("fed", 0) >= REFRESH:
         cards, actions, read, skipped = collect()
         state["known"] = {**state.get("known", {}), **actions}
         state["fed"] = now
