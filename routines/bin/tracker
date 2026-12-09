@@ -518,7 +518,7 @@ def refs_done(t, refs):
 
 # what only he can give: a block naming one of these stays Blocked even when its task ids are Done or its PR merged
 NEEDS_HIM = re.compile(r"\b(?:api[ _-]?keys?|keys?|tokens?|secrets?|passwords?|credentials?|logins?|pay(?:s|ing|ment|ments)?|paid|money|bank|"
-                       r"sudo|admin access|real (?:mic|phone|device|card)|speakers?)\b|[₹$€£]\s?\d", re.I)
+                       r"sudo|admin access|real (?:mic|phone|device|card)|speakers?|send(?:s|ing)?|e-?mails?|publish\w*|delet\w*|drop|wipe\w*|irreversib\w*)\b|[₹$€£]\s?\d", re.I)
 # T-108: a check left after the code merged is verify-after-deploy's job, not a question for him
 CHECK_LEFT = re.compile(r"\b(?:verif\w*|checks?|confirm\w*|QA|smoke|probe\w*|tests?|tried|try)\b", re.I)
 
@@ -1235,7 +1235,8 @@ def cmd_block(cfg, a):
                       f"`tracker set {a.task} --field \"Depends on\" --value \"{' '.join(refs)}\"` and release it: `next` holds it "
                       "until they are Done. If the question is about something else, ask it without the task id")
     merged = set()
-    if a.needs == "founder" and CHECK_LEFT.search(a.text) and not NEEDS_HIM.search(a.text):
+    # only a classless or access ask can be a check someone else runs; a send, an irreversible change, money or a personal fact stays his
+    if a.needs == "founder" and a.ask_class in (None, "access") and CHECK_LEFT.search(a.text) and not NEEDS_HIM.search(a.text):
         merged = {f"#{p['number']}" for p in merged_prs(cfg)}
     rec0 = t0.find(a.task)
     routable = bool(merged) and any(p in merged for p in ([t0.get(rec0, "PR")] if rec0 is not None else []) + re.findall(r"#\d+", a.text))
