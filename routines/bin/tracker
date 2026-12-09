@@ -9,7 +9,8 @@
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
   tracker list [--open] [--type T] [--json]   every row: id | status | type | title | notes; read it before `add` so nothing is filed twice
   tracker set T-NNN --field COL --value TXT   one cell (not the id, Status, Holder, Environment, Run or Updated); Type takes only TYPES
-  tracker note T-NNN "<text>" [--label L]   append `L <date>: text` (default Note) to the row's notes; new evidence for a filed task
+  tracker note T-NNN "<text>" [--label L]   append `L <date>: text` (default Note) to the row's notes; new evidence for a filed task.
+      --label Answer on a Blocked row unblocks it in the same write
   tracker projects [--json]   every project conf with a tracker: name | code repo | base | tracker file (no --project)
   tracker park|cancel T-NNN --note TXT   his call to stop a task (not Blocked: `next` skips it) | reopen T-NNN [--note TXT]
   every command takes --project NAME (or $TRACKER_PROJECT) or --conf PATH.
@@ -32,6 +33,9 @@ is filled and does not wait on an unanswered decision; `add` files a vague task 
 Asked; one that needs --why (money, secret, send, personal, data, access) waits for the person and never fires on its own.
 Every row carries a Type (TYPES) so the builder knows which process to follow (work-the-tracker maps each one); `add` refuses a
 task without one and adds the Type column to a file that lacks it. `next` prints `TYPE <t>` for the pick (`unset` on an old row).
+`block` refuses text naming another task (that is `Depends on`), and a founder block that is only a check on a merged PR goes to
+verify-after-deploy (In review, Next step `verify after deploy: ...`). `sync` and `next` release a Blocked row whose blocker
+names only Done tasks (T-108).
 Exit codes: 0 ok, 2 usage/config/API error, 3 held by someone else, 4 leftover first, 5 not the holder, 6 at builder cap.
 """
 import argparse, base64, csv, datetime as dt, io, json, math, os, random, re, secrets, shlex, shutil, socket, subprocess, sys, time
@@ -376,8 +380,10 @@ ASKS = re.compile(r"\b(?:founder|pushkar|stakeholder)\b[^.\n]{0,40}?(?<![/\w])(?
                   r"|^\s*Decisions:[^\n]*(?:\?|\b(?:should|whether|which)\b)", re.I | re.M)
 NEGATED = re.compile(r"\b(?:nothing|no|not|never|none)\b[^.\n]*$", re.I)
 ANSWER = re.compile(r"^\s*Answer \d{4}-\d\d-\d\d:", re.M)
-# text that only mentions a phrase never gates: backticks, double quotes, the rest of a sentence after "reads/says/labelled/titled:", and a Done when clause (up to the next label)
-QUOTED = re.compile(r"`[^`\n]*`|\"[^\"\n]*\"|\u201c[^\u201d\n]*\u201d"
+# text that only mentions a phrase never gates: backticks, double and single quotes (not an apostrophe: founder's), the rest of a
+# sentence after "reads/says/labelled/titled:", and a Done when clause (up to the next label). T-108: a card quoting
+# 'needs stakeholder: ...' was filed Blocked by its own quote.
+QUOTED = re.compile(r"`[^`\n]*`|\"[^\"\n]*\"|\u201c[^\u201d\n]*\u201d|\u2018[^\u2019\n]*\u2019|(?<!\w)'[^'\n]+'(?!\w)"
                     r"|\b(?:reads|says|labell?ed|titled)\b:?[^.\n]*"
                     r"|\bDone when\b.*?(?=\n|[.;] (?:Test loop|Depends on|Decisions|Evidence|Files|Repro|Why|Problem|Measured|Note)\s*:|$)", re.I)
 
@@ -483,6 +489,54 @@ def done_elsewhere(project):
             log(f"dependency project {project} unreadable ({e}); rows depending on it wait")
             XDONE[project] = set()
     return XDONE[project]
+
+
+def project_names():
+    return {f[:-5] for d in conf_dirs() for f in os.listdir(d) if f.endswith(".conf")}
+
+
+def task_refs(t, text, own=""):
+    """The task ids a text names, other than own, in text order: `proj:T-1` and `proj T-1` (a known project) as `proj:T-1`,
+    this tracker's ids bare."""
+    proj = t.cfg.get("PROJECT", "")
+    names = sorted(project_names() | ({proj} if proj else set()), key=len, reverse=True)
+    pats = [XREF] + ([re.compile(r"\b(" + "|".join(map(re.escape, names)) + r")\s+(T-\d+)\b")] if names else [])
+    hits, rest = [], text
+    for rx in pats:
+        for m in rx.finditer(rest):
+            if re.fullmatch(t.cfg["ID_RE"], m.group(2)) or re.fullmatch(r"T-\d+", m.group(2)):
+                hits.append((m.start(), m.group(2) if m.group(1) == proj else f"{m.group(1)}:{m.group(2)}"))
+        rest = rx.sub(lambda m: " " * len(m.group(0)), rest)
+    hits += [(m.start(), m.group(0)) for m in re.finditer(t.cfg["ID_RE"], rest)]
+    return [r for r in dict.fromkeys(r for _, r in sorted(hits)) if r != own]
+
+
+def refs_done(t, refs):
+    done = {t.get(r, t.cfg["ID_COL"]) for r in t.id_rows() if t.status(r) == "Done"}
+    return all(i in (done_elsewhere(p) if p else done) for p, _, i in (r.rpartition(":") for r in refs))
+
+
+# what only he can give: a block naming one of these stays Blocked even when its task ids are Done or its PR merged
+NEEDS_HIM = re.compile(r"\b(?:api[ _-]?keys?|keys?|tokens?|secrets?|passwords?|credentials?|logins?|pay(?:s|ing|ment|ments)?|paid|money|bank|"
+                       r"sudo|admin access|real (?:mic|phone|device|card)|speakers?)\b|[₹$€£]\s?\d", re.I)
+# T-108: a check left after the code merged is verify-after-deploy's job, not a question for him
+CHECK_LEFT = re.compile(r"\b(?:verif\w*|checks?|confirm\w*|QA|smoke|probe\w*|tests?|tried|try)\b", re.I)
+
+
+def apply_autorelease(t):
+    """T-108: a Blocked row whose blocker names task ids, all Done now, goes back in the queue (2026-12-09: rows stayed Blocked
+    for days after the task they waited on closed). One that also needs his keys or money stays."""
+    changes = []
+    for rec in t.rows():
+        task, blocker = t.get(rec, t.cfg["ID_COL"]), t.get(rec, "Blocker")
+        if t.status(rec) != "Blocked" or NEEDS_HIM.search(blocker):
+            continue
+        refs = task_refs(t, blocker, task)
+        if refs and refs_done(t, refs):
+            append_note(t, rec, "Answer", f"auto-released: {', '.join(refs)} Done")
+            state, _ = requeue(t, rec)
+            changes.append(f"{task} Blocked -> {t.status(rec)} (auto-released: {', '.join(refs)} Done)")
+    return changes
 
 
 def task_num(task):
@@ -705,7 +759,7 @@ def waiting_ids(t, prs):
         pr = merged.get(t.get(rec, "PR"))
         if pr and t.state(rec) == "leftover":
             _, part, left = pr_refs(t.cfg, pr.get("body"))
-            if t.get(rec, t.cfg["ID_COL"]) in part and waits_only(left):
+            if (t.get(rec, t.cfg["ID_COL"]) in part and waits_only(left)) or t.get(rec, "Next step").startswith(VERIFY_NEXT):
                 out.add(t.get(rec, t.cfg["ID_COL"]))
     return out
 
@@ -749,7 +803,7 @@ def cmd_sync(cfg, a, quiet=False):
     prs = merged_prs(cfg)
 
     def fn(t):
-        c = apply_sync(t, prs)
+        c = apply_sync(t, prs) + apply_autorelease(t)
         return bool(c), c
     changes, _ = mutate(cfg, f"tracker: sync ({identity(cfg)[2]})", fn)
     if not quiet:
@@ -819,7 +873,7 @@ def cmd_next(cfg, a):
     branches = remote_branches(cfg)
 
     def fn(t):
-        ch = apply_sync(t, prs) + apply_reconcile(t, branches, heads, cfg)
+        ch = apply_sync(t, prs) + apply_autorelease(t) + apply_reconcile(t, branches, heads, cfg)
         taken = apply_defaults(t)
         return bool(ch or taken), (ch + [f"{i} Blocked -> default taken: {d}" for i, _, d in taken], taken)
     (changes, taken), t = mutate(cfg, f"tracker: next ({identity(cfg)[2]})", fn)
@@ -1167,16 +1221,42 @@ def run_notify(cfg, text):
     return ""
 
 
+VERIFY_NEXT = "verify after deploy: "
+
+
 def cmd_block(cfg, a):
     blocker = f"needs {a.needs}: {a.text}"
     default = " ".join((a.default or "").split())
     if a.needs == "founder" and a.ask_class not in ASK_CLASSES:
         raise Fail(2, f"--needs founder takes only --class {'|'.join(ASK_CLASSES)}: {DECIDE_IT}")
+    # T-108: waiting on another task is a dependency, not a block; a Blocked row naming one stayed Blocked after it closed
+    refs = task_refs(fetch(cfg)[1], a.text, a.task)
+    if refs:
+        raise Fail(2, f"{a.task} waits on {', '.join(refs)}: that is a dependency, not a question. Run "
+                      f"`tracker set {a.task} --field \"Depends on\" --value \"{' '.join(refs)}\"` and release it: `next` holds it "
+                      "until they are Done. If the question is about something else, ask it without the task id")
     bad = ask_problem(a.needs, a.text, default, a.reversible, a.why)
     if bad:
         raise Fail(2, bad)
+    merged = set()
+    if a.needs == "founder" and CHECK_LEFT.search(a.text) and not NEEDS_HIM.search(a.text):
+        merged = {f"#{p['number']}" for p in merged_prs(cfg)}
+
+    def route(t, rec):
+        """T-108: the code merged and only a check is left: verify-after-deploy runs it (In review, merged PR), not him."""
+        pr = next((p for p in [t.get(rec, "PR")] + re.findall(r"#\d+", a.text) if p in merged), "")
+        if not pr:
+            return None
+        for c in ASK_COLS:
+            if t.index(c) >= 0:
+                t.set(rec, c, "")
+        t.setmany(rec, Status="In review", Holder="", Environment="", Run="", Blocker="", PR=pr, **{"Next step": VERIFY_NEXT + a.text})
+        return pr
 
     def edit(t, rec):
+        pr = route(t, rec)
+        if pr:
+            return "routed", pr
         dup = t.status(rec) == "Blocked" and t.get(rec, "Blocker") == blocker
         # asking again does not restart the clock (T-5 was re-asked 11-25, 11-26 and 11-27); a new default, or one that turns
         # reversible, does: he has not been told it would be taken
@@ -1187,6 +1267,10 @@ def cmd_block(cfg, a):
         t.setmany(rec, Status="Blocked", Holder="", Environment="", Run="", Blocker=blocker, Asked=t.get(rec, "Asked") if keep else stamp(), Default=default, Reversible=rev)
         return dup, {**summary(t, rec), "environment": before["environment"], "run": before["run"]}
     (dup, s), claim, gd = holder_cmd(cfg, a, "block", edit, allow_unheld=True)
+    if dup == "routed":
+        print(f"not blocked: {a.task}'s code merged in {s} and only a check is left, so it waits for verify-after-deploy "
+              "(In review, Next step says the check). Run the check yourself if you can reach it")
+        return
     # a failed send leaves no marker in the claim file, so running the same command again sends it again
     if dup and not (claim and claim.get("notified") != blocker):
         print(f"already sent: {a.task} is Blocked with the same text")
@@ -1468,11 +1552,14 @@ def cmd_note(cfg, a):
         rec = need_row(t, a.task)
         col = notes_col(t, text, "or use tracker set")
         if f": {text}" in t.get(rec, col):
-            return False, False
+            return False, (False, None)
         append_note(t, rec, label, text)
-        return True, True
-    added = mutate(cfg, f"tracker: note {a.task} ({identity(cfg)[2]})", fn)[0]
-    print(f"noted {a.task}" if added else f"{a.task} already has that note")
+        # T-108: an Answer is the reply a Blocked row waits for, so it unblocks in the same write
+        if label.lower() == "answer" and t.status(rec) == "Blocked":
+            return True, (True, requeue(t, rec))
+        return True, (True, None)
+    added, rq = mutate(cfg, f"tracker: note {a.task} ({identity(cfg)[2]})", fn)[0]
+    print((requeued("noted and unblocked", a.task, *rq) if rq else f"noted {a.task}") if added else f"{a.task} already has that note")
 
 
 def cmd_check(args):
