@@ -1227,20 +1227,25 @@ VERIFY_NEXT = "verify after deploy: "
 def cmd_block(cfg, a):
     blocker = f"needs {a.needs}: {a.text}"
     default = " ".join((a.default or "").split())
-    if a.needs == "founder" and a.ask_class not in ASK_CLASSES:
-        raise Fail(2, f"--needs founder takes only --class {'|'.join(ASK_CLASSES)}: {DECIDE_IT}")
+    t0 = fetch(cfg)[1]
     # T-108: waiting on another task is a dependency, not a block; a Blocked row naming one stayed Blocked after it closed
-    refs = task_refs(fetch(cfg)[1], a.text, a.task)
+    refs = task_refs(t0, a.text, a.task)
     if refs:
         raise Fail(2, f"{a.task} waits on {', '.join(refs)}: that is a dependency, not a question. Run "
                       f"`tracker set {a.task} --field \"Depends on\" --value \"{' '.join(refs)}\"` and release it: `next` holds it "
                       "until they are Done. If the question is about something else, ask it without the task id")
-    bad = ask_problem(a.needs, a.text, default, a.reversible, a.why)
-    if bad:
-        raise Fail(2, bad)
     merged = set()
     if a.needs == "founder" and CHECK_LEFT.search(a.text) and not NEEDS_HIM.search(a.text):
         merged = {f"#{p['number']}" for p in merged_prs(cfg)}
+    rec0 = t0.find(a.task)
+    routable = bool(merged) and any(p in merged for p in ([t0.get(rec0, "PR")] if rec0 is not None else []) + re.findall(r"#\d+", a.text))
+    # a check-only block asks nobody, so the founder-ask gates (class, default) would only stop the builder from reaching it
+    if not routable:
+        if a.needs == "founder" and a.ask_class not in ASK_CLASSES:
+            raise Fail(2, f"--needs founder takes only --class {'|'.join(ASK_CLASSES)}: {DECIDE_IT}")
+        bad = ask_problem(a.needs, a.text, default, a.reversible, a.why)
+        if bad:
+            raise Fail(2, bad)
 
     def route(t, rec):
         """T-108: the code merged and only a check is left: verify-after-deploy runs it (In review, merged PR), not him."""
