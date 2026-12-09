@@ -50,6 +50,9 @@ elif a[0] == "api" and "matching-refs" in " ".join(a):
     prefix = "refs/heads/" + a[-1].split("/heads/", 1)[1]
     refs = json.load(open(D + "/refs.json")) if os.path.exists(D + "/refs.json") else []
     print(json.dumps([r for r in refs if r["ref"].startswith(prefix)]))
+elif a[:2] == ["pr", "view"]:  # another repo's PR: xmerged.json maps "owner/repo#n" to its mergedAt
+    xm = json.load(open(D + "/xmerged.json")) if os.path.exists(D + "/xmerged.json") else {}
+    print(xm.get(f"{a[a.index('-R') + 1]}#{a[2]}", ""))
 elif a[0] == "api" and "/git/commits/" in a[-1]:
     print(json.dumps({"committer": {"date": json.load(open(D + "/commits.json"))[a[-1].rsplit("/", 1)[1]]}}))
 else:
@@ -1515,6 +1518,27 @@ class WaitNotPark(Sandbox):
         got = self.rows()["T-101"]
         self.assertEqual((got["Status"], got["Next step"], got["PR"]), ("Done", "", "#13"))
         self.assertEqual(self.tracker("done", "T-102", "--pr", "13").returncode, 5)  # someone else's live row stays theirs
+
+
+    def test_110f_done_takes_another_repos_merged_pr_or_a_reasoned_no_pr(self):
+        """2026-12-09: agent-setup work merged in the scripts repo (T-43, scripts#118) and a VPS binary swap had no PR (T-41)."""
+        self.put([row("T-101", status="Parked"), row("T-102", status="Parked"), row("T-103", status="Parked")], header=HEADER + ["Notes"])
+        writef(os.path.join(self.fake, "xmerged.json"), json.dumps({"acme/scripts#118": "2026-12-09T10:00:00Z"}))
+        r = self.tracker("done", "T-101", "--pr", "acme/scripts#119")
+        self.assertEqual(r.returncode, 5)
+        self.assertIn("acme/scripts#119 is not a merged PR", r.stderr)
+        self.assertEqual(self.tracker("done", "T-101", "--pr", "acme/scripts#118").returncode, 0)
+        self.assertEqual(self.tracker("done", "T-102").returncode, 2)  # neither flag
+        self.assertEqual(self.tracker("done", "T-102", "--no-pr", "upgraded").returncode, 2)  # no proof
+        self.assertEqual(self.tracker("done", "T-102", "--pr", "13", "--no-pr", "x" * 30).returncode, 2)  # both
+        r = self.tracker("done", "T-102", "--no-pr", "gh 2.105.0 on the VPS; gh pr edit rc=0 in 9 repos")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.rows()
+        self.assertEqual((got["T-101"]["Status"], got["T-101"]["PR"]), ("Done", "acme/scripts#118"))
+        self.assertEqual((got["T-102"]["Status"], got["T-102"]["PR"]), ("Done", "none"))
+        self.assertIn("Done without PR", got["T-102"]["Notes"])
+        self.assertIn("gh pr edit rc=0 in 9 repos", got["T-102"]["Notes"])
+        self.assertEqual(self.rows()["T-103"]["Status"], "Parked")
 
 
 class StaleBlocked(Sandbox):

@@ -1202,16 +1202,39 @@ def cmd_beat(cfg, a):
     print(f"beat {a.task}")
 
 
+def done_pr(cfg, raw):
+    """`#n` (CODE_REPO) or `owner/repo#n` (work for this tracker that merged in another repo, e.g. agent-setup skills in scripts):
+    (value for the PR column, merged?)."""
+    m = re.fullmatch(r"(?:([\w.-]+/[\w.-]+))?#?(\d+)", raw.strip())
+    if not m:
+        raise Fail(2, f"--pr takes N, #N or owner/repo#N, not {raw!r}")
+    repo, n = m[1], m[2]
+    if not repo or repo == cfg["CODE_REPO"]:
+        return f"#{n}", f"#{n}" in {f"#{p['number']}" for p in merged_prs(cfg)}
+    rc, out, _ = gh("pr", "view", n, "-R", repo, "--json", "mergedAt", "-q", ".mergedAt // empty")
+    return f"{repo}#{n}", rc == 0 and bool(out.strip())
+
+
 def cmd_done(cfg, a):
-    pr = f"#{a.pr.lstrip('#')}"
+    if bool(a.pr) == bool(a.no_pr):
+        raise Fail(2, "tracker done needs --pr <merged PR> or --no-pr '<why there is no PR, with the proof>'")
     t0 = fetch(cfg)[1]
     unheld = not t0.get(need_row(t0, a.task), "Holder")
-    # T-110: verify-after-deploy closes a waiting row nobody holds, but only on a merged PR: an unheld row is not a free close
-    if unheld and pr not in {f"#{p['number']}" for p in merged_prs(cfg)}:
-        raise Fail(5, f"{a.task} has no holder and {pr} is not a merged PR of {cfg['CODE_REPO']}: claim it, or pass the merged PR")
+    why = " ".join((a.no_pr or "").split())
+    if a.pr:
+        pr, merged = done_pr(cfg, a.pr)
+        # T-110: verify-after-deploy closes a waiting row nobody holds, but only on a merged PR: an unheld row is not a free close
+        if unheld and not merged:
+            raise Fail(5, f"{a.task} has no holder and {pr} is not a merged PR: claim it, or pass the merged PR")
+    else:  # done with no code change (a binary swapped on the VPS): the reason and proof go on the card, never a silent close
+        if len(why) < 20:
+            raise Fail(2, "--no-pr needs the reason and the proof (the command and its result), at least 20 characters")
+        pr = "none"
 
     def edit(t, rec):
         t.setmany(rec, Status="Done", PR=pr)
+        if why:
+            append_note(t, rec, "Done without PR", why)
         if not t.get(rec, "Holder"):
             t.setmany(rec, **{"Next step": "", "Blocker": ""})
     holder_cmd(cfg, a, "done", edit, allow_unheld=unheld)
@@ -1770,7 +1793,8 @@ def main(argv=None):
     ne = add("needs")
     ne.add_argument("--send", action="store_true"), ne.add_argument("--json", action="store_true")
     d = add("done")
-    d.add_argument("task"), d.add_argument("--pr", required=True)
+    d.add_argument("task"), d.add_argument("--pr", help="N, #N, or owner/repo#N for work that merged in another repo")
+    d.add_argument("--no-pr", metavar="WHY", help="done with no code change: the reason and the proof, kept on the card")
     add("release").add_argument("task")
     fr = add("free-run")
     fr.add_argument("job"), fr.add_argument("--why")
