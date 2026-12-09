@@ -41,7 +41,11 @@ source /usr/local/bin/claude-profile-env "$to"
 bgd_ready "$to"
 cd "$cwd"
 label="handover: $(basename "$cwd" | cut -c1-30) $(TZ=Europe/Amsterdam date '+%m-%d %H:%M')"
-out=$(timeout 90 "$claude" --bg --resume "$sid" -n "$label" --remote-control "$label" </dev/null 2>&1) || {
+# The session keeps its model (T-89, 2026-12-09): claude-agent's default is sonnet, so a resumed Opus lead came back as a
+# Sonnet lead that reviewed and merged. The last assistant turn names the model; an unknown one keeps the default.
+model=$(jq -r 'select(.type == "assistant") | .message.model // empty' "$f" 2>/dev/null | tail -1)
+case "$model" in *opus*) mflag=(--model opus) ;; *sonnet*) mflag=(--model sonnet) ;; *haiku*) mflag=(--model haiku) ;; *) mflag=() ;; esac
+out=$(timeout 90 "$claude" --bg --resume "$sid" ${mflag[@]+"${mflag[@]}"} -n "$label" --remote-control "$label" </dev/null 2>&1) || {
   printf '%s\n' "$out" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >&2; echo "claude-handover: resume failed" >&2; exit 1; }
 printf '%s\n' "$out" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | grep -vE '^\s*claude (agents|attach|logs|stop)' || true
 echo "handed $sid to $to as \"$label\" (in $cwd); open it in that account's Claude app"
