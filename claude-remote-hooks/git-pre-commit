@@ -17,7 +17,7 @@ else
     set --
   fi
   if ! "$gl" git --pre-commit --staged --redact --no-banner --log-level warn "$@" "$top"; then
-    echo "pre-commit: gitleaks found a secret in the staged changes (shown redacted above). Remove it, or move a fake test key under tests/ or fixtures/." >&2
+    echo "pre-commit: gitleaks refused the staged changes (a secret, shown redacted above, or a gitleaks error). Remove the secret, or move a fake test key under tests/ or fixtures/." >&2
     exit 1
   fi
 fi
