@@ -1528,6 +1528,7 @@ class WaitNotPark(Sandbox):
         self.assertEqual(r.returncode, 5)
         self.assertIn("acme/scripts#119 is not a merged PR", r.stderr)
         self.assertEqual(self.tracker("done", "T-101", "--pr", "acme/scripts#118").returncode, 0)
+        self.assertEqual(self.tracker("done", "T-102", "--pr", "acme/scripts118").returncode, 2)  # repo without its #
         self.assertEqual(self.tracker("done", "T-102").returncode, 2)  # neither flag
         self.assertEqual(self.tracker("done", "T-102", "--no-pr", "upgraded").returncode, 2)  # no proof
         self.assertEqual(self.tracker("done", "T-102", "--pr", "13", "--no-pr", "x" * 30).returncode, 2)  # both

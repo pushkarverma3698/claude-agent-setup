@@ -1205,7 +1205,7 @@ def cmd_beat(cfg, a):
 def done_pr(cfg, raw):
     """`#n` (CODE_REPO) or `owner/repo#n` (work for this tracker that merged in another repo, e.g. agent-setup skills in scripts):
     (value for the PR column, merged?)."""
-    m = re.fullmatch(r"(?:([\w.-]+/[\w.-]+))?#?(\d+)", raw.strip())
+    m = re.fullmatch(r"(?:([\w.-]+/[\w.-]+)#|#)?(\d+)", raw.strip())  # a repo needs its `#`: owner/repo118 is refused
     if not m:
         raise Fail(2, f"--pr takes N, #N or owner/repo#N, not {raw!r}")
     repo, n = m[1], m[2]
