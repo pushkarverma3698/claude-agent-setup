@@ -703,6 +703,21 @@ class VerdictThreeFacts(unittest.TestCase):
         self.assertTrue(lines[1].startswith("2) Newest ledger ask (1d)"), lines)
         self.assertEqual(lines[2], "3) T-010 Ship the thing: needs founder: look at the PR https://github.com/acme/app/pull/7")  # no age: not dated
 
+    def test_tracker_rows_the_digest_hides_are_not_listed_and_a_default_date_is_told(self):
+        # T-113: the tracker marks each Blocked row: digest null = not shown, "" = shown, text = shown with it; no key = an older tracker
+        self.conf("TRACKER_REPO=acme/tracker\nCODE_REPO=acme/app\n")
+        rows = [("T-001", "Hidden one", None), ("T-002", "Shown one", ""), ("T-003", "Told once", "takes the default on 2026-12-12"),
+                ("T-004", "Old tracker", "absent")]
+        write(f"{self.fake}/tracker.json", json.dumps({"next": {"kind": "NONE"}, "changes": [], "blocked": [
+            {"task": t, "title": ti, "status": "Blocked", "pr": "", "blocker": "needs founder: q", "updated": "",
+             **({} if d == "absent" else {"digest": d})} for t, ti, d in rows]}))
+        _, sent = self.run_verdict()
+        n = self.needs(sent)
+        self.assertNotIn("T-001", n)
+        self.assertIn("T-002 Shown one: needs founder: q", n)
+        self.assertIn("T-003 Told once: needs founder: q (takes the default on 2026-12-12)", n)
+        self.assertIn("T-004 Old tracker", n)
+
     def test_failing_pr_and_ledger_item_share_one_numbered_list(self):
         self.conf()
         draft = self.pr(8, "feat: add gadget", state="OPEN")
