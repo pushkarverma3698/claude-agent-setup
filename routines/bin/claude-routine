@@ -258,7 +258,7 @@ why="" need="" class=""
 # Each run's worktree comes from a bare mirror of origin that nobody edits (routine-worktree mirror, T-97), so a stray
 # file in the shared clone $dir no longer stops a run (2026-11-06: one pr-258-body.md kept oplify-api down for days).
 wt="$W/$name"
-err=$(routine-worktree mirror "$dir" "$wt" "${BASE:-}" 2>&1); mrc=$?
+mrc=0; err=$(routine-worktree mirror "$dir" "$wt" "${BASE:-}" 2>&1) || mrc=$?   # under set -e a bare $? never runs
 [ $mrc = 0 ] || { class=git; why="git could not make the worktree $wt: $(tr '\n' ' ' <<<"$err" | cut -c1-160)"; need="nothing unless it repeats; a repeat files a fix card."; exit 1; }
 cd "$wt"
 # claude --bg refuses an untrusted folder, and trust is stored per account. The worktree path is fixed, so this
@@ -314,9 +314,11 @@ start_job() {
 }
 # <<< start_job
 start_job "$@"
+# >>> after_start (the test runs this block under set -u: 2026-12-09 an unbound $ref here made every started run exit 1)
 started=1
 ledger_start
 # 2026-10-27u: no "started" Telegram; the run's own "picked N tasks" message is the first one (a failed start still notifies via the EXIT trap).
 logger -t claude-routine "$name: started on $(label_of "$profile")" 2>/dev/null || true
 printf '%s\n' "$out" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | grep -m1 backgrounded || true
-echo "started $label ($profile, $repo, worktree $wt from $ref)"
+echo "started $label ($profile, $repo, worktree $wt from ${BASE:-origin/HEAD})"
+# <<< after_start

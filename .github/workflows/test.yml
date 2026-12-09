@@ -43,6 +43,7 @@ jobs:
       - run: bash routines/tests/test-heavy-slot.sh
       - run: bash routines/tests/test-routine-stuck.sh
       - run: bash routines/tests/test-budgets.sh
+      - run: bash routines/tests/test-after-start.sh
       - run: bash routines/tests/test-routine-weekly.sh
       - run: bash routines/tests/test-claude-stuck.sh
       - run: bash routines/tests/test-session-reaper.sh
