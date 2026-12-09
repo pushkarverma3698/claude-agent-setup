@@ -1,0 +1,158 @@
+#!/bin/bash
+# pr-watch add <n> -R <owner/repo> --then merge|promote [--task T-n --project <p>]   register a PR that waits on checks
+# pr-watch has <n> -R <owner/repo>      exit 0 when an entry exists (the Stop hook's check for `Verdict: YES (handed to pr-watch #n)`)
+# pr-watch list | rm <n> -R <owner/repo> | tick   (tick: every 5 min, pr-watch.timer, T-112)
+# 2026-12-09: 31 of 52 founder re-prompts came right after a session ended `Verdict: NO` while CI, staging or the deploy was
+# still pending. A session now hands the wait to this timer and ends `Verdict: YES (handed to pr-watch #<n>)`.
+# Each tick, per entry (state in $PR_WATCH_DIR, one JSON per PR: repo n then sha added_at reruns rerun_at state task project):
+#   checks pending                 nothing
+#   all green                      pr-automerge <n> -R <repo> --sha <head>: the ONLY merge path (never gh pr merge from here)
+#   red, first time                `gh run rerun --failed` for each failed run, reruns=1
+#   red again after the rerun      note the tracker row (when the entry has --task/--project), one Telegram, state=noted
+#   head sha moved                 the new commit gets a fresh look: reruns reset, state back to pending
+#   --then promote, repo lacks :promote   one Telegram "not promotable", state=noted
+#   older than 48 h                one Telegram, state=expired. Merged and closed PRs are marked and pruned after 24 h.
+# The state lives on the VPS. Run anywhere else, the command forwards over ssh to the claude-agent user there.
+# PR_WATCH_DIR, PR_WATCH_AUTOMERGE, PR_WATCH_RERUN_GRACE (s, default 180: how long a rerun may still show the old red),
+# PR_WATCH_TTL (s, default 172800) are overrides for the tests. Written by setup-claude-routines; edit it in the repo.
+set -uo pipefail
+if [ -z "${PR_WATCH_DIR:-}" ] && [ "$(id -un)" != claude-agent ]; then
+  if id -u claude-agent >/dev/null 2>&1; then exec sudo -n -u claude-agent -H "$0" "$@"; fi
+  args=""; for a in "$@"; do args+=" $(printf '%q' "$a")"
+  done
+  # shellcheck disable=SC2029 # the args are quoted for the remote shell on purpose
+  exec ssh -o BatchMode=yes -o ConnectTimeout=6 founderos-vps "sudo -n -u claude-agent pr-watch$args"
+fi
+S=${PR_WATCH_DIR:-/home/claude-agent/.cache/pr-watch}
+AM=${PR_WATCH_AUTOMERGE:-pr-automerge}
+GRACE=${PR_WATCH_RERUN_GRACE:-180}
+TTL=${PR_WATCH_TTL:-172800}
+mkdir -p "$S"
+say() { echo "pr-watch: $*"; }
+die() { say "$*" >&2; exit 64; }
+now() { date +%s; }
+file_for() { echo "$S/${1//\//_}-$2.json"; }   # file_for <repo> <n>
+lock() { exec 9>"$S/.lock"; command -v flock >/dev/null 2>&1 || return 0; flock "$@" 9; }
+
+parse_target() { # parse_target <args...>: sets n, repo and the rest in opts
+  n=${1:-}; n=${n#\#}; shift || true; repo=""; then=""; task=""; project=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -R) repo=${2:-}; shift 2 ;;
+      --then) then=${2:-}; shift 2 ;;
+      --task) task=${2:-}; shift 2 ;;
+      --project) project=${2:-}; shift 2 ;;
+      *) die "unknown argument: $1" ;;
+    esac
+  done
+  [[ "$n" =~ ^[0-9]+$ ]] || die "usage: pr-watch add|has|rm <n> -R <owner/repo> [--then merge|promote] [--task T-n --project p]"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "-R <owner/repo> is required"
+}
+
+write() { # write <file> <json>: atomic
+  printf '%s\n' "$2" >"$1.tmp.$$" && mv "$1.tmp.$$" "$1"
+}
+setf() { # setf <file> <jq filter> [jq args...]: update an entry in place
+  local f=$1 filter=$2; shift 2
+  write "$f" "$(jq -c "$@" "$filter" "$f")"
+}
+
+notify() { claude-notify "$1" >/dev/null 2>&1 || say "notify failed: $1" >&2; }
+
+# checks_state <rollup json>: prints green|red|pending. Pending wins (a rerun needs the whole run finished).
+# A CANCELLED run is ignored only when a later run of the same check exists, as in pr-automerge.
+checks_state() {
+  jq -r '
+    def isctx: .__typename == "StatusContext";
+    . as $all
+    | [.[] | . as $r | select((isctx | not) and $r.conclusion == "CANCELLED"
+        and any($all[]; (isctx | not) and (.workflowName // "") == ($r.workflowName // "") and .name == $r.name
+                and (.startedAt // "") > ($r.startedAt // "")) | not)] as $live
+    | if ($live | length) == 0 then "pending"
+      elif any($live[]; if isctx then (.state | IN("PENDING", "EXPECTED")) else .status != "COMPLETED" end) then "pending"
+      elif any($live[]; if isctx then (.state | IN("FAILURE", "ERROR"))
+                        else (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED")) end) then "red"
+      else "green" end' <<<"$1"
+}
+
+failed_runs() { # failed_runs <rollup json>: run ids of the red check runs
+  jq -r '.[] | select(.__typename != "StatusContext" and (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED")))
+         | (.detailsUrl // "") | capture("/actions/runs/(?<id>[0-9]+)").id?' <<<"$1" | sort -u
+}
+
+tick_one() {
+  local f=$1 repo n then sha st reruns rerun_at added task project pr pstate head rollup cs now_ s out id
+  repo=$(jq -r .repo "$f"); n=$(jq -r .n "$f"); then=$(jq -r .then "$f"); sha=$(jq -r .sha "$f")
+  st=$(jq -r .state "$f"); reruns=$(jq -r '.reruns // 0' "$f"); rerun_at=$(jq -r '.rerun_at // 0' "$f")
+  added=$(jq -r .added_at "$f"); task=$(jq -r '.task // ""' "$f"); project=$(jq -r '.project // ""' "$f"); now_=$(now)
+  case "$st" in
+    merged|closed|expired) [ $((now_ - $(jq -r '.ended_at // 0' "$f"))) -lt 86400 ] || rm -f -- "$f"; return ;;
+  esac
+  if [ $((now_ - added)) -gt "$TTL" ]; then
+    notify "pr-watch gave up on $repo#$n after 48 h (state $st). Look at it: gh pr view $n -R $repo"
+    setf "$f" '.state = "expired" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: expired"; return
+  fi
+  pr=$(gh pr view "$n" -R "$repo" --json state,headRefOid,statusCheckRollup 2>/dev/null) || { say "$repo#$n: gh pr view failed; next tick" >&2; return; }
+  pstate=$(jq -r .state <<<"$pr"); head=$(jq -r .headRefOid <<<"$pr")
+  case "$pstate" in
+    MERGED) setf "$f" '.state = "merged" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: merged"; return ;;
+    CLOSED) setf "$f" '.state = "closed" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: closed without merging"; return ;;
+  esac
+  if [ "$head" != "$sha" ]; then   # a new commit: the old verdict on the old head no longer counts
+    setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .state = "pending"' --arg h "$head"
+    say "$repo#$n: head moved to ${head:0:7}; watching the new commit"; st=pending; reruns=0; rerun_at=0
+  fi
+  [ "$st" = pending ] || { say "$repo#$n: $st, nothing to do"; return; }
+  rollup=$(jq -c '.statusCheckRollup // []' <<<"$pr"); cs=$(checks_state "$rollup")
+  case "$cs" in
+    pending) say "$repo#$n: checks pending" ;;
+    green)
+      out=$("$AM" "$n" -R "$repo" --sha "$head" 2>&1); s=$?
+      if [ $s = 0 ]; then
+        setf "$f" '.state = "merged" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: merged via pr-automerge"
+      elif [ "$then" = promote ] && grep -qi "not opted in" <<<"$out"; then
+        notify "pr-watch: $repo#$n is a promotion but the repo lacks :promote in AUTOMERGE, so it will not merge itself. Not promotable: repo lacks :promote."
+        setf "$f" '.state = "noted"'; say "$repo#$n: not promotable: repo lacks :promote"
+      else
+        say "$repo#$n: green, pr-automerge did not merge: $(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+      fi ;;
+    red)
+      if [ "$reruns" = 0 ]; then
+        for id in $(failed_runs "$rollup"); do gh run rerun "$id" -R "$repo" --failed >/dev/null 2>&1 || say "$repo#$n: rerun of run $id failed" >&2; done
+        setf "$f" '.reruns = 1 | .rerun_at = $t' --argjson t "$now_"; say "$repo#$n: red, reran failed jobs once"
+      elif [ $((now_ - rerun_at)) -lt "$GRACE" ]; then
+        say "$repo#$n: red, rerun started less than ${GRACE}s ago; waiting"
+      else
+        local msg="pr-watch: $repo#$n is red after one rerun (head ${head:0:7}). It needs a fix: gh pr checks $n -R $repo"
+        if [ -n "$task" ] && [ -n "$project" ]; then
+          tracker note --project "$project" "$task" --label Evidence "PR $repo#$n red after one rerun at ${head:0:7}; pr-watch stopped." >/dev/null 2>&1 \
+            || say "$repo#$n: tracker note failed" >&2
+        fi
+        notify "$msg"; setf "$f" '.state = "noted"'; say "$repo#$n: red twice, noted and pinged"
+      fi ;;
+  esac
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  add)
+    parse_target "$@"; [ "$then" = merge ] || [ "$then" = promote ] || die "--then merge|promote is required"
+    [ -z "$task$project" ] || { [[ "$task" =~ ^T-[0-9]+$ && -n "$project" ]] || die "--task T-n and --project <p> go together"; }
+    sha=$(gh pr view "$n" -R "$repo" --json headRefOid --jq .headRefOid 2>/dev/null) && [[ "$sha" =~ ^[0-9a-f]{40}$ ]] \
+      || die "could not read $repo#$n (gh pr view failed)"
+    lock -w 30 || die "could not take the lock"
+    f=$(file_for "$repo" "$n")
+    write "$f" "$(jq -nc --arg repo "$repo" --argjson n "$n" --arg then "$then" --arg sha "$sha" --argjson t "$(now)" --arg task "$task" --arg project "$project" \
+      '{repo:$repo, n:$n, then:$then, sha:$sha, added_at:$t, reruns:0, rerun_at:0, state:"pending", task:$task, project:$project}')"
+    say "watching $repo#$n (then $then, head ${sha:0:7})" ;;
+  has)
+    parse_target "$@"; [ -f "$(file_for "$repo" "$n")" ] ;;
+  rm)
+    parse_target "$@"; rm -f -- "$(file_for "$repo" "$n")"; say "removed $repo#$n" ;;
+  list)
+    for f in "$S"/*.json; do [ -f "$f" ] && jq -r '"\(.repo)#\(.n) then=\(.then) state=\(.state) reruns=\(.reruns) head=\(.sha[:7])"' "$f"; done; exit 0 ;;
+  tick)
+    lock -n || { say "another tick is running"; exit 0; }
+    for f in "$S"/*.json; do [ -f "$f" ] && tick_one "$f"; done; exit 0 ;;
+  *) echo "usage: pr-watch add <n> -R <owner/repo> --then merge|promote [--task T-n --project p] | has <n> -R <repo> | rm <n> -R <repo> | list | tick" >&2; exit 64 ;;
+esac

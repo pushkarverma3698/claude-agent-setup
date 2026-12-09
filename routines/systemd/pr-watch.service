@@ -1,0 +1,13 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# One pass over the PRs sessions handed off (routines/bin/pr-watch): merge on green via pr-automerge, rerun a red once, ping on a second red.
+[Unit]
+Description=Watch handed-off PRs: merge on green, rerun a red once
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/pr-watch tick
+TimeoutStartSec=10min
