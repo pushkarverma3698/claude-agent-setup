@@ -1,0 +1,16 @@
+# Shared gitleaks config (T-74). The source copy lives in pushkarverma3698/claude-agent-setup; each routine repo
+# carries an identical copy as .gitleaks.toml, so change it here and copy it out.
+# CI scans only the commits a PR adds (see .github/workflows/gitleaks.yml), never the whole history.
+title = "routine repos gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "test fixtures and lockfiles: fake keys on purpose, or hashes that look like keys"
+paths = [
+  '''(^|/)(tests?|__tests__|fixtures?|__fixtures__|testdata)/''',
+  '''(^|/)test[-_][^/]*$''',
+  '''(^|/)[^/]*\.(test|spec)\.[a-z]+$''',
+  '''(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$''',
+]
