@@ -82,4 +82,12 @@ cp "$T/up7/claude-remote-hooks/token_guard/rm.py" "$T/hooks7/token_guard/"
 HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk pass "VPS hooks match origin/main" --only 7 --guard-dir "$T/c7/claude-remote-hooks"
 echo c >"$T/up7/claude-remote-hooks/token_guard/rm.py"; git -C "$T/up7" -c user.email=t@t -c user.name=t commit -qam b
 HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk fail "origin/main moved on, VPS (and the clone) did not" --only 7 --guard-dir "$T/c7/claude-remote-hooks"
+# T-39: installed copy (/usr/local/bin) is not inside a checkout, so the guard repo must be found without --guard-dir
+git -C "$T/c7" pull -q; cp "$T/c7/claude-remote-hooks/token_guard/rm.py" "$T/hooks7/token_guard/"
+mkdir -p "$T/inst/bin" "$T/home/Projects"; cp "$S" "$T/inst/bin/harness-selftest"; ln -s "$T/c7" "$T/home/Projects/claude-agent-setup"
+S0=$S; S="$T/inst/bin/harness-selftest"
+HOME="$T/home" HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk pass "installed copy finds the checkout under ~/Projects" --only 7
+rm "$T/home/Projects/claude-agent-setup"
+HOME="$T/home" HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk fail "no checkout anywhere: FAIL names what it tried" --only 7
+S=$S0
 exit $fail
