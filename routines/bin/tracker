@@ -57,7 +57,9 @@ AGENT_COL = "Agent"  # who built it: <tool>[/<model>]@<host>, written by claim a
 ASK_COLS = ["Asked", "Default", "Reversible"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued
 STATUSES = ["Not started", "Claimed", "Building", "In review", "Waiting", "Blocked", "Parked", "Cancelled", "Done"]
 STOPPED = {"Parked", "Cancelled"}  # his call to stop a task: neither Blocked (no question waits) nor Done (deps on it stay unmet)
-ORPHAN_GRACE = dt.timedelta(minutes=30)  # how long a holderless row with a branch stays held (see state)
+# how long a holderless row with a branch stays held (see state). It equals claim-branch LIVE_HOURS: a shorter grace makes
+# `next` offer a leftover that `claim` then refuses as "pushed 0h ago" (2026-12-09: VPS run 77bd11a6 looped on T-110 for 1.5h)
+ORPHAN_GRACE = dt.timedelta(hours=int(os.environ.get("LIVE_HOURS") or 2))
 ACTIVE = {"Claimed", "Building", "In review", "Waiting"}
 FMT = "%Y-%m-%dT%H:%MZ"
 
@@ -364,7 +366,7 @@ class Table:
             age = now() - ts if ts is not None else None
             young = age is not None and age < self.cfg["lease"]
             # an empty holder with a branch is a claim whose row write crashed (see reconcile). A live claimer writes its row
-            # seconds after claim-branch, so it holds only ORPHAN_GRACE, not the lease: a stopped session's branch otherwise
+            # seconds after claim-branch, so it holds only ORPHAN_GRACE (claim-branch's LIVE_HOURS), not the lease: a stopped session's branch otherwise
             # filled agent-setup's one builder slot for 6h with nobody building (2026-12-09, T-110/T-111)
             orphan = age is not None and age < ORPHAN_GRACE and self.get(rec, "Branch") and st != "Waiting"
             if (young and self.get(rec, "Holder")) or (not self.get(rec, "Holder") and orphan):

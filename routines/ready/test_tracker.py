@@ -392,13 +392,14 @@ class Behaviour(Sandbox):
         got = self.rows()["T-102"]
         self.assertEqual((got["Status"], got["Holder"], got["Branch"]), ("Claimed", "", "feat/t102-other"))
         self.assertIn("LEFTOVER T-102", r.stdout)
-        # a fresh branch tip: the claimer may still be about to write its row, so it stays held for ORPHAN_GRACE (30 min)
-        self.branch_on_remote("feat/t101-first", 0.1)
+        # a fresh branch tip: the claimer may still be about to write its row, so it stays held for ORPHAN_GRACE
+        # (= claim-branch LIVE_HOURS, 2h): 1.5h old is still held, or `claim` would refuse what `next` offered
+        self.branch_on_remote("feat/t101-first", 1.5)
         self.assertIn("HELD T-101 | unknown", self.tracker("next").stdout)
 
     def test_06b_orphan_branch_past_grace_is_a_leftover_not_a_6h_hold(self):
         # 2026-12-09: a stopped session's branch (no holder) held agent-setup's one slot for the whole 6h lease
-        self.branch_on_remote("feat/t101-first", 1)
+        self.branch_on_remote("feat/t101-first", 2.5)
         self.put([row("T-101", "First"), row("T-102", "Other")])
         r = self.tracker("next")
         self.assertEqual(r.stdout.splitlines()[0], "NEXT LEFTOVER T-101", r.stdout + r.stderr)
