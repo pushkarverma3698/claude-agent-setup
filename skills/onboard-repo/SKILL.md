@@ -15,7 +15,7 @@ Everything else has a default; do not ask about it. Never guess a repo name.
 1. `cd <your claude-agent-setup clone> && git pull -q --ff-only`. Read `routine-new`'s header (lines 1-60) once.
 2. Find the boot check: `gh run list -R <repo> -L 5 --json name,conclusion` and the job names in `.github/workflows/*.yml`. A job that builds and starts the app is the `--boot-check <name>`; none → leave it out (the run's Step 0 adds one).
 3. Dry run, and fix every `WOULD STOP` it prints before going on:
-   `./routine-new <repo> <base> "<times>" --tz <zone> [--boot-check <name>] --dry-run > /tmp/x-$$.log 2>&1; echo "exit=$?"`
+   `./routine-new <repo> <base> "<times>" --tz <zone> [--boot-check <name>] --prod-branch <branch> --promote auto|tap --dry-run > /tmp/x-$$.log 2>&1; echo "exit=$?"`
    A private repo on a free plan cannot get branch protection: say so, then add `--allow-unprotected` (the guard hook still refuses merges outside the integration branch).
 4. Real run: the same command without `--dry-run`, plus `--paused` when the repo has no CLAUDE.md / AGENTS.md naming its test commands. Read every numbered line; any `routine-new:` error is the next problem to fix, then re-run (each step skips what exists).
 5. Check it is live, and show the output:

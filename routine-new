@@ -18,6 +18,10 @@
 #   --model <model>     lead model (default: opus; builders are Sonnet, set in the job file)
 #   --verdict-at <T>    verdict time, HH:MM:SS UTC (default: 6 h after the last HH:MM time; required otherwise)
 #   --boot-check <name> the CI check that boots the app: the verdict and branch protection require it
+#   --prod-branch <b>   REQUIRED (T-111): the branch production deploys from; written as PROD_BRANCH, and the guard lets the
+#                       promotion PR into it through
+#   --promote auto|tap  REQUIRED (T-111): who merges the promotion PR. auto = pr-watch/pr-automerge on green CI (adds
+#                       owner/repo:promote to AUTOMERGE), tap = the founder merges it
 #   --no-deploy         write everything, skip setup-claude-routines (the guard policy is still installed)
 #   --paused            write PAUSED=1 in the conf: the timer is installed but stopped and disabled, so nothing runs
 #                       before the job contract is written (setup-claude-routines arms it once PAUSED=1 is removed)
@@ -120,7 +124,7 @@ fi
 # ---- arguments --------------------------------------------------------------------------------------
 [ $# -ge 3 ] || usage
 repo=$1 base=$2 sched=$3; shift 3
-name="" profile=alt,alt2,main model=opus vat="" boot="" deploy=1 trepo="" tpath=backlog.csv tz="" unprot=0 paused=0
+name="" profile=alt,alt2,main model=opus vat="" boot="" deploy=1 trepo="" tpath=backlog.csv tz="" unprot=0 paused=0 pbranch="" promote=""
 while [ $# -gt 0 ]; do
   case $1 in
     --name) name=${2:?}; shift 2 ;;
@@ -131,6 +135,8 @@ while [ $# -gt 0 ]; do
     --model) model=${2:?}; shift 2 ;;
     --verdict-at) vat=${2:?}; shift 2 ;;
     --boot-check) boot=${2:?}; shift 2 ;;
+    --prod-branch) pbranch=${2:?}; shift 2 ;;
+    --promote) promote=${2:?}; shift 2 ;;
     --no-deploy) deploy=0; shift ;;
     --paused) paused=1; shift ;;
     --dry-run) dry=1; shift ;;
@@ -140,6 +146,9 @@ while [ $# -gt 0 ]; do
 done
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "repo must be owner/repo, got '$repo'"
 [[ "$base" =~ ^[A-Za-z0-9._/-]+$ && "$base" != */ ]] || die "bad integration branch '$base'"
+[ -n "$pbranch" ] || die "--prod-branch <branch> is required (the branch production deploys from; T-111)"
+[[ "$pbranch" =~ ^[A-Za-z0-9._/-]+$ && "$pbranch" != */ ]] || die "bad --prod-branch '$pbranch'"
+[[ "$promote" == auto || "$promote" == tap ]] || die "--prod-branch and --promote auto|tap are required: --promote must be auto or tap (auto: pr-watch merges the promotion on green CI; tap: the founder merges it), got '${promote:-nothing}'"
 dir=${repo#*/}
 slug=$(printf %s "$dir" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')
 [ -n "$name" ] || name="$slug-daily"
@@ -322,6 +331,8 @@ conf=$(
   echo "PROFILE=$profile"
   echo "REPO=$dir                   # ~claude-agent/work/<REPO>"
   echo "BASE=$base                   # the lead worktree ~/work/wt/<name> is cut from origin/<BASE>"
+  echo "PROD_BRANCH=$pbranch             # the branch production deploys from; the run's last step opens a promotion PR into it"
+  echo "PROMOTE=$promote                  # auto: pr-watch/pr-automerge merges it on green CI; tap: the founder merges it"
   echo "SCHEDULE=\"$sched\"   # HH:MM times, one timer slot each; a slot that finds the lead still working skips"
   [ $timeform = 0 ] || echo "SCHEDULE_TZ=$tz               # zone of those times (default UTC)"
   echo "ARGS=(--model $model --effort medium)"
@@ -342,7 +353,7 @@ conf=$(
     echo "# GUARD_REPOS: $repo already has guard rules in another conf (one entry per repo)."
   else
     # bases[0] takes task PRs; the default branch after it lets the promotion PR (and its merge) through the guard.
-    if [ "$base" = "$prod" ]; then gb=$base; else gb="$base $prod"; fi
+    if [ "$base" = "$pbranch" ]; then gb=$base; else gb="$base $pbranch"; fi
     echo "GUARD_REPOS=('$repo|bases=$gb|branch=^feat/t(\\d+)-')"
   fi
 )
@@ -374,7 +385,7 @@ render() { # render <template>: the skill text with every placeholder filled
   printf '%s\n' "$j"
 }
 job=$(render "$TEMPLATE"); task=$(render "$TASK_TEMPLATE")
-if [ "$base" = "$prod" ]; then am=$repo; else am="$repo:promote"; fi
+if [ "$base" = "$pbranch" ] || [ "$promote" = tap ]; then am=$repo; else am="$repo:promote"; fi
 if [ $dry = 1 ]; then
   would "write ${SKILLS/#$HOME/~}/$name-run/SKILL.md ($(wc -l <<<"$job" | tr -d ' ') lines) and $name-task/SKILL.md ($(wc -l <<<"$task" | tr -d ' ') lines)"
   would "write ${DEFS/#$HOME/~}/$name.conf (above) and ${DEFS/#$HOME/~}/$name.md (the one-line run prompt)"

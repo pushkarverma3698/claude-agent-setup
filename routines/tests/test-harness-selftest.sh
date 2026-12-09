@@ -92,4 +92,15 @@ HOME="$T/home" HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk fail "no checkout 
 S=$S0
 # 2026-12-09: check 4 read the guard dir before check 7 resolved it, so --only 4 with no flag always failed
 HS_GUARD_DIR= chk pass "check 4 finds the guard without --guard-dir" --only 4
+# check 8 (T-111): every build conf (has BASE=) names PROD_BRANCH and PROMOTE=auto|tap
+mkdir -p "$T/c8ok" "$T/c8nokey" "$T/c8badpromote" "$T/c8nobase"
+printf 'BASE=beta\nPROD_BRANCH=main\nPROMOTE=auto\n' >"$T/c8ok/a.conf"
+printf 'BASE=beta\nPROMOTE=auto\n' >"$T/c8nokey/a.conf"
+printf 'BASE=beta\nPROD_BRANCH=main\nPROMOTE=maybe\n' >"$T/c8badpromote/a.conf"
+printf 'REPO=x\n' >"$T/c8nobase/a.conf"
+chk pass "conf with PROD_BRANCH and PROMOTE=auto" --only 8 --conf-dir "$T/c8ok"
+chk fail "conf without PROD_BRANCH" --only 8 --conf-dir "$T/c8nokey"
+chk fail "conf with PROMOTE not auto|tap" --only 8 --conf-dir "$T/c8badpromote"
+chk pass "conf with no BASE is not a build routine" --only 8 --conf-dir "$T/c8nobase"
+chk fail "conf dir missing" --only 8 --conf-dir "$T/c8nodir"
 exit $fail

@@ -127,8 +127,8 @@ python3 routines/ready/test_routine_fixes.py   # some cases need GNU tools (run 
 The `onboard-repo` skill runs these steps for you: ask Claude to "onboard <owner/repo>".
 
 ```bash
-./routine-new <owner/repo> <integration-branch> "HH:MM [HH:MM…]" [--tz <zone>] [--boot-check <ci-check>] --dry-run
-./routine-new <owner/repo> <integration-branch> "HH:MM [HH:MM…]" [--tz <zone>] [--boot-check <ci-check>]
+./routine-new <owner/repo> <integration-branch> "HH:MM [HH:MM…]" [--tz <zone>] [--boot-check <ci-check>] --prod-branch <branch> --promote auto|tap --dry-run
+./routine-new <owner/repo> <integration-branch> "HH:MM [HH:MM…]" [--tz <zone>] [--boot-check <ci-check>] --prod-branch <branch> --promote auto|tap
 ```
 
 `--dry-run` runs every read-only check, prints each write it would make (GitHub, VPS, conf folder) and the conf it would write, and exits 1 when a real run would stop. A real run then, each step skipping what exists: checks write access here and for `claude-agent` on the VPS, creates the integration branch, creates and seeds the private tracker repo, protects the branch, clones on the VPS, writes the conf (routine, tracker and `GUARD_REPOS` keys), the one-line run prompt, the skills `<overlay>/routines/skills/<name>-run/SKILL.md` (lead steps: tracker, builders, review, promotion, report) and `<name>-task/SKILL.md` (the task contract builders and phone sessions follow), adds the repo to `AUTOMERGE` in `routines.env` (`:promote` when the integration branch is not the default branch, so promotions merge themselves on green CI), runs `sync-agent-rules` (and checks the skill reached `/opt/agent-rules/skills-routines/` on the VPS), then `setup-claude-routines`, and checks that the guard policy on the laptop and on the VPS lists the repo. `--no-deploy` skips the timers but still installs the policy. `--paused` writes `PAUSED=1` in the conf, so the timer is installed but disabled until you delete that line and re-run `setup-claude-routines` (use it to write the job contract before the first run).
