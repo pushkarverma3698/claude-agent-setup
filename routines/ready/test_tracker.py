@@ -1450,6 +1450,91 @@ class WaitingAfterMerge(Sandbox):
         self.assertEqual(self.tracker("reopen", "T-101").returncode, 2)
 
 
+class StaleBlocked(Sandbox):
+    """T-108, 2026-12-09: rows stayed Blocked after the task they waited on closed (a dependency written as a block), after his
+    answer was added as a note, and after the code merged with only a check left. A card was even filed Blocked by its own quote."""
+    ASK = HEADER + ["Asked", "Default", "Reversible", "Notes"]
+
+    def block(self, text, *extra):
+        return self.tracker("block", "T-101", text, "--needs", "founder", "--class", "access", "--default", "keep it", "--why", "access", *extra)
+
+    def other(self, rows):
+        writef(os.path.join(self.d, "conf", "other.conf"), "TRACKER_REPO=acme/tracker\nTRACKER_PATH=other.csv\nCODE_REPO=acme/api\nWORK_BASE=main\n")
+        writef(os.path.join(self.fake, "other.csv"), render(rows))
+
+    def test_108a_block_naming_a_task_is_refused_with_the_depends_on_command(self):
+        self.other([row("T-9")])
+        for text, ids in (("waits for T-102 to merge", "T-102"), ("needs other:T-9 shipped first", "other:T-9"),
+                          ("blocked until other T-9 lands and T-102", "other:T-9 T-102")):
+            self.put([row("T-101"), row("T-102")], header=self.ASK)
+            before = readf(os.path.join(self.fake, "tracker.csv"), "rb")
+            r = self.block(text)
+            self.assertEqual(r.returncode, 2, text)
+            self.assertIn(f'tracker set T-101 --field "Depends on" --value "{ids}"', r.stderr)
+            self.assertEqual(readf(os.path.join(self.fake, "tracker.csv"), "rb"), before)
+        self.assertEqual(self.log("notify.log"), "")
+        self.put([row("T-101")], header=self.ASK)  # its own id is not a dependency
+        self.assertEqual(self.block("T-101 needs the DNS login").returncode, 0)
+
+    def test_108b_sync_releases_a_block_whose_tasks_are_all_done(self):
+        self.other([row("T-9", status="Done")])
+        blk = lambda t, text, **kw: row(t, status="Blocked", Blocker=f"needs founder: {text}", Asked=ago(50), Default="d", Reversible="no", Notes="n", **kw)
+        self.put([blk("T-101", "waits for T-110 and other:T-9"), blk("T-102", "waits for T-111"), blk("T-103", "T-110 done, then the API key"),
+                  blk("T-104", "which layout?"), blk("T-105", "after other T-9", Branch="feat/t105-x"),
+                  row("T-110", status="Done"), row("T-111", status="In review")], header=self.ASK)
+        r = self.tracker("sync")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("T-101 Blocked -> Not started (auto-released: T-110, other:T-9 Done)", r.stdout)
+        self.assertIn("T-105 Blocked -> Building (auto-released: other:T-9 Done)", r.stdout)
+        got = self.rows()
+        self.assertEqual((got["T-101"]["Status"], got["T-101"]["Blocker"], got["T-101"]["Asked"]), ("Not started", "", ""))
+        self.assertRegex(got["T-101"]["Notes"], r"^n\nAnswer \d{4}-\d\d-\d\d: auto-released: T-110, other:T-9 Done$")
+        self.assertEqual([got[t]["Status"] for t in ("T-102", "T-103", "T-104")], ["Blocked"] * 3)  # a task open, a key, no task
+        self.assertEqual(self.tracker("sync").stdout.strip(), "nothing to sync")
+
+    def test_108c_an_answer_note_unblocks_in_the_same_write(self):
+        self.put([row("T-101", status="Blocked", Blocker="needs founder: which layout?", Asked=ago(5), Default="grid", Reversible="yes", Notes="n"),
+                  row("T-102", status="Building", Notes="n")], header=self.ASK)
+        r = self.tracker("note", "T-101", "use the grid", "--label", "Answer")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "noted and unblocked T-101: Not started, ready for the next build")
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["Blocker"], got["Default"]), ("Not started", "", ""))
+        self.assertRegex(got["Notes"], r"Answer \d{4}-\d\d-\d\d: use the grid$")
+        self.assertEqual(self.log("gh.log").count("-X PUT"), 1)
+        self.assertEqual(self.tracker("note", "T-102", "fyi", "--label", "Answer").stdout.strip(), "noted T-102")
+        self.assertEqual(self.rows()["T-102"]["Status"], "Building")
+
+    def test_108d_a_check_after_a_merged_pr_goes_to_verify_after_deploy(self):
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z",
+                                                                  "body": "Part of T-101\nLeft: wire the cron\n"}]))
+        self.put([row("T-101", status="Building", Branch="feat/t101-thing", PR="#13"), row("T-102")], header=self.ASK)
+        r = self.block("only the check on the QA API is left; the build has no QA access")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("verify-after-deploy", r.stdout)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["PR"], got["Blocker"], got["Asked"], got["Holder"]), ("In review", "#13", "", "", ""))
+        self.assertEqual(got["Next step"], "verify after deploy: only the check on the QA API is left; the build has no QA access")
+        self.assertEqual(self.log("notify.log"), "")
+        self.put([dict(got, Updated=ago(30)), row("T-102")], header=self.ASK)  # past the lease it waits, it is not a leftover to build
+        d = json.loads(self.tracker("next", "--json").stdout)
+        self.assertEqual(([w["task"] for w in d["waiting"]], d["next"].get("task")), (["T-101"], "T-102"))
+        # a PR named in the text counts; a check that needs his keys, or with no merged PR, is still his
+        self.put([row("T-101", status="Building")], header=self.ASK)
+        self.assertIn("verify-after-deploy", self.block("code merged in #13, confirm it on prod").stdout)
+        for text, pr in (("confirm it with the live API key", "#13"), ("confirm it on prod", "#14")):
+            self.put([row("T-101", status="Building", PR=pr)], header=self.ASK)
+            self.assertEqual(self.block(text).returncode, 0)
+            self.assertEqual(self.rows()["T-101"]["Status"], "Blocked", text)
+
+    def test_108e_add_ignores_a_gate_in_single_quotes(self):
+        self.put([row("T-101", **{"Acceptance criteria": "x"})], header=HEADER + ["Acceptance criteria"])
+        r = self.tracker("add", "--type", "chore", "Quoted", "--notes", "Make `block` refuse text like 'needs stakeholder: approve T-3'. Done when it is refused")
+        self.assertEqual(r.stdout.splitlines()[0], "added T-102: Quoted", r.stdout)
+        r = self.tracker("add", "--type", "chore", "Gated", "--notes", "Refund flow; needs the founder's ok on fees")
+        self.assertIn("waits on a decision", r.stdout.splitlines()[0])
+
+
 class FreeRun(Sandbox):
     """T-104: a run that ended on a limit frees its held rows at once, so the dispatcher restarts them on another account."""
 
