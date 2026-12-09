@@ -3,7 +3,7 @@
 
   tracker sync | next [--json] | claim T-NNN [--slug s] [--worktree P] | beat T-NNN [--status S] [--pr N] [--next TXT]
   tracker block T-NNN "<question>" --needs founder|stakeholder --default "<what happens with no answer>" --reversible|--why REASON
-  tracker needs [--send]   every Blocked row of every project (or --project), oldest first, with its age and default | done T-NNN --pr N | release T-NNN | check [T-NNN] | migrate
+  tracker needs [--send] [--all]   the Blocked rows the digest shows (--all: every one) of every project (or --project), oldest first, with its age and default | done T-NNN --pr N | release T-NNN | check [T-NNN] | migrate
   tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--dry-run]   queue a new task (a new row)
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
@@ -35,7 +35,7 @@ MAX_BUILDERS (default 3, 0 = no cap) stops a NEW claim while that many rows are 
 A Not started row is READY only when its criteria column (CRITERIA_COL, default `Acceptance criteria` when the file has it)
 is filled and does not wait on an unanswered decision; `add` files a vague task as Blocked and `next` holds one as NOT READY
 (2026-11-15 audit: 6 of 12 ad-hoc BH rows were built from a title alone and ended Blocked mid-build).
-`block` states what happens with no answer (Default). One that can be undone (--reversible) is taken by `next` 48 h after it was
+`block` states what happens with no answer (Default). One that can be undone (--reversible) is taken by `next` 72 h after it was
 Asked; one that needs --why (money, secret, send, personal, data, access) waits for the person and never fires on its own.
 Every row carries a Type (TYPES) so the builder knows which process to follow (work-the-tracker maps each one); `add` refuses a
 task without one and adds the Type column to a file that lacks it. `next` prints `TYPE <t>` for the pick (`unset` on an old row).
@@ -54,7 +54,7 @@ PRIORITY_COL = "Priority"  # P0 (drop everything) .. P3 (someday); `next` picks 
 PRIORITIES = ("P0", "P1", "P2", "P3")
 DEFAULT_PRIORITY = "P2"
 AGENT_COL = "Agent"  # who built it: <tool>[/<model>]@<host>, written by claim and kept after done/release so the history stays (2026-12-04)
-ASK_COLS = ["Asked", "Default", "Reversible"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued
+ASK_COLS = ["Asked", "Default", "Reversible", "Class"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued
 STATUSES = ["Not started", "Claimed", "Building", "In review", "Waiting", "Blocked", "Parked", "Cancelled", "Done"]
 STOPPED = {"Parked", "Cancelled"}  # his call to stop a task: neither Blocked (no question waits) nor Done (deps on it stay unmet)
 # how long a holderless row with a branch stays held (see state). It equals claim-branch LIVE_HOURS: a shorter grace makes
@@ -418,7 +418,7 @@ XDONE = {}
 
 
 # ---------------------------------------------------------------- what happens when nobody answers a block
-DEFAULT_AFTER = dt.timedelta(hours=48)
+DEFAULT_AFTER = dt.timedelta(hours=72)  # T-113: 3 days (was 48 h); the digest tells him once, a day before
 WHY = ["money", "secret", "send", "personal", "data", "access"]  # the only questions that must wait for the person
 # a question or default that touches one of those never fires on its own, whatever the caller or a hand-set cell says
 RISKY = re.compile(r"\b(?:money|pay(?:ing|ment|ments|s)?|paid|pric(?:e|es|ing)|refunds?|charg(?:e|es|ing)|bill(?:s|ing)|invoices?|subscriptions?|buy|purchase|"
@@ -454,7 +454,7 @@ def ask_problem(needs, text, default, reversible, why):
         return (f"{m.group(0).strip(' .;:,(')!r} is work for you, not for him: run it yourself on the real path and record the numbers. "
                 f"Only a run that needs his money, secret, name or a personal fact goes to him: --why {'|'.join(HANDBACK_WHY)}")
     if not reversible and not why:
-        return (f"pass --reversible (the default can be undone: it is taken 48 h later and the task is built) or --why {'|'.join(WHY)} "
+        return (f"pass --reversible (the default can be undone: it is taken 72 h later and the task is built) or --why {'|'.join(WHY)} "
                 "(only the founder can answer). If neither fits, decide it yourself and build on")
     if reversible and WAITS.search(default):
         return f"a reversible default is what gets built, not waiting ({WAITS.search(default).group(0)!r})"
@@ -474,15 +474,42 @@ def default_due(t, rec):
     return default
 
 
+def decided_by_default(t, rec, default):
+    """The card says what was decided for him and that it can be undone: `Decided <date> by default (reversible): <default>`."""
+    if default:
+        col = notes_col(t, default, "or drop --note")
+        old = t.get(rec, col)
+        t.set(rec, col, (old + "\n" if old else "") + f"Decided {stamp()[:10]} by default (reversible): {default}")
+
+
+def digest_note(s, now_=None):
+    """T-113: what the digest does with a Blocked founder row. None: not shown. "": shown. Text: shown with it.
+    Only the five ask classes are ever shown (a row with no class is not). A reversible default is told once, a day before it
+    is taken ("takes the default on <date>"); a row that waits for him is shown daily to day 7, then once a week."""
+    now_ = now_ or now()
+    if s.get("class") not in ASK_CLASSES or not s.get("blocker", "").startswith("needs founder: "):
+        return None
+    ts = parse_ts(s.get("asked")) or parse_ts(s.get("updated"))
+    if ts is None:
+        return ""
+    age = (now_ - ts) / dt.timedelta(days=1)
+    if s.get("reversible", "").lower() == "yes" and s.get("default") and not ask_problem("founder", s["blocker"], s["default"], True, None):
+        if age < 2 or age >= DEFAULT_AFTER / dt.timedelta(days=1):
+            return None
+        return "takes the default on " + (ts + DEFAULT_AFTER).strftime("%Y-%m-%d")
+    return "" if age < 7 or int(age) % 7 == 0 else None
+
+
 def apply_defaults(t):
-    """Blocked rows whose reversible default has waited 48 h go back in the queue with it as the answer: [(task, title, default)]."""
+    """Blocked rows whose reversible default has waited 72 h go back in the queue with it as the answer: [(task, title, default)]."""
     taken = []
     for rec in t.rows():
         default, task = default_due(t, rec), t.get(rec, t.cfg["ID_COL"])
         if not default:
             continue
         try:
-            append_note(t, rec, "Answer", f"{default} (default taken, no reply in 48h)")
+            append_note(t, rec, "Answer", f"{default} (default taken, no reply in 72h)")
+            decided_by_default(t, rec, default)
         except Fail as e:
             log(f"{task}: default not taken: {e}")
             continue
@@ -800,7 +827,7 @@ def summary(t, rec):
     g = lambda c: t.get(rec, c)
     return {"task": g(t.cfg["ID_COL"]), "title": g(t.cfg["TITLE_COL"]), "status": t.status(rec), "holder": g("Holder"),
             "environment": g("Environment"), "run": g("Run"), "branch": g("Branch"), "pr": g("PR"), "next_step": g("Next step"),
-            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "agent": g(AGENT_COL), "updated": g("Updated"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible")}
+            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "agent": g(AGENT_COL), "updated": g("Updated"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible"), "class": g("Class")}
 
 
 def new_rec(t):
@@ -893,7 +920,7 @@ def cmd_next(cfg, a):
     for c in changes:
         log(c)
     if taken:
-        why = run_notify(cfg, f"DEFAULT TAKEN {cfg['PROJECT']} (no reply in 48h, it can be undone)\n"
+        why = run_notify(cfg, f"DEFAULT TAKEN {cfg['PROJECT']} (no reply in 72h, it can be undone)\n"
                          + "\n".join(f"{i} - {title}: {d}" for i, title, d in taken)
                          + "\nWrong? Say so in the Claude app: the id and what you want instead.")
         if why:
@@ -919,6 +946,8 @@ def cmd_next(cfg, a):
         nxt = {"kind": "NONE", "reason": "builder cap", "cap": cfg["cap"], "held": capped}
     wt = groups.pop("held_wt")
     d = {k: [describe(t, k, r) for r in recs] for k, recs in groups.items()}
+    for x in d["blocked"]:
+        x["digest"] = digest_note(x)
     d["held"] += [dict(summary(t, r), holder="worktree", reason=why) for r, why in wt]
     if a.json:
         print(json.dumps({"next": nxt, "changes": changes, **d}, indent=1))
@@ -940,7 +969,7 @@ def cmd_next(cfg, a):
         print(f"HELD {x['task']} | {x['holder']} | {x['environment']} | {x['run']} | updated {x['age']} | skip: held by {x['holder']} until {x['lease_ends']}")
     for x in d["blocked"]:
         print(f"BLOCKED {x['task']} | {x['blocker']}" + (f" | asked {ago(parse_ts(x['asked']))}" if parse_ts(x["asked"]) else "")
-              + (f" | default: {x['default']}" + (" (taken 48h after it was asked)" if x["reversible"].lower() == "yes" else "") if x["default"] else ""))
+              + (f" | default: {x['default']}" + (" (taken 72h after it was asked)" if x["reversible"].lower() == "yes" else "") if x["default"] else ""))
     for x in d["new"]:
         print(f"NEW {x['task']} | {x['title']}")
     for x in d["notready"]:
@@ -1317,7 +1346,8 @@ def cmd_block(cfg, a):
         keep = t.status(rec) == "Blocked" and (t.get(rec, "Default"), t.get(rec, "Reversible")) == (default, rev) and parse_ts(t.get(rec, "Asked"))
         t.add_cols(ASK_COLS)
         before = summary(t, rec)  # the notice names the environment and run that held it, which the row no longer carries
-        t.setmany(rec, Status="Blocked", Holder="", Environment="", Run="", Blocker=blocker, Asked=t.get(rec, "Asked") if keep else stamp(), Default=default, Reversible=rev)
+        t.setmany(rec, Status="Blocked", Holder="", Environment="", Run="", Blocker=blocker, Asked=t.get(rec, "Asked") if keep else stamp(), Default=default, Reversible=rev,
+                  Class=a.ask_class or "")
         return dup, {**summary(t, rec), "environment": before["environment"], "run": before["run"]}
     (dup, s), claim, gd = holder_cmd(cfg, a, "block", edit, allow_unheld=True)
     if dup == "routed":
@@ -1330,7 +1360,7 @@ def cmd_block(cfg, a):
         return
     why = run_notify(cfg, f"BLOCKED {cfg['PROJECT']} {s['task']} - {s['title']}\nneeds {a.needs}\nenvironment: {s['environment'] or '-'}  "
                     f"run: {s['run'] or '-'}\nbranch: {s['branch'] or '-'}  PR: {s['pr'] or '-'}\naction: {a.text}\n"
-               + (f"if no answer in 48h: {default}" if a.reversible else f"until you answer: {default}" + (f" (waits for you: {a.why})" if a.why else "")))
+               + (f"if no answer in 72h: {default}" if a.reversible else f"until you answer: {default}" + (f" (waits for you: {a.why})" if a.why else "")))
     if why:  # no marker, so the same command sends again; the row is already written, so this is not an error
         print(f"not notified: {why}", file=sys.stderr)
         print(f"blocked {a.task}, not notified")
@@ -1509,6 +1539,8 @@ def cmd_unblock(cfg, a):
         if a.take_default and not t.get(rec, "Default"):
             raise Fail(2, f"{a.task} has no Default: pass --note with the answer")
         append_note(t, rec, "Answer", t.get(rec, "Default") if a.take_default else note)
+        if a.take_default:
+            decided_by_default(t, rec, t.get(rec, "Default"))
         return True, requeue(t, rec)
     print(requeued("unblocked", a.task, *mutate(cfg, f"tracker: unblock {a.task} ({identity(cfg)[2]})", fn)[0]))
 
@@ -1761,11 +1793,14 @@ def cmd_needs(a):
             if t.status(rec) != "Blocked":
                 continue
             s = summary(t, rec)
+            note = digest_note(s)
+            if note is None and not a.all:
+                continue
             ts = parse_ts(s["asked"]) or parse_ts(s["updated"])
             days = "age unknown" if ts is None else ago(ts).replace(" ago", "")
             d = f"default: {s['default']}" if s["default"] else "no default"
             if s["default"] and s["reversible"].lower() == "yes":
-                d += " (taken 48h after it was asked)"
+                d += f" ({note or 'taken 72h after it was asked'})"
             out.append((ts or old, f"{name} {s['task']} | {days} | {s['title']} | {s['blocker']} | {d}"))
     out.sort(key=lambda x: x[0])
     if a.json:
@@ -1799,6 +1834,7 @@ def main(argv=None):
     k.add_argument("--class", dest="ask_class", help="founder asks only: " + "|".join(ASK_CLASSES))
     ne = add("needs")
     ne.add_argument("--send", action="store_true"), ne.add_argument("--json", action="store_true")
+    ne.add_argument("--all", action="store_true", help="also rows the digest hides (no class, or not due)")
     d = add("done")
     d.add_argument("task"), d.add_argument("--pr", help="N, #N, or owner/repo#N for work that merged in another repo")
     d.add_argument("--no-pr", metavar="WHY", help="done with no code change: the reason and the proof, kept on the card")
