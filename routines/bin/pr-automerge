@@ -13,7 +13,8 @@
 #   - mergeStateStatus CLEAN (BEHIND, DIRTY, BLOCKED, UNSTABLE: skipped; the author updates the branch)
 #   - every check run and commit status on the head commit finished green (success, skipped, neutral), at least one,
 #     and the policy's `status` context (a local CI runner) among them when the repo has one
-#   - into bases[0]: the guard's body check passes (`token-guard.py --check-body`). Squash, or --merge when the head is
+#   - into bases[0]: commit status `routine/review` = success on the head sha (T-114; "no review on <sha>" otherwise; promotions
+#     and the main -> beta sync are exempt), and the guard's body check passes (`token-guard.py --check-body`). Squash, or --merge when the head is
 #     a later base (the main -> beta sync PR, which a squash would strand)
 #   - into a later base: the repo carries `:promote`, the head is chore/promote-*, and it merges with
 #     `--merge --match-head-commit <sha>`: the same flags the guard demands of a session (never --squash, --auto, --admin)
@@ -106,6 +107,10 @@ decide() {
   if jq -e --arg h "$head" '.[1:] | index($h)' <<<"$bases" >/dev/null; then   # main -> beta sync: keep main's commits
     echo "merge --merge --match-head-commit $sha"; return
   fi
+  # T-114: a work PR needs the lead's review recorded on this very head sha (scripts#120 merged before its review). The rollup
+  # is the head commit's own, so a routine/review status on an older sha is not in it. Promotions and the sync PR returned above.
+  jq -e '.statusCheckRollup // [] | any(.[]; .__typename == "StatusContext" and .context == "routine/review" and .state == "SUCCESS")' <<<"$pr" >/dev/null \
+    || { echo "skip no review on $sha"; return; }
   local why; why=$(jq -r '.body // ""' <<<"$pr" | python3 "$GUARD" --check-body "$repo" "$n" 2>&1) \
     || { echo "body ${why:-token-guard refused the body}"; return; }
   if [ "$squash" = 1 ]; then echo "merge --squash --match-head-commit $sha"; else echo "merge --merge --match-head-commit $sha"; fi

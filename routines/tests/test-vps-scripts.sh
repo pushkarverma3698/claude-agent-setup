@@ -59,6 +59,16 @@ rc=$(run)
 [ -z "${VERBOSE:-}" ] || { cat "$T/out" "$T/calls.log"; }
 [ "$rc" = 0 ] && ok "setup-claude-routines runs against the fakes" || bad "setup rc=$rc: $(tail -5 "$T/out")"
 
+# T-111: a build conf (has BASE) with no PROD_BRANCH or a bad PROMOTE stops the install: non-zero, reason on stderr, nothing installed
+for case in "BASE=beta\nPROMOTE=auto\n|PROD_BRANCH is missing" "BASE=beta\nPROD_BRANCH=main\nPROMOTE=maybe\n|PROMOTE must be auto or tap"; do
+  mkdir -p "$T/defs-bad"; rm -f "$T/defs-bad/"*; printf "PROFILE=main\nREPO=acme\nSCHEDULE=\"03:04\"\n${case%%|*}" >"$T/defs-bad/demo.conf"; echo demo >"$T/defs-bad/demo.md"
+  : >"$T/calls-bad.log"
+  HOME="$T/home" PATH="$T/bin:$PATH" ROOT="$R" ROUTINES_ALLOW_UNMERGED=1 CALLS="$T/calls-bad.log" AGENT_SETUP_ENV="$T/env" ROUTINE_CONF_DIR="$T/defs-bad" \
+    bash "$REPO/setup-claude-routines" >"$T/out-bad" 2>&1; brc=$?
+  [ "$brc" != 0 ] && grep -q "${case#*|}" "$T/out-bad" && ! grep -q 'systemctl' "$T/calls-bad.log" \
+    && ok "setup refuses a build conf: ${case#*|}" || bad "setup did not refuse (rc=$brc): $(tail -3 "$T/out-bad")"
+done
+
 bins="claude-agent-fetch claude-clutter-clean claude-disk-guard claude-remote-serve claude-remote-update claude-session-reaper claude-wake-on-error routine-worktree"
 units="claude-agent-fetch.service claude-agent-fetch.timer claude-clutter-clean.service claude-clutter-clean.timer claude-disk-guard.service claude-disk-guard.timer claude-remote-update.service claude-remote-update.timer claude-remote@.service claude-session-reaper.service claude-session-reaper.timer claude-wip-sweep.service claude-wip-sweep.timer"
 for f in $bins; do

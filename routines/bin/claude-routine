@@ -160,10 +160,20 @@ ledger_start() {
 }
 ledger_add() { ledger add --routine "$name" --project "$repo" --account "$profile" --model "$model" --result "$1" --why "${2:-}"; }
 # <<< ledger
+# >>> notstarted (the test runs this block with stubs)
+# T-115: a start failure goes to Telegram only when its reason is known ($class set) or it is the 2nd day in a row; one
+# unexplained failure is journal and ledger only. once_today keeps one marker per routine and day, so yesterday's is read first.
+notstarted_notice() { # notstarted_notice <exit code>
+  local prev=0 y; y=$(date -u -d yesterday +%F 2>/dev/null || date -u -v-1d +%F)
+  [ ! -e "$L/$name.notstarted-$y" ] || prev=1
+  if ! once_today notstarted; then logger -t claude-routine "$name did not start again (exit $1): ${why:-failed before starting}; Telegram already sent today" 2>/dev/null || true
+  elif [ -z "$class" ] && [ "$prev" = 0 ]; then logger -t claude-routine "$name did not start (exit $1), reason not classified: ${why:-failed before starting}; no Telegram until it repeats tomorrow" 2>/dev/null || true
+  else notify "$(title_of "$name") — ${need:+you need to: $need}${need:-nothing needed from you unless it fails again tomorrow.}${nl}It did not start today ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC}): ${why:-it failed before starting (exit $1)}. Next try: its next scheduled run."; fi
+}
+# <<< notstarted
 trap 'rc=$?; if [ $rc -ne 0 ] && [ "$started" = 0 ]; then
   ledger_add "failed:${class:-start}" "$why"
-  if ! once_today notstarted; then logger -t claude-routine "$name did not start again (exit $rc): ${why:-failed before starting}; Telegram already sent today" 2>/dev/null || true
-  else notify "$(title_of "$name") — ${need:+you need to: $need}${need:-nothing needed from you unless it fails again tomorrow.}${nl}It did not start today ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC}): ${why:-it failed before starting (exit $rc)}. Next try: its next scheduled run."; fi; fi' EXIT
+  notstarted_notice "$rc"; fi' EXIT
 
 exec 9>"$L/$name.lock"
 flock -w 200 9 || { class=lock; why="the previous run was still being restarted and held it up for over 3 minutes"; need="start it again by hand from the Claude app if you want it today."; exit 75; }
@@ -234,15 +244,26 @@ done
 [ -n "$profile" ] || { class=no-account; why="no Claude account answered with usage left (out of usage, signed out or overloaded; see the journal)"; need="nothing now. Start it by hand once an account has usage again, if you want it before the next scheduled run.";  echo "claude-routine: $name not started, no account ($profiles) answered with usage left" >&2; exit 75; }
 [ ${#plist[@]} -lt 2 ] || echo "$profile" >"$L/last-profile"
 source /usr/local/bin/claude-profile-env "$profile"
+# >>> print_report (the test runs this block with a fake ledger and claude-notify)
+# T-115: the one no-news marker. A run that built nothing and needs nothing prints exactly this as its first line; the
+# runner then sends no Telegram and ledgers the run as idle, which routine-verdict counts ("N runs, nothing built").
+# The routine prompts (scripts repo, ai-tools/agent-overlay/claude-routines/*.md) quote this string; their test reads it from here.
+NO_NEWS_MARKER='[no-news]'
+print_report() { # print_report <final stdout of a MODE=print run>
+  local first; first=$(printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | head -n 1 | tr -d '[:space:]') || true
+  printf '%s\n' "$1"
+  if [ "$first" = "$NO_NEWS_MARKER" ]; then ledger_add idle "no news: nothing built, nothing needed; no Telegram"; return 0; fi
+  ledger_add done
+  printf '%s' "$1" | CLAUDE_NOTIFY_SRC="routine:$name" "${CLAUDE_NOTIFY_BIN:-/usr/local/bin/claude-notify}"
+}
+# <<< print_report
 if [ "$MODE" = print ]; then
   # No --bg session: run once, headless, and send the final stdout ourselves. The model only prints.
   started=1; cd "$dir"
   err=$(mktemp); trap 'rm -f "$err"' EXIT
   rc=0; out=$(timeout 600 "$claude" -p "$@" -- "$(cat "$prompt")" </dev/null 2>"$err") || rc=$?
   if [ $rc -eq 0 ] && [ -n "${out//[[:space:]]/}" ] && [[ "${out,,}" != *"hit your"*limit* ]]; then
-    printf '%s\n' "$out"
-    ledger_add done
-    printf '%s' "$out" | CLAUDE_NOTIFY_SRC="routine:$name" /usr/local/bin/claude-notify
+    print_report "$out"
     exit 0
   fi
   detail=$(printf '%s %s' "$out" "$(cat "$err")" | tr '\n' ' ' | cut -c1-200)
