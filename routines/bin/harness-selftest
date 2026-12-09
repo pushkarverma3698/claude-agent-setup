@@ -17,13 +17,14 @@
 # Usage: harness-selftest [--only 1,2,3,4,5,6,7] [--remote] [--settings FILE]... [--claude-dir DIR]
 #                         [--sync-script FILE] [--guard-dir DIR] [--host HOST]
 # Env (flags win): HS_CLAUDE_DIR (~/.claude)  HS_SYNC_SCRIPT (~/Projects/scripts/ai-tools/agent-overlay/sync-agent-rules)
-#                  HS_GUARD_DIR (claude-remote-hooks next to this script's repo)  HS_HOST (founderos-vps)
+#                  HS_GUARD_DIR (claude-remote-hooks; default: next to this script's repo, else the routine-autodeploy
+#                  checkout /var/lib/routine-autodeploy/claude-agent-setup, else ~/Projects/claude-agent-setup)  HS_HOST (founderos-vps)
 # Exit 0 = every check passed, 1 = at least one FAIL, 2 = bad usage.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAUDE_DIR="${HS_CLAUDE_DIR:-$HOME/.claude}"
 SYNC="${HS_SYNC_SCRIPT:-$HOME/Projects/scripts/ai-tools/agent-overlay/sync-agent-rules}"
-GUARD_DIR="${HS_GUARD_DIR:-$here/../../claude-remote-hooks}"
+GUARD_DIR="${HS_GUARD_DIR:-}"
 HOST="${HS_HOST:-founderos-vps}"
 ONLY="1,2,3,4"; ONLY_SET=0; REMOTE=0; EXTRA=()
 while [ $# -gt 0 ]; do
@@ -158,11 +159,18 @@ fi
 
 if want 7; then
   # hosts "localhost" runs the remote side here (the VPS checking itself)
-  repo="$(git -C "$GUARD_DIR" rev-parse --show-toplevel 2>/dev/null)"
-  if [ -z "$repo" ] || ! git -C "$repo" fetch -q origin main 2>/dev/null; then fail "hooks-drift" "cannot fetch origin main in ${repo:-$GUARD_DIR}"
+  if [ -z "$GUARD_DIR" ]; then  # installed to /usr/local/bin the script is not inside a checkout: try the known ones
+    for c in "$here/../../claude-remote-hooks" /var/lib/routine-autodeploy/claude-agent-setup/claude-remote-hooks "$HOME/Projects/claude-agent-setup/claude-remote-hooks"; do
+      [ -d "$c" ] && { GUARD_DIR="$c"; break; }; tried7="${tried7:-} $c"
+    done
+  fi
+  # the autodeploy checkout is root-owned: use sudo -n git when we cannot write to it
+  G() { if [ -w "$GUARD_DIR" ]; then git "$@"; else sudo -n git "$@"; fi; }
+  repo=""; [ -n "$GUARD_DIR" ] && repo="$(G -C "$GUARD_DIR" rev-parse --show-toplevel 2>/dev/null)"
+  if [ -z "$repo" ] || ! G -C "$repo" fetch -q origin main 2>/dev/null; then fail "hooks-drift" "cannot fetch origin main in ${repo:-${GUARD_DIR:-none of$tried7}}"
   else
-    want_l=$(git -C "$repo" ls-tree -r --name-only origin/main -- claude-remote-hooks/token-guard.py claude-remote-hooks/token_guard \
-      | grep -E '\.py$' | while read -r f; do printf '%s  %s\n' "$(git -C "$repo" show "origin/main:$f" | sha256sum | cut -c1-64)" "${f#claude-remote-hooks/}"; done | LC_ALL=C sort)
+    want_l=$(G -C "$repo" ls-tree -r --name-only origin/main -- claude-remote-hooks/token-guard.py claude-remote-hooks/token_guard \
+      | grep -E '\.py$' | while read -r f; do printf '%s  %s\n' "$(G -C "$repo" show "origin/main:$f" | sha256sum | cut -c1-64)" "${f#claude-remote-hooks/}"; done | LC_ALL=C sort)
     sh7='cd "'"${HS_HOOKS_DIR:-/opt/agent-rules/hooks}"'" && { ls token-guard.py; find token_guard -name "*.py" -not -path "*/__pycache__/*"; } | LC_ALL=C sort | xargs sha256sum'
     if [ "$HOST" = localhost ]; then have=$(sh -c "$sh7" 2>&1); else have=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$sh7" 2>&1); fi
     rc7=$?; have=$(LC_ALL=C sort <<<"$have")
