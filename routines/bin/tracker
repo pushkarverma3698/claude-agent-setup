@@ -1239,7 +1239,8 @@ def cmd_block(cfg, a):
     if bad:
         raise Fail(2, bad)
     merged = set()
-    if a.needs == "founder" and CHECK_LEFT.search(a.text) and not NEEDS_HIM.search(a.text):
+    # only an access ask can be a check someone else runs; a send, an irreversible change, money or a personal fact stays his
+    if a.needs == "founder" and a.ask_class == "access" and CHECK_LEFT.search(a.text) and not NEEDS_HIM.search(a.text):
         merged = {f"#{p['number']}" for p in merged_prs(cfg)}
 
     def route(t, rec):
