@@ -188,6 +188,30 @@ class Goal(unittest.TestCase):
         self.assertIn('-- "$task" </dev/null', src)
 
 
+class ProdKeys(unittest.TestCase):
+    """T-111: a build routine's conf (one with BASE) must carry PROD_BRANCH and PROMOTE=auto|tap; setup-claude-routines warns."""
+
+    def check(self, base, prod, promote):
+        funcs = extract(os.path.join(ROOT, "setup-claude-routines"), "check_prod_keys")
+        return subprocess.run(["bash", "-c", f'set -uo pipefail\n{funcs}\ncheck_prod_keys demo "$1" "$2" "$3"', "x", base, prod, promote],
+                              capture_output=True, text=True)
+
+    def test_complete_conf_and_non_build_conf_pass(self):
+        self.assertEqual(self.check("beta", "main", "auto").returncode, 0)
+        self.assertEqual(self.check("beta", "production", "tap").returncode, 0)
+        self.assertEqual(self.check("", "", "").returncode, 0)  # no BASE: not a build routine
+
+    def test_missing_or_bad_values_are_reported(self):
+        for prod, promote in (("", "auto"), ("main", ""), ("main", "maybe")):
+            r = self.check("beta", prod, promote)
+            self.assertEqual(r.returncode, 1, (prod, promote))
+            self.assertIn("PROD_BRANCH", r.stderr)
+
+    def test_setup_only_warns_so_the_live_install_does_not_break(self):
+        src = read(os.path.join(ROOT, "setup-claude-routines"))
+        self.assertIn('check_prod_keys "$n" "${BASE:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}" || echo "  WARNING', src)
+
+
 class Paused(unittest.TestCase):
     """PAUSED=1 in a routine's conf: definition and drop-in stay, the timer does not run."""
     SETUP = os.path.join(ROOT, "setup-claude-routines")
@@ -378,6 +402,15 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         self.tmp.cleanup()
 
     def new(self, *args):
+        # T-111: --prod-branch and --promote are required; a test that does not pass its own gets main/auto
+        extra = []
+        if "--prod-branch" not in args:
+            extra += ["--prod-branch", "main"]
+        if "--promote" not in args:
+            extra += ["--promote", "auto"]
+        return subprocess.run([NEW, *args, *extra], capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
+
+    def new_raw(self, *args):
         return subprocess.run([NEW, *args], capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
 
     def st(self):
@@ -434,6 +467,38 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         # exactly two steps left: the job contract and the tracker rows
         self.assertIn("== left for you (2)", r.stdout)
         self.assertIn("https://github.com/acme/shop-tracker/edit/main/backlog.csv", r.stdout)
+
+    def test_conf_carries_prod_branch_and_promote(self):
+        r = self.new("acme/shop", "beta", "03:04", "--no-deploy", "--promote", "tap")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        c = self.conf()
+        self.assertIn("PROD_BRANCH=main", c)
+        self.assertIn("PROMOTE=tap", c)
+
+    def test_without_prod_branch_or_promote_nothing_is_written(self):
+        for args in (["--promote", "auto"], ["--prod-branch", "main"], []):
+            r = self.new_raw("acme/shop", "beta", "03:04", "--no-deploy", *args)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("--prod-branch", r.stderr + r.stdout)
+            self.assertFalse(os.path.exists(f"{self.confs}/shop-daily.conf"), args)
+
+    def test_promote_must_be_auto_or_tap(self):
+        r = self.new_raw("acme/shop", "beta", "03:04", "--no-deploy", "--prod-branch", "main", "--promote", "maybe")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("auto or tap", r.stderr)
+        self.assertFalse(os.path.exists(f"{self.confs}/shop-daily.conf"))
+
+    def test_tap_promotion_does_not_join_automerge_promote(self):
+        r = self.new("acme/shop", "beta", "03:04", "--no-deploy", "--promote", "tap")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        env = read(f"{self.confs}/routines.env")
+        self.assertIn('"acme/shop"', env)
+        self.assertNotIn("acme/shop:promote", env)
+
+    def test_auto_promotion_joins_automerge_promote(self):
+        r = self.new("acme/shop", "beta", "03:04", "--no-deploy")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("acme/shop:promote", read(f"{self.confs}/routines.env"))
 
     def test_paused_writes_paused_1_and_lists_arming_as_a_step_left(self):
         r = self.new("acme/shop", "beta", "03:04", "--no-deploy", "--paused")
