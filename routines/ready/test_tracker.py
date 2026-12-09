@@ -1527,7 +1527,22 @@ class StaleBlocked(Sandbox):
             self.assertEqual(self.block(text).returncode, 0)
             self.assertEqual(self.rows()["T-101"]["Status"], "Blocked", text)
 
-    def test_108f_only_an_access_check_is_routed_a_send_or_data_question_stays_his(self):
+    def test_108f_a_check_only_block_needs_no_founder_ask_flags(self):
+        # live 2026-12-09: re-blocking bh-morning T-551 ("only the QA check is left", merged #232) was refused for --class, then
+        # for --default, before the route that asks nobody; the builder gave up and the row stayed his
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z",
+                                                                  "body": "Part of T-101\n"}]))
+        self.put([row("T-101", status="Building", Branch="feat/t101-thing", PR="#13")], header=self.ASK)
+        r = self.tracker("block", "T-101", "Code merged in #13. Only the QA API check is left.", "--needs", "founder")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Status"], "In review")
+        # not routable: the gates still apply
+        self.put([row("T-101", status="Building", PR="#14")], header=self.ASK)
+        r = self.tracker("block", "T-101", "Only the QA API check is left.", "--needs", "founder")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--class", r.stderr)
+
+    def test_108g_only_an_access_check_is_routed_a_send_or_data_question_stays_his(self):
         writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z",
                                                                   "body": "Part of T-101\nLeft: wire the cron\n"}]))
         for cls, why, text in (("send", "send", "confirm the email text before I send it to the client"),
@@ -1538,6 +1553,16 @@ class StaleBlocked(Sandbox):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("verify-after-deploy", r.stdout, cls)
             self.assertEqual(self.rows()["T-101"]["Status"], "Blocked", cls)
+
+    def test_108h_a_classless_send_or_drop_question_is_not_routed(self):
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z",
+                                                                  "body": "Part of T-101\n"}]))
+        for text in ("confirm the email text before I send it to the client", "confirm I can drop the old jobs table"):
+            self.put([row("T-101", status="Building", Branch="feat/t101-thing", PR="#13")], header=self.ASK)
+            r = self.tracker("block", "T-101", text, "--needs", "founder")
+            self.assertEqual(r.returncode, 2, text)
+            self.assertIn("--class", r.stderr, text)
+            self.assertEqual(self.rows()["T-101"]["Status"], "Building", text)
 
     def test_108e_add_ignores_a_gate_in_single_quotes(self):
         self.put([row("T-101", **{"Acceptance criteria": "x"})], header=HEADER + ["Acceptance criteria"])
