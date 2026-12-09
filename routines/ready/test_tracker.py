@@ -392,9 +392,20 @@ class Behaviour(Sandbox):
         got = self.rows()["T-102"]
         self.assertEqual((got["Status"], got["Holder"], got["Branch"]), ("Claimed", "", "feat/t102-other"))
         self.assertIn("LEFTOVER T-102", r.stdout)
-        # a fresh branch tip: the claimer may still be about to write its row, so it stays held until the lease passes
-        self.branch_on_remote("feat/t101-first", 1)
+        # a fresh branch tip: the claimer may still be about to write its row, so it stays held for ORPHAN_GRACE (30 min)
+        self.branch_on_remote("feat/t101-first", 0.1)
         self.assertIn("HELD T-101 | unknown", self.tracker("next").stdout)
+
+    def test_06b_orphan_branch_past_grace_is_a_leftover_not_a_6h_hold(self):
+        # 2026-12-09: a stopped session's branch (no holder) held agent-setup's one slot for the whole 6h lease
+        self.branch_on_remote("feat/t101-first", 1)
+        self.put([row("T-101", "First"), row("T-102", "Other")])
+        r = self.tracker("next")
+        self.assertEqual(r.stdout.splitlines()[0], "NEXT LEFTOVER T-101", r.stdout + r.stderr)
+        self.assertNotIn("AT CAP", r.stdout)
+        # a holder inside the lease is still held, however old the branch
+        self.put([row("T-101", status="Building", Holder="x:y:z", Branch="feat/t101-first", Updated=ago(2)), row("T-102", "Other")])
+        self.assertIn("HELD T-101 | x:y:z", self.tracker("next").stdout)
 
     def test_07_two_writers_409_retry_keeps_both(self):
         self.put([row("T-101", "A"), row("T-102", "B")])
