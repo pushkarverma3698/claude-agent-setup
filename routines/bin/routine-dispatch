@@ -34,6 +34,7 @@ TRACKER = os.environ.get("DISPATCH_TRACKER") or "tracker"
 START = os.environ.get("DISPATCH_START") or "claude-routine"
 RUNS = os.environ.get("DISPATCH_RUNS") or "runs"
 NOTIFY = os.environ.get("DISPATCH_NOTIFY") or "claude-notify"
+PROC = Path(os.environ.get("DISPATCH_PROC") or "/proc")
 STATE = Path(os.environ.get("DISPATCH_STATE") or "/home/claude-agent/.cache/claude-routine")
 SLOTS = int(os.environ.get("DISPATCH_SLOTS") or 3)
 LIMIT_HOURS = float(os.environ.get("DISPATCH_LIMIT_HOURS") or 5)
@@ -130,8 +131,44 @@ def account_blocked(acct, rows, interactive=True):
             for f in d.glob("*.jsonl"):
                 newest = max(newest, f.stat().st_mtime)
     if newest and time.time() - newest < INTERACTIVE_MIN:
+        # the three accounts share one projects folder, so a fresh transcript names no account; the live claude
+        # processes do. Block only the accounts a person is on; if none can be read, block all (T-106 follow-up)
+        people = people_accounts()
+        if people and acct not in people:
+            return ""
         return f"interactive session {int((time.time() - newest) // 60)} min ago"
     return ""
+
+
+_PEOPLE = None
+
+
+def people_accounts():
+    """Accounts with a live claude session a person drives: a claude binary that is not a remote-control or daemon
+    listener and whose cwd is not a routine worktree (work/wt) or /tmp, read off CLAUDE_CONFIG_DIR (unset = main)."""
+    global _PEOPLE
+    if _PEOPLE is not None:
+        return _PEOPLE
+    _PEOPLE = set()
+    for p in PROC.iterdir() if PROC.is_dir() else ():
+        if not p.name.isdigit():
+            continue
+        try:
+            argv = [a.decode(errors="replace") for a in (p / "cmdline").read_bytes().split(b"\0")]
+            cwd = os.readlink(p / "cwd")
+            env = (p / "environ").read_bytes().decode(errors="replace").split("\0")
+        except OSError:   # the process ended or is not ours; it cannot name an account
+            continue
+        if not ("/claude/versions/" in argv[0] or argv[0].endswith("/bin/claude")):
+            continue
+        if len(argv) > 1 and argv[1] in ("remote-control", "daemon"):   # idle listeners on every account; their
+            continue                                                       # spawned sessions are what a person drives
+        if "/work/wt/" in cwd + "/" or cwd == "/tmp" or "-jobs-" in cwd:
+            continue
+        cfg = next((e.split("=", 1)[1] for e in env if e.startswith("CLAUDE_CONFIG_DIR=")), "")
+        name = Path(cfg).name if cfg else ".claude"
+        _PEOPLE.add("main" if name == ".claude" else name.removeprefix(".claude-"))
+    return _PEOPLE
 
 
 def reset_at(when):

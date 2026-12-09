@@ -34,7 +34,7 @@ class Dispatch(unittest.TestCase):
         self.env = dict(os.environ, DISPATCH_CONF_DIR=str(t / "conf"), RUNS_FILE=str(t / "runs.jsonl"),
                         DISPATCH_HOME=str(t / "home"), DISPATCH_TRACKER=str(t / "tracker"),
                         DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", DISPATCH_RUNS="true", DISPATCH_STATE=str(t / "state"), DISPATCH_NOTIFY=str(t / "notify"), FAKE_NEXT=str(t / "next"),
-                        FAKE_STARTS=str(t / "starts"), FAKE_SENT=str(t / "sent"))
+                        FAKE_STARTS=str(t / "starts"), FAKE_SENT=str(t / "sent"), DISPATCH_PROC=str(t / "proc"))
 
     def routine(self, name, prio=None, updated="2026-12-01T00:00Z", dispatch=1, profile="main,alt,alt2"):
         (self.t / "conf" / f"{name}.conf").write_text(
@@ -123,6 +123,42 @@ class Dispatch(unittest.TestCase):
         (wt / "s.jsonl").write_text("{}\n")   # a routine worktree is not a person
         starts, out = self.run_dispatch()
         self.assertEqual(starts, ["a alt"], out)
+
+    def proc(self, pid, exe, cwd, cfg=None, argv1="--print"):
+        d = self.t / "proc" / str(pid)
+        d.mkdir(parents=True)
+        (d / "cmdline").write_bytes(exe.encode() + b"\0" + argv1.encode() + b"\0")
+        (d / "environ").write_bytes(b"PATH=/bin\0" + (f"CLAUDE_CONFIG_DIR={cfg}\0".encode() if cfg else b""))
+        os.symlink(cwd, d / "cwd")
+
+    def shared_transcript(self):
+        # as on the VPS: .claude-alt and .claude-alt2 link their projects folder to .claude/projects
+        p = self.t / "home" / ".claude" / "projects" / "-home-claude-agent-work"
+        p.mkdir(parents=True)
+        (p / "s.jsonl").write_text("{}\n")
+        for a in ("alt", "alt2"):
+            (self.t / "home" / f".claude-{a}").mkdir()
+            os.symlink("../.claude/projects", self.t / "home" / f".claude-{a}" / "projects")
+
+    def test_person_on_alt2_leaves_main_and_alt_free(self):
+        # 2026-12-09: the phone session ran on alt2, but the shared projects folder made main and alt read busy too
+        self.routine("a", "P0")
+        self.routine("b", "P1")
+        self.shared_transcript()
+        self.proc(10, "/h/.local/share/claude/versions/2.1", "/home/claude-agent/work", "/home/claude-agent/.claude-alt2")
+        self.proc(11, "/h/.local/share/claude/versions/2.1", "/home/claude-agent/work/wt/x")   # a routine run on main
+        self.proc(12, "/usr/bin/node", "/home/claude-agent/work")   # not claude
+        self.proc(13, "/h/.local/bin/claude", "/home/claude-agent/work", argv1="remote-control")   # idle listener on main
+        self.proc(14, "/h/.local/bin/claude", "/home/claude-agent", "/home/claude-agent/.claude-alt", argv1="daemon")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main", "b alt"], out)
+        self.assertIn("alt2: interactive session", out)
+
+    def test_fresh_transcript_with_no_readable_process_blocks_all(self):
+        self.routine("a", "P0")
+        self.shared_transcript()
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
 
     def test_account_probe_in_tmp_is_not_a_person(self):
         # T-106/T-107 (2026-12-09): account-check's `claude -p` probe runs in /tmp and wrote a transcript there every tick, so
