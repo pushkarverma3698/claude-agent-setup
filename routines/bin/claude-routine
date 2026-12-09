@@ -279,7 +279,7 @@ task=$(cat "$prompt")
 # founder (caps are money; docs/BUDGETS.md has the format). Its rows go into the prompt so spend inside a cap needs no
 # question and spend at the cap stops. No file, or no rows: the prompt says so and paid calls stay a money question.
 BUDGETS_FILE=${BUDGETS_FILE:-$D/budgets.md}
-rows=$(grep -E '^\|' "$BUDGETS_FILE" 2>/dev/null | grep -viE '^\|[[:space:]]*service[[:space:]]*\|' | grep -vE '^\|[[:space:]:|-]*$' | head -20)
+rows=$(grep -E '^\|' "$BUDGETS_FILE" 2>/dev/null | grep -viE '^\|[[:space:]]*service[[:space:]]*\|' | grep -vE '^\|[[:space:]:|-]*$' | head -20) || rows=""   # no file or no rows: grep exits 1 under pipefail
 if [ -n "$rows" ]; then
   task="$task"$'\n\n'"Budgets (monthly caps, $BUDGETS_FILE): spend inside a cap without asking; at or over a cap, stop that spend and say so in the report."$'\n'"| service | monthly cap | owner card |"$'\n'"$rows"
 else
