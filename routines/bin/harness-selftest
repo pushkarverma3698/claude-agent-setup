@@ -85,6 +85,14 @@ if want 3; then
   else fail "skill-symlinks" "$CLAUDE_DIR/skills not found"; fi
 fi
 
+# Checks 4 and 7 read the guard: with no flag or env, take the first checkout that has it (installed to /usr/local/bin the
+# script is not inside one). Resolved before check 4; it used to sit in check 7, so check 4 always failed (2026-12-09).
+if [ -z "$GUARD_DIR" ]; then
+  for c in "$here/../../claude-remote-hooks" /var/lib/routine-autodeploy/claude-agent-setup/claude-remote-hooks "$HOME/Projects/claude-agent-setup/claude-remote-hooks"; do
+    [ -d "$c" ] && { GUARD_DIR="$c"; break; }; tried7="${tried7:-} $c"
+  done
+fi
+
 if want 4; then
   m="$GUARD_DIR/token_guard/merge.py"; g="$GUARD_DIR/token-guard.py"
   if [ ! -f "$m" ]; then fail "ship-vs-guard" "$m not found"
@@ -159,11 +167,6 @@ fi
 
 if want 7; then
   # hosts "localhost" runs the remote side here (the VPS checking itself)
-  if [ -z "$GUARD_DIR" ]; then  # installed to /usr/local/bin the script is not inside a checkout: try the known ones
-    for c in "$here/../../claude-remote-hooks" /var/lib/routine-autodeploy/claude-agent-setup/claude-remote-hooks "$HOME/Projects/claude-agent-setup/claude-remote-hooks"; do
-      [ -d "$c" ] && { GUARD_DIR="$c"; break; }; tried7="${tried7:-} $c"
-    done
-  fi
   # the autodeploy checkout is root-owned: use sudo -n git when we cannot write to it
   G() { if [ -w "$GUARD_DIR" ]; then git "$@"; else sudo -n git "$@"; fi; }
   repo=""; [ -n "$GUARD_DIR" ] && repo="$(G -C "$GUARD_DIR" rev-parse --show-toplevel 2>/dev/null)"
