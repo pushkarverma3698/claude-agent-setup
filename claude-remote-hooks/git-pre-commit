@@ -1,0 +1,29 @@
+#!/bin/sh
+# Global pre-commit (core.hooksPath), installed beside the global pre-push (T-74).
+# Runs gitleaks on the staged changes, so a key is refused before it is ever committed; CI (gitleaks.yml) is still the gate.
+# Config: the repo's .gitleaks.toml when it has one, else gitleaks' default rules. Findings are redacted.
+# No gitleaks installed: warns and lets the commit through, so a fresh machine is never locked out.
+# The repo's own pre-commit (in the common git dir, so worktrees find it too) runs after the scan; its exit code wins.
+# An accident guard, not a sandbox: git commit --no-verify skips it.
+gl="${GITLEAKS_BIN:-}"
+[ -n "$gl" ] && [ -x "$gl" ] || gl="$(command -v gitleaks 2>/dev/null || true)"
+if [ -z "$gl" ]; then
+  echo "pre-commit: gitleaks not installed, staged changes not scanned for secrets" >&2
+else
+  top="$(git rev-parse --show-toplevel)"
+  if [ -f "$top/.gitleaks.toml" ]; then
+    set -- --config "$top/.gitleaks.toml"
+  else
+    set --
+  fi
+  if ! "$gl" git --pre-commit --staged --redact --no-banner --log-level warn "$@" "$top"; then
+    echo "pre-commit: gitleaks found a secret in the staged changes (shown redacted above). Remove it, or move a fake test key under tests/ or fixtures/." >&2
+    exit 1
+  fi
+fi
+own="$(git rev-parse --git-common-dir)/hooks/pre-commit"
+if [ -x "$own" ]; then
+  "$own"
+  exit $?
+fi
+exit 0
