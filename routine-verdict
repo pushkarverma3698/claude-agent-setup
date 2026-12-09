@@ -10,6 +10,7 @@
 #                  (`tracker next --json`), oldest first. A line is the short text, its age (14d) and one link. A tracker row
 #                  that a ledger item names (its task id, or its issue/PR number) is listed once, as the ledger line, which
 #                  carries the steps. At most 10 lines, then "+N more".
+#   Then, when runs ended `idle` (ledger) since the last report, one line "N runs, nothing built: <routine>" (T-115: those runs send no Telegram).
 # A group with no run, nothing merged, nothing blocked and an empty queue prints one "idle" line. A group whose routine
 # has PAUSED=1 is skipped. A run that is paused on a usage limit says so; routine-sweep.timer restarts it.
 # The readiness rules below are unchanged; only the text is plain. The journal line keeps PROD-READY n/m. No model is involved:
@@ -511,6 +512,11 @@ for grp in "${GRPS[@]}"; do
       [ -z "${NOTE_OF[$grp]:-}" ] || msg+=$'\n'"${NOTE_OF[$grp]}"
     else msg+="2. Merged: nothing."; fi
     if [ "$nneed" -gt 0 ]; then msg+=$'\n'"3. Needs you: $nneed."$'\n'"$need_lines"; else msg+=$'\n'"3. Needs you: nothing."; fi
+    # T-115: runs that built nothing and needed nothing send no Telegram of their own; count them here (ledger result idle).
+    nidle=$(jq -R -c --arg r "$routine" --arg c "$SINCE" 'fromjson? | select(.routine == $r and (.start // "") >= $c and .end != null and .result == "idle")' "$RUNS" 2>/dev/null | wc -l | tr -d ' ') || nidle=0
+    if [ "${nidle:-0}" -gt 0 ]; then
+      msg+=$'\n'"$nidle run$([ "$nidle" -eq 1 ] || echo s), nothing built: $routine"
+    fi
   fi
   send "$msg"
   # Next verdict starts here. Written only after a real send, so a failed send re-judges the same window.

@@ -550,6 +550,21 @@ class VerdictThreeFacts(unittest.TestCase):
                 self.assertIn(f"1. Finished: yes, ended {end}, took 0h 50m.", sent)
                 os.remove(f"{self.fake}/sent.txt")
 
+    def test_nothing_built_runs_are_counted_in_one_line(self):
+        # T-115: idle runs send no Telegram of their own; the verdict says how many there were
+        self.conf()
+        self.set_session("done")
+        self.runs((300, 290, "idle"), (200, 190, "idle"), (90, 40, "merged"))
+        _, sent = self.run_verdict()
+        self.assertIn("2 runs, nothing built: demo", sent)
+
+    def test_no_nothing_built_line_when_every_run_built_something(self):
+        self.conf()
+        self.set_session("done")
+        self.runs((90, 40, "merged"))
+        _, sent = self.run_verdict()
+        self.assertNotIn("nothing built", sent)
+
     def test_ledger_open_run_falls_back_to_the_session(self):
         self.conf()
         self.set_session("working")
