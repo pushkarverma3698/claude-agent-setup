@@ -124,6 +124,16 @@ class Dispatch(unittest.TestCase):
         starts, out = self.run_dispatch()
         self.assertEqual(starts, ["a alt"], out)
 
+    def test_account_probe_in_tmp_is_not_a_person(self):
+        # T-106/T-107 (2026-12-09): account-check's `claude -p` probe runs in /tmp and wrote a transcript there every tick, so
+        # every account read "interactive session 0 min ago" and nothing started
+        self.routine("a", "P0", profile="main")
+        p = self.t / "home" / ".claude" / "projects" / "-tmp"
+        p.mkdir(parents=True)
+        (p / "probe.jsonl").write_text("{}\n")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main"], out)
+
     def test_agent_setup_first_within_priority_and_skips(self):
         self.routine("older", "P1", updated="2026-11-01T00:00Z")
         self.routine("agent-setup", "P1", updated="2026-12-07T00:00Z")

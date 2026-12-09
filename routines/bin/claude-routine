@@ -54,7 +54,7 @@ probe_verdict() {
 probe_ok() {
   local try v; probe_why=
   for try in 1 2; do
-    ans=$(cd /tmp && timeout 120 "$claude" -p --model haiku "Reply with the single word ok" </dev/null 2>&1 || true)
+    ans=$(cd /tmp && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1 || true)
     v=$(probe_verdict "$ans")
     case $v in ok) return 0;; limit|auth|billing) probe_why=$v; return 1;; esac
     [ $try = 2 ] || sleep "${PROBE_RETRY_SLEEP:-30}"

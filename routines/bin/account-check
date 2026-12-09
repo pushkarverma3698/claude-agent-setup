@@ -14,7 +14,7 @@ declare -F probe_verdict >/dev/null || { echo "account-check: probe_verdict not 
 ledger=1; [ "${1:-}" = --no-ledger ] && ledger=0
 for p in ${ACCOUNT_CHECK_PROFILES:-main alt alt2}; do
   ( source "${ACCOUNT_CHECK_ENV:-/usr/local/bin/claude-profile-env}" "$p"
-    ans=$(cd /tmp && timeout 120 "$claude" -p --model haiku "Reply with the single word ok" </dev/null 2>&1 || true)
+    ans=$(cd /tmp && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1 || true)
     v=$(probe_verdict "$ans")
     ends=$(printf '%s\n' "$ans" | grep -io -m1 'sign-in ends.*' | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | head -1 || true)
     case $v in
