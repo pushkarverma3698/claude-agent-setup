@@ -1333,14 +1333,14 @@ class Asks(Sandbox):
 
     def test_89_digest_shows_only_the_five_classes_and_each_item_once(self):
         # T-113: 65 unique items were shown 264 item-days. None = never shown; "" = shown; a note = shown once with the take date
-        self.put([self.crow("T-101", 99, ""), self.crow("T-102", 99, "other"),                  # outside the 5 classes: never
+        self.put([self.crow("T-101", 99, ""), self.crow("T-102", 99, "other"),                  # no class (older row): an ask; other: never
                   self.crow("T-103", 20, "access", "yes"),                                     # reversible, younger than 2 d: not yet
                   self.crow("T-104", 60, "access", "yes"),                                     # 2.5 d: told once, takes the default on day 3
                   self.crow("T-105", 3 * 24, "money"), self.crow("T-106", 6 * 24 + 1, "send"),  # waits for him: daily until day 7
                   self.crow("T-107", 8 * 24 + 1, "irreversible"),                              # day 8: not shown
                   self.crow("T-108", 14 * 24 + 1, "personal"), self.crow("T-109", 7 * 24 + 1, "money")], header=self.ASKC)  # weekly after day 7
         got = self.digest()
-        self.assertEqual({t: got[t] for t in ("T-101", "T-102", "T-103", "T-107")}, {"T-101": None, "T-102": None, "T-103": None, "T-107": None})
+        self.assertEqual({t: got[t] for t in ("T-101", "T-102", "T-103", "T-107")}, {"T-101": "", "T-102": None, "T-103": None, "T-107": None})
         self.assertEqual([got[t] for t in ("T-105", "T-106", "T-108", "T-109")], ["", "", "", ""])
         due = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=12)).strftime("%Y-%m-%d")
         self.assertEqual(got["T-104"], f"takes the default on {due}")
@@ -1362,7 +1362,7 @@ class Asks(Sandbox):
         r = self.tracker("block", "T-101", "need the card", "--needs", "founder", "--class", "money", "--default", "skip it", "--why", "money")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.rows()["T-101"]["Class"], "money")
-        self.put([self.crow("T-101", 99, "money"), self.crow("T-102", 99, "")], header=self.ASKC)
+        self.put([self.crow("T-101", 99, "money"), self.crow("T-102", 99, "other")], header=self.ASKC)
         self.assertEqual([x.split()[1] for x in self.tracker("needs").stdout.splitlines() if " | " in x], ["T-101"])
         self.assertEqual(len([x for x in self.tracker("needs", "--all").stdout.splitlines() if " | " in x]), 2)
 

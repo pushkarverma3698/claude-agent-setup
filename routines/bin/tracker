@@ -484,10 +484,11 @@ def decided_by_default(t, rec, default):
 
 def digest_note(s, now_=None):
     """T-113: what the digest does with a Blocked founder row. None: not shown. "": shown. Text: shown with it.
-    Only the five ask classes are ever shown (a row with no class is not). A reversible default is told once, a day before it
+    A row with a class outside the five ask classes is never shown; a row with no class (blocked before the column existed) is
+    treated as an ask, so no live question vanishes. A reversible default is told once, a day before it
     is taken ("takes the default on <date>"); a row that waits for him is shown daily to day 7, then once a week."""
     now_ = now_ or now()
-    if s.get("class") not in ASK_CLASSES or not s.get("blocker", "").startswith("needs founder: "):
+    if (s.get("class") and s["class"] not in ASK_CLASSES) or not s.get("blocker", "").startswith("needs founder: "):
         return None
     ts = parse_ts(s.get("asked")) or parse_ts(s.get("updated"))
     if ts is None:
