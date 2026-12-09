@@ -14,11 +14,16 @@ Exit 2 sends the reason back to Claude. Only once per stop (stop_hook_active), s
 need no verdict. Subagents fire SubagentStop, so they are not touched.
 Installed to /opt/agent-rules/hooks on the VPS and ~/.claude/hooks on the laptop. Test: test-verdict-stop.sh.
 """
-import json, os, re, sys
+import json, os, re, shutil, subprocess, sys
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 SHIP = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:commit|push|merge)\b|\bgh\s+pr\s+(?:create|merge|ready)\b")
 VERDICT = re.compile(r"^[\s*_>`-]*Verdict:\s*(?:YES\b|NO:\s*\S.*,\s*checked with\s+\S)", re.M)
+# `Verdict: YES (handed to pr-watch #12)`, optionally `owner/repo#12` or `#12 -R owner/repo`: the PR waits on checks and
+# the pr-watch timer on the VPS owns the merge. Accepted only while `pr-watch has` finds the entry (T-112).
+HANDOFF_LINE = re.compile(r"^[\s*_>`-]*Verdict:\s*YES\b[^\n]*\bpr-watch\b[^\n]*$", re.M)
+HANDOFF = re.compile(r"\(\s*handed to pr-watch\s+(?:([\w.-]+/[\w.-]+)#|#)?(\d+)(?:\s*,?\s*-R\s+([\w.-]+/[\w.-]+))?\s*\)")
+HAS_TIMEOUT = 8
 # The class is a label that opens a line ("money:", "needs access:"); the bare word in a sentence does not count.
 CLASS = re.compile(r"^[\s*_>`#-]*(?:\d+[.)]\s*)?[*_]*(?:needs\s+)?(?:money|send|irreversible|access|personal fact)[*_]*:", re.M | re.I)
 NOT_PROSE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`|\"[^\"\n]*\"|https?://[^\s)]+"
@@ -93,7 +98,50 @@ def reasons(data):
         if not text:
             text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
     out = [ASK] if did_work and not VERDICT.search(text) else []
+    out += handoff_problems(text, data.get("cwd"))
     return out + ([CLASS_ASK] if asks_founder(text, app_ask) else [])
+
+
+def repo_of(cwd):
+    """owner/repo of the session's checkout, from its origin remote."""
+    try:
+        url = subprocess.run(["git", "-C", cwd or ".", "remote", "get-url", "origin"], capture_output=True, text=True,
+                             timeout=3).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", url)
+    return m.group(1) if m else ""
+
+
+def handoff_problems(text, cwd):
+    """Reasons to refuse each `Verdict: YES ... pr-watch` line: it must name a PR that `pr-watch has` finds.
+    Fails closed: a timeout or an unreachable VPS refuses the line, and says so."""
+    out = []
+    for line in HANDOFF_LINE.findall(text):
+        m = HANDOFF.search(line)
+        if not m:
+            out.append("The handoff line must read `Verdict: YES (handed to pr-watch #<n>)`, optionally `owner/repo#<n>` or "
+                       "`#<n> -R owner/repo`. Register the PR first: `pr-watch add <n> -R <repo> --then merge|promote`.")
+            continue
+        repo, n = m.group(1) or m.group(3) or repo_of(cwd), m.group(2)
+        if not repo:
+            out.append(f"Cannot tell which repo PR #{n} is in. Write `Verdict: YES (handed to pr-watch {{owner/repo}}#{n})`.")
+            continue
+        exe = os.environ.get("VERDICT_PR_WATCH") or shutil.which("pr-watch")
+        if exe:
+            cmd = [exe, "has", n, "-R", repo]
+        else:  # the laptop has no pr-watch: ask the VPS, where the watch entries live
+            cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "founderos-vps",
+                   f"sudo -n -u claude-agent pr-watch has {n} -R {repo}"]
+        try:
+            rc = subprocess.run(cmd, capture_output=True, text=True, timeout=HAS_TIMEOUT).returncode
+            err = f"`pr-watch has {n} -R {repo}` found no watch entry (exit {rc})"
+        except (OSError, subprocess.SubprocessError) as e:  # allow-failopen: not open, this refuses the handoff line
+            rc, err = 1, f"could not check the watch within {HAS_TIMEOUT}s ({type(e).__name__}); refusing the handoff"
+        if rc != 0:
+            out.append(f"Handoff refused: {err}. Run `pr-watch add {n} -R {repo} --then merge|promote`, then end again, "
+                       "or end with `Verdict: NO: <blocker>, checked with <command>`.")
+    return out
 
 
 def main():

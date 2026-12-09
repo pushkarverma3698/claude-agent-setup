@@ -14,6 +14,7 @@ run() { # run <block|pass> <final message> <label>; the transcript is on stdin
   case "$1" in
     block) [ $rc -eq 2 ] && grep -q 'Verdict: YES' "$T/err" ;;
     ask) [ $rc -eq 2 ] && grep -q 'Decide it and carry on, or name the class' "$T/err" ;;
+    refuse) [ $rc -eq 2 ] && grep -qE 'Handoff refused|handoff line must|Cannot tell which repo' "$T/err" ;;
     pass) [ $rc -eq 0 ] && [ ! -s "$T/err" ] ;;
   # run sits at the end of a pipe (a subshell), so a variable set here would be lost: leave a file
   esac && echo "ok   $1  $3" || { echo "FAIL $1  $3 (rc=$rc)"; : >"$T/failed"; }
@@ -83,6 +84,31 @@ wrap() { q; tool mcp__ccd_turn__wrap_up "$1"; result; }
 wrap '{"recap":"Built.","ask":"Build T-16 here next?"}' | run ask "Built it." "app next-step box asks a question"
 wrap '{"recap":"Built.","ask":"money: order the bigger VPS?"}' | run pass "Built it." "app question names a class"
 wrap '{"recap":"Built."}' | run pass "Built it." "app recap with no question"
+
+# T-112: `Verdict: YES (handed to pr-watch #n)` counts only while `pr-watch has` finds the entry; fails closed
+cat >"$T/pw-has" <<'EOS'
+#!/bin/bash
+[ "$1 $2 $3 $4" = "has 12 -R acme/app" ]
+EOS
+cat >"$T/pw-slow" <<'EOS'
+#!/bin/bash
+sleep 30
+EOS
+chmod +x "$T/pw-has" "$T/pw-slow"
+export VERDICT_PR_WATCH="$T/pw-has"
+edit | run pass "Waiting on CI.
+Verdict: YES (handed to pr-watch #12 -R acme/app)" "handoff, entry exists (-R form)"
+edit | run pass "Verdict: YES (handed to pr-watch acme/app#12)" "handoff, entry exists (owner/repo#n form)"
+edit | run refuse "Verdict: YES (handed to pr-watch #13 -R acme/app)" "handoff, no entry for that PR"
+edit | run refuse "Verdict: YES (handed to pr-watch)" "handoff line without a PR number"
+edit | run refuse "Verdict: YES (handed to pr-watch #12)" "handoff with no repo and no origin remote to read"
+{ edit; } | run pass "Mentioning pr-watch in prose.
+Verdict: YES" "plain YES is untouched"
+edit | VERDICT_PR_WATCH=/nonexistent/pw run refuse "Verdict: YES (handed to pr-watch #12 -R acme/app)" "check cannot run: fails closed"
+t0=$(date +%s)
+edit | VERDICT_PR_WATCH="$T/pw-slow" run refuse "Verdict: YES (handed to pr-watch #12 -R acme/app)" "check times out: fails closed"
+[ $(( $(date +%s) - t0 )) -le 12 ] && echo "ok   pass  timeout is short" || { echo "FAIL timeout is long"; fail=1; }
+unset VERDICT_PR_WATCH
 
 # no last_assistant_message: falls back to the transcript's last text
 { edit; say "Done.
