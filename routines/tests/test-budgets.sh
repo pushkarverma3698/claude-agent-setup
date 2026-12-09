@@ -3,7 +3,9 @@
 HERE="$(cd "$(dirname "$0")" && pwd)"; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; fail=0
 sed -n '/^# >>> budgets/,/^# <<< budgets/p' "$HERE/../bin/claude-routine" >"$T/block.sh"
 [ -s "$T/block.sh" ] || { echo "FAIL budgets block not found"; exit 1; }
-run() { (D="$T"; BUDGETS_FILE="$1"; task="base"; . "$T/block.sh"; printf '%s' "$task"); }
+# claude-routine runs under `set -euo pipefail`; so does the block here (2026-12-09: with no budgets.md the grep
+# pipeline exited 1 and every routine died before starting)
+run() { (set -euo pipefail; D="$T"; BUDGETS_FILE="$1"; task="base"; . "$T/block.sh"; printf '%s' "$task") || echo "BLOCK EXITED $?"; }
 ok() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 out=$(run "$T/none.md")
 ok "no file: paid calls stay a money question" '[[ "$out" == *"none set"*"money question"* ]]'
