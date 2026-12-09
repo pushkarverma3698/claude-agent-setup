@@ -20,7 +20,7 @@ for p in ${AUTH_CHECK_PROFILES:-main alt alt2}; do
       [ "$left" -gt "$warn" ] || echo "$p: token expires in about $left days, run claude setup-token and install it again"
       profile_token_check 2>/dev/null || echo "$p: token rejected, routines fall back to the login; make and install a new token"
     fi
-    a=$(cd /tmp && timeout 120 "$claude" -p --model haiku "Reply with the single word ok" </dev/null 2>&1 || true); l=${a,,}
+    a=$(cd /tmp && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1 || true); l=${a,,}
     case $l in *"/login"*|*"oauth token"*|*authenticat*|*"oauth session"*|*"invalid api key"*|*unauthorized*)
       echo "$p: cannot sign in (${tok:+token and }login both fail), its routines will not run; install a token or run /login" ;; esac
   ) >"/tmp/claude-auth-check.$$.$p" 2>/dev/null

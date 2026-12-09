@@ -123,7 +123,9 @@ def account_blocked(acct, rows, interactive=True):
     newest = 0.0
     if cfg.is_dir():
         for d in cfg.iterdir():
-            if "-work-wt-" in d.name or "-jobs-" in d.name:   # routine worktrees and job dirs are not people
+            # routine worktrees and job dirs are not people; nor is /tmp, where the account probes run (T-106: their
+            # transcripts made every account read "interactive session 0 min ago" and nothing started)
+            if "-work-wt-" in d.name or "-jobs-" in d.name or d.name == "-tmp":
                 continue
             for f in d.glob("*.jsonl"):
                 newest = max(newest, f.stat().st_mtime)

@@ -26,7 +26,7 @@ unset _tok
 # this process and its children and fall back to the login. Returns 1 on fallback, 0 otherwise (no token, ok, limit, overload).
 profile_token_check() {
   [ -n "${PROFILE_TOKEN:-}" ] || return 0
-  local a; a=$(cd /tmp && timeout 120 "$claude" -p --model haiku "Reply with the single word ok" </dev/null 2>&1 || true); a=${a,,}
+  local a; a=$(cd /tmp && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1 || true); a=${a,,}
   case $a in *"/login"*|*"oauth token"*|*authenticat*|*"oauth session"*|*"invalid api key"*|*unauthorized*) ;; *) return 0 ;; esac
   export CLAUDE_PROFILE_NO_TOKEN="${CLAUDE_PROFILE_NO_TOKEN:+$CLAUDE_PROFILE_NO_TOKEN,}$PROFILE_NAME"
   unset CLAUDE_CODE_OAUTH_TOKEN PROFILE_TOKEN
