@@ -90,4 +90,6 @@ HOME="$T/home" HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk pass "installed co
 rm "$T/home/Projects/claude-agent-setup"
 HOME="$T/home" HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk fail "no checkout anywhere: FAIL names what it tried" --only 7
 S=$S0
+# 2026-12-09: check 4 read the guard dir before check 7 resolved it, so --only 4 with no flag always failed
+HS_GUARD_DIR= chk pass "check 4 finds the guard without --guard-dir" --only 4
 exit $fail
