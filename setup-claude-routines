@@ -37,7 +37,7 @@
 #                   VERDICT_NOTE="<text>" (optional): printed under the merged PRs in that group's verdict, e.g. for a project
 #                   with no deploy: "Tests green and merged, not deployed."
 #                   BASE, PROD_BRANCH, PROMOTE=auto|tap (T-111): a build routine's integration branch, the branch production deploys
-#                   from, and who merges the promotion PR (auto: pr-watch/pr-automerge on green CI, tap: the founder); warned about when missing
+#                   from, and who merges the promotion PR (auto: pr-watch/pr-automerge on green CI, tap: the founder); the install refuses a conf with a BASE and no valid pair
 #                   TRACKER_REPO, TRACKER_PATH, CODE_REPO, WORK_BASE (+ optional keys): the project's task tracker, read by
 #                   routines/bin/tracker from the same file (README "Tracker"); routine-new writes them
 #                   GUARD_REPOS=("owner/repo|bases=…|branch=…" …): the PR, claim and dispatch rules token-guard.py
@@ -124,8 +124,7 @@ check_goal() {
 }
 
 # check_prod_keys <name> <BASE> <PROD_BRANCH> <PROMOTE> (T-111): a build routine (one with a BASE) says which branch production
-# deploys from and who merges the promotion. Only warns at the call site: refusing would block the live install of confs
-# written before the keys existed (flip the call to `|| exit 1` once every conf has them).
+# deploys from and who merges the promotion. The call site refuses (exit 1): every live conf carries the keys since PR #128.
 check_prod_keys() {
   [ -n "$2" ] || return 0
   [ -n "$3" ] || { echo "routine $1: PROD_BRANCH is missing (the branch production deploys from)" >&2; return 1; }
@@ -145,7 +144,7 @@ for c in "$DEFS"/*.conf; do
     [[ -z "${PAUSED:-}" || "$PAUSED" =~ ^[01]$ ]] || { echo "routine $n: PAUSED must be empty, 0 or 1" >&2; exit 1; }
     [[ -z "${DISPATCH:-}" || "$DISPATCH" =~ ^([01]|arg)$ ]] || { echo "routine $n: DISPATCH must be empty, 0, 1 or arg" >&2; exit 1; }
     [[ "${DISPATCH:-0}" != 1 || -n "${TRACKER_REPO:-}" ]] || { echo "routine $n: DISPATCH=1 needs TRACKER_REPO" >&2; exit 1; }
-    check_prod_keys "$n" "${BASE:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}" || echo "  WARNING: routine $n has no valid PROD_BRANCH/PROMOTE (T-111); a promotion PR will not be opened for it" >&2
+    check_prod_keys "$n" "${BASE:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}" || exit 1
     check_goal "$n" "${GOAL:-}" "${MODE:-}" "$DEFS/$n.md" || exit 1
     [[ -n "$REPO" && -n "$SCHEDULE" ]] || { echo "routine $n: REPO and SCHEDULE are required" >&2; exit 1; }
     "$HERE/routines/bin/routine-schedule" "$SCHEDULE" "${SCHEDULE_TZ:-}" >/dev/null || { echo "routine $n: bad SCHEDULE" >&2; exit 1; }

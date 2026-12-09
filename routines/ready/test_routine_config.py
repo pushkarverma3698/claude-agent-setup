@@ -189,7 +189,7 @@ class Goal(unittest.TestCase):
 
 
 class ProdKeys(unittest.TestCase):
-    """T-111: a build routine's conf (one with BASE) must carry PROD_BRANCH and PROMOTE=auto|tap; setup-claude-routines warns."""
+    """T-111: a build routine's conf (one with BASE) must carry PROD_BRANCH and PROMOTE=auto|tap; setup-claude-routines refuses the install."""
 
     def check(self, base, prod, promote):
         funcs = extract(os.path.join(ROOT, "setup-claude-routines"), "check_prod_keys")
@@ -207,9 +207,11 @@ class ProdKeys(unittest.TestCase):
             self.assertEqual(r.returncode, 1, (prod, promote))
             self.assertIn("PROD_BRANCH", r.stderr)
 
-    def test_setup_only_warns_so_the_live_install_does_not_break(self):
+    def test_setup_refuses_instead_of_warning(self):
+        # behaviour is run end to end in routines/tests/test-vps-scripts.sh
         src = read(os.path.join(ROOT, "setup-claude-routines"))
-        self.assertIn('check_prod_keys "$n" "${BASE:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}" || echo "  WARNING', src)
+        self.assertIn('check_prod_keys "$n" "${BASE:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}" || exit 1', src)
+        self.assertNotIn("WARNING: routine", src)
 
 
 class Paused(unittest.TestCase):
