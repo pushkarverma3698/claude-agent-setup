@@ -328,9 +328,10 @@ def cut: if length > 90 then .[0:89] + "…" else . end;
 | ( $led | map(. as $l | . + {link: ((if (.ref | test("^https?://")) then (.ref | split(" ")[0]) else null end)
                                     // ([$rows[] | select(names($l)) | .link | select(. != null)][0]))}) ) as $ledger
 | ( $rows | map(select(. as $r | any($led[]; . as $l | $r | names($l)) | not))
-    | map({age: days(.updated // ""), what: "\(.task) \(.title // ""): \(.blocker // "no reason written")", link}) ) as $tracker
+    | map(select((has("digest") | not) or .digest != null))
+    | map({age: days(.updated // ""), what: "\(.task) \(.title // ""): \(.blocker // "no reason written")", note: (.digest // ""), link}) ) as $tracker
 | ($ledger + $tracker) | sort_by(-(.age // -1))
-| .[] | (.what | cut) + (if .age == null then "" elif .age == 0 then " (today)" else " (\(.age)d)" end) + (if .link then " " + .link else "" end)
+| .[] | (.what | cut) + (if (.note // "") != "" then " (\(.note))" else "" end) + (if .age == null then "" elif .age == 0 then " (today)" else " (\(.age)d)" end) + (if .link then " " + .link else "" end)
 JQ
 founder_items() { # group; sets ITEMS (array of lines)
   local want=${LEDGER_OF[$1]:-$(proj_of "${ROUTINE_OF[$1]}")}

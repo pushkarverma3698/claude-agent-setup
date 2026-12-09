@@ -97,7 +97,7 @@ def make_card(project, row):
         buttons.append({"key": "default", "label": default if len(default) <= MAX_LABEL else "Go with the suggestion"})
         actions["default"] = ["park" if NO_ACTION.match(default) else "unblock", default]
     if rev and default:
-        nothing = f"If you do nothing: “{default}” is taken 48 hours after it was asked. It can be undone."
+        nothing = f"If you do nothing: “{default}” is taken 72 hours after it was asked. It can be undone."
     else:
         nothing = "If you do nothing: this task waits." + (f" Suggested: {default}" if default else "")
     cid = card_id(project, row)

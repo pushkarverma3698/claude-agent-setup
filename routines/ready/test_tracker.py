@@ -1160,7 +1160,7 @@ class SetParkReopen(Sandbox):
 
 
 class Asks(Sandbox):
-    """A block carries a Default and the time it was Asked; a reversible one is taken 48 h later (2026-11-30: 6 of 18 founderos-jobs
+    """A block carries a Default and the time it was Asked; a reversible one is taken 72 h later (2026-11-30: 6 of 18 founderos-jobs
     rows waited a median of 6.5 days on one person, with nothing said about what happens if no answer comes)."""
     ASK = HEADER + ["Asked", "Default", "Reversible"]
     NOTES = ASK + ["Notes"]
@@ -1244,7 +1244,7 @@ class Asks(Sandbox):
         self.assertEqual((got["T-101"]["Default"], got["T-101"]["Reversible"]), ("sort by date", "yes"))
         self.assertRegex(got["T-101"]["Asked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
         self.assertEqual((got["T-102"]["Title"], got["T-102"]["Default"]), ("Other", ""))
-        self.assertIn("if no answer in 48h: sort by date", self.log("notify.log"))
+        self.assertIn("if no answer in 72h: sort by date", self.log("notify.log"))
 
     def test_83_asking_again_keeps_the_clock_unless_the_default_changes(self):
         old = ago(30)
@@ -1259,14 +1259,14 @@ class Asks(Sandbox):
         self.assertEqual(self.rows()["T-101"]["Status"], "Blocked")
 
     def test_84_next_takes_a_reversible_default_after_48h_and_says_so(self):
-        self.put([self.asked(49, Notes="spec"), self.asked(47, "T-102"), self.asked(99, "T-103", Reversible="no"),
+        self.put([self.asked(73, Notes="spec"), self.asked(71, "T-102"), self.asked(99, "T-103", Reversible="no"),
                   self.asked(99, "T-104", Default=""), self.asked(99, "T-105", Asked="")], header=self.NOTES)
         r = self.tracker("next")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[0], "NEXT NEW T-101")
         got = self.rows()
         self.assertEqual([got[f"T-10{i}"]["Status"] for i in range(1, 6)], ["Not started"] + ["Blocked"] * 4)
-        self.assertRegex(got["T-101"]["Notes"], r"^spec\nAnswer \d{4}-\d\d-\d\d: sort by date \(default taken, no reply in 48h\)$")
+        self.assertRegex(got["T-101"]["Notes"], r"^spec\nAnswer \d{4}-\d\d-\d\d: sort by date \(default taken, no reply in 72h\)\nDecided \d{4}-\d\d-\d\d by default \(reversible\): sort by date$")
         self.assertEqual((got["T-101"]["Asked"], got["T-101"]["Default"], got["T-101"]["Reversible"], got["T-101"]["Blocker"]), ("", "", "", ""))
         self.assertEqual(self.log("notify.log").count("T-101"), 1)
         self.assertNotIn("T-102", self.log("notify.log"))
@@ -1274,20 +1274,20 @@ class Asks(Sandbox):
         self.assertEqual(self.log("notify.log").count("T-101"), 1)
 
     def test_85_a_branch_becomes_a_leftover_and_a_hand_set_risky_default_never_fires(self):
-        self.put([self.asked(60, Branch="feat/t101-thing", Notes="n"), self.asked(60, "T-102", Default="delete every row"),
-                  self.asked(60, "T-103", Blocker="needs stakeholder: which colour?")], header=self.NOTES)
+        self.put([self.asked(80, Branch="feat/t101-thing", Notes="n"), self.asked(80, "T-102", Default="delete every row"),
+                  self.asked(80, "T-103", Blocker="needs stakeholder: which colour?")], header=self.NOTES)
         self.branch_on_remote("feat/t101-thing", 60)
         out = self.tracker("next").stdout
         self.assertEqual(out.splitlines()[0], "NEXT LEFTOVER T-101")
         self.assertEqual([self.rows()[t]["Status"] for t in ("T-102", "T-103")], ["Blocked", "Blocked"])
 
     def test_86_a_failed_notify_or_no_notes_column_does_not_stop_next(self):
-        self.put([self.asked(60), row("T-102", "Other")], header=self.ASK)  # nowhere to write the answer: the row stays Blocked
+        self.put([self.asked(80), row("T-102", "Other")], header=self.ASK)  # nowhere to write the answer: the row stays Blocked
         r = self.tracker("next")
         self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, "NEXT NEW T-102"), r.stderr)
         self.assertEqual(self.rows()["T-101"]["Status"], "Blocked")
         writef(os.path.join(self.fake, "notify.fail"), "")
-        self.put([self.asked(60, Notes="n")], header=self.NOTES)
+        self.put([self.asked(80, Notes="n")], header=self.NOTES)
         r = self.tracker("next")
         self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (0, "NEXT NEW T-101"), r.stderr)
 
@@ -1296,7 +1296,7 @@ class Asks(Sandbox):
         r = self.tracker("unblock", "T-101", "--take-default")
         self.assertEqual(r.returncode, 0, r.stderr)
         got = self.rows()["T-101"]
-        self.assertRegex(got["Notes"], r"Answer \d{4}-\d\d-\d\d: sort by date$")
+        self.assertRegex(got["Notes"], r"Answer \d{4}-\d\d-\d\d: sort by date\nDecided \d{4}-\d\d-\d\d by default \(reversible\): sort by date$")
         self.assertEqual((got["Status"], got["Asked"], got["Default"]), ("Not started", "", ""))
         self.assertEqual(self.tracker("unblock", "T-102", "--take-default").returncode, 2)
 
@@ -1304,7 +1304,7 @@ class Asks(Sandbox):
         self.put([self.asked(50, Reversible="no"), self.asked(170, "T-102", Blocker="needs founder: which token?", Default="retire it", Reversible="no"),
                   row("T-103"), row("T-104", "Old", status="Blocked", Blocker="needs founder: legacy question", Updated=ago(24 * 9))], header=self.ASK)
         e = {"TRACKER_CONF_DIR": os.path.join(self.d, "conf")}
-        r = subprocess.run([sys.executable, TRACKER, "needs", "--project", "proj-a"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
+        r = subprocess.run([sys.executable, TRACKER, "needs", "--all", "--project", "proj-a"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = [x for x in r.stdout.splitlines() if x.startswith("proj-a ")]
         self.assertEqual([x.split()[1] for x in lines], ["T-104", "T-102", "T-101"])
@@ -1314,16 +1314,60 @@ class Asks(Sandbox):
         self.assertNotIn("T-103", r.stdout)
         self.assertEqual(self.log("notify.log"), "")
         # no --project: every conf, one message with --send
-        r = subprocess.run([sys.executable, TRACKER, "needs", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
+        r = subprocess.run([sys.executable, TRACKER, "needs", "--all", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.log("notify.log").count("---"), 1)
         self.assertIn("proj-b T-102", self.log("notify.log"))
         self.put([row("T-103")])
-        r = subprocess.run([sys.executable, TRACKER, "needs", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
+        r = subprocess.run([sys.executable, TRACKER, "needs", "--all", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
         self.assertEqual((r.returncode, self.log("notify.log").count("---")), (0, 1))  # nothing waits: no message
 
+    ASKC = ASK + ["Class", "Notes"]
+
+    def crow(self, task, hours, cls, rev="no", **kw):
+        return self.asked(hours, task, Class=cls, Reversible=rev, **kw)
+
+    def digest(self):
+        out = json.loads(self.tracker("next", "--json").stdout)
+        return {b["task"]: b["digest"] for b in out["blocked"]}
+
+    def test_89_digest_shows_only_the_five_classes_and_each_item_once(self):
+        # T-113: 65 unique items were shown 264 item-days. None = never shown; "" = shown; a note = shown once with the take date
+        self.put([self.crow("T-101", 99, ""), self.crow("T-102", 99, "other"),                  # no class (older row): an ask; other: never
+                  self.crow("T-103", 20, "access", "yes"),                                     # reversible, younger than 2 d: not yet
+                  self.crow("T-104", 60, "access", "yes"),                                     # 2.5 d: told once, takes the default on day 3
+                  self.crow("T-105", 3 * 24, "money"), self.crow("T-106", 6 * 24 + 1, "send"),  # waits for him: daily until day 7
+                  self.crow("T-107", 8 * 24 + 1, "irreversible"),                              # day 8: not shown
+                  self.crow("T-108", 14 * 24 + 1, "personal"), self.crow("T-109", 7 * 24 + 1, "money")], header=self.ASKC)  # weekly after day 7
+        got = self.digest()
+        self.assertEqual({t: got[t] for t in ("T-101", "T-102", "T-103", "T-107")}, {"T-101": "", "T-102": None, "T-103": None, "T-107": None})
+        self.assertEqual([got[t] for t in ("T-105", "T-106", "T-108", "T-109")], ["", "", "", ""])
+        due = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=12)).strftime("%Y-%m-%d")
+        self.assertEqual(got["T-104"], f"takes the default on {due}")
+
+    def test_89b_a_reversible_default_is_taken_after_3_days_and_logged_on_the_card(self):
+        self.put([self.crow("T-101", 71, "access", "yes", Notes="spec"), self.crow("T-102", 73, "access", "yes", Notes="spec")], header=self.ASKC)
+        self.tracker("next")
+        got = self.rows()
+        self.assertEqual((got["T-101"]["Status"], got["T-102"]["Status"]), ("Blocked", "Not started"))
+        self.assertRegex(got["T-102"]["Notes"], r"Decided \d{4}-\d\d-\d\d by default \(reversible\): sort by date")
+
+    def test_89c_unblock_take_default_logs_the_same_decided_line(self):
+        self.put([self.crow("T-101", 99, "access", "yes", Notes="spec")], header=self.ASKC)
+        self.assertEqual(self.tracker("unblock", "T-101", "--take-default").returncode, 0)
+        self.assertRegex(self.rows()["T-101"]["Notes"], r"Decided \d{4}-\d\d-\d\d by default \(reversible\): sort by date")
+
+    def test_89d_block_stores_the_class_and_needs_hides_what_the_digest_hides(self):
+        self.put([row("T-101"), row("T-102")], header=self.ASKC)
+        r = self.tracker("block", "T-101", "need the card", "--needs", "founder", "--class", "money", "--default", "skip it", "--why", "money")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Class"], "money")
+        self.put([self.crow("T-101", 99, "money"), self.crow("T-102", 99, "other")], header=self.ASKC)
+        self.assertEqual([x.split()[1] for x in self.tracker("needs").stdout.splitlines() if " | " in x], ["T-101"])
+        self.assertEqual(len([x for x in self.tracker("needs", "--all").stdout.splitlines() if " | " in x]), 2)
+
     def needs_line(self, task):
-        r = self.tracker("needs")
+        r = self.tracker("needs", "--all")
         self.assertEqual(r.returncode, 0, r.stderr)
         return next(x for x in r.stdout.splitlines() if x.split()[1:2] == [task])
 
