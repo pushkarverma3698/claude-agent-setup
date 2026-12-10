@@ -17,7 +17,7 @@ keywords = ["+91"]
 [[rules]]
 id = "personal-upi-id"
 description = "UPI id (VPA) on a known handle"
-regex = '''(?i)\b[a-z0-9][a-z0-9._-]{1,255}@(?:okaxis|okhdfcbank|okicici|oksbi|ybl|ibl|axl|apl|yapl|paytm|upi|pthdfc|ptsbi|ptaxis|ptyes|axisbank|hdfcbank|icici|sbi|kotak|indus|federal|idfcbank|freecharge|jupiteraxis|fbl|waaxis|wahdfcbank|waicici|wasbi)\b'''
+regex = '''(?i)\b[a-z0-9][a-z0-9._-]{1,255}@(?:okaxis|okhdfcbank|okicici|oksbi|ybl|ibl|axl|apl|yapl|paytm|upi|pthdfc|ptsbi|ptaxis|ptyes|axisbank|hdfcbank|icici|sbi|kotak|indus|federal|idfcbank|freecharge|jupiteraxis|fbl|waaxis|wahdfcbank|waicici|wasbi)(?:$|[^.a-z0-9_-])'''
 keywords = ["@ok", "@ybl", "@ibl", "@axl", "@apl", "@yapl", "@paytm", "@upi", "@pt", "@axisbank", "@hdfcbank", "@icici", "@sbi", "@kotak", "@indus", "@federal", "@idfcbank", "@freecharge", "@jupiteraxis", "@fbl", "@wa"]
 
 [allowlist]

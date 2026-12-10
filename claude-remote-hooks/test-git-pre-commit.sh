@@ -141,6 +141,7 @@ if [ -n "$REAL_GITLEAKS" ] && [ -x "$REAL_GITLEAKS" ]; then
   pd "UPI id on ybl is refused" 1 "upi: shop123""@ybl"
   pd "bare 10-digit number passes" 0 "order 9000000003 shipped"
   pd "plain email passes" 0 "mail t@example.invalid"
+  pd "email on a bank domain passes" 0 "mail support@paytm.com or care@sbi.co.in"
 else
   echo "skip: real gitleaks cases (no gitleaks on PATH or in GITLEAKS_BIN)"
 fi
