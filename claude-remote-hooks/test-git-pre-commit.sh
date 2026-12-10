@@ -139,6 +139,7 @@ if [ -n "$REAL_GITLEAKS" ] && [ -x "$REAL_GITLEAKS" ]; then
   pd "+91 mobile number without separator is refused" 1 "whatsapp +91""9000000002"
   pd "UPI id is refused" 1 "pay to someone.test""@okaxis please"
   pd "UPI id on ybl is refused" 1 "upi: shop123""@ybl"
+  pd "UPI id ending a sentence is refused" 1 "pay to shop123""@ybl."
   pd "bare 10-digit number passes" 0 "order 9000000003 shipped"
   pd "plain email passes" 0 "mail t@example.invalid"
   pd "email on a bank domain passes" 0 "mail support@paytm.com or care@sbi.co.in"
