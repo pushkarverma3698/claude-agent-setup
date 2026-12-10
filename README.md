@@ -17,7 +17,7 @@ Hooks, routines and helper scripts for running Claude Code (and other coding age
 - `tracker` (in `routines/bin/`): one CSV task tracker per project, kept in its own GitHub repo, as the single source of truth for who works on which task. See "Tracker" below.
 - `branch-sweep`, `claude-notify`: stale-branch cleanup, Telegram notifications.
 - `telegram-log` (in `routines/bin/`): every Telegram message as one digest, so a routine can file what the founder only read on his phone. See "Telegram log" below.
-- `decision-bridge` (in `routines/bin/`): the tracker half of the Telegram decision cards. Cron runs it every minute as claude-agent (`* * * * * ~/.local/bin/decision-bridge >> ~/.local/state/decision-bridge.log 2>&1`); it feeds waiting questions to the jobs bot and applies his taps. `--once-dry` shows what would be asked.
+- `decision-bridge` (in `routines/bin/`): the tracker half of the Telegram decision cards. Cron runs it every minute as claude-agent (`* * * * * ~/.local/bin/decision-bridge >> ~/.local/state/decision-bridge.log 2>&1`); it feeds waiting questions to the jobs bot and applies his taps. `--once-dry` shows what would be asked. Promotion cards (T-110): `decision-worker.timer` (every 3 min) turns a ready `chore/promote-*` PR of a `PROMOTE=tap` repo into one card with [Promote to prod] [Hold]; the bridge shows it, and a tap runs `decision-worker tap`, which merges through `pr-automerge --sha` only after pr-automerge finds that tap in the bot's `taps.jsonl`. A `PROMOTE=auto` repo gets one info line instead.
 
 ## Laptop install: hooks and skills
 

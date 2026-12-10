@@ -1,0 +1,214 @@
+#!/bin/bash
+# decision-worker tick                      (every 3 min, decision-worker.timer, T-110)
+# decision-worker tap <tapId> <cardId> <key>   one JSON line {"ok":bool,"text":"a full sentence"}; called by decision-bridge
+# The promotion half of the founder's Telegram decision cards. A repo whose conf says PROMOTE=tap has a promotion PR
+# (open into PROD_BRANCH, head chore/promote-*: the only head pr-automerge promotes) that is ready: not a draft, CLEAN, every check green, no hold label.
+# Then ONE card goes to the founder: the repo, the merged PRs it carries, the checks and staging E2E, the NOT VERIFIED lines of
+# the PR body, the PR link, and [Promote to prod] [Hold]. A PROMOTE=auto repo gets one info Telegram and no button.
+#   tick   reads every /etc/claude-routines/*.conf (CODE_REPO BASE PROD_BRANCH PROMOTE), writes $DW_DIR/cards.json (atomic).
+#          decision-bridge merges that file into feed.json, shows the cards and applies the taps (it owns the shared folder, so
+#          two writers never fight over feed.json). Card id = first 10 hex of sha256("repo#n@headsha"): a moved head is a new card.
+#          Also checks the deploys of PRs merged by a tap, and sends one Telegram when each turns live or failed.
+#   tap    go: re-read the PR; head != the card's sha -> refuse, nothing merged, and the card is rebuilt for the new head;
+#          else `pr-automerge <n> -R <repo> --sha <sha on the card>` with AUTOMERGE_FOUNDER_TAP=<tapId>: pr-automerge finds
+#          that tap in the bot's taps.jsonl (which this user cannot write) and only then promotes, so no session can fake it. Then up to DW_DEPLOY_WAIT s for the deploy run. The bot edits a card once, so a deploy
+#          that is not known by then is reported as "deploy not confirmed" and the later outcome arrives as one Telegram.
+#          hold: nothing merged; remembered for that sha, a new commit asks again. A tap id is answered once (done.json).
+# Only the founder's own Telegram user can tap: the bot half (FounderOS src/gateway/decision-loop.ts, isFounderDm) enforces it.
+# State in $DW_DIR (default ~/.local/state/decision-worker): cards.json known.json done.json holds.json deploys.json notified/
+# Overrides for the tests: DW_DIR DW_CONF_DIR DW_AUTOMERGE DW_DEPLOY_WAIT (s, default 60) DW_DEPLOY_POLL (s, default 10)
+# DW_DEPLOY_TTL (s, default 7200: how long an unconfirmed deploy is followed). Written by setup-claude-routines; edit it in the repo.
+set -uo pipefail
+case ":$PATH:" in *:/usr/local/bin:*) ;; *) PATH=$PATH:/usr/local/bin ;; esac   # cron (decision-bridge) has a short PATH
+S=${DW_DIR:-$HOME/.local/state/decision-worker}
+CONF_DIR=${DW_CONF_DIR:-/etc/claude-routines}
+AM=${DW_AUTOMERGE:-pr-automerge}
+WAIT=${DW_DEPLOY_WAIT:-60}; POLL=${DW_DEPLOY_POLL:-10}; TTL=${DW_DEPLOY_TTL:-7200}
+KEEP=$((60 * 86400))
+mkdir -p "$S/notified"
+say() { echo "decision-worker: $*"; }
+now() { date +%s; }
+lock() { exec 9>"$S/.lock"; command -v flock >/dev/null 2>&1 || return 0; flock "$@" 9; }
+notify() { claude-notify "$1" >/dev/null 2>&1 || say "notify failed: $1" >&2; }
+sha256_10() { { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-10; }
+card_id() { printf '%s' "$1#$2@$3" | sha256_10; }   # card_id <repo> <n> <sha>
+write() { printf '%s\n' "$2" >"$1.tmp.$$" && chmod 640 "$1.tmp.$$" && mv "$1.tmp.$$" "$1"; }
+load() { [ -f "$S/$1" ] && cat "$S/$1" || echo "$2"; }   # load <file> <default json>
+
+checks_state() {   # checks_state <rollup json>: green|red|pending (same rules as pr-watch and pr-automerge)
+  jq -r '
+    def isctx: .__typename == "StatusContext";
+    . as $all
+    | [.[] | . as $r | select((isctx | not) and $r.conclusion == "CANCELLED"
+        and any($all[]; (isctx | not) and (.workflowName // "") == ($r.workflowName // "") and .name == $r.name
+                and (.startedAt // "") > ($r.startedAt // "")) | not)] as $live
+    | if ($live | length) == 0 then "pending"
+      elif any($live[]; if isctx then (.state | IN("PENDING", "EXPECTED")) else .status != "COMPLETED" end) then "pending"
+      elif any($live[]; if isctx then (.state | IN("FAILURE", "ERROR"))
+                        else (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED")) end) then "red"
+      else "green" end' <<<"$1"
+}
+
+ready() {   # ready <pr json>: exit 0 when the PR could merge right now
+  local pr=$1
+  jq -e '.isDraft == false and .mergeStateStatus == "CLEAN" and ([.labels[]?.name] | any(IN("hold", "do-not-merge")) | not)' <<<"$pr" >/dev/null || return 1
+  [ "$(checks_state "$(jq -c '.statusCheckRollup // []' <<<"$pr")")" = green ]
+}
+
+carried() {   # carried <pr json>: the merged PRs this promotion brings, one title per line
+  jq -r '[.commits[]? | select(.messageHeadline | test("^Merge pull request #[0-9]+|\\(#[0-9]+\\)$"))
+          | if (.messageHeadline | startswith("Merge pull request")) then ((.messageBody // "") | split("\n")[0]) else .messageHeadline end
+          | select(length > 0)] | unique | .[]' <<<"$1"
+}
+
+card_question() {   # card_question <repo> <prod> <pr json>
+  local repo=$1 prod=$2 pr=$3 titles total n e2e nv rollup
+  n=$(jq -r .number <<<"$pr"); rollup=$(jq -c '.statusCheckRollup // []' <<<"$pr")
+  titles=$(carried "$pr"); total=$(grep -c . <<<"$titles")
+  e2e=$(jq -r '[.[] | select((.name // .context // "") | test("e2e|staging|smoke"; "i"))
+                | "\(.name // .context): \(if .__typename == "StatusContext" then (.state | ascii_downcase) else (.conclusion | ascii_downcase) end)"] | join(", ")' <<<"$rollup")
+  nv=$(jq -r '.body // ""' <<<"$pr" | grep -i "NOT VERIFIED" | grep -v "^[[:space:]]*#" | sed -E 's/^[[:space:]]*[-*][[:space:]]*//' | head -5)
+  {
+    echo "Promote $repo to $prod? PR #$n is ready: $(jq -r .headRefName <<<"$pr") into $prod."
+    if [ "$total" -gt 0 ]; then
+      echo; echo "It carries $total merged PR(s):"; head -8 <<<"$titles" | sed 's/^/- /'
+      [ "$total" -le 8 ] || echo "- and $((total - 8)) more"
+    fi
+    echo; echo "Checks: $(jq 'length' <<<"$rollup") of $(jq 'length' <<<"$rollup") green. Staging E2E: ${e2e:-no staging or E2E check on this PR}."
+    echo; if [ -n "$nv" ]; then echo "Not checked yet:"; sed 's/^/- /' <<<"$nv"; else echo "The PR body lists nothing as NOT VERIFIED."; fi
+    echo; echo "$(jq -r .url <<<"$pr")"
+  } | cut -c1-400
+}
+
+# build_cards: reads the confs and GitHub, writes cards.json and known.json, sends the info line for PROMOTE=auto repos.
+build_cards() {
+  local cards='[]' known read=true seen=" " conf repo base prod promote list pr n sha id
+  known=$(load known.json '{}')
+  for conf in "$CONF_DIR"/*.conf; do
+    [ -f "$conf" ] || continue
+    { IFS= read -r repo; IFS= read -r base; IFS= read -r prod; IFS= read -r promote; } < <(
+      set +u; source "$conf" >/dev/null 2>&1; printf '%s\n%s\n%s\n%s\n' "${CODE_REPO:-}" "${BASE:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}")
+    [ -n "$repo" ] && [ -n "$base" ] && [ -n "$prod" ] && [ "$base" != "$prod" ] || continue
+    [ "$promote" = tap ] || [ "$promote" = auto ] || continue
+    case "$seen" in *" $repo "*) continue ;; esac; seen+="$repo "
+    list=$(gh pr list -R "$repo" --base "$prod" --state open --limit 30 \
+      --json number,title,url,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,labels,body,statusCheckRollup,commits 2>/dev/null) \
+      || { say "$repo: gh pr list failed; its cards are left alone" >&2; read=false; continue; }
+    while IFS= read -r pr; do
+      [ -n "$pr" ] || continue
+      n=$(jq -r .number <<<"$pr"); sha=$(jq -r .headRefOid <<<"$pr")
+      ready "$pr" || continue
+      id=$(card_id "$repo" "$n" "$sha")
+      if [ "$promote" = auto ]; then
+        if [ ! -e "$S/notified/auto-$id" ]; then
+          notify "$repo promotion #$n is ready and every check is green. PROMOTE=auto: it merges itself, no tap needed. $(jq -r .url <<<"$pr")"
+          : >"$S/notified/auto-$id"
+        fi
+        continue
+      fi
+      jq -e --arg k "$repo#$n@$sha" 'index($k)' <<<"$(load holds.json '[]')" >/dev/null && continue
+      cards=$(jq -c --arg id "$id" --arg label "Promotion: $repo" --arg q "$(card_question "$repo" "$prod" "$pr")" --arg p "$prod" \
+        '. + [{id:$id, project:"promote", label:$label, question:$q,
+               ifNothing:("If you do nothing: it stays unmerged and nothing deploys to " + $p + "."),
+               buttons:[{key:"go", label:"Promote to prod"}, {key:"hold", label:"Hold"}]}]' <<<"$cards")
+      known=$(jq -c --arg id "$id" --arg repo "$repo" --argjson n "$n" --arg sha "$sha" --arg prod "$prod" --argjson t "$(now)" \
+        '.[$id] = {repo:$repo, n:$n, sha:$sha, prod:$prod, at:$t}' <<<"$known")
+    done < <(jq -c --arg prod "$prod" '.[] | select(.baseRefName == $prod and (.headRefName | startswith("chore/promote-")))' <<<"$list")
+  done
+  known=$(jq -c --argjson cut "$(($(now) - KEEP))" 'with_entries(select(.value.at > $cut))' <<<"$known")
+  write "$S/known.json" "$known"
+  write "$S/cards.json" "$(jq -nc --argjson t "$(now)" --argjson read "$read" --argjson cards "$cards" '{generatedAt: ($t * 1000), read: $read, cards: $cards}')"
+}
+
+deploy_state() {   # deploy_state <repo> <merge sha>: prints "live <names> <url>", "failed <name> <url>" or "pending"
+  local runs
+  runs=$(gh run list -R "$1" --commit "$2" --json workflowName,status,conclusion,event,url 2>/dev/null) || { echo pending; return; }
+  jq -r '[.[] | select(.event != "pull_request")] as $r
+    | ([$r[] | select(.workflowName | test("deploy|release|publish|prod"; "i"))]) as $d
+    | if ($d | length) == 0 then "pending"
+      elif any($r[]; .status == "completed" and (.conclusion | IN("failure", "timed_out", "startup_failure", "cancelled"))) then
+        ($r | map(select(.status == "completed" and (.conclusion | IN("failure", "timed_out", "startup_failure", "cancelled"))))[0]) as $f
+        | "failed \($f.workflowName) \($f.url)"
+      elif any($r[]; .status != "completed") then "pending"
+      else "live \([$d[].workflowName] | unique | join(", ")) \($d[0].url)" end' <<<"$runs"
+}
+
+check_deploys() {   # tick: one Telegram per tap-merged PR when its deploy is live, failed or never seen
+  local list keep='[]' d repo n sha7 merge at st
+  list=$(load deploys.json '[]')
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    repo=$(jq -r .repo <<<"$d"); n=$(jq -r .n <<<"$d"); sha7=$(jq -r .sha7 <<<"$d"); merge=$(jq -r .merge <<<"$d"); at=$(jq -r .at <<<"$d")
+    st=$(deploy_state "$repo" "$merge")
+    case "$st" in
+      live\ *) notify "$repo promotion #$n is live: ${st#live }. Merged $sha7." ;;
+      failed\ *) notify "Deploy failed for $repo promotion #$n (merged $sha7): ${st#failed }. Look at it before anything else ships." ;;
+      *) if [ $(($(now) - at)) -gt "$TTL" ]; then notify "$repo promotion #$n merged $sha7 but no deploy run was seen in $((TTL / 3600)) h. Check: gh run list -R $repo"
+         else keep=$(jq -c ". + [$d]" <<<"$keep"); fi ;;
+    esac
+  done < <(jq -c '.[]' <<<"$list")
+  write "$S/deploys.json" "$keep"
+}
+
+result() { jq -nc --argjson ok "$1" --arg text "$2" '{ok:$ok, text:$text}'; }   # result <true|false> <text>
+
+remember() { # remember <tapId> <result json>
+  write "$S/done.json" "$(jq -c --arg t "$1" --argjson r "$2" --argjson now "$(now)" \
+    '. + {($t): ($r + {at: $now})} | with_entries(select(.value.at > ($now - '"$KEEP"')))' <<<"$(load done.json '{}')")"
+}
+
+tap() {
+  local tapId=$1 cardId=$2 key=$3 why prev k repo n sha prod pr pstate head out s r merge sha7 st deadline
+  [[ "$tapId" =~ ^[A-Za-z0-9_-]{1,64}$ && "$cardId" =~ ^[0-9a-f]{10}$ && "$key" =~ ^[a-z0-9]{1,8}$ ]] || { result false "Nothing was done: that answer was not understood."; return; }
+  lock -w 60 || { say "could not take the lock" >&2; return 75; }
+  prev=$(jq -c --arg t "$tapId" '.[$t] // empty | {ok, text}' <<<"$(load done.json '{}')")
+  [ -z "$prev" ] || { echo "$prev"; return; }
+  k=$(jq -c --arg c "$cardId" '.[$c] // empty' <<<"$(load known.json '{}')")
+  if [ -z "$k" ]; then r=$(result false "Nothing was merged: this promotion card is too old. A new one comes when the promotion PR is ready."); remember "$tapId" "$r"; echo "$r"; return; fi
+  repo=$(jq -r .repo <<<"$k"); n=$(jq -r .n <<<"$k"); sha=$(jq -r .sha <<<"$k"); prod=$(jq -r .prod <<<"$k"); sha7=${sha:0:7}
+  case "$key" in
+    hold)
+      write "$S/holds.json" "$(jq -c --arg k "$repo#$n@$sha" '. + [$k] | unique' <<<"$(load holds.json '[]')")"
+      r=$(result true "On hold: $repo promotion #$n is not merged. A new commit on it brings a new card.") ;;
+    go)
+      pr=$(gh pr view "$n" -R "$repo" --json state,headRefOid,mergeCommit 2>/dev/null) || { say "$repo#$n: gh pr view failed; the bridge retries" >&2; return 75; }
+      pstate=$(jq -r .state <<<"$pr"); head=$(jq -r .headRefOid <<<"$pr")
+      if [ "$pstate" = MERGED ]; then r=$(result true "$repo promotion #$n was already merged. Nothing more to do.")
+      elif [ "$pstate" != OPEN ]; then r=$(result false "Nothing was merged: $repo promotion #$n is closed.")
+      elif [ "$head" != "$sha" ]; then
+        build_cards
+        r=$(result false "Nothing was merged: $repo promotion #$n got a new commit (${sha7} to ${head:0:7}) after this card was shown. A new card for the new commit comes once its checks are green.")
+      else
+        out=$(AUTOMERGE_FOUNDER_TAP="$tapId" "$AM" "$n" -R "$repo" --sha "$sha" 2>&1); s=$?
+        if [ $s != 0 ]; then
+          why=$(tail -n 1 <<<"$out"); why=${why#pr-automerge: }; why=${why#"$repo#$n: "}
+          r=$(result false "Nothing was merged: ${why:0:200}")
+        else
+          merge=$(jq -r '.mergeCommit.oid // empty' <<<"$(gh pr view "$n" -R "$repo" --json mergeCommit 2>/dev/null)")
+          deadline=$(($(now) + WAIT)); st=pending
+          if [ -n "$merge" ]; then
+            while :; do st=$(deploy_state "$repo" "$merge"); [ "$st" != pending ] && break; [ "$(now)" -ge "$deadline" ] && break; sleep "$POLL"; done
+          fi
+          case "$st" in
+            live\ *) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod, and the deploy finished: it is live (${st#live }).") ;;
+            failed\ *) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod, but the deploy failed: ${st#failed }. Look at it now.") ;;
+            *) if [ -z "$merge" ]; then   # no merge commit from GitHub: nothing to follow, so promise no message
+                 r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. GitHub did not give the merge commit, so the deploy is not followed. Check: gh run list -R $repo")
+               else r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. Deploy not confirmed yet: you get one more message when it is live or fails."); fi
+               [ -z "$merge" ] || write "$S/deploys.json" "$(jq -c --arg repo "$repo" --argjson n "$n" --arg s7 "$sha7" --arg m "$merge" --argjson t "$(now)" \
+                 '. + [{repo:$repo, n:$n, sha7:$s7, merge:$m, at:$t}]' <<<"$(load deploys.json '[]')")" ;;
+          esac
+        fi
+      fi ;;
+    *) r=$(result false "Nothing was done: that button is out of date.") ;;
+  esac
+  remember "$tapId" "$r"; echo "$r"
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  tick) lock -n || { say "another run is going"; exit 0; }
+        build_cards; check_deploys; say "cards: $(jq '.cards | length' "$S/cards.json")" ;;
+  tap) [ $# = 3 ] || { echo "usage: decision-worker tap <tapId> <cardId> <key>" >&2; exit 64; }; tap "$@" ;;
+  *) echo "usage: decision-worker tick | tap <tapId> <cardId> <key>" >&2; exit 64 ;;
+esac

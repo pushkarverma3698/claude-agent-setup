@@ -82,6 +82,8 @@
 #                                       AUTOMERGE repos of routines.env (`owner/repo`, or `owner/repo:promote` to merge promotions too)
 #     pr-watch.timer                    every 5 min: routines/bin/pr-watch merges PRs sessions handed off (`pr-watch add`) on green through
 #                                       pr-automerge, reruns a red once, notes the tracker row and pings once on a second red (T-112)
+#     decision-worker.timer             every 3 min: routines/bin/decision-worker turns a ready promotion PR of a PROMOTE=tap repo
+#                                       into one Telegram card [Promote to prod] [Hold] (shown by decision-bridge; T-110)
 #     claude-routine@<name>.timer       one OnCalendar per SCHEDULE time (drop-in), Persistent=true
 #     claude-routine@<name>.service     oneshot: claude-routine <name>
 #
@@ -340,7 +342,7 @@ systemctl daemon-reload
 systemctl enable --now routine-sweep.timer >/dev/null 2>&1
 # VPS housekeeping timers, moved into git 2026-11-02 (they were enabled on the VPS before; arm = enable, and start with the
 # stamp at now, so a re-install never fires a catch-up run). Their files come from routines/bin and routines/systemd above.
-for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge pr-watch routine-autodeploy routine-dispatch account-check routine-weekly; do arm "$t.timer"; done
+for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge pr-watch decision-worker routine-autodeploy routine-dispatch account-check routine-weekly; do arm "$t.timer"; done
 for t in ${OVERLAY_TIMERS:-}; do arm "$t"; echo "  $t (overlay) next: $(systemctl show -p NextElapseUSecRealtime --value "$t")"; done
 echo "  routine-sweep.timer next: $(systemctl show -p NextElapseUSecRealtime --value routine-sweep.timer)"
 settle() { # settle <timer unit> <paused 0|1> <routine name>: arm the timer, or with PAUSED=1 stop and disable it (the drop-in stays)

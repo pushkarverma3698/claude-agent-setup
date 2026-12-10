@@ -33,6 +33,16 @@ else:
 """
 
 
+# decision-worker: logs each tap; answers from worker-answer, or exits 75 (GitHub down) when it is missing.
+FAKE_WORKER = """#!/bin/bash
+echo "$*" >>"$FAKE_DIR/worker.log"
+[ -f "$FAKE_DIR/worker-answer" ] || exit 75
+cat "$FAKE_DIR/worker-answer"
+"""
+PROMO = {"id": "abcdef0123", "project": "promote", "label": "Promotion: acme/api", "question": "Promote acme/api to production? PR #7",
+         "ifNothing": "If you do nothing: it stays unmerged.", "buttons": [{"key": "go", "label": "Promote to prod"}, {"key": "hold", "label": "Hold"}]}
+
+
 def row(task="T-25", blocker="needs founder: May I rename it now?", default="Keep the old name", reversible="no", **kw):
     return {"task": task, "status": "Blocked", "title": "x", "blocker": blocker, "default": default, "reversible": reversible, "asked": "", **kw}
 
@@ -74,7 +84,11 @@ class Run(unittest.TestCase):
             f.write(FAKE_TRACKER)
         os.chmod(d + "/tracker", 0o755)
         self.rows({"founderos-jobs": [row()]})
-        self.env = {**os.environ, "FAKE_DIR": d, "TRACKER_BIN": d + "/tracker", "DECISIONS_DIR": self.shared, "DECISION_BRIDGE_STATE": d + "/st/state.json"}
+        self.env = {**os.environ, "FAKE_DIR": d, "TRACKER_BIN": d + "/tracker", "DECISIONS_DIR": self.shared, "DECISION_BRIDGE_STATE": d + "/st/state.json",
+                    "DECISION_WORKER_CARDS": d + "/worker-cards.json", "DECISION_WORKER_BIN": d + "/worker"}
+        with open(d + "/worker", "w") as f:
+            f.write(FAKE_WORKER)
+        os.chmod(d + "/worker", 0o755)
 
     def tearDown(self):
         self.t.cleanup()
@@ -207,6 +221,76 @@ class Run(unittest.TestCase):
         self.rows({"founderos-jobs": [row("T-1", asked="2026-11-01T00:00Z"), row("T-2", default="Rank lower", reversible="yes", asked="2026-11-30T00:00Z"), row("T-3")]})
         self.run_bridge()
         self.assertEqual([c["ifNothing"][:30] for c in self.feed()["cards"]][0], "If you do nothing: “Rank lower")
+
+    def worker_cards(self, cards=(PROMO,), read=True, age=0):
+        with open(self.d + "/worker-cards.json", "w") as f:
+            json.dump({"generatedAt": int((time.time() - age) * 1000), "read": read, "cards": list(cards)}, f)
+
+    def worker_log(self):
+        try:
+            with open(self.d + "/worker.log") as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def test_promotion_card_goes_first_and_its_project_counts_as_read(self):
+        self.worker_cards()
+        self.run_bridge()
+        feed = self.feed()
+        self.assertEqual(feed["cards"][0]["id"], "abcdef0123")
+        self.assertEqual(len(feed["cards"]), 2)
+        self.assertIn("promote", feed["readProjects"])
+
+    def test_stale_or_unread_worker_cards(self):
+        self.worker_cards(age=3600)
+        self.run_bridge()
+        self.assertEqual([c["id"] for c in self.feed()["cards"] if c["project"] == "promote"], [])
+        self.assertNotIn("promote", self.feed()["readProjects"])
+        self.worker_cards(read=False)
+        os.utime(self.d + "/worker-cards.json", (time.time() + 5, time.time() + 5))
+        self.run_bridge()
+        self.assertNotIn("promote", self.feed()["readProjects"])
+        self.assertEqual(self.feed()["cards"][0]["id"], "abcdef0123")
+
+    def test_new_worker_cards_refresh_the_feed_at_once(self):
+        self.run_bridge()
+        self.worker_cards()
+        os.utime(self.d + "/worker-cards.json", (time.time() + 5, time.time() + 5))
+        self.run_bridge()
+        self.assertEqual(self.feed()["cards"][0]["id"], "abcdef0123")
+
+    def test_promotion_tap_runs_the_worker_once_and_shows_its_answer(self):
+        self.worker_cards()
+        self.run_bridge()
+        with open(self.d + "/worker-answer", "w") as f:
+            f.write('{"ok":true,"text":"Merged acme/api promotion #7."}\n')
+        self.tap("abcdef0123", "go", tap_id="p1")
+        self.run_bridge()
+        self.run_bridge()
+        self.assertEqual(self.worker_log(), ["tap p1 abcdef0123 go"])
+        self.assertEqual(self.feed()["results"]["p1"], {"ok": True, "text": "Merged acme/api promotion #7."})
+        self.assertEqual(self.writes(), [])
+
+    def test_promotion_tap_retried_while_github_is_down_then_reported(self):
+        self.worker_cards()
+        self.run_bridge()
+        self.tap("abcdef0123", "go", tap_id="p2")
+        self.run_bridge()
+        self.assertNotIn("p2", self.feed().get("results", {}))
+        self.tap("abcdef0123", "go", tap_id="p3", age=3600)
+        self.run_bridge()
+        self.assertFalse(self.feed()["results"]["p3"]["ok"])
+        self.assertEqual(len(self.worker_log()), 3)
+
+    def test_typed_answer_or_unknown_key_on_a_promotion_card_runs_nothing(self):
+        self.worker_cards()
+        self.run_bridge()
+        self.tap("abcdef0123", None, "yes merge it", tap_id="p4")
+        self.tap("abcdef0123", "yes", tap_id="p5")
+        self.run_bridge()
+        self.assertEqual(self.worker_log(), [])
+        self.assertFalse(self.feed()["results"]["p4"]["ok"])
+        self.assertFalse(self.feed()["results"]["p5"]["ok"])
 
 
 if __name__ == "__main__":

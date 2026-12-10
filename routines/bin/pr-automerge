@@ -4,6 +4,7 @@
 #   merge in routine sessions). Applies the same checks to that PR only, whether or not the repo is in AUTOMERGE, and
 #   merges or prints exactly what is missing (exit 0 merged, 1 not merged). `:promote` still comes from AUTOMERGE.
 #   `--sha <reviewed sha>` after -R: refuse unless the head is still the commit that was reviewed.
+#   AUTOMERGE_FOUNDER_TAP=<tap id> with a full --sha: the founder tapped Promote on that PR's card (see below).
 # Merges finished PRs so nobody has to press the button. Opt-in per repo: AUTOMERGE in /etc/claude-routines/routines.env,
 # space-separated `owner/repo` entries; `owner/repo:promote` also merges promotions into the repo's later bases.
 # The bases come from the token guard's routine-policy.json (bases[0] = integration branch, later ones = promotion
@@ -45,6 +46,23 @@ say() { echo "pr-automerge: $*"; }
 [ -n "${AUTOMERGE+x}" ] || { [ ! -f "$ENVF" ] || AUTOMERGE=$(set +u; source "$ENVF" >/dev/null 2>&1; echo "${AUTOMERGE:-}"); }
 if [ -n "$one" ]; then   # one PR: its repo, with :promote only when AUTOMERGE grants it
   e="$one_repo"; for x in ${AUTOMERGE:-}; do [ "$x" = "$one_repo:promote" ] && e=$x; done; AUTOMERGE=$e
+fi
+# A founder's tap on a promotion card (decision-worker, T-110) grants :promote to this one PR at this one sha. The proof
+# is his tap in the bot's taps.jsonl: a regular file (no symlink) owned by another user (the bot) that this user cannot
+# write, since the folder is this user's and a self-made read-only file would prove nothing. AUTOMERGE_FOUNDER_TAP names the tap id, the line
+# must carry key "go" and the card id of <repo>#<n>@<full sha> (first 10 hex of its sha256). Anything else refuses.
+if [ -n "$one" ] && [ -n "${AUTOMERGE_FOUNDER_TAP:-}" ]; then
+  taps=${AUTOMERGE_TAPS:-${DECISIONS_DIR:-/var/log/telegram/decisions}/taps.jsonl}
+  cid=$(printf '%s' "$one_repo#$one@${one_sha:-}" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-10)
+  owner=$(stat -c %u "$taps" 2>/dev/null || stat -f %u "$taps" 2>/dev/null)
+  if [[ "${one_sha:-}" =~ ^[0-9a-f]{40}$ ]] && [ -f "$taps" ] && [ ! -L "$taps" ] && [ ! -w "$taps" ] \
+     && [ -n "$owner" ] && [ "$owner" != "$(id -u)" ] \
+     && jq -nRe --arg t "$AUTOMERGE_FOUNDER_TAP" --arg c "$cid" \
+          '[inputs | fromjson? | select(type == "object")] | any(.[]; .tapId == $t and .cardId == $c and .key == "go")' <"$taps" >/dev/null; then
+    AUTOMERGE="$one_repo:promote"
+  else
+    echo "pr-automerge: $one_repo#$one: no founder tap $AUTOMERGE_FOUNDER_TAP for this PR at ${one_sha:-no sha} in $taps; not promoted" >&2; exit 1
+  fi
 fi
 [ -n "${AUTOMERGE:-}" ] || { say "nothing to do: no AUTOMERGE repos in $ENVF"; exit 0; }
 [ -r "$POLICY" ] || { say "no policy file $POLICY: merging nothing" >&2; exit 1; }
