@@ -101,7 +101,8 @@ case "$*" in
   *"git/ref/heads/production "*) echo PRODSHA ;;
   *"git/ref/heads/beta "*) echo BETASHA ;;
   *"git/matching-refs/"*) echo "refs/heads/task/issue-42-old=OLDSHA" ;;
-  *"compare/"*) echo 0 ;;
+  *"compare/"*) echo "${FAKE_AHEAD:-0}" ;;
+  *"commits/OLDSHA/pulls"*) echo "${FAKE_MERGED:-0}" ;;
   *"git/commits/OLDSHA "*) echo "feat: merged work" ;;
   *"--jq .tree.sha"*) echo TREE ;;
   *"git/commits -f"*) echo CLAIMSHA ;;
@@ -125,12 +126,13 @@ esac
 
 class NewClaimAnyRepo(unittest.TestCase):
     """2026-10-30: the same-task check was limited to one repo (feat/t<id>- prefix, its integration branch)."""
-    def run_claim(self, policy):
+    def run_claim(self, policy, ahead="0", merged="0"):
         d = self.tmp.name
         write(os.path.join(d, "bin", "gh"), NEW_GH)
         os.chmod(os.path.join(d, "bin", "gh"), 0o755)
         write(os.path.join(d, "policy.json"), policy)
         env = dict(os.environ, HOME=d, GH_LOG=os.path.join(d, "gh.log"), ROUTINE_POLICY=os.path.join(d, "policy.json"),
+                   FAKE_AHEAD=ahead, FAKE_MERGED=merged,
                    PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"])
         env.pop("INTEGRATION", None)
         r = subprocess.run([CLAIM, "o/api", "task/issue-42-login", "production"], cwd=d, env=env,
@@ -155,6 +157,17 @@ class NewClaimAnyRepo(unittest.TestCase):
         r, log = self.run_claim('{"repos":{}}')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("compare/PRODSHA...OLDSHA", log)
+
+    def test_squash_merged_branch_is_history_not_a_holder(self):
+        # 2026-12-10: PR #103 was squash-merged, its branch stayed 2 commits ahead of main, and claim exited 3 forever
+        r, log = self.run_claim('{"repos":{}}', ahead="2", merged="1")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "CLAIMSHA"), r.stderr)
+        self.assertIn("commits/OLDSHA/pulls", log)
+
+    def test_branch_ahead_without_a_merged_pr_still_holds(self):
+        r, _ = self.run_claim('{"repos":{}}', ahead="2", merged="0")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("held by task/issue-42-old", r.stderr)
 
 
 class Release(unittest.TestCase):

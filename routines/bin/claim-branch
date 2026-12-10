@@ -96,6 +96,10 @@ holders() {
     sha=${ref#*=}; ref=${ref%%=*}; ref=${ref#refs/heads/}
     [ "$(api "compare/$integ...$sha" --jq .ahead_by 2>/dev/null || echo 1)" = 0 ] && \
       [[ $(api "git/commits/$sha" --jq '.message|split("\n")[0]') != chore\(claim\):* ]] && continue
+    # A squash-merged branch stays ahead forever (2026-12-10: T-97, PR #103 blocked every claim): a tip that is the head
+    # of a merged PR is history too. A branch with commits past that head still holds.
+    [ "$(api "commits/$sha/pulls" --jq "[.[] | select(.merged_at != null and .head.sha == \"$sha\")] | length" \
+         2>/dev/null || echo 0)" != 0 ] && continue
     echo "$ref"
   done
 }
