@@ -125,6 +125,22 @@ if [ -n "$REAL_GITLEAKS" ] && [ -x "$REAL_GITLEAKS" ]; then
   check "real: leak is refused" 1 $?
   case "$out" in *"$FAKE_KEY"*) r=1 ;; *) r=0 ;; esac
   check "real: key is redacted in the output" 0 "$r"
+  # personal data: an Indian mobile number with +91 and a UPI id are refused; bare digits and emails are not
+  git -C "$T/r7" reset -q
+  rm "$T/r7/config.py"
+  pd() { # pd <name> <expected exit> <line>
+    printf '%s\n' "$3" >"$T/r7/notes.md"
+    git -C "$T/r7" add notes.md
+    GITLEAKS_BIN="$REAL_GITLEAKS" git -C "$T/r7" commit -qm pd >/dev/null 2>&1
+    check "real: $1" "$2" $?
+    git -C "$T/r7" reset -q
+  }
+  pd "+91 mobile number is refused" 1 "call me on +91""-9000000001"
+  pd "+91 mobile number without separator is refused" 1 "whatsapp +91""9000000002"
+  pd "UPI id is refused" 1 "pay to someone.test""@okaxis please"
+  pd "UPI id on ybl is refused" 1 "upi: shop123""@ybl"
+  pd "bare 10-digit number passes" 0 "order 9000000003 shipped"
+  pd "plain email passes" 0 "mail t@example.invalid"
 else
   echo "skip: real gitleaks cases (no gitleaks on PATH or in GITLEAKS_BIN)"
 fi
