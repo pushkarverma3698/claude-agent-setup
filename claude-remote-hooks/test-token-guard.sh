@@ -249,6 +249,32 @@ for m in "" --pr-only; do
   pr allow "git push origin --delete feat/t1-old" "branch delete untouched" $m
 done
 run allow "$(b 'git push origin feat/t1-x')" "push in a non-task-repo repo untouched"
+# commitlint before push (T-66): commits no remote has yet are linted with the repo's own commitlint; a bad subject is
+# refused before the PR exists, with advice that needs no force-push. No config, or no local binary: CI is the gate.
+CL="$T/cl"; git init -q --bare "$T/cl-origin.git"; git init -q "$CL"; git -C "$CL" remote add origin "$T/cl-origin.git"
+gc() { GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z git -C "$CL" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "$1"; }
+gc 'bad pushed subject'; git -C "$CL" push -q origin HEAD:refs/heads/main 2>/dev/null; git -C "$CL" fetch -q origin
+mkdir -p "$CL/node_modules/.bin"; echo 'module.exports = {}' >"$CL/commitlint.config.js"
+cat >"$CL/node_modules/.bin/commitlint" <<'SH'
+#!/bin/sh
+# stand-in: argv is --from <sha> --to HEAD; fails when any subject in the range lacks a conventional type
+printf '%s\n' "$*" >>"$CL_LOG"
+git log --format=%s "$2..$4" | grep -Ev '^(feat|fix|chore)(\(.+\))?: ' >/dev/null && { echo "subject may not be empty [subject-empty]"; exit 1; }
+exit 0
+SH
+chmod +x "$CL/node_modules/.bin/commitlint"; export CL_LOG="$T/cl.log"
+q() { out=$(printf '%s' "$(printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":%s}}' "$CL" "$(jq -Rn --arg c "$1" '$c')")" | python3 "$H" 2>&1 >/dev/null); rc=$?
+  case "$2" in deny) [ $rc -eq 2 ] && grep -q -- "$4" <<<"$out" ;; allow) [ $rc -eq 0 ] ;; esac \
+    && echo "ok   $2  $3" || { echo "FAIL $2  $3 (rc=$rc $out)"; fail=1; }; }
+P="git push origin HEAD:refs/heads/x"
+q "$P" allow "nothing unpushed: bad pushed history is not re-linted"
+gc 'feat(x): good'; q "$P" allow "good unpushed subject pushes"
+grep -q -- "--from $(git -C "$CL" rev-parse HEAD~1) --to HEAD" "$CL_LOG" && echo "ok   lint range starts at the last pushed commit" || { echo "FAIL range: $(cat "$CL_LOG")"; fail=1; }
+gc 'bad subject'; q "$P" deny "bad unpushed subject refused with the rule name" "subject-empty"
+q "$P" deny "refusal advises amend, not force" "git commit --amend"
+q "git push origin --delete x" allow "delete push not linted"
+mv "$CL/node_modules/.bin/commitlint" "$CL/cl.off"; q "$P" allow "no local commitlint binary: CI is the gate"
+mv "$CL/cl.off" "$CL/node_modules/.bin/commitlint"; rm "$CL/commitlint.config.js"; q "$P" allow "no commitlint config: untouched"
 # owner check before push (2026-10-31: a session woken after a takeover pushed over the new owner's branch): every
 # non-delete push runs `tracker check` in the push dir, in any repo; exit 5 (taken over) or 2 (error) refuses it.
 mkdir -p "$T/fakebin" "$T/nobin"

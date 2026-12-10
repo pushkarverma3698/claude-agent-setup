@@ -42,6 +42,7 @@ jobs:
       - run: python3 routines/tests/test_routine_dispatch.py
       - run: bash routines/tests/test-account-check.sh
       - run: bash routines/tests/test-routine-worktree-mirror.sh
+      - run: bash routines/tests/test-routine-worktree-hooks.sh
       - run: bash routines/tests/test-prod-peek.sh
       - run: bash routines/tests/test-failure-classes.sh
       - run: bash routines/tests/test-pr-automerge.sh
