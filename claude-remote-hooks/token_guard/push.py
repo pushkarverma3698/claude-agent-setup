@@ -92,20 +92,21 @@ def check_commitlint(d):
         lint = os.path.join(top, "node_modules", ".bin", "commitlint")
         if not os.access(lint, os.X_OK):
             return  # allow-failopen: dependencies not installed here; CI runs commitlint
-        new = git("rev-list", "--reverse", "HEAD", "--not", "--remotes").stdout.split()
-        if not new:
-            return
-        base = git("rev-parse", "--verify", "-q", new[0] + "^").stdout.strip()
-        if not base:
-            return  # allow-failopen: a root commit has no range to lint; CI checks it
-        r = subprocess.run([lint, "--from", base, "--to", "HEAD"], cwd=top, capture_output=True, text=True,
-                           timeout=float(os.environ.get("TOKEN_GUARD_COMMITLINT_TIMEOUT", "20")))
+        new = git("rev-list", "--reverse", "--no-merges", "HEAD", "--not", "--remotes").stdout.split()[:30]
+        merged = git("rev-list", "--merges", "HEAD", "--not", "--remotes").stdout.split()
+        t = float(os.environ.get("TOKEN_GUARD_COMMITLINT_TIMEOUT", "20"))
+        bad = []
+        for sha in new:  # each message on its own: a merged-in base range would re-lint commits already on GitHub
+            msg = git("log", "-1", "--format=%B", sha).stdout
+            r = subprocess.run([lint], input=msg, cwd=top, capture_output=True, text=True, timeout=t)
+            if r.returncode:
+                bad.append(f"{sha[:12]}: " + "\n".join(ln for ln in (r.stdout + r.stderr).splitlines() if ln.strip()))
     except (subprocess.TimeoutExpired, OSError):
         return  # allow-failopen: a hung or missing linter must not block every push; CI runs commitlint
-    if r.returncode:
-        out = "\n".join(ln for ln in (r.stdout + r.stderr).splitlines() if ln.strip())[:1200]
-        deny(f"commitlint refuses {len(new)} commit(s) not yet on GitHub, so CI would fail this push:\n{out}\n"
-             "They are not pushed yet, so no force-push is needed. Reword them, then push: the last commit only: "
-             "`git commit --amend -m '<type>(<scope>): <subject>'`; several: "
-             f"`git reset --soft {base[:12]} && git commit -m '<type>(<scope>): <subject>'` (one commit), "
-             f"or `git rebase -i {base[:12]}` where you can edit interactively.")
+    if bad:
+        base = git("rev-parse", "-q", "--verify", new[0] + "^").stdout.strip()
+        several = (f"several: `git reset --soft {base[:12]} && git commit -m '<type>(<scope>): <subject>'` (one commit)"
+                   if base and not merged else "several, or after a merge: `git rebase -i` where you can edit interactively")
+        deny(f"commitlint refuses {len(bad)} commit(s) not yet on GitHub, so CI would fail this push:\n"
+             + "\n".join(bad)[:1200] + "\nThey are not pushed yet, so no force-push is needed. Reword them, then push: "
+             f"the last commit only: `git commit --amend -m '<type>(<scope>): <subject>'`; {several}.")

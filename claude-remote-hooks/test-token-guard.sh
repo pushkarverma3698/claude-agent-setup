@@ -257,9 +257,9 @@ gc 'bad pushed subject'; git -C "$CL" push -q origin HEAD:refs/heads/main 2>/dev
 mkdir -p "$CL/node_modules/.bin"; echo 'module.exports = {}' >"$CL/commitlint.config.js"
 cat >"$CL/node_modules/.bin/commitlint" <<'SH'
 #!/bin/sh
-# stand-in: argv is --from <sha> --to HEAD; fails when any subject in the range lacks a conventional type
-printf '%s\n' "$*" >>"$CL_LOG"
-git log --format=%s "$2..$4" | grep -Ev '^(feat|fix|chore)(\(.+\))?: ' >/dev/null && { echo "subject may not be empty [subject-empty]"; exit 1; }
+# stand-in: one message on stdin; fails when its subject lacks a conventional type
+m=$(cat); printf '%s\n' "$m" | head -1 >>"$CL_LOG"
+printf '%s\n' "$m" | head -1 | grep -Eq '^(feat|fix|chore)(\(.+\))?: ' || { echo "subject may not be empty [subject-empty]"; exit 1; }
 exit 0
 SH
 chmod +x "$CL/node_modules/.bin/commitlint"; export CL_LOG="$T/cl.log"
@@ -269,9 +269,12 @@ q() { out=$(printf '%s' "$(printf '{"hook_event_name":"PreToolUse","tool_name":"
 P="git push origin HEAD:refs/heads/x"
 q "$P" allow "nothing unpushed: bad pushed history is not re-linted"
 gc 'feat(x): good'; q "$P" allow "good unpushed subject pushes"
-grep -q -- "--from $(git -C "$CL" rev-parse HEAD~1) --to HEAD" "$CL_LOG" && echo "ok   lint range starts at the last pushed commit" || { echo "FAIL range: $(cat "$CL_LOG")"; fail=1; }
+! grep -q 'bad pushed subject' "$CL_LOG" && grep -qx 'feat(x): good' "$CL_LOG" && echo "ok   only unpushed messages are linted" || { echo "FAIL range: $(cat "$CL_LOG")"; fail=1; }
 gc 'bad subject'; q "$P" deny "bad unpushed subject refused with the rule name" "subject-empty"
 q "$P" deny "refusal advises amend, not force" "git commit --amend"
+git -C "$CL" reset -q --hard HEAD~1; git -C "$CL" checkout -q -b side HEAD~1; gc 'bad base subject'; git -C "$CL" push -q origin side 2>/dev/null
+git -C "$CL" checkout -q -; GIT_COMMITTER_DATE=2026-01-01T00:00:00Z GIT_AUTHOR_DATE=2026-01-01T00:00:00Z git -C "$CL" -c user.email=t@t -c user.name=t merge -q --no-edit side
+q "$P" allow "base merged in: its pushed commits are not re-linted (T-66 review)"
 q "git push origin --delete x" allow "delete push not linted"
 mv "$CL/node_modules/.bin/commitlint" "$CL/cl.off"; q "$P" allow "no local commitlint binary: CI is the gate"
 mv "$CL/cl.off" "$CL/node_modules/.bin/commitlint"; rm "$CL/commitlint.config.js"; q "$P" allow "no commitlint config: untouched"

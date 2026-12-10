@@ -1687,7 +1687,7 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: commitlint refuses 2 commit(s) not yet on GitHub, so CI would fail this push:\nsubject may not be empty [subject-empty]\nThey are not pushed yet, so no force-push is needed. Reword them, then push: the last commit only: `git commit --amend -m '<type>(<scope>): <subject>'`; several: `git reset --soft b17dfd93fcd2 && git commit -m '<type>(<scope>): <subject>'` (one commit), or `git rebase -i b17dfd93fcd2` where you can edit interactively.\n",
+ "stderr": "BLOCKED by token-guard: commitlint refuses 1 commit(s) not yet on GitHub, so CI would fail this push:\n2853182c51ad: subject may not be empty [subject-empty]\nThey are not pushed yet, so no force-push is needed. Reword them, then push: the last commit only: `git commit --amend -m '<type>(<scope>): <subject>'`; several: `git reset --soft b17dfd93fcd2 && git commit -m '<type>(<scope>): <subject>'` (one commit).\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/cl\",\"tool_input\":{\"command\":\"git push origin HEAD:refs/heads/x\"}}",
  "stdout": ""
 }
@@ -1698,7 +1698,18 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: commitlint refuses 2 commit(s) not yet on GitHub, so CI would fail this push:\nsubject may not be empty [subject-empty]\nThey are not pushed yet, so no force-push is needed. Reword them, then push: the last commit only: `git commit --amend -m '<type>(<scope>): <subject>'`; several: `git reset --soft b17dfd93fcd2 && git commit -m '<type>(<scope>): <subject>'` (one commit), or `git rebase -i b17dfd93fcd2` where you can edit interactively.\n",
+ "stderr": "BLOCKED by token-guard: commitlint refuses 1 commit(s) not yet on GitHub, so CI would fail this push:\n2853182c51ad: subject may not be empty [subject-empty]\nThey are not pushed yet, so no force-push is needed. Reword them, then push: the last commit only: `git commit --amend -m '<type>(<scope>): <subject>'`; several: `git reset --soft b17dfd93fcd2 && git commit -m '<type>(<scope>): <subject>'` (one commit).\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/cl\",\"tool_input\":{\"command\":\"git push origin HEAD:refs/heads/x\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/cl\",\"tool_input\":{\"command\":\"git push origin HEAD:refs/heads/x\"}}",
  "stdout": ""
 }
