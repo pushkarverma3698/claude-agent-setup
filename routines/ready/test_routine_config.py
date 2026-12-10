@@ -610,6 +610,33 @@ class RoutinePolicyCoverage(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["repos"]["acme/x"], {"bases": ["beta"]})
 
+    def test_prod_branch_is_a_pr_base_even_when_guard_repos_omits_it(self):
+        # T-120: a conf gained PROD_BRANCH=main (T-111) but its GUARD_REPOS still said bases=beta, so token-guard refused
+        # the promotion PR into main. The policy takes PROD_BRANCH as a later base; task PRs still go to the first.
+        r = self.policy({"a.conf": "CODE_REPO=acme/x\nBASE=beta\nPROD_BRANCH=main\n"
+                                   "GUARD_REPOS=('acme/x|bases=beta|branch=^feat/t(\\d+)-')\n"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["repos"]["acme/x"]["bases"], ["beta", "main"])
+
+    def test_prod_branch_from_the_tracker_conf_reaches_rules_in_another_conf(self):
+        r = self.policy({"a.conf": "CODE_REPO=acme/x\nPROD_BRANCH=production\n",
+                         "b.conf": "GUARD_REPOS=('acme/x|bases=beta')\n"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["repos"]["acme/x"]["bases"], ["beta", "production"])
+
+    def test_prod_branch_already_listed_or_equal_to_the_base_is_not_repeated(self):
+        r = self.policy({"a.conf": "CODE_REPO=acme/x\nPROD_BRANCH=main\nGUARD_REPOS=('acme/x|bases=beta main')\n",
+                         "b.conf": "CODE_REPO=acme/y\nPROD_BRANCH=main\nGUARD_REPOS=('acme/y|bases=main')\n"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        repos = json.loads(r.stdout)["repos"]
+        self.assertEqual(repos["acme/x"]["bases"], ["beta", "main"])
+        self.assertEqual(repos["acme/y"]["bases"], ["main"])
+
+    def test_bad_prod_branch_name_is_refused(self):
+        r = self.policy({"a.conf": "CODE_REPO=acme/x\nPROD_BRANCH='ma in;x'\nGUARD_REPOS=('acme/x|bases=beta')\n"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("PROD_BRANCH", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
