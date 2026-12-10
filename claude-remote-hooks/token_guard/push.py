@@ -1,5 +1,5 @@
 """git push: the tracker owner check (any repo) and claim-before-push (task branches of claimed repos)."""
-import os, re, shlex, shutil, subprocess
+import glob, os, re, shlex, shutil, subprocess
 
 from .common import deny
 from .policy import CLAIMED, claim_cmd, slug
@@ -49,6 +49,7 @@ def check_task_push(cmd, cwd):
         if "--delete" in args or "-d" in args:
             continue
         check_owner(d)
+        check_commitlint(d)
         git = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, timeout=10).stdout.strip()
         try:
             url = git("remote", "get-url", "origin")
@@ -77,3 +78,35 @@ def check_task_push(cmd, cwd):
             if not any(ln.endswith("\trefs/heads/" + ref) for ln in held.splitlines()):
                 deny(f"{ref} is not claimed on GitHub. Run `{claim_cmd(repo, ref)}` first; exit 3 means another "
                      "session holds the task: stop. Then `git fetch`, rebase your commits onto origin/" + ref + " and push.")
+
+
+# Commitlint before push (T-66, 2026-11-28 and 2026-12-07: a bad subject failed only in CI, the fix needed a force-push,
+# force-push is denied, so the task blocked and PRs were closed and recreated). Lints only commits no remote has yet,
+# so the advice never needs a force-push. No config, or no local commitlint binary: CI stays the gate.
+def check_commitlint(d):
+    git = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, timeout=10)
+    try:
+        top = git("rev-parse", "--show-toplevel").stdout.strip()
+        if not top or not (glob.glob(os.path.join(top, "commitlint.config.*")) or glob.glob(os.path.join(top, ".commitlintrc*"))):
+            return  # allow-failopen: a repo without a commitlint config has no rule to check
+        lint = os.path.join(top, "node_modules", ".bin", "commitlint")
+        if not os.access(lint, os.X_OK):
+            return  # allow-failopen: dependencies not installed here; CI runs commitlint
+        new = git("rev-list", "--reverse", "--no-merges", "HEAD", "--not", "--remotes").stdout.split()[:30]
+        merged = git("rev-list", "--merges", "HEAD", "--not", "--remotes").stdout.split()
+        t = float(os.environ.get("TOKEN_GUARD_COMMITLINT_TIMEOUT", "20"))
+        bad = []
+        for sha in new:  # each message on its own: a merged-in base range would re-lint commits already on GitHub
+            msg = git("log", "-1", "--format=%B", sha).stdout
+            r = subprocess.run([lint], input=msg, cwd=top, capture_output=True, text=True, timeout=t)
+            if r.returncode:
+                bad.append(f"{sha[:12]}: " + "\n".join(ln for ln in (r.stdout + r.stderr).splitlines() if ln.strip()))
+    except (subprocess.TimeoutExpired, OSError):
+        return  # allow-failopen: a hung or missing linter must not block every push; CI runs commitlint
+    if bad:
+        base = git("rev-parse", "-q", "--verify", new[0] + "^").stdout.strip()
+        several = (f"several: `git reset --soft {base[:12]} && git commit -m '<type>(<scope>): <subject>'` (one commit)"
+                   if base and not merged else "several, or after a merge: `git rebase -i` where you can edit interactively")
+        deny(f"commitlint refuses {len(bad)} commit(s) not yet on GitHub, so CI would fail this push:\n"
+             + "\n".join(bad)[:1200] + "\nThey are not pushed yet, so no force-push is needed. Reword them, then push: "
+             f"the last commit only: `git commit --amend -m '<type>(<scope>): <subject>'`; {several}.")

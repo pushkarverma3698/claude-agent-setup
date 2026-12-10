@@ -5,6 +5,8 @@
 #                                                       branch), made from a bare mirror of <clone>'s origin in ~/work/mirrors that
 #                                                       nobody edits, so stray files in the shared clone never stop a run (T-97).
 #                                                       Exit 3 with git's error when the mirror fetch fails.
+#                                                       The clone's repo hooks (relative core.hooksPath, e.g. husky's
+#                                                       .husky/_ with commitlint's commit-msg) are linked in (T-66).
 # routine-worktree clean <name>                         remove ~/work/wt/<name> and ~/work/wt/<name>-* (a run's lead and builders)
 # routine-worktree sweep <days> <dir>…                  remove each linked worktree (or /opt/review clone) that is older than
 #                                                       <days>, clean, and has no commit missing from GitHub (claude-clutter-clean)
@@ -52,6 +54,18 @@ drop() { # drop <worktree dir>: remove it and its local branch
   git -C "$repo" worktree prune
   [ -z "$b" ] || git -C "$repo" branch -D "$b" >/dev/null 2>&1 || true
 }
+repo_hooks() { # repo_hooks <clone> <worktree>: a relative core.hooksPath (husky's .husky/_) names a gitignored dir that only
+  # the clone has, so in a worktree git finds no hooks and a bad commit message passes until CI (T-66). Link the clone's.
+  local clone=$1 path=$2 hp ex
+  hp=$(git -C "$path" config core.hooksPath 2>/dev/null) || return 0
+  case $hp in /*|"~"*|"") return 0;; esac
+  [ -d "$clone/$hp" ] && [ ! -e "$path/$hp" ] || return 0
+  mkdir -p "$(dirname "$path/$hp")"
+  ln -s "$clone/$hp" "$path/$hp"
+  ex=$(git -C "$path" rev-parse --git-path info/exclude)
+  mkdir -p "$(dirname "$ex")"
+  grep -qxF "/$hp" "$ex" 2>/dev/null || echo "/$hp" >>"$ex"
+}
 keep_aside() { # keep_aside <worktree dir>: out of the way of the next run, still on disk
   local d=$1 repo
   repo=$(git -C "$d" rev-parse --path-format=absolute --git-common-dir); repo=${repo%/.git}
@@ -96,6 +110,7 @@ add)
     ex=$(git -C "$path" rev-parse --git-path info/exclude)
     grep -qx '/node_modules' "$ex" 2>/dev/null || echo '/node_modules' >>"$ex"
   fi
+  repo_hooks "$clone" "$path"
   echo "$path"
   ;;
 clean)
