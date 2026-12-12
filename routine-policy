@@ -18,6 +18,7 @@ Each conf may set
   closes   task: a PR body closing T-N must come from a branch= head with task id N
 Fields are `key=value` split on `|`, so a regex cannot contain `|`.
 A conf that sets CODE_REPO (a tracker routine) must have a GUARD_REPOS entry for that repo in some conf, or this exits 1.
+Its PROD_BRANCH, when set, is added to that entry's bases (after the first), so the promotion PR always gets through.
 
   routine-policy             print the JSON (exit 1 with the reason on a bad line)
   routine-policy --install   write it to the laptop hook dir and to $AGENT_RULES_HOST (both files)
@@ -51,14 +52,14 @@ KEYS = {"bases", "status", "runner", "task", "format", "branch", "from", "builde
 
 
 def conf_lines(path):
-    """(CODE_REPO, GUARD_REPOS entries) of one conf, read the way claude-routine reads it (bash source)."""
-    out = subprocess.run(["bash", "-c", 'source "$1" >/dev/null && printf "%s\\0" "${CODE_REPO:-}" && '
+    """(CODE_REPO, PROD_BRANCH, GUARD_REPOS entries) of one conf, read the way claude-routine reads it (bash source)."""
+    out = subprocess.run(["bash", "-c", 'source "$1" >/dev/null && printf "%s\\0" "${CODE_REPO:-}" "${PROD_BRANCH:-}" && '
                           'for x in "${GUARD_REPOS[@]}"; do printf "%s\\0" "$x"; done', "_", path],
                          capture_output=True, text=True, timeout=10)
     if out.returncode:
         sys.exit(f"routine-policy: {path} does not source: {out.stderr.strip()}")
-    code, *lines = out.stdout.split("\0")
-    return code, [x for x in lines if x]
+    code, prod, *lines = out.stdout.split("\0")
+    return code, prod, [x for x in lines if x]
 
 
 def parse(line, where):
@@ -98,11 +99,15 @@ def parse(line, where):
 def build():
     if not CONFS or not os.path.isdir(CONFS):
         sys.exit("routine-policy: no conf folder: set ROUTINE_CONF_DIR or AGENT_OVERLAY_DIR")
-    repos, seen, code = {}, {}, {}
+    repos, seen, code, prod = {}, {}, {}, {}
     for conf in sorted(glob.glob(os.path.join(CONFS, "*.conf"))):
-        repo_of_tracker, lines = conf_lines(conf)
+        repo_of_tracker, prod_branch, lines = conf_lines(conf)
         if repo_of_tracker:
             code[repo_of_tracker] = os.path.basename(conf)
+            if prod_branch:
+                if not re.fullmatch(r"[\w./-]+", prod_branch):
+                    sys.exit(f"routine-policy: {os.path.basename(conf)}: PROD_BRANCH `{prod_branch}` is not a branch name")
+                prod[repo_of_tracker] = prod_branch
         for line in lines:
             repo, p = parse(line, os.path.basename(conf))
             if repo in repos:
@@ -113,6 +118,11 @@ def build():
         if repo not in repos:
             sys.exit(f"routine-policy: {conf} has CODE_REPO={repo} but no conf has a GUARD_REPOS entry for it "
                      f"(add GUARD_REPOS=('{repo}|bases=<base>|branch=^feat/t(\\d+)-') to {conf})")
+    # T-120: the run's last step opens a promotion PR into PROD_BRANCH. A conf that gained PROD_BRANCH (T-111) after its
+    # GUARD_REPOS line was written kept bases=beta, and the guard refused that PR. PROD_BRANCH is always a later base.
+    for repo, branch in prod.items():
+        if repo in repos and branch not in repos[repo]["bases"]:
+            repos[repo]["bases"].append(branch)
     return {"repos": repos}
 
 
