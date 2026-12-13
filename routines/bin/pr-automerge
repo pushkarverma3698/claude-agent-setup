@@ -14,7 +14,7 @@
 #     when the repo lists optional checks: the next rule then decides, so only an optional check may be red (T-141)
 #   - every check run and commit status on the head commit finished green (success, skipped, neutral), at least one,
 #     and the policy's `status` context (a local CI runner) among them when the repo has one. Checks named in the
-#     policy's `optional` list (GUARD_REPOS `optional=`) are left out first: 2026-12-10..13 every bh-client PR stayed
+#     policy's `optional` list (GUARD_REPOS `optional=`) are left out first: 2026-12-10..13 every PR of one repo stayed
 #     UNSTABLE on a Vercel preview its git author has no seat for, and 30 reviewed PRs waited with 0 merges
 #   - into bases[0]: commit status `routine/review` = success on the head sha (T-114; "no review on <sha>" otherwise; promotions
 #     and the main -> beta sync are exempt), and the guard's body check passes (`token-guard.py --check-body`). Squash, or --merge when the head is
