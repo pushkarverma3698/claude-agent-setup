@@ -34,7 +34,8 @@ if sys.argv[1] == "--check-body" and "What changed" not in sys.stdin.read():
 EOS
 chmod +x "$T/bin/"*
 cat >"$T/policy.json" <<'EOS'
-{"repos": {"acme/app": {"bases": ["beta", "main"]}, "acme/ci": {"bases": ["dev"], "status": "local-ci"}}}
+{"repos": {"acme/app": {"bases": ["beta", "main"]}, "acme/ci": {"bases": ["dev"], "status": "local-ci"},
+           "acme/web": {"bases": ["dev"], "optional": ["Vercel", "Vercel Preview Comments"]}}}
 EOS
 
 SHA=0123456789abcdef0123456789abcdef01234567
@@ -184,5 +185,25 @@ fresh revsync; pr 45 '.headRefName = "main" | .statusCheckRollup |= map(select(.
 [ "$(merged 45)" = 1 ] && ok "main -> beta sync without review status: merges (exempt)" || bad "revsync: $(cat "$FAKE/out")"
 fresh revone; pr 46 '.statusCheckRollup |= map(select(.context != "routine/review"))'; run "" 46 -R acme/app --sha 0123456
 [ ! -f "$FAKE/merged" ] && [ $RC = 1 ] && grep -q "no review on $SHA" "$FAKE/out" && ok "one PR (--sha): no review status refused, exit 1" || bad "revone: $RC $(cat "$FAKE/out")"
+
+# T-141: a repo's optional checks (policy `optional`, e.g. a Vercel preview whose git author has no seat) do not block,
+# and the UNSTABLE merge state they cause is mergeable when nothing else is red. Every other check is still required.
+VERCEL_RED='{"__typename":"StatusContext","context":"Vercel","state":"FAILURE"}'
+fresh opt_ok; pr 50 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup += ['"$VERCEL_RED"']'; run acme/web
+[ "$(merged 50)" = 1 ] && ok "optional check red, UNSTABLE, rest green: merges" || bad "opt_ok: $(cat "$FAKE/out")"
+fresh opt_other; pr 51 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup += ['"$VERCEL_RED"'] | .statusCheckRollup[0].conclusion = "FAILURE"'; run acme/web
+[ ! -f "$FAKE/merged" ] && grep -q "acme/web#51: checks not all green" "$FAKE/out" && ok "optional red plus a required check red: refused" || bad "opt_other: $(cat "$FAKE/out")"
+fresh opt_only; pr 52 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup = ['"$VERCEL_RED"','"$REVIEW"']'; run acme/web
+[ "$(merged 52)" = 1 ] && ok "only optional checks and the review: the review counts as the one green check" || bad "opt_only: $(cat "$FAKE/out")"
+fresh opt_none; pr 53 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup = ['"$VERCEL_RED"']'; run acme/web
+[ ! -f "$FAKE/merged" ] && grep -q "acme/web#53: checks not all green" "$FAKE/out" && ok "only optional checks, no review: refused" || bad "opt_none: $(cat "$FAKE/out")"
+fresh opt_unlisted; pr 54 '.mergeStateStatus = "UNSTABLE" | .statusCheckRollup += ['"$VERCEL_RED"']'; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "acme/app#54: merge state UNSTABLE" "$FAKE/out" && ok "repo without optional checks: UNSTABLE still skipped" || bad "opt_unlisted: $(cat "$FAKE/out")"
+fresh opt_gitleaks; pr 55 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup += [{"__typename":"CheckRun","name":"gitleaks","status":"COMPLETED","conclusion":"FAILURE"}]'; run acme/web
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "UNSTABLE from a non-optional check (gitleaks): refused" || bad "opt_gitleaks: $(cat "$FAKE/out")"
+fresh opt_blocked; pr 56 '.baseRefName = "dev" | .mergeStateStatus = "BLOCKED" | .statusCheckRollup += ['"$VERCEL_RED"']'; run acme/web
+[ ! -f "$FAKE/merged" ] && grep -q "merge state BLOCKED" "$FAKE/out" && ok "optional checks never excuse BLOCKED" || bad "opt_blocked: $(cat "$FAKE/out")"
+fresh opt_one; pr 57 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup += ['"$VERCEL_RED"']'; run "" 57 -R acme/web --sha 0123456
+[ $RC = 0 ] && [ "$(merged 57)" = 1 ] && ok "one PR (session path): optional red merges" || bad "opt_one: $RC $(cat "$FAKE/out")"
 
 echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }

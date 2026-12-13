@@ -16,6 +16,9 @@ Each conf may set
   from     the base a claim is cut from (default: the first of bases)
   builder  an older builder-prompt phrase, group 1 = task id, accepted besides `task <owner/repo>#<id>`
   closes   task: a PR body closing T-N must come from a branch= head with task id N
+  optional check names, comma separated, that never block pr-automerge (T-141: a Vercel preview the git author has
+           no seat for fails on every PR). The UNSTABLE merge state they cause then counts as mergeable when every
+           other check is green; the status= context can never be optional
 Fields are `key=value` split on `|`, so a regex cannot contain `|`.
 A conf that sets CODE_REPO (a tracker routine) must have a GUARD_REPOS entry for that repo in some conf, or this exits 1.
 Its PROD_BRANCH, when set, is added to that entry's bases (after the first), so the promotion PR always gets through.
@@ -48,7 +51,7 @@ CONFS = ENV.get("ROUTINE_CONF_DIR") or (os.path.join(ENV["AGENT_OVERLAY_DIR"], "
                                         if ENV.get("AGENT_OVERLAY_DIR") else "")
 LAPTOP = os.path.expanduser("~/.claude/hooks/routine-policy.json")
 REMOTE = "/opt/agent-rules/hooks/routine-policy.json"
-KEYS = {"bases", "status", "runner", "task", "format", "branch", "from", "builder", "closes"}
+KEYS = {"bases", "status", "runner", "task", "format", "branch", "from", "builder", "closes", "optional"}
 
 
 def conf_lines(path):
@@ -71,12 +74,17 @@ def parse(line, where):
         k, eq, v = f.partition("=")
         if not eq or k not in KEYS or k in p:
             sys.exit(f"routine-policy: {where}: bad or repeated field `{f}` (keys: {', '.join(sorted(KEYS))})")
-        p[k] = v.split() if k == "bases" else v
+        p[k] = v.split() if k == "bases" else v.split(",") if k == "optional" else v
     if not p.get("bases"):
         sys.exit(f"routine-policy: {where}: {repo} needs bases=")
     for v in p["bases"] + [p.get(k) or "x" for k in ("status", "from", "runner")]:
         if not re.fullmatch(r"[\w./-]+", v):
             sys.exit(f"routine-policy: {where}: `{v}` is not a branch or status name (letters, digits, . / _ -)")
+    for v in p.get("optional", []):
+        if not re.fullmatch(r"[\w.:()/-]+(?: [\w.:()/-]+)*", v):
+            sys.exit(f"routine-policy: {where}: optional= `{v}` is not a check name (letters, digits, single spaces, . : ( ) / _ -)")
+    if p.get("status") and p["status"] in p.get("optional", []):
+        sys.exit(f"routine-policy: {where}: status={p['status']} is required, so it cannot also be in optional=")
     if p.get("task", "T-NNN") != "T-NNN":
         sys.exit(f"routine-policy: {where}: task= takes only T-NNN")
     for k in ("branch", "builder"):
