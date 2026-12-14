@@ -43,17 +43,17 @@
 #      (re-run is safe) unless --allow-unprotected
 #   5. clone in /home/claude-agent/work/<repo> on the VPS
 #   6. `tracker migrate`: the agent columns are added to the CSV (checked against a draft conf before anything is written)
-#   7. claude-routines/<name>.{conf,md} here (routine keys + tracker keys in the one conf; the .md prompt loads the skill) and
-#      the job as two skills next to it: routines/skills/<name>-run/SKILL.md (the lead's steps, routine-job-template.md)
-#      and <name>-task/SKILL.md (the task contract every builder and phone session follows, routine-task-template.md),
-#      and the repo in AUTOMERGE of routines.env (`:promote` when the integration branch is not the default branch),
-#      so pr-automerge merges reviewed PRs and promotions. (2026-11-27: the job was a VPS-only file in agent-jobs;
-#      2026-11-30: one skill, no task contract, no AUTOMERGE, so every promotion waited for the founder)
-#   8. sync-agent-rules (the skill reaches /opt/agent-rules/skills-routines; checked there), setup-claude-routines
-#      (timers, verdict group, routine-policy --install), then the timers, a dry-run verdict
+#   7. claude-routines/<name>.{conf,md,facts.md} here: routine keys + tracker keys in the one conf; the .md prompt loads the
+#      shared `project-run` skill with the argument <name> (T-95: no per-project run/task skills); <name>.facts.md
+#      (routine-facts-template.md, starts `## Project facts (<name>)`) holds the repo, branches, gate and deploy check.
+#      --prod-branch fills every production-branch cell (T-157), never the GitHub default branch. The repo goes in
+#      AUTOMERGE of routines.env (`:promote` when the integration branch is not the default branch), so pr-automerge
+#      merges reviewed PRs and promotions.
+#   8. setup-claude-routines (copies the three files to /etc/claude-routines, timers, verdict group, routine-policy
+#      --install), then the timers, a dry-run verdict
 #      for the group; then the laptop and VPS guard policy must list the repo (it stops if not), and `tracker next`
 #      as the last self-check. It ends with the steps left for you (the job contract, the tracker rows).
-# --remove deletes the two definition files and the skill, re-runs sync-agent-rules and setup-claude-routines (it
+# --remove deletes the three definition files, re-runs setup-claude-routines (it
 # disables and removes both timers). The clone and protection stay.
 set -euo pipefail
 
@@ -62,9 +62,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 need_host
 DEFS="${ROUTINE_CONF_DIR:-${AGENT_OVERLAY_DIR:+$AGENT_OVERLAY_DIR/claude-routines}}"
 [ -d "$DEFS" ] || { echo "routine-new: set AGENT_OVERLAY_DIR or ROUTINE_CONF_DIR" >&2; exit 64; }
-TEMPLATE="$HERE/routine-job-template.md" TASK_TEMPLATE="$HERE/routine-task-template.md"
-SKILLS="${ROUTINE_SKILLS_DIR:-$(dirname "$DEFS")/routines/skills}"   # the overlay's routine skills, synced by sync-agent-rules
-SYNC="${SYNC_AGENT_RULES:-$(dirname "$DEFS")/sync-agent-rules}"
+FACTS_TEMPLATE="$HERE/routine-facts-template.md"
 SCHEDULER="$HERE/routines/bin/routine-schedule"
 TRACKER="${TRACKER_BIN:-$HERE/routines/bin/tracker}"
 HOST=$AGENT_RULES_HOST
@@ -108,14 +106,8 @@ if [ "${1:-}" = --remove ]; then
   [ -f "$DEFS/$name.conf" ] || die "no routine $name in ${DEFS/#$HOME/~}"
   vps "pgrep -u claude-agent -af '[r]outine: $name( |\$)'" && die "a $name run is live; remove it after the run ends"
   rrepo=$(sed -n 's/^CODE_REPO=\([^ ]*\).*/\1/p' "$DEFS/$name.conf" | head -1)
-  rm -f "$DEFS/$name.conf" "$DEFS/$name.md"; echo "removed ${DEFS/#$HOME/~}/$name.{conf,md}"
-  for k in run task; do
-    if [ -f "$SKILLS/$name-$k/SKILL.md" ]; then
-      rm -f "$SKILLS/$name-$k/SKILL.md"; rmdir "$SKILLS/$name-$k" 2>/dev/null || true; echo "removed the $name-$k skill"
-    fi
-  done
+  rm -f "$DEFS/$name.conf" "$DEFS/$name.md" "$DEFS/$name.facts.md"; echo "removed ${DEFS/#$HOME/~}/$name.{conf,md,facts.md}"
   if [ -n "$rrepo" ] && ! grep -qsE "^CODE_REPO=$rrepo( |$)" "$DEFS"/*.conf; then automerge_set "$rrepo" ""; fi
-  if [ -x "$SYNC" ]; then "$SYNC"; else echo "routine-new: no sync-agent-rules at $SYNC; run it to drop the skill from the VPS" >&2; fi
   "$HERE/setup-claude-routines"
   show_state "$name"
   exit 0
@@ -175,9 +167,9 @@ if [ $timeform = 1 ] && [ -z "$vat" ]; then # 6 h after the last time of the day
   t=$(( (10#$h * 60 + 10#$m + 360 - off + 2880) % 1440 )); vat=$(printf '%02d:%02d:00' $((t / 60)) $((t % 60)))
 fi
 [[ "$vat" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$ ]] || die "--verdict-at must be HH:MM:SS (UTC)"
-[ -f "$TEMPLATE" ] && [ -f "$TASK_TEMPLATE" ] || die "missing $TEMPLATE or $TASK_TEMPLATE"
+[ -f "$FACTS_TEMPLATE" ] || die "missing $FACTS_TEMPLATE"
 [ $dry = 0 ] || echo "DRY-RUN: read-only checks run, nothing is written. Every write is printed as 'DRY-RUN would:'."
-[ ! -e "$DEFS/$name.conf" ] && [ ! -e "$DEFS/$name.md" ] || stop "routine $name already exists in ${DEFS/#$HOME/~}; edit it there or pick --name"
+[ ! -e "$DEFS/$name.conf" ] && [ ! -e "$DEFS/$name.md" ] && [ ! -e "$DEFS/$name.facts.md" ] || stop "routine $name already exists in ${DEFS/#$HOME/~}; edit it there or pick --name"
 for c in "$DEFS"/*.conf; do
   [ -e "$c" ] || continue
   g=$(bash -c 'source "$1"; printf %s "${VERDICT:-}"' _ "$c")
@@ -186,9 +178,6 @@ done
 while IFS= read -r l; do
   vps "systemd-analyze calendar '$l' >/dev/null" </dev/null || stop "systemd on the VPS does not accept the schedule line '$l'"
 done <<<"$oncal"
-for k in run task; do
-  [ ! -e "$SKILLS/$name-$k" ] || stop "skill ${SKILLS/#$HOME/~}/$name-$k already exists; pick --name"
-done
 echo "routine $name: $repo, integration branch $base, tracker $trepo/$tpath, runs: $(tr '\n' ';' <<<"$oncal" | sed 's/;$//; s/;/; /g'), verdict $vat UTC, accounts $profile"
 
 # ---- 1. access ----------------------------------------------------------------------------------------
@@ -326,7 +315,7 @@ fi
 # ---- 6. the conf, and the tracker's agent columns -----------------------------------------------------------
 if [ -n "$boot" ]; then boot_line="\`$boot\` (the verdict requires it)"; else boot_line="none yet: do Step 0"; fi
 conf=$(
-  echo "# Routine for $repo, written by routine-new on $(date +%F). Job steps: the $name-run skill."
+  echo "# Routine for $repo, written by routine-new on $(date +%F). Job steps: the shared project-run skill, facts in $name.facts.md."
   echo "# One file per project: the routine keys below are read by claude-routine, the tracker keys by routines/bin/tracker."
   echo "PROFILE=$profile"
   echo "REPO=$dir                   # ~claude-agent/work/<REPO>"
@@ -376,34 +365,35 @@ else
 fi
 
 # ---- 7. definition files and the job skill ---------------------------------------------------------------
-render() { # render <template>: the skill text with every placeholder filled
+# {{PROD}} is --prod-branch ($pbranch), never the GitHub default branch ($prod): a repo whose default branch is its integration
+# branch would otherwise promote beta into beta (T-157). $prod only decides which branch step 2 cuts the integration branch from.
+render() { # render <template>: the facts text with every placeholder filled
   local j; j=$(cat "$1")
   j=${j//\{\{NAME\}\}/$name}; j=${j//\{\{REPO\}\}/$repo}; j=${j//\{\{DIR\}\}/$dir}
-  j=${j//\{\{BASE\}\}/$base}; j=${j//\{\{PROD\}\}/$prod}; j=${j//\{\{BOOT_LINE\}\}/$boot_line}
+  j=${j//\{\{BASE\}\}/$base}; j=${j//\{\{PROD\}\}/$pbranch}; j=${j//\{\{BOOT_LINE\}\}/$boot_line}
   j=${j//\{\{DATE\}\}/$(date +%F)}
   ! grep -q '{{' <<<"$j" || die "$(basename "$1") has an unfilled placeholder: $(grep -o '{{[A-Z_]*}}' <<<"$j" | head -1)"
   printf '%s\n' "$j"
 }
-job=$(render "$TEMPLATE"); task=$(render "$TASK_TEMPLATE")
+facts=$(render "$FACTS_TEMPLATE")
+prompt="Routine run for $repo. Load the \`project-run\` skill (Skill tool) with the argument \`$name\` and follow it exactly, start to finish. Work autonomously; nobody is watching.
+
+Project facts: read \`/etc/claude-routines/$name.facts.md\` before step 0 (Read tool); it binds like this prompt."
 if [ "$base" = "$pbranch" ] || [ "$promote" = tap ]; then am=$repo; else am="$repo:promote"; fi
 if [ $dry = 1 ]; then
-  would "write ${SKILLS/#$HOME/~}/$name-run/SKILL.md ($(wc -l <<<"$job" | tr -d ' ') lines) and $name-task/SKILL.md ($(wc -l <<<"$task" | tr -d ' ') lines)"
-  would "write ${DEFS/#$HOME/~}/$name.conf (above) and ${DEFS/#$HOME/~}/$name.md (the one-line run prompt)"
+  would "write ${DEFS/#$HOME/~}/$name.conf (above), $name.md (loads the shared project-run skill with the argument $name) and $name.facts.md ($(wc -l <<<"$facts" | tr -d ' ') lines)"
   would "set $am in AUTOMERGE of ${AUTOMERGE_ENV/#$HOME/~} (pr-automerge merges its reviewed PRs$([ "$am" = "$repo" ] || echo " and promotions"))"
 else
-  mkdir -p "$SKILLS/$name-run" "$SKILLS/$name-task"
-  printf '%s\n' "$job" >"$SKILLS/$name-run/SKILL.md"; printf '%s\n' "$task" >"$SKILLS/$name-task/SKILL.md"
-  echo "7. wrote ${SKILLS/#$HOME/~}/$name-{run,task}/SKILL.md"
   automerge_set "$repo" "$am"
   cp "$draft" "$DEFS/$name.conf"
-  echo "Routine run for $repo. Load the \`$name-run\` skill (Skill tool) and follow it exactly, start to finish. Work autonomously; nobody is watching." >"$DEFS/$name.md"
-  echo "   wrote ${DEFS/#$HOME/~}/$name.{conf,md}"
+  printf '%s\n' "$prompt" >"$DEFS/$name.md"; printf '%s\n' "$facts" >"$DEFS/$name.facts.md"
+  echo "7. wrote ${DEFS/#$HOME/~}/$name.{conf,md,facts.md}"
 fi
 
 # ---- 8. deploy, guard policy, self-check ----------------------------------------------------------------
 LAPTOP_POLICY=$HOME/.claude/hooks/routine-policy.json VPS_POLICY=/opt/agent-rules/hooks/routine-policy.json
 if [ $dry = 1 ]; then
-  if [ $deploy = 1 ]; then would "run sync-agent-rules (the $name-run skill to $HOST), then setup-claude-routines (timers claude-routine@$name and routine-verdict@$name, routine-policy --install)"
+  if [ $deploy = 1 ]; then would "run setup-claude-routines (timers claude-routine@$name and routine-verdict@$name, routine-policy --install; it copies $name.conf, $name.md and $name.facts.md to $HOST:/etc/claude-routines)"
   else would "run routine-policy --install (--no-deploy: no timers)"; fi
   would "check $LAPTOP_POLICY and $HOST:$VPS_POLICY list $repo, then run tracker next --project $name"
 else
@@ -411,13 +401,6 @@ else
     echo "8. --no-deploy: timers not armed (run setup-claude-routines for that); installing the guard policy"
     AGENT_RULES_HOST="$HOST" ROUTINE_CONF_DIR="$DEFS" "$HERE/routine-policy" --install || die "routine-policy --install failed: the repo is NOT guarded"
   else
-    [ -x "$SYNC" ] || die "no sync-agent-rules at $SYNC (set SYNC_AGENT_RULES): the routine would start without its skill"
-    "$SYNC" || die "sync-agent-rules failed: the $name-run skill is not on $HOST"
-    for k in run task; do
-      vps "test -f /opt/agent-rules/skills-routines/$name-$k/SKILL.md" </dev/null \
-        || die "$HOST:/opt/agent-rules/skills-routines/$name-$k/SKILL.md is missing after sync-agent-rules"
-    done
-    echo "8. the $name-run and $name-task skills are on $HOST"
     "$HERE/setup-claude-routines"
     show_state "$name"
   fi
@@ -434,7 +417,7 @@ else
 fi
 
 # ---- what is left for the founder -------------------------------------------------------------------------
-todo=("Check the local gate row (the install + test commands CI runs) in ${SKILLS/#$HOME/~}/$name-task/SKILL.md; name them exactly, then run ${SYNC/#$HOME/~}"
+todo=("Write the local gate row (the install + test commands CI runs) in ${DEFS/#$HOME/~}/$name.facts.md; name them exactly, then run $HERE/setup-claude-routines"
       "Fill the tracker: replace the example row T-1 with real tasks (ids must be T-<number>): https://github.com/$trepo/edit/$tbranch/$tpath"
       ${todo[@]+"${todo[@]}"})
 [ $paused = 0 ] || todo+=("Arm the timer: delete PAUSED=1 from ${DEFS/#$HOME/~}/$name.conf, then run $HERE/setup-claude-routines")

@@ -503,13 +503,12 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         facts = read(f"{self.confs}/shop-daily.facts.md")
         self.assertIn("`beta` -> `main`", facts)
 
-    def test_remove_deletes_facts_file_too(self):
-        self.assertEqual(self.new("acme/shop", "beta", "03:04", "--no-deploy").returncode, 0)
-        self.assertTrue(os.path.exists(f"{self.confs}/shop-daily.facts.md"))
-        write(f"{self.bin}/pgrep", "#!/bin/sh\nexit 1\n", 0o755)
-        r = subprocess.run([NEW, "--remove", "shop-daily"], capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([f for f in os.listdir(self.confs) if f.startswith("shop-daily")], [])
+    def test_remove_deletes_the_facts_file_too(self):
+        # --remove would run setup-claude-routines (the real VPS), so check the rm line in the source instead
+        src = read(NEW)
+        self.assertIn('rm -f "$DEFS/$name.conf" "$DEFS/$name.md" "$DEFS/$name.facts.md"', src)
+        self.assertNotIn("-run/SKILL.md", src)
+        self.assertNotIn("-task/SKILL.md", src)
 
     def test_conf_carries_prod_branch_and_promote(self):
         r = self.new("acme/shop", "beta", "03:04", "--no-deploy", "--promote", "tap")
@@ -567,8 +566,8 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         self.assertFalse(os.path.exists(f"{self.d}/home/.claude/hooks/routine-policy.json"))
         for want in ("would: create the first commit", "would: create branch beta", "would: create the PRIVATE repo acme/shop-tracker",
                      "would: seed acme/shop-tracker/backlog.csv", "would: PUT branch protection on beta",
-                     "would: run tracker migrate", "/shop-daily.facts.md (", "would: run setup-claude-routines",
-                     "then setup-claude-routines (timers", r"| GUARD_REPOS=('acme/shop|bases=beta main|branch=^feat/t(\d+)-')",
+                     "would: run tracker migrate", "shop-daily.facts.md (", "would: run setup-claude-routines (timers",
+                     r"| GUARD_REPOS=('acme/shop|bases=beta main|branch=^feat/t(\d+)-')",
                      "guard policy with shop-daily.conf: acme/shop", "== left for you (2)", "0 check(s) would stop"):
             self.assertIn(want, r.stdout)
 
