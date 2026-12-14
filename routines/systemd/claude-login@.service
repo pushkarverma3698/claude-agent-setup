@@ -1,0 +1,20 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# One instance per connection to claude-login.socket: routines/bin/claude-login, stdin and stdout are the socket.
+[Unit]
+Description=Claude account sign-in (one connection)
+
+[Service]
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/claude-login
+StandardInput=socket
+StandardOutput=socket
+# stderr is the journal: profile, event and reason only, never the code, the URL, a token or an email.
+StandardError=journal
+# The login has its own 10-minute limit; this ends anything stuck past it.
+RuntimeMaxSec=720
+# SIGTERM to the script, which ends its claude child and removes its temp dir; SIGKILL for whatever is left in the cgroup.
+KillMode=mixed
+TimeoutStopSec=10
+# No NoNewPrivileges: the script runs `sudo -n systemctl restart claude-remote@...` after a sign-in.
