@@ -102,4 +102,10 @@ git -C "$T/setup.work" rm -q fail; git -C "$T/setup.work" commit -qm fix; git -C
 run
 [ "$RC" = 0 ] && [ "$(cat "$T/state/last")" = "$(sha setup) $(sha scripts)" ] && [ ! -e "$T/state/notified" ] && ok "fix deploys and clears the failure" || { bad "recovery (rc=$RC)"; cat "$T/out"; }
 
+# 7. T-154: a deploy that installs a new routine-autodeploy ran the old one; the new script deploys once more, then rests.
+cp "$AD" "$T/ad-new"; echo "# new version" >>"$T/ad-new"; n0=$(installs)
+bash "$T/ad-new" >"$T/out" 2>&1; r1=$?; bash "$T/ad-new" >"$T/out2" 2>&1; r2=$?
+[ "$r1" = 0 ] && [ "$r2" = 0 ] && [ "$(installs)" = $((n0+1)) ] && grep -q '^deployed' "$T/out" && ! grep -q deployed "$T/out2" \
+  && ok "a changed autodeploy script redeploys once" || { bad "self-update ($r1/$r2)"; cat "$T/out" "$T/out2"; }
+
 [ "$fails" = 0 ] && echo "all routine-autodeploy tests passed" || { echo "$fails failed"; exit 1; }
