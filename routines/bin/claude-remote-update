@@ -1,6 +1,7 @@
 #!/bin/bash
 # Nightly: update the native claude, then restart a Remote Control server only when it runs an
-# older binary and has no session under it. Written by setup-claude-remote; edit it there.
+# older binary, or started before its account was last signed in (claude-login), and has no session under it. Then restart a claude-bgd daemon that started before its account's token was
+# installed, when it has no run: it works on the login until that ends, and then every run dies (2026-12-14, main, 2 days).
 set -uo pipefail
 sudo -u claude-agent -H /home/claude-agent/.local/bin/claude update || echo "claude update failed; restarting nothing new"
 cur=$(readlink -f /home/claude-agent/.local/bin/claude)
@@ -8,7 +9,21 @@ for u in $(systemctl list-units 'claude-remote@*' --state=active --no-legend --p
   m=$(systemctl show -p MainPID --value "$u"); srv=$(pgrep -P "$m" | head -1)
   [ -n "$srv" ] || continue
   exe=$(readlink -f "/proc/$srv/exe")
-  if [ "$exe" = "$cur" ]; then echo "$u: current"; continue; fi
+  p=${u#claude-remote@}; p=${p%%:*}
+  signed=$(stat -c %Y "${CLAUDE_LOGIN_STATE:-/home/claude-agent/.local/state/claude-login}/$p" 2>/dev/null || echo 0)
+  since=$(date -d "$(systemctl show -p ActiveEnterTimestamp --value "$u")" +%s 2>/dev/null || echo "$signed")
+  if [ "$exe" = "$cur" ] && [ "$since" -ge "$signed" ]; then echo "$u: current"; continue; fi
   if pgrep -P "$srv" >/dev/null; then echo "$u: outdated but busy, next night"; continue; fi
   echo "$u: restarting onto $cur"; systemctl restart "$u"
+done
+for p in main alt alt2; do
+  u=claude-bgd@$p
+  [ -s "${CLAUDE_TOKEN_DIR:-/etc/claude-tokens}/$p" ] && systemctl is-active -q "$u" || continue
+  # the pid comes from the daemon itself: after a self-update it is a successor, no longer the wrapper's child
+  st=$(sudo -u claude-agent -H bash -c 'source /usr/local/bin/claude-profile-env "$1" && "$claude" daemon status' _ "$p" 2>/dev/null)
+  d=$(sed -n 's/^pid: *\([0-9][0-9]*\) *$/\1/p' <<<"$st" | head -1)
+  e=$(tr '\0' '\n' <"${REMOTE_UPDATE_PROC:-/proc}/${d:-none}/environ" 2>/dev/null) || { echo "$u: no daemon answered, left alone"; continue; }
+  if grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' <<<"$e"; then echo "$u: has its token"; continue; fi
+  if ! grep -q 'bg workers: *0 running.*, 0 in roster' <<<"$st"; then echo "$u: no token loaded but busy, next night"; continue; fi
+  echo "$u: restarting to load its token"; systemctl restart "$u"
 done

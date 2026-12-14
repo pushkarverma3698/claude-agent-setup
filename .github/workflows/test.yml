@@ -40,6 +40,7 @@ jobs:
       - run: bash routines/tests/test-routine-sweep.sh
       - run: python3 routines/tests/test_runs.py
       - run: python3 routines/tests/test_routine_dispatch.py
+      - run: python3 routines/tests/test_claude_login.py
       - run: bash routines/tests/test-account-check.sh
       - run: bash routines/tests/test-routine-worktree-mirror.sh
       - run: bash routines/tests/test-routine-worktree-hooks.sh
@@ -54,6 +55,8 @@ jobs:
       - run: bash routines/tests/test-budgets.sh
       - run: bash routines/tests/test-after-start.sh
       - run: bash routines/tests/test-routine-weekly.sh
+      - run: bash routines/tests/test-routine-daily.sh
+      - run: bash routines/tests/test-claude-token.sh
       - run: bash routines/tests/test-claude-stuck.sh
       - run: bash routines/tests/test-session-reaper.sh
       - run: bash routines/tests/test-harness-selftest.sh

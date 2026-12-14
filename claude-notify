@@ -1,5 +1,5 @@
 #!/bin/bash
-# claude-notify [--html] [--buttons <file>] "<text>"   (or the text on stdin)
+# claude-notify [--html] [--buttons <file>] [--file <path>] "<text>"   (or the text on stdin)
 # Sends a Telegram message to the founder from the VPS. Used by claude-routine (started /
 # not-started) and by routine sessions (what they picked, final report).
 #   (default)         plain text, exactly as before.
@@ -7,6 +7,7 @@
 #                     with `claude-notify --escape "<text>"` (& < > only) or notify_escape when sourced.
 #   --buttons <file>  inline URL buttons: one `Label|https://url` per line, a blank line starts a new row.
 #                     Lines without a pipe or without an http(s) URL are skipped. Buttons ride on the last part.
+#   --file <path>     send that file as a document with the text as its caption (Telegram: caption 1024 characters, file 50 MB).
 #   --escape <text>   print <text> HTML-escaped and exit (no network).
 # Over 4096 characters the message is split at line breaks only, never inside a tag or entity; in --html
 # mode tags still open at a split are closed and reopened in the next part.
@@ -113,15 +114,16 @@ finally: os.close(fd)
 }
 [ -n "${CLAUDE_NOTIFY_LIB:-}" ] && return 0 2>/dev/null
 
-html=0; buttons_file=""
+html=0; buttons_file=""; file=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --html) html=1; shift ;;
     --buttons) buttons_file=${2:-}; shift 2 2>/dev/null || shift ;;
+    --file) file=${2:-}; [ -r "$file" ] || { echo "claude-notify: cannot read file '$file' (nothing sent)" >&2; exit 0; }; shift 2 ;;
     --escape) shift; notify_escape "${*:-$(cat)}"; exit 0 ;;
     --) shift; break ;;
     # A session probing usage sent "--help" to the founder's Telegram (2026-11-27): print the header, send nothing.
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --*) echo "claude-notify: unknown option $1 (nothing sent; see claude-notify --help)" >&2; exit 0 ;;
     *) break ;;
   esac
@@ -171,7 +173,12 @@ send() { # send <text> [reply_markup]
     echo "claude-notify: Telegram refused or unreachable: ${out//$token/***}" | cut -c1-300 >&2
   fi
 }
-if [ "$html" = 1 ]; then
+if [ -n "$file" ]; then
+  parts=1
+  out=$(printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$token" | curl -sS --max-time 90 -K - --form-string "chat_id=$chat" --form-string "caption=${text:0:1024}" -F "document=@\"$file\"" 2>&1) || true
+  if [[ "$out" == *'"ok":true'* ]]; then sent=1; echo sent
+  else err=$(printf '%s' "${out//$token/***}" | tr '\n' ' ' | cut -c1-300); echo "claude-notify: Telegram refused the file or is unreachable: $err" >&2; fi
+elif [ "$html" = 1 ]; then
   dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
   printf '%s' "$text" | notify_split "$dir" 4000
   last=$(ls "$dir" | tail -1)

@@ -93,12 +93,16 @@ class Ledger(unittest.TestCase):
             "blocked:needs-you": dict(state="blocked", needs="restart the Mac worker"),
             "failed:error": dict(state="failed", detail="API Error: 500"),
             "failed:auth": dict(state="failed", detail="OAuth token has expired"),
+            # the platform's words on 2026-12-14; read as needs-you, the dispatcher kept picking the dead account
+            "blocked:login ": dict(state="blocked", needs="Login reached its time limit · Please run /login"),
+            "blocked:login  ": dict(state="blocked", detail="Login reached its time limit"),
+            "failed:auth ": dict(state="failed", detail="Login expired"),
             "failed:stalled": dict(state="working", idle=600, detail="starting…"),
         }
         for i, (want, job) in enumerate(cases.items()):
             with self.subTest(want):
                 row = self.result_of(f"j{i}", **job)
-                self.assertEqual(row["result"], want)
+                self.assertEqual(row["result"], want.strip())
                 self.assertIsNotNone(row["end"])
 
     def test_expired_login_message_is_a_login_block_not_needs_you(self):

@@ -64,8 +64,8 @@ printf 'X|javascript:alert(1)\n' >"$T/b3.txt"
 eq "buttons: non-http url rejected" "$(notify_buttons_json "$T/b3.txt")" ""
 
 # Options that are not text never reach Telegram (no env file is read before they exit)
-eq "--help prints usage" "$(./claude-notify --help 2>&1 | head -1)" 'claude-notify [--html] [--buttons <file>] "<text>"   (or the text on stdin)'
-eq "-h prints usage" "$(./claude-notify -h 2>&1 | head -1)" 'claude-notify [--html] [--buttons <file>] "<text>"   (or the text on stdin)'
+eq "--help prints usage" "$(./claude-notify --help 2>&1 | head -1)" 'claude-notify [--html] [--buttons <file>] [--file <path>] "<text>"   (or the text on stdin)'
+eq "-h prints usage" "$(./claude-notify -h 2>&1 | head -1)" 'claude-notify [--html] [--buttons <file>] [--file <path>] "<text>"   (or the text on stdin)'
 eq "unknown option: nothing sent" "$(./claude-notify --bogus x 2>&1)" 'claude-notify: unknown option --bogus (nothing sent; see claude-notify --help)'
 
 # Send log (2026-11-30): one JSON line per message in $TELEGRAM_LOG_DIR/notify-<user>.jsonl, with a fake curl (no network).
@@ -87,6 +87,14 @@ printf 'Open|https://x.test/1\n' >"$T/b4.txt"
 eq "log: session src inside Claude" "$(lastf src)" session
 eq "log: html flag" "$(lastf html)" True
 eq "log: buttons kept" "$(lastf buttons)" "[['Open', 'https://x.test/1']]"
+printf '#!/bin/bash\ncat >"%s/cfg"; printf "%%s\\n" "$@" >"%s/args"; echo "{\\"ok\\":true}"\n' "$T" "$T" >"$T/bin/curl"
+echo pdf >"$T/a report.pdf"
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --file "$T/a report.pdf" 'the caption' 2>&1)
+eq "file: sent as one document" "$out/$(grep -c sendDocument "$T/cfg")" sent/1
+eq "file: caption and path" "$(grep -E '^(caption|document)=' "$T/args" | tr '\n' ' ')" "caption=the caption document=@\"$T/a report.pdf\" "
+eq "file: token not in the arguments" "$(grep -c tok123 "$T/args")" 0
+eq "file: unreadable file sends nothing" "$(PATH="$T/bin:$PATH" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --file "$T/nope.pdf" x 2>/dev/null)" ""
+printf '#!/bin/bash\ncat >/dev/null; [ -e "%s/refuse" ] && echo "{\\"ok\\":false,\\"description\\":\\"Bad Request\\"}" || echo "{\\"ok\\":true}"\n' "$T" >"$T/bin/curl"
 : >"$T/refuse"
 out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify 'refused one' 2>/dev/null)
 eq "log: refused send prints nothing" "$out" ""

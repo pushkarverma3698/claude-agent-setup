@@ -22,7 +22,7 @@ import hashlib, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) limit", re.I)
-LOGIN = re.compile(r"blocked:login|failed:auth|/login|login reached its time limit", re.I)  # checked before QUESTION
+LOGIN = re.compile(r"blocked:login|failed:auth|/login|login (?:has )?(?:reached|expired|ended)", re.I)  # checked before QUESTION
 QUESTION = re.compile(r"blocked:(needs-you|approval)\b", re.I)  # free text, so no class below applies
 CLASSES = [  # (class or template with \1, pattern)
     (r"guard-deny:\1", r"BLOCKED by ([a-z0-9-]+)"),

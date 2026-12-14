@@ -69,6 +69,8 @@
 #     claude-clutter-clean.timer        daily 03:40: caches, old builds, stale worktrees and review checkouts (claude-clutter-clean)
 #     claude-disk-guard.timer           every 10 min: below DISK_MIN_FREE_GB free on / (default 10), prune docker build cache,
 #                                       then unused images older than 72h, then the npm cache (2026-12-01: / hit 11 MB free)
+#     claude-login.socket               /run/claude-login.sock (group users, 0660): the jobs bot's /login sends one JSON line per
+#                                       connection; claude-login@.service runs routines/bin/claude-login as claude-agent
 #     claude-remote-update.timer        nightly: claude update, then restart only idle, outdated Remote Control servers
 #     claude-session-reaper.timer       every 5 min: stop Remote Control sessions with no transcript write for IDLE_HOURS,
 #                                       and routine runs done or blocked with none for ROUTINE_IDLE_MIN (default 30)
@@ -90,6 +92,8 @@
 #     routine-dispatch.timer            every 10 min: routines/bin/routine-dispatch starts DISPATCH=1 routines with ready rows
 #     account-check.timer               daily 01:07 UTC: routines/bin/account-check, one line per account into the journal and ledger
 #     routine-weekly.timer              Mondays 01:23 UTC (07:00 IST): routines/bin/routine-weekly, one review Telegram (T-64)
+#     routine-daily.timer               daily 19:00 IST: routines/bin/routine-daily, a PDF of the day's finished work in plain words for the
+#                                       projects in routines.env DAILY_PROJECTS (unset = sends nothing)
 #     routine-autodeploy.timer          every 5 min: routines/bin/routine-autodeploy compares origin/main of this repo and of the
 #                                       overlay with the last good deploy and, when either moved, runs this script ON the VPS
 #                                       (AGENT_RULES_HOST=local) from its own clean checkouts. After one manual run here, a merge
@@ -246,6 +250,8 @@ for f in "$r"/bin/*; do
   n=$(basename "$f"); m=755; [ "$n" = claude-profile-env ] && m=644
   put "$m" "/usr/local/bin/$n" "$f"
 done
+# A changed socket unit only takes effect on a restart of the socket; remember that before the copy below overwrites it.
+sock_changed=0; cmp -s "$r/systemd/claude-login.socket" /etc/systemd/system/claude-login.socket || sock_changed=1
 for f in "$r"/systemd/*; do put 644 "/etc/systemd/system/$(basename "$f")" "$f"; done
 [ ! -d /etc/needrestart/conf.d ] || put 644 /etc/needrestart/conf.d/claude.conf "$r/needrestart/claude.conf"   # never restart claude-* units
 # Retired 2026-10-31: the nightly claude-bgd-update restart. The wrapper lets the daemon upgrade itself in
@@ -340,9 +346,16 @@ for u in claude-routine-resume.timer claude-routine-resume.service; do
 done
 systemctl daemon-reload
 systemctl enable --now routine-sweep.timer >/dev/null 2>&1
+# The sign-in socket for the jobs bot (routines/bin/claude-login). Not a timer: arm() does not apply.
+systemctl enable claude-login.socket >/dev/null 2>&1
+if [ "$sock_changed" = 1 ] && systemctl is-active -q claude-login.socket; then
+  systemctl restart claude-login.socket; echo "  claude-login.socket restarted (unit changed)"
+else
+  systemctl start claude-login.socket; echo "  claude-login.socket listening"
+fi
 # VPS housekeeping timers, moved into git 2026-11-02 (they were enabled on the VPS before; arm = enable, and start with the
 # stamp at now, so a re-install never fires a catch-up run). Their files come from routines/bin and routines/systemd above.
-for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge pr-watch decision-worker routine-autodeploy routine-dispatch account-check routine-weekly; do arm "$t.timer"; done
+for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge pr-watch decision-worker routine-autodeploy routine-dispatch account-check routine-weekly routine-daily; do arm "$t.timer"; done
 for t in ${OVERLAY_TIMERS:-}; do arm "$t"; echo "  $t (overlay) next: $(systemctl show -p NextElapseUSecRealtime --value "$t")"; done
 echo "  routine-sweep.timer next: $(systemctl show -p NextElapseUSecRealtime --value routine-sweep.timer)"
 settle() { # settle <timer unit> <paused 0|1> <routine name>: arm the timer, or with PAUSED=1 stop and disable it (the drop-in stays)
