@@ -14,15 +14,16 @@ once. For each class:
 Nothing is sent to Telegram; the cards reach the founder in the Monday review.
 Expected events are not failures and are dropped: an account at its usage limit (the dispatcher moves on, T-92/T-98),
 and a run that ends on a question for the founder (blocked:needs-you|approval; the digest carries it, T-113), unless its
-text is a known failure such as an expired login (T-142).
+text is an expired login (T-142). A question is free text, so the other classes are not tried on it.
 Env (tests): FAILURE_STATE, FAILURE_TRACKER (tracker command), FAILURE_NOW (epoch).
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
 import hashlib, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
-IGNORE = re.compile(r"failed:limit|usage limit|out of (extra )?usage|hit (your|the) limit", re.I)
-QUESTION = re.compile(r"blocked:(needs-you|approval)\b", re.I)  # dropped only when no class below matches
+IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) limit", re.I)
+LOGIN = re.compile(r"blocked:login|failed:auth|/login|login reached its time limit", re.I)  # checked before QUESTION
+QUESTION = re.compile(r"blocked:(needs-you|approval)\b", re.I)  # free text, so no class below applies
 CLASSES = [  # (class or template with \1, pattern)
     (r"guard-deny:\1", r"BLOCKED by ([a-z0-9-]+)"),
     ("guard-deny:permission", r"Permission to use .* (has been )?denied"),
@@ -30,8 +31,7 @@ CLASSES = [  # (class or template with \1, pattern)
     ("gh-quota", r"API rate limit|secondary rate limit|rate limit exceeded|gh.*quota"),
     ("commitlint", r"commitlint"),
     ("apify-token", r"apify"),
-    ("auth-expired", r"failed:auth|blocked:login|signed out|not logged in|run /login|login (reached its time limit|required|expired)|"
-                     r"401|invalid (api )?(key|token)|token (has )?expired"),
+    ("auth-expired", r"signed out|not logged in|\b401\b|invalid (api )?(key|token)|token (has )?expired"),
     ("probe", r"probe|no (claude )?account .*answered|skipp(ing|ed) .*account"),
     ("dirty-clone", r"dirty|uncommitted changes|refus\w+ .*clone"),
     (r"ci-red:\1", r"CI red: ([A-Za-z0-9 _./-]+?)(?: on | \(|$)"),
@@ -51,11 +51,15 @@ def slug(s):
 def classify(line):
     if IGNORE.search(line):
         return None
+    if LOGIN.search(line):
+        return "auth-expired"
+    if QUESTION.search(line):
+        return None
     for name, pat in CLASSES:
         m = re.search(pat, line, re.I)
         if m:
             return name.replace("\\1", slug(m.group(1))) if "\\1" in name else name
-    return None if QUESTION.search(line) else "unclassified"
+    return "unclassified"
 
 
 def when(line, now):

@@ -27,6 +27,10 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "run-git|2026-12-12T02:45:13 supervisor failed:git: routine-worktree: mirror fetch failed: error: fetching ref" \
          "run-stalled|2026-12-13T17:04:08 agent-setup failed:stalled: Showing related cards T-122 and T-116" \
          "run-start|2026-12-09T00:13:22 agent-setup failed:start: " \
+         "ignored|2026-12-14T01:00:00 bh blocked:needs-you: is login required on checkout?" \
+         "ignored|2026-12-14T01:00:00 bh blocked:needs-you: main promotion PR blocked by guard; PR #1401 needs your review" \
+         "ignored|2026-12-14T01:00:00 bh blocked:limit: hit the weekly limit" \
+         "run-oom|2026-12-09T13:13:42 bh-morning failed:oom: PR #238 review findings sent" \
          "unclassified|something odd happened"; do
   want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"
 done

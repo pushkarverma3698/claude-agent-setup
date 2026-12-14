@@ -108,6 +108,7 @@ class Ledger(unittest.TestCase):
                 "blocked:login": dict(state="blocked", needs="Login reached its time limit"),
                 "failed:auth": dict(state="failed", detail="Login reached its time limit"),
                 "blocked:needs-you": dict(state="blocked", needs="pick a time limit for the refund window"),
+                "blocked:approval": dict(state="blocked", needs="is login required for guest checkout? need your decision"),
         }.items()):
             with self.subTest(want):
                 self.assertEqual(self.result_of(f"t142-{i}", **job)["result"], want)
