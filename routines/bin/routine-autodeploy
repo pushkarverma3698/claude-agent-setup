@@ -72,8 +72,11 @@ new_b=$(sync_repo scripts "$SCRIPTS_URL")
 [ -n "$new_a" ] && [ -n "$new_b" ] || { echo "routine-autodeploy: could not read origin/$BRANCH of both repos" >&2; exit 1; }
 pair="$new_a $new_b"
 last=$(cat "$DIR/last" 2>/dev/null || true)
-# The HEAD-moved check: nothing to do while both heads are what was last deployed.
-if [ "$pair" = "$last" ]; then
+# This script's own hash: a deploy that installs a new routine-autodeploy ran the old one, so the new one's steps
+# (T-154: the hooks install) waited for the next merge. A changed script deploys once more on the next tick.
+self=$(sha256sum "$0" 2>/dev/null || shasum -a 256 "$0"); self=${self%% *}
+# The HEAD-moved check: nothing to do while both heads are what was last deployed, by this same script.
+if [ "$pair" = "$last" ] && [ "$self" = "$(cat "$DIR/last-script" 2>/dev/null || true)" ]; then
   [ "$DRY" = 0 ] || echo "routine-autodeploy: up to date (${new_a:0:8} ${new_b:0:8})"
   exit 0
 fi
@@ -127,6 +130,7 @@ if AGENT_RULES_HOST=local AGENT_OVERLAY_DIR="$OVERLAY" NOTIFY_ENV_SRC= AGENT_SET
      "$DIR/claude-agent-setup/setup-claude-routines" >"$log" 2>&1 && sync_skills >>"$log" 2>&1 \
      && sync_hooks >>"$log" 2>&1 && sync_global_skills >>"$log" 2>&1; then
   printf '%s\n' "$pair" >"$DIR/last.new" && mv "$DIR/last.new" "$DIR/last"
+  printf '%s\n' "$self" >"$DIR/last-script"
   rm -f "$DIR/notified"
   echo "deployed ${new_a:0:8} ${new_b:0:8}"
   exit 0
