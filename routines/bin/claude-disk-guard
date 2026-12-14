@@ -6,8 +6,8 @@
 # (routines.env, default 10), frees regenerable data in order until it is back above: all docker build
 # cache, then images no container uses that are older than 72h, then the npm cache, then finished build worktrees
 # (2026-12-14: 27 client worktrees at 0.7-1.2G each left 2.6G free; the daily sweep waits 2 days). A worktree goes only
-# when `worktree-holds --clean` says everything in it is on GitHub, no process runs in it and nothing in it changed for
-# WT_IDLE_MIN minutes (default 180). It never touches volumes, or running or stopped containers' images.
+# when `worktree-holds --clean` says everything in it is on GitHub, its ignored files are only build output (a .env keeps
+# it), no process runs in it and nothing in it changed for WT_IDLE_MIN minutes (default 180). It never touches volumes, or running or stopped containers' images.
 # --dry-run (or DRY_RUN=1): print free space and what would run, change nothing.
 set -uo pipefail
 e=${DISK_GUARD_ENV:-/etc/claude-routines/routines.env}; [ -r "$e" ] && . "$e"   # optional: DISK_MIN_FREE_GB
@@ -32,11 +32,17 @@ fi
 step "npm cache" sudo -u claude-agent -i npm cache clean --force
 # finished_worktrees: remove them oldest first, stopping once above the threshold.
 finished_worktrees() {
-  local w c A="sudo -H -u claude-agent"
+  local w c used ignored A="sudo -H -u claude-agent"
+  local built='^(.*/)?(node_modules|\.next|\.turbo|\.husky/_|dist|build|coverage|__pycache__)/$|(^|/)(next-env\.d\.ts|[^/]*\.tsbuildinfo)$'
+  SECONDS=0
   while IFS= read -r w; do
-    [ "$(free_mb)" -lt "$min" ] || return 0
+    [ "$(free_mb)" -lt "$min" ] && [ $SECONDS -lt 900 ] || return 0   # the next run, 10 min later, goes on
     [ -z "$(find "$w" -path '*/node_modules' -prune -o -newermt "-${WT_IDLE_MIN:-180} minutes" -print -quit)" ] || continue
-    ! readlink "${DISK_GUARD_PROC:-/proc}"/[0-9]*/cwd 2>/dev/null | grep -qE "^$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$w")(/|\$)" || continue
+    # captured first: in a pipe, one process that just ended (readlink exits 1) would read as "not in use"
+    used=$(readlink "${DISK_GUARD_PROC:-/proc}"/[0-9]*/cwd 2>/dev/null || true)
+    [[ $'\n'"$used"$'\n' != *$'\n'"$w"[$'\n'/]* ]] || continue
+    ignored=$($A git -C "$w" status --porcelain --ignored 2>/dev/null </dev/null) || continue
+    [ -z "$(sed -n 's/^!! //p' <<<"$ignored" | grep -vE "$built")" ] || continue
     $A /usr/local/bin/worktree-holds --clean "$w" >/dev/null 2>&1 </dev/null || continue
     c=$($A git -C "$w" rev-parse --path-format=absolute --git-common-dir 2>/dev/null </dev/null) || continue
     $A git -C "${c%/.git}" worktree remove "$w" >/dev/null 2>&1 </dev/null && echo "disk-guard: removed finished worktree $w" >&3

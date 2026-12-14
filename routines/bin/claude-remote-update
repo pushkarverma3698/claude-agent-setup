@@ -16,10 +16,11 @@ done
 for p in main alt alt2; do
   u=claude-bgd@$p
   [ -s "${CLAUDE_TOKEN_DIR:-/etc/claude-tokens}/$p" ] && systemctl is-active -q "$u" || continue
-  d=$(pgrep -P "$(systemctl show -p MainPID --value "$u")" -f 'daemon run' | head -1)
-  [ -n "$d" ] && e=$(tr '\0' '\n' <"${REMOTE_UPDATE_PROC:-/proc}/$d/environ") || continue
-  if grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' <<<"$e"; then echo "$u: has its token"; continue; fi
+  # the pid comes from the daemon itself: after a self-update it is a successor, no longer the wrapper's child
   st=$(sudo -u claude-agent -H bash -c 'source /usr/local/bin/claude-profile-env "$1" && "$claude" daemon status' _ "$p" 2>/dev/null)
-  if ! grep -q 'bg workers: *0 running' <<<"$st"; then echo "$u: no token loaded but busy, next night"; continue; fi
+  d=$(sed -n 's/^pid: *\([0-9][0-9]*\) *$/\1/p' <<<"$st" | head -1)
+  e=$(tr '\0' '\n' <"${REMOTE_UPDATE_PROC:-/proc}/${d:-none}/environ" 2>/dev/null) || { echo "$u: no daemon answered, left alone"; continue; }
+  if grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' <<<"$e"; then echo "$u: has its token"; continue; fi
+  if ! grep -q 'bg workers: *0 running.*, 0 in roster' <<<"$st"; then echo "$u: no token loaded but busy, next night"; continue; fi
   echo "$u: restarting to load its token"; systemctl restart "$u"
 done

@@ -14,7 +14,7 @@ A model then rewords those facts for someone who does not code. It returns ids w
 in the facts is thrown away; anything it left out is counted in a "+N more" line. No usable answer from any account: the cleaned
 titles are sent instead. A repo or tracker that could not be read is named in the message, never shown as "nothing done".
 
-Config: routines.env DAILY_PROJECTS="Name One,Name Two" (the PROJ_<routine> names); per conf CODE_REPO, PROD_BRANCH, PAUSED.
+Config: routines.env DAILY_PROJECTS="Name One,Name Two" (the PROJ_<routine> names); per conf CODE_REPO, BASE, PROD_BRANCH, TRACKER_*.
 Env for tests: ROUTINE_CONF_DIR, DAILY_STATE, DAILY_GH, DAILY_TRACKER, DAILY_NOTIFY, DAILY_MODEL_CMD, DAILY_NOW.
 Exit 1 when Telegram did not answer "sent"; the window then stays open and the next run covers it.
 """
@@ -34,6 +34,7 @@ TRACKER = os.environ.get("DAILY_TRACKER") or "tracker"
 NOTIFY = os.environ.get("DAILY_NOTIFY") or "/usr/local/bin/claude-notify"
 PROFILE_ENV = "/usr/local/bin/claude-profile-env"
 MAX_WINDOW = dt.timedelta(days=4)      # a long outage must not turn into a report nobody can read
+LAG = dt.timedelta(minutes=10)         # GitHub's search index runs behind; a PR merged in these minutes is in the next report
 MAX_DONE, MAX_SIDE = 8, 3
 SKIP_TITLE = re.compile(r"^(?:chore|docs)\(claim\)|^chore(?:\([^)]*\))?: integrate \d+|^merge (?:branch|remote)", re.I)
 PREFIX = re.compile(r"^\w+(?:\([^)]*\))?!?:\s*")
@@ -67,7 +68,7 @@ def shell_vars(path, pattern):
 def run_json(cmd):
     """The command's JSON, or None when it failed: the caller must say "could not read", never "nothing"."""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         return json.loads(p.stdout) if p.returncode == 0 else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -96,7 +97,7 @@ def deploy_result(repo, branch, since):
 
 
 def collect(project, confs, since, until):
-    f = {"done": [], "released": [], "doing": [], "blocked": [], "unread": []}
+    f = {"done": [], "released": [], "doing": [], "blocked": [], "unread": [], "total": {}}
     trackers = set()   # two routines can share one tracker file; its rows count once
     for name, c in confs:
         repo, short = c.get("CODE_REPO") or "", (c.get("CODE_REPO") or "").split("/")[-1]
@@ -104,6 +105,8 @@ def collect(project, confs, since, until):
                         "--json", "number,title,body,mergedAt,baseRefName,author"])
         if prs is None:
             f["unread"].append(short)
+        elif len(prs) == 200:
+            f["unread"].append(f"all of {short} (over 200 merges)")
         for p in prs or []:
             at = parse(p.get("mergedAt"))
             if not at or not since <= at < until or (p.get("author") or {}).get("is_bot"):
@@ -128,9 +131,8 @@ def collect(project, confs, since, until):
                 f["blocked"].append(dict(item, detail=re.sub(r"\s+", " ", r.get("blocker") or "")[:300], at=r.get("asked") or ""))
     f["doing"].sort(key=lambda x: x.pop("at"), reverse=True)
     f["blocked"].sort(key=lambda x: x.pop("at") or "9")
-    f["doing"] = f["doing"][:MAX_SIDE]
-    f["blocked_total"] = len(f["blocked"])
-    f["blocked"] = f["blocked"][:MAX_SIDE]
+    f["total"] = {k: len(f[k]) for k in ("doing", "blocked")}
+    f["doing"], f["blocked"] = f["doing"][:MAX_SIDE], f["blocked"][:MAX_SIDE]
     newest = {}
     for r in f["released"]:
         newest[r["repo"]] = max(newest.get(r["repo"], r), r, key=lambda x: x["at"])
@@ -188,9 +190,16 @@ def lines_for(facts, answer, limit):
     return out, len(known) - len(used)
 
 
-def render(facts, answer, until, tz):
+DEPLOY = {"success": "released, and the deploy succeeded", "running": "released, the deploy is still running", "failure": "released, but the deploy FAILED",
+          None: "merged for release; I could not check the deploy", "": "merged for release; no deploy has run for it"}
+
+
+def render(facts, answer, since, until, tz, missing=()):
     day = until.astimezone(tz)
     msg = [f"Daily report, {day.strftime('%a')} {day.day} {day.strftime('%b')}"]
+    if until - since > dt.timedelta(hours=30):
+        msg[0] += f" (covers the last {(until - since).total_seconds() / 86400:.1f} days)"
+    msg += [f"No project setup found for: {', '.join(missing)}"] if missing else []
     for project, f in facts.items():
         a = (answer or {}).get(project)
         a = a if isinstance(a, dict) else {}
@@ -201,13 +210,11 @@ def render(facts, answer, until, tz):
         done, rest = lines_for(f["done"], a.get("done"), MAX_DONE)
         msg += [f"• {t}" for t in done] + ([f"• +{rest} more"] if rest else [])
         for r in f["released"]:
-            end = {"success": "released, and the deploy succeeded", "running": "released, deploy still running",
-                   None: "merged for release; I could not check the deploy",
-                   "": "merged for release; no deploy ran, so nothing changed on a live site"}.get(r["deploy"], "released, but the deploy FAILED")
+            end = DEPLOY.get(r["deploy"]) or f"released, deploy ended as {r['deploy']}"
             msg.append(f"Release: {r['short']} {end}")
         for key, head in (("doing", "In progress"), ("blocked", "Blocked")):
             side, _ = lines_for(f[key], a.get(key), MAX_SIDE)
-            more = f.get("blocked_total", 0) - len(f["blocked"]) if key == "blocked" else 0
+            more = f["total"].get(key, 0) - len(f[key])
             if side:
                 msg += [f"{head}:"] + [f"• {t}" for t in side] + ([f"• +{more} more"] if more else [])
     return "\n".join(msg)
@@ -221,7 +228,7 @@ def main():
     if not wanted:
         print("routine-daily: DAILY_PROJECTS is not set in routines.env, nothing to report")
         return 0
-    until = now()
+    until = now() - LAG
     since = parse(args[args.index("--since") + 1]) if "--since" in args else parse(STATE.read_text()) if STATE.exists() else None
     since = max(since or until - dt.timedelta(hours=24), until - MAX_WINDOW)
     groups = {p: [] for p in wanted}
@@ -231,12 +238,16 @@ def main():
             c = shell_vars(path, "^(CODE_REPO|PROD_BRANCH|BASE|TRACKER_REPO|TRACKER_PATH)$")
             if c.get("CODE_REPO") and c.get("TRACKER_REPO"):
                 groups[project].append((path.stem, c))
+    try:
+        tz = ZoneInfo(env.get("NOTIFY_TZ") or "UTC")
+    except (KeyError, ValueError, OSError):
+        tz = dt.timezone.utc
     facts = {p: collect(p, confs, since, until) for p, confs in groups.items() if confs}
     if not facts:
         print(f"routine-daily: no routine conf belongs to {', '.join(wanted)} (PROJ_<routine> in routines.env)", file=sys.stderr)
         return 1
     answer = ask_model(facts) if any(f[k] for f in facts.values() for k in ("done", "doing", "blocked")) else None
-    text = render(facts, answer, until, ZoneInfo(env.get("NOTIFY_TZ") or "UTC"))
+    text = render(facts, answer, since, until, tz, [p for p in wanted if p not in facts])
     print(f"routine-daily: window {iso(since)} to {iso(until)}, wording {'by model' if answer else 'from titles'}", file=sys.stderr)
     if dry:
         print(text)

@@ -4,7 +4,7 @@
 Description=Evening report of finished work
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=2h
+StartLimitIntervalSec=6h
 StartLimitBurst=4
 
 [Service]
@@ -13,7 +13,7 @@ Slice=claude.slice
 User=claude-agent
 Environment=HOME=/home/claude-agent
 ExecStart=/usr/local/bin/routine-daily
-TimeoutStartSec=20min
+TimeoutStartSec=40min
 # Telegram or GitHub down at 21:00: try again, at most 4 times; the window stays open until a report was sent
 Restart=on-failure
 RestartSec=10min

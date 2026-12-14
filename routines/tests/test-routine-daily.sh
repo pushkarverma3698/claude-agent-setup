@@ -42,13 +42,20 @@ ok "in progress leaves stale rows out, blocked is listed" 'grep -qx "• Coupons
 run --dry-run FAKE_DEPLOY=failure
 ok "a failed deploy is said" 'grep -q "deploy FAILED" <<<"$out"'
 
+run --dry-run FAKE_DEPLOY=cancelled
+ok "a cancelled deploy is not called failed" 'grep -q "deploy ended as cancelled" <<<"$out"'
+NOW=2026-12-14T12:05:00Z run --dry-run
+ok "a PR merged in the last minutes waits for the next report" 'grep -qx "Done: 1 change" <<<"$out"'
+run "--dry-run --since 2026-12-12T00:00:00Z"
+ok "a longer window is said" 'grep -q "covers the last 2.6 days" <<<"$out"'
+
 echo 'Here: {"Big Shop":{"done":[{"text":"Shoppers keep their cart.","ids":["web#1"]},{"text":"Invented feature.","ids":["web#99"]},{"text":"Said twice.","ids":["web#1"]}],"doing":"x"}}' >"$T/answer"; run
 ok "model wording used; unknown and repeated ids dropped, the rest counted" '[ $rc = 0 ] && grep -qx "• Shoppers keep their cart." "$T/note" && ! grep -qE "Invented|Said twice" "$T/note" && grep -qx "• +1 more" "$T/note"'
-ok "the window moves only after it was sent" '[ "$(cat "$T/st/last")" = 2026-12-14T15:30:00Z ]'
+ok "the window moves only after it was sent" '[ "$(cat "$T/st/last")" = 2026-12-14T15:20:00Z ]'
 NOW=2026-12-15T15:30:00Z run ""
 ok "next evening: nothing counted twice" 'grep -qx "Done: nothing new was finished" "$T/note"'
 touch "$T/tg_down"; NOW=2026-12-16T15:30:00Z run ""
-ok "Telegram down: exit 1, window stays open" '[ $rc = 1 ] && [ "$(cat "$T/st/last")" = 2026-12-15T15:30:00Z ]'
+ok "Telegram down: exit 1, window stays open" '[ $rc = 1 ] && [ "$(cat "$T/st/last")" = 2026-12-15T15:20:00Z ]'
 touch "$T/gh_down"; run --dry-run
 ok "GitHub down is said, never shown as nothing done" 'grep -q "could not read" <<<"$out" && ! grep -q "nothing new" <<<"$out"'
 sed -i.bak '/DAILY_PROJECTS/d' "$T/conf/routines.env"; run ""

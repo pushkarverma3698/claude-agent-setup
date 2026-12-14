@@ -22,12 +22,12 @@ for p in ${AUTH_CHECK_PROFILES:-main alt alt2}; do
     fi
     a=$(cd /tmp && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1 || true); l=${a,,}
     case $l in *"/login"*|*"oauth token"*|*authenticat*|*"oauth session"*|*"invalid api key"*|*unauthorized*)
-      echo "$p: cannot sign in (${tok:+token and }login both fail), its routines will not run; install a token or run /login" ;; esac
-    if [ -n "$tok" ]; then
+      echo "$p: cannot sign in (${tok:+token and }login both fail), its routines will not run; install a token or run /login"; tok= ;; esac
+    if [ -n "$tok" ] && [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then   # a rejected token was dropped: the call above was the login
       # A good token hides a dead login (2026-12-14: "all accounts sign in" for 2 days while main's had ended), and phone
       # sessions (Remote Control) need the login itself.
       a=$(cd /tmp && unset CLAUDE_CODE_OAUTH_TOKEN && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1 || true); l=${a,,}
-      case $l in *"/login"*|*"auth login"*"to sign in again"*|*authenticat*|*"oauth session"*|*unauthorized*)
+      case $l in *"/login"*|*"auth login"*"to sign in again"*|*authenticat*|*"oauth session"*|*unauthorized*|*"login reached its"*|*"login has expired"*)
           echo "$p: its login ended, so phone sessions on it cannot start; run claude auth login for it" ;;
         *"sign-in ends"*) echo "$p: $(grep -io -m1 'sign-in ends[^.(]*' <<<"$a" | sed 's/ *$//'); run claude auth login for it before then" ;; esac
     fi
