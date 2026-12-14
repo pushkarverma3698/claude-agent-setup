@@ -25,6 +25,11 @@ while :; do
   st=$("$claude" daemon status 2>/dev/null || true)   # no pipe: grep -q + pipefail = SIGPIPE
   if ! grep -q '^origin: *foreground' <<<"$st"; then
     echo "claude-bgd@${1:-}: no foreground daemon, starting daemon run (previous run exit: $prev)"
+    # The token may be newer than this loop: a wrapper started before its token was installed kept starting daemons on
+    # the login, and when that login ended every run died at once for 2 days (2026-12-14).
+    unset CLAUDE_PROFILE_NO_TOKEN
+    source "${CLAUDE_BGD_PROFILE_ENV:-/usr/local/bin/claude-profile-env}" "${1:-}"
+    ! declare -F profile_token_check >/dev/null || profile_token_check || true
     "$claude" daemon run & child=$!   # background + wait, so the TERM trap runs at once
     prev=0; wait "$child" || prev=$?
     child=
