@@ -463,7 +463,7 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         self.assertIn("Done.", r.stdout)
         # --no-deploy still installs the guard policy, and the repo is in it
         pol = json.loads(read(f"{self.d}/home/.claude/hooks/routine-policy.json"))
-        self.assertEqual(pol["repos"]["acme/shop"], {"bases": ["beta", "main"], "branch": r"^feat/t(\d+)-"})
+        self.assertEqual(pol["repos"]["acme/shop"], {"bases": ["beta", "main"], "branch": r"^feat/t(\d+)-", "promote": "auto"})
         self.assertIn("/opt/agent-rules/hooks/routine-policy.json", read(f"{self.d}/ssh.log"))
         self.assertIn("guard policy lists acme/shop on the laptop and on vps-test", r.stdout)
         # exactly two steps left: the job contract and the tracker rows
@@ -647,6 +647,22 @@ class RoutinePolicyCoverage(unittest.TestCase):
         repos = json.loads(r.stdout)["repos"]
         self.assertEqual(repos["acme/x"]["bases"], ["beta", "main"])
         self.assertEqual(repos["acme/y"]["bases"], ["main"])
+
+    def test_promote_is_stored_on_the_code_repo(self):
+        # T-154: token-guard and pr-automerge read the conf's PROMOTE from the policy; auto merges a green promotion
+        r = self.policy({"a.conf": "CODE_REPO=acme/x\nPROD_BRANCH=main\nPROMOTE=auto\nGUARD_REPOS=('acme/x|bases=beta')\n",
+                         "b.conf": "CODE_REPO=acme/y\nPROD_BRANCH=main\nPROMOTE=tap\nGUARD_REPOS=('acme/y|bases=dev')\n",
+                         "c.conf": "CODE_REPO=acme/z\nPROD_BRANCH=main\nGUARD_REPOS=('acme/z|bases=dev')\n"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        repos = json.loads(r.stdout)["repos"]
+        self.assertEqual(repos["acme/x"]["promote"], "auto")
+        self.assertEqual(repos["acme/y"]["promote"], "tap")
+        self.assertNotIn("promote", repos["acme/z"])
+
+    def test_bad_promote_is_refused(self):
+        r = self.policy({"a.conf": "CODE_REPO=acme/x\nPROD_BRANCH=main\nPROMOTE=yes\nGUARD_REPOS=('acme/x|bases=beta')\n"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("PROMOTE", r.stderr)
 
     def test_bad_prod_branch_name_is_refused(self):
         r = self.policy({"a.conf": "CODE_REPO=acme/x\nPROD_BRANCH='ma in;x'\nGUARD_REPOS=('acme/x|bases=beta')\n"})

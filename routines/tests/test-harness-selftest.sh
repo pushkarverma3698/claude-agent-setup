@@ -86,9 +86,9 @@ HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk fail "origin/main moved on, VPS (
 git -C "$T/c7" pull -q; cp "$T/c7/claude-remote-hooks/token_guard/rm.py" "$T/hooks7/token_guard/"
 mkdir -p "$T/inst/bin" "$T/home/Projects"; cp "$S" "$T/inst/bin/harness-selftest"; ln -s "$T/c7" "$T/home/Projects/claude-agent-setup"
 S0=$S; S="$T/inst/bin/harness-selftest"
-HOME="$T/home" HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk pass "installed copy finds the checkout under ~/Projects" --only 7
+HOME="$T/home" HS_AUTODEPLOY_DIR="$T/none" HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk pass "installed copy finds the checkout under ~/Projects" --only 7
 rm "$T/home/Projects/claude-agent-setup"
-HOME="$T/home" HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk fail "no checkout anywhere: FAIL names what it tried" --only 7
+HOME="$T/home" HS_AUTODEPLOY_DIR="$T/none" HS_HOST=localhost HS_HOOKS_DIR="$T/hooks7" chk fail "no checkout anywhere: FAIL names what it tried" --only 7
 S=$S0
 # 2026-12-09: check 4 read the guard dir before check 7 resolved it, so --only 4 with no flag always failed
 HS_GUARD_DIR= chk pass "check 4 finds the guard without --guard-dir" --only 4

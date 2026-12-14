@@ -12,10 +12,15 @@
 #   skills   after the installer, copies <overlay>/routines/skills/ to /opt/agent-rules/skills-routines/ (what
 #            sync-agent-rules does from the Mac), so a skill-only merge lands too (T-102: scripts#109 installed its timer
 #            but the supervisor kept the old scan.py). A failed copy is a failed deploy.
+#   hooks    then copies the session hooks (claude-remote-hooks/{token-guard.py,token_guard/,verdict-stop.py,wip-save.py,
+#            guard-bash.sh} and session-brief) to /opt/agent-rules/hooks/, and each skill folder of this repo's skills/
+#            and the overlay's skills/ to /opt/agent-rules/skills/<name>/ (other skills there are left alone). T-154:
+#            hooks only reached the VPS from a laptop sync-agent-rules, so a merged guard rule waited for the laptop.
 #   --dry-run  fetches, prints what it would do, installs nothing and records nothing.
 # Env (tests set these): AUTODEPLOY_DIR (state + checkouts), AUTODEPLOY_SETUP_URL, AUTODEPLOY_SCRIPTS_URL,
 # AUTODEPLOY_BRANCH, AUTODEPLOY_OVERLAY_SUBDIR, AUTODEPLOY_CRED_USER (user whose gh login fetches; empty = plain git), AUTODEPLOY_NOTIFY,
-# AUTODEPLOY_SKILLS_DEST, AUTODEPLOY_SKILLS_OWNER (owner of the copied skills; empty = leave as written).
+# AUTODEPLOY_SKILLS_DEST, AUTODEPLOY_SKILLS_OWNER (owner of the copied skills; empty = leave as written),
+# AUTODEPLOY_HOOKS_DEST, AUTODEPLOY_GLOBAL_SKILLS_DEST.
 set -euo pipefail
 
 DRY=0
@@ -30,7 +35,9 @@ NOTIFY="${AUTODEPLOY_NOTIFY:-claude-notify}"
 # (2026-12-07 20:43Z) failed with "no routine folder" when it pointed at the repo root.
 OVERLAY_SUB="${AUTODEPLOY_OVERLAY_SUBDIR-ai-tools/agent-overlay}"
 SKILLS_DEST="${AUTODEPLOY_SKILLS_DEST:-/opt/agent-rules/skills-routines}"
-SKILLS_OWNER="${AUTODEPLOY_SKILLS_OWNER-founderos}"   # sync-agent-rules writes /opt/agent-rules as founderos over ssh
+SKILLS_OWNER="${AUTODEPLOY_SKILLS_OWNER-founderos}"
+HOOKS_DEST="${AUTODEPLOY_HOOKS_DEST:-/opt/agent-rules/hooks}"
+GLOBAL_SKILLS_DEST="${AUTODEPLOY_GLOBAL_SKILLS_DEST:-/opt/agent-rules/skills}"   # sync-agent-rules writes /opt/agent-rules as founderos over ssh
 
 mkdir -p "$DIR"
 # One run at a time (a manual run against the timer's). systemd already never overlaps the unit with itself, so a
@@ -90,10 +97,35 @@ sync_skills() {
   rsync -a --checksum --delete --exclude .DS_Store --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$OVERLAY/routines/skills/" "$SKILLS_DEST/" || return 1
   [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$SKILLS_DEST"
 }
+# T-154: the hooks and the global skills, as sync-agent-rules copies them from the Mac. A missing source fails the deploy.
+RS=(rsync -a --checksum --exclude .DS_Store --exclude __pycache__ --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r)
+sync_hooks() {
+  echo "== hooks -> $HOOKS_DEST"
+  local src="$DIR/claude-agent-setup/claude-remote-hooks" f
+  mkdir -p "$HOOKS_DEST" "$HOOKS_DEST/token_guard"
+  "${RS[@]}" --delete "$src/token_guard/" "$HOOKS_DEST/token_guard/" || return 1
+  for f in "$src/token-guard.py" "$src/verdict-stop.py" "$src/wip-save.py" "$src/guard-bash.sh" "$DIR/claude-agent-setup/session-brief"; do
+    [ -f "$f" ] || { echo "routine-autodeploy: no $f"; return 1; }
+    "${RS[@]}" --chmod=Fugo+x "$f" "$HOOKS_DEST/" || return 1
+  done
+  [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$HOOKS_DEST/token_guard" \
+    "$HOOKS_DEST"/{token-guard.py,verdict-stop.py,wip-save.py,guard-bash.sh,session-brief}
+}
+sync_global_skills() {
+  echo "== skills -> $GLOBAL_SKILLS_DEST"
+  local d
+  mkdir -p "$GLOBAL_SKILLS_DEST"
+  for d in "$DIR/claude-agent-setup/skills"/*/ "$OVERLAY/skills"/*/; do
+    [ -f "$d/SKILL.md" ] || continue
+    "${RS[@]}" --delete "$d" "$GLOBAL_SKILLS_DEST/$(basename "$d")/" || return 1
+    [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$GLOBAL_SKILLS_DEST/$(basename "$d")"
+  done
+}
 # local = run the installer on this machine (no ssh hop). NOTIFY_ENV_SRC is unset on purpose: /etc/claude-notify.env
 # stays as it is, and this script never reads /opt/founderos/.env.
 if AGENT_RULES_HOST=local AGENT_OVERLAY_DIR="$OVERLAY" NOTIFY_ENV_SRC= AGENT_SETUP_ENV=/dev/null \
-     "$DIR/claude-agent-setup/setup-claude-routines" >"$log" 2>&1 && sync_skills >>"$log" 2>&1; then
+     "$DIR/claude-agent-setup/setup-claude-routines" >"$log" 2>&1 && sync_skills >>"$log" 2>&1 \
+     && sync_hooks >>"$log" 2>&1 && sync_global_skills >>"$log" 2>&1; then
   printf '%s\n' "$pair" >"$DIR/last.new" && mv "$DIR/last.new" "$DIR/last"
   rm -f "$DIR/notified"
   echo "deployed ${new_a:0:8} ${new_b:0:8}"

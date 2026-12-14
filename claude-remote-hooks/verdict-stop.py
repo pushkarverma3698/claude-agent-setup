@@ -16,6 +16,13 @@ Installed to /opt/agent-rules/hooks on the VPS and ~/.claude/hooks on the laptop
 """
 import json, os, re, shutil, subprocess, sys
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    from token_guard.creds import blocker_problems  # T-154: a blocker asking for a key that is saved is refused
+except Exception:  # allow-failopen: without the package beside this hook, the other checks still run
+    def blocker_problems(text, context=""):
+        return []
+
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 SHIP = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(?:commit|push|merge)\b|\bgh\s+pr\s+(?:create|merge|ready)\b")
 VERDICT = re.compile(r"^[\s*_>`-]*Verdict:\s*(?:YES\b|NO:\s*\S.*,\s*checked with\s+\S)", re.M)
@@ -99,6 +106,7 @@ def reasons(data):
             text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
     out = [ASK] if did_work and not VERDICT.search(text) else []
     out += handoff_problems(text, data.get("cwd"))
+    out += blocker_problems(text, data.get("cwd") or "")
     return out + ([CLASS_ASK] if asks_founder(text, app_ask) else [])
 
 

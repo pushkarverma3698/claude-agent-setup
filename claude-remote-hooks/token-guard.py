@@ -11,6 +11,7 @@ Heavy checks (lint/test/build/install) wait for the heavy-check slot: token_guar
 
 Deny = exit 2, the reason on stderr goes back to Claude. `--pr-only` (the laptop hook) runs only the PR guards.
 `--check-body <repo> [<pr>]` (PR body on stdin) is the VPS merge wrapper's body check.
+`--check-promotion <repo> <pr>` is its promotion check (T-154: PROMOTE=auto in the conf and every check green).
 """
 import json, os, sys
 
@@ -21,10 +22,12 @@ sys.dont_write_bytecode = True  # no __pycache__ in the hook dir; the single-fil
 try:
     import token_guard
     token_guard.HOOK_DIR = HOOK_DIR  # routine-policy.json is read next to this file, before any rule module loads
+    from token_guard.creds import check_tracker_block
     from token_guard.dispatch import check_dispatch
     from token_guard.heavy import wrap_heavy
-    from token_guard.merge import check_api_merge, check_local_ci_post, check_merge_now, check_routine_merge, guard_merge
-    from token_guard.policy import body_missing, task_format
+    from token_guard.merge import (check_api_merge, check_local_ci_post, check_merge_now, check_routine_merge, guard_merge,
+                                   promotion_gate)
+    from token_guard.policy import body_missing, slug, task_format
     from token_guard.pr import check_pr_create
     from token_guard.push import check_task_push
     from token_guard.reads import check_cat, check_connector, check_ranges, check_read
@@ -37,7 +40,7 @@ except ImportError as e:  # a copy of this file without token_guard/: refuse lou
 # Bash rules in the order they run; the first refusal wins, so the order is part of the behaviour.
 LAPTOP_BASH = (check_pr_create, check_api_merge, check_merge_now, check_task_push)
 VPS_BASH = (check_routine_merge, check_cat, check_ranges, check_pr_create, check_task_push, check_api_merge,
-            lambda cmd, cwd: check_local_ci_post(cmd), check_rm)
+            lambda cmd, cwd: check_local_ci_post(cmd), check_rm, check_tracker_block)
 DISPATCH_TOOLS = ("Agent", "Task")
 COMPACT_CONTEXT = ("This session just auto-compacted. Keep going: check the branch and next step with git status, "
                    "do not re-read files you already summarised, and finish the task end to end.")
@@ -50,6 +53,16 @@ def check_body_cli():
     if missing:
         print(f"token-guard: merge refused: PR {n} body lacks: {'; '.join(missing)}. "
               "Fix it with gh pr edit --body-file <file> first." + task_format(sys.argv[2]))
+        sys.exit(1)
+
+
+def check_promotion_cli():
+    """The VPS merge wrapper: --check-promotion <owner/repo> <pr>. Exit 1 with the refusal on stdout."""
+    repo = slug(sys.argv[2]) if len(sys.argv) > 2 else None
+    n = sys.argv[3] if len(sys.argv) > 3 else ""
+    why = promotion_gate(repo, n) if repo else f"merge refused: {sys.argv[2:3]} is not a guarded repo"
+    if why:
+        print("token-guard: " + why)
         sys.exit(1)
 
 
@@ -101,6 +114,9 @@ def vps(data):
 def main():
     if sys.argv[1:2] == ["--check-body"]:
         check_body_cli()
+        return
+    if sys.argv[1:2] == ["--check-promotion"]:
+        check_promotion_cli()
         return
     try:
         data = json.load(sys.stdin)
