@@ -2,6 +2,8 @@
 # One instance per connection to claude-login.socket: routines/bin/claude-login, stdin and stdout are the socket.
 [Unit]
 Description=Claude account sign-in (one connection)
+# a failed instance must not stay listed: every connection is a new one
+CollectMode=inactive-or-failed
 
 [Service]
 Slice=claude.slice

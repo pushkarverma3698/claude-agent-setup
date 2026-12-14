@@ -1,6 +1,6 @@
 #!/bin/bash
 # Nightly: update the native claude, then restart a Remote Control server only when it runs an
-# older binary and has no session under it. Then restart a claude-bgd daemon that started before its account's token was
+# older binary, or started before its account was last signed in (claude-login), and has no session under it. Then restart a claude-bgd daemon that started before its account's token was
 # installed, when it has no run: it works on the login until that ends, and then every run dies (2026-12-14, main, 2 days).
 set -uo pipefail
 sudo -u claude-agent -H /home/claude-agent/.local/bin/claude update || echo "claude update failed; restarting nothing new"
@@ -9,7 +9,10 @@ for u in $(systemctl list-units 'claude-remote@*' --state=active --no-legend --p
   m=$(systemctl show -p MainPID --value "$u"); srv=$(pgrep -P "$m" | head -1)
   [ -n "$srv" ] || continue
   exe=$(readlink -f "/proc/$srv/exe")
-  if [ "$exe" = "$cur" ]; then echo "$u: current"; continue; fi
+  p=${u#claude-remote@}; p=${p%%:*}
+  signed=$(stat -c %Y "${CLAUDE_LOGIN_STATE:-/home/claude-agent/.local/state/claude-login}/$p" 2>/dev/null || echo 0)
+  since=$(date -d "$(systemctl show -p ActiveEnterTimestamp --value "$u")" +%s 2>/dev/null || echo "$signed")
+  if [ "$exe" = "$cur" ] && [ "$since" -ge "$signed" ]; then echo "$u: current"; continue; fi
   if pgrep -P "$srv" >/dev/null; then echo "$u: outdated but busy, next night"; continue; fi
   echo "$u: restarting onto $cur"; systemctl restart "$u"
 done

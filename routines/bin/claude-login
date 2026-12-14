@@ -6,7 +6,7 @@ Runs as claude-agent, stdin and stdout are the socket, notes go to stderr (journ
 The login runs in a private temp config dir and is merged into the live profile only after `claude auth status` there shows
 the expected email. stderr never carries the code, the URL, a token or an email: only profile, event and reason.
 Test overrides: CLAUDE_LOGIN_CLAUDE, CLAUDE_LOGIN_HOME, CLAUDE_LOGIN_SYSTEMCTL, CLAUDE_LOGIN_LOCKDIR, CLAUDE_LOGIN_TIMEOUT,
-CLAUDE_LOGIN_PROC.
+CLAUDE_LOGIN_PROC, CLAUDE_LOGIN_STATE.
 """
 import fcntl, json, os, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
@@ -21,6 +21,7 @@ SYSTEMCTL = shlex.split(os.environ.get("CLAUDE_LOGIN_SYSTEMCTL", "sudo -n system
 LOCKDIR = os.environ.get("CLAUDE_LOGIN_LOCKDIR", os.path.join(HOME, ".cache/claude-login"))
 TIMEOUT = float(os.environ.get("CLAUDE_LOGIN_TIMEOUT", "600"))
 PROC = os.environ.get("CLAUDE_LOGIN_PROC", "/proc")
+STATE = os.environ.get("CLAUDE_LOGIN_STATE", os.path.join(HOME, ".local/state/claude-login"))  # read by claude-remote-update
 
 
 class Cancel(BaseException):
@@ -56,7 +57,7 @@ def cfg_dir(profile):
 
 def claude_env(cfg):
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")}
-    env["HOME"] = HOME
+    env.update(HOME=HOME, BROWSER="/bin/false", DISABLE_AUTOUPDATER="1")
     if cfg:
         env["CLAUDE_CONFIG_DIR"] = cfg
     return env
@@ -178,7 +179,8 @@ def restart_remotes(profile, was_ended):
                 if srv and children(srv[0]):
                     busy += 1
                     continue
-            if sysctl("restart", u).returncode == 0:
+            # --no-block: a stop can take 90 s per server and the bot is waiting for the answer
+            if sysctl("restart", "--no-block", u).returncode == 0:
                 done += 1
         except (OSError, subprocess.SubprocessError, ValueError):
             continue
@@ -354,12 +356,20 @@ def do_login(profile, client):
         if rc != 0:
             fail(profile, "rejected")
         st = auth_status(tmp)
-        if not st.get("loggedIn") or str(st.get("email", "")).casefold() != email.casefold():
+        if not st.get("loggedIn"):
+            fail(profile, "not_saved")   # the code was taken but claude shows no login: not a wrong email
+        if str(st.get("email") or "").casefold() != email.casefold():
             subprocess.run([CLAUDE, "auth", "logout"], env=claude_env(tmp), stdin=subprocess.DEVNULL, capture_output=True, timeout=30, cwd="/")
             fail(profile, "wrong_account")
         was_ended = ended(auth_status(live_cfg(profile)))
         if not save_login(profile, tmp, email):
             fail(profile, "not_saved")
+        try:   # claude-remote-update restarts, once idle, a server that started before this mark
+            os.makedirs(STATE, mode=0o755, exist_ok=True)
+            with open(os.path.join(STATE, profile), "w"):
+                pass
+        except OSError:
+            note(profile, "warn", "no_mark")
         restarted, busy = restart_remotes(profile, was_ended)
         exp = auth_status(live_cfg(profile)).get("loginExpiresAt")
         note(profile, "done", "restarted=%d busy=%d" % (restarted, busy))

@@ -185,5 +185,12 @@ rurun() { : >"$U/calls"; env PATH="$U/bin:$PATH" RU="$U" CLAUDE_TOKEN_DIR="$U/to
 [ -z "$(rurun RU_LIVE=1)" ] && grep -q 'busy, next night' "$U/out" && ok "remote-update: a daemon with a live run is left alone" || bad "remote-update live: $(cat "$U/out")"
 [ -z "$(rurun RU_IDLE=1)" ] && ok "remote-update: a daemon with a waiting session is left alone" || bad "remote-update killed a waiting session"
 printf 'CLAUDE_CODE_OAUTH_TOKEN=t\0' >"$U/proc/50/environ"; [ -z "$(rurun)" ] && ok "remote-update: a daemon with its token is left alone" || bad "remote-update restarted a good daemon"
+# a Remote Control server older than its account's last sign-in is restarted once idle (claude-login marks the sign-in)
+mkdir -p "$U/st"; touch -d '2026-01-02 00:00 UTC' "$U/st/alt"
+printf '#!/bin/bash\ncase "$*" in list-units*) echo "claude-remote@alt:work.service loaded active running x";; "show -p MainPID"*) echo 49;; "show -p ActiveEnter"*) echo "$RU_SINCE";; is-active*) exit 1;; "restart "*) echo "$*" >>"$RU/calls";; esac\n' >"$U/bin/systemctl"
+printf '#!/bin/bash\n[ "$2" = 49 ] && echo 51 || [ -n "${RU_BUSY:-}" ]\n' >"$U/bin/pgrep"; printf '#!/bin/bash\necho same\n' >"$U/bin/readlink"; chmod +x "$U/bin/"*
+[ "$(rurun CLAUDE_LOGIN_STATE="$U/st" RU_SINCE='Thu 2026-01-01 00:00:00 UTC')" = "restart claude-remote@alt:work.service" ] && ok "remote-update: an idle server older than the sign-in is restarted" || bad "remote-update sign-in: $(cat "$U/out")"
+[ -z "$(rurun CLAUDE_LOGIN_STATE="$U/st" RU_BUSY=1 RU_SINCE='Thu 2026-01-01 00:00:00 UTC')" ] && grep -q 'busy, next night' "$U/out" && ok "remote-update: the same server with a session is left alone" || bad "remote-update sign-in busy: $(cat "$U/out")"
+[ -z "$(rurun CLAUDE_LOGIN_STATE="$U/st" RU_SINCE='Sat 2026-01-03 00:00:00 UTC')" ] && [ -z "$(rurun CLAUDE_LOGIN_STATE="$U/none" RU_SINCE='Thu 2026-01-01 00:00:00 UTC')" ] && ok "remote-update: a newer server, or no sign-in mark, is left alone" || bad "remote-update restarted a current server: $(cat "$U/out")"
 ! grep -v '^#' "$dg" | grep -q 'volume' && ok "disk-guard never prunes docker volumes" || bad "disk-guard touches volumes"
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }

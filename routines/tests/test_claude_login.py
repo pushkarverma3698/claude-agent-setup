@@ -27,6 +27,8 @@ if a[:2] == ["auth", "status"]:
     o = load()
     if os.environ.get("FAKE_BREAK_LIVE") and o and o.get("accessToken") == "%(token)s" and d.startswith(home):
         o = None
+    if os.environ.get("FAKE_BREAK_TEMP") and not d.startswith(home):
+        o = None
     if not o:
         out(json.dumps({"loggedIn": False})); sys.exit(1)
     out(json.dumps({"loggedIn": True, "email": o["_email"], "loginExpiresAt": o["_exp"]})); sys.exit(0)
@@ -70,7 +72,8 @@ if a[0] == "list-units":
 elif a[0] == "show":
     print(open(os.path.join(root, "pid-" + a[-1])).read().strip())
 elif a[0] == "restart":
-    open(os.path.join(root, "restarts"), "a").write(a[1] + "\n")
+    assert a[1] == "--no-block"
+    open(os.path.join(root, "restarts"), "a").write(a[2] + "\n")
 '''
 
 
@@ -143,6 +146,7 @@ class T(unittest.TestCase):
         self.env = {"PATH": os.environ["PATH"], "FAKE_ROOT": r, "TMPDIR": os.path.join(r, "tmp"),
                     "CLAUDE_LOGIN_CLAUDE": os.path.join(r, "claude"), "CLAUDE_LOGIN_HOME": self.home,
                     "CLAUDE_LOGIN_SYSTEMCTL": os.path.join(r, "systemctl"), "CLAUDE_LOGIN_LOCKDIR": os.path.join(r, "locks"),
+                    "CLAUDE_LOGIN_STATE": os.path.join(r, "state"),
                     "CLAUDE_LOGIN_PROC": os.path.join(r, "proc"), "CLAUDE_LOGIN_TIMEOUT": "30"}
         self.conns = []
         self.addCleanup(self.cleanup)
@@ -240,6 +244,7 @@ class T(unittest.TestCase):
         self.assertEqual(saved["mcpOAuth"], {"k": "v"})
         self.assertEqual(saved["claudeAiOauth"]["accessToken"], TOKEN)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "state", "main")))
         self.assertEqual(self.restarts(), ["claude-remote@main:acme.service"])  # the one with a session stays, other profiles untouched
         self.assert_no_leftovers()
 
@@ -293,6 +298,17 @@ class T(unittest.TestCase):
         self.assertEqual(self.read("logout.log"), ["logout"])
         self.assertEqual(self.restarts(), [])
         self.assert_no_leftovers()
+
+    def test_no_login_after_a_good_code_is_not_called_a_wrong_account(self):
+        path = self.profile("main")
+        before = self.rb(path)
+        c = self.conn({"op": "login", "profile": "main"}, FAKE_BREAK_TEMP="1")
+        self.to_link(c); c.send({"op": "code", "code": CODE})
+        self.assertEqual(c.recv(), {"event": "failed", "reason": "not_saved"})
+        self.assert_clean(c.finish())
+        self.assertEqual(self.rb(path), before)
+        self.assertEqual(self.restarts(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "state", "main")))
 
     def test_email_compare_ignores_case(self):
         self.profile("main")
