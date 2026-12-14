@@ -291,7 +291,8 @@ def do_login(profile, client):
     child = None
     try:
         child = subprocess.Popen([CLAUDE, "auth", "login", "--claudeai", "--email", email], env=claude_env(tmp), cwd="/",
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,   # "not the full code" comes on stderr
+                                 start_new_session=True)
         fd = child.stdout.fileno()
         text, linked, eof = "", False, False
 

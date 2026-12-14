@@ -50,7 +50,8 @@ if a[:2] == ["auth", "login"]:
     for line in sys.stdin:
         c = line.strip()
         if "#" not in c:
-            out("That doesn't look like the full code, try again.\nPaste code here if prompted > "); continue
+            # the real claude (2.1.332) prints this on stderr when it has no terminal
+            sys.stderr.write("That doesn't look like the full code. Copy all of it, including the # in the middle.\n"); sys.stderr.flush(); continue
         if c.startswith("bad#"):
             out("Couldn't log in: invalid code\n"); sys.exit(1)
         os.makedirs(d, exist_ok=True)
