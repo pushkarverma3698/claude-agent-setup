@@ -10,9 +10,12 @@
 # The bases come from the token guard's routine-policy.json (bases[0] = integration branch, later ones = promotion
 # targets), so this script and the guard read one rule set. A PR merges only when ALL of these hold:
 #   - open, not a draft, not from a fork, no `hold` or `do-not-merge` label
-#   - mergeStateStatus CLEAN (BEHIND, DIRTY, BLOCKED, UNSTABLE: skipped; the author updates the branch)
+#   - mergeStateStatus CLEAN (BEHIND, DIRTY, BLOCKED, UNSTABLE: skipped; the author updates the branch), or UNSTABLE
+#     when the repo lists optional checks: the next rule then decides, so only an optional check may be red (T-141)
 #   - every check run and commit status on the head commit finished green (success, skipped, neutral), at least one,
-#     and the policy's `status` context (a local CI runner) among them when the repo has one
+#     and the policy's `status` context (a local CI runner) among them when the repo has one. Checks named in the
+#     policy's `optional` list (GUARD_REPOS `optional=`) are left out first: 2026-12-10..13 every PR of one repo stayed
+#     UNSTABLE on a Vercel preview its git author has no seat for, and 30 reviewed PRs waited with 0 merges
 #   - into bases[0]: commit status `routine/review` = success on the head sha (T-114; "no review on <sha>" otherwise; promotions
 #     and the main -> beta sync are exempt), and the guard's body check passes (`token-guard.py --check-body`). Squash, or --merge when the head is
 #     a later base (the main -> beta sync PR, which a squash would strand)
@@ -73,24 +76,25 @@ notify_once() { # notify_once <marker> <text>
   if [[ "$(claude-notify "$2" 2>&1)" == *sent* ]]; then : >"$S/$1"; else say "notify failed ($1); next run" >&2; fi
 }
 
-# checks_green <rollup json> <required status context or ''>: exit 0 when every check is done and green.
+# checks_green <rollup json> <required status context or ''> [optional names json]: exit 0 when every check is done and
+# green. A check run (name) or status (context) named in the optional list is dropped before anything else.
 # A CANCELLED run is ignored only when a later run of the same check (workflow + name) exists: a newer run replaced
 # it (2026-12-03: promotion #1426 sat green for ~24h behind one superseded CANCELLED run). Every other run counts.
 checks_green() {
-  jq -e --arg need "$2" '
+  jq -e --arg need "$2" --argjson opt "${3:-[]}" '
     def ok: if .__typename == "StatusContext" then .state == "SUCCESS"
             else .status == "COMPLETED" and (.conclusion | IN("SUCCESS", "SKIPPED", "NEUTRAL")) end;
-    . as $all
-    | [.[] | . as $r | select(($r.__typename != "StatusContext" and $r.conclusion == "CANCELLED"
+    [.[] | select((.name // .context) as $n | $opt | index([$n]) | not)] as $all
+    | [$all[] | . as $r | select(($r.__typename != "StatusContext" and $r.conclusion == "CANCELLED"
         and any($all[]; .__typename != "StatusContext" and (.workflowName // "") == ($r.workflowName // "")
                 and .name == $r.name and (.startedAt // "") > ($r.startedAt // ""))) | not)] as $live
     | ($live | length > 0 and all(.[]; ok))
-    and ($need == "" or any(.[]; .__typename == "StatusContext" and .context == $need and .state == "SUCCESS"))' <<<"$1" >/dev/null
+    and ($need == "" or any($all[]; .__typename == "StatusContext" and .context == $need and .state == "SUCCESS"))' <<<"$1" >/dev/null
 }
 
-# decide <repo> <promote 0|1> <pr json> <bases json> <need status> <squash ok 0|1>: prints "merge <flags>" or "skip <why>"
+# decide <repo> <promote 0|1> <pr json> <bases json> <need status> <squash ok 0|1> <optional json>: prints "merge <flags>" or "skip <why>"
 decide() {
-  local repo=$1 promote=$2 pr=$3 bases=$4 need=$5 squash=$6 n base head sha state
+  local repo=$1 promote=$2 pr=$3 bases=$4 need=$5 squash=$6 opt=$7 n base head sha state
   n=$(jq -r .number <<<"$pr"); base=$(jq -r .baseRefName <<<"$pr"); head=$(jq -r .headRefName <<<"$pr")
   sha=$(jq -r .headRefOid <<<"$pr"); state=$(jq -r .mergeStateStatus <<<"$pr")
   [ "$(jq -r .isDraft <<<"$pr")" = false ] || { echo "skip draft"; return; }
@@ -100,8 +104,8 @@ decide() {
   local first; first=$(jq -r '.[0]' <<<"$bases")
   local later=0; jq -e --arg b "$base" '.[1:] | index($b)' <<<"$bases" >/dev/null && later=1
   if [ "$base" != "$first" ] && [ $later = 0 ]; then echo "skip base $base is not in the policy"; return; fi
-  [ "$state" = CLEAN ] || { echo "skip merge state $state"; return; }
-  checks_green "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$need" || { echo "skip checks not all green"; return; }
+  [ "$state" = CLEAN ] || { [ "$state" = UNSTABLE ] && [ "$opt" != "[]" ]; } || { echo "skip merge state $state"; return; }
+  checks_green "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$need" "$opt" || { echo "skip checks not all green"; return; }
   if [ $later = 1 ]; then
     [ "$promote" = 1 ] || { echo "skip promotion into $base is not opted in (owner/repo:promote)"; return; }
     [[ "$head" == chore/promote-* ]] || { echo "skip only a chore/promote-* head merges into $base"; return; }
@@ -125,6 +129,7 @@ for entry in $AUTOMERGE; do
   bases=$(jq -c --arg r "$repo" '.repos[$r].bases // empty' "$POLICY" 2>/dev/null)
   [ -n "$bases" ] || { say "skip $repo: not in $POLICY"; [ -z "$one" ] || rc=1; continue; }
   need=$(jq -r --arg r "$repo" '.repos[$r].status // ""' "$POLICY")
+  opt=$(jq -c --arg r "$repo" '[.repos[$r].optional | arrays | .[] | strings]' "$POLICY")
   squash=$(gh api "repos/$repo" --jq 'if .allow_squash_merge then 1 else 0 end' 2>/dev/null) || { say "skip $repo: gh api failed" >&2; rc=1; continue; }
   if [ -n "$one" ]; then nums=$one
   else
@@ -136,7 +141,7 @@ for entry in $AUTOMERGE; do
     if [ "$(jq -r .mergeStateStatus <<<"$pr")" = UNKNOWN ]; then   # GitHub computes it lazily; the first read starts it
       sleep "$PAUSE_S"; pr=$(gh pr view "$n" -R "$repo" --json "$FIELDS" 2>/dev/null) || continue
     fi
-    d=$(decide "$repo" "$promote" "$pr" "$bases" "$need" "$squash")
+    d=$(decide "$repo" "$promote" "$pr" "$bases" "$need" "$squash" "$opt")
     if [ -n "${one_sha:-}" ] && [[ "$(jq -r .headRefOid <<<"$pr")" != "$one_sha"* ]]; then
       d="skip head $(jq -r '.headRefOid[:7]' <<<"$pr") is not the reviewed ${one_sha:0:7}; review the new commits"
     fi

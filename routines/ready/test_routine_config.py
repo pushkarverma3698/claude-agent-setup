@@ -618,6 +618,22 @@ class RoutinePolicyCoverage(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["repos"]["acme/x"]["bases"], ["beta", "main"])
 
+    def test_optional_checks_are_a_list(self):
+        # T-141: checks that do not block pr-automerge (a Vercel preview the git author has no seat for), comma separated
+        r = self.policy({"a.conf": "GUARD_REPOS=('acme/x|bases=dev|optional=Vercel,Vercel Preview Comments')\n"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["repos"]["acme/x"]["optional"], ["Vercel", "Vercel Preview Comments"])
+
+    def test_required_status_cannot_be_optional(self):
+        r = self.policy({"a.conf": "GUARD_REPOS=('acme/x|bases=dev|status=local-ci|optional=local-ci')\n"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("optional=", r.stderr)
+
+    def test_bad_optional_names_are_refused(self):
+        for bad in ("optional=", "optional=Vercel,,x", "optional=a\"b"):
+            r = self.policy({"a.conf": f"GUARD_REPOS=('acme/x|bases=dev|{bad}')\n"})
+            self.assertEqual(r.returncode, 1, bad)
+
     def test_prod_branch_from_the_tracker_conf_reaches_rules_in_another_conf(self):
         r = self.policy({"a.conf": "CODE_REPO=acme/x\nPROD_BRANCH=production\n",
                          "b.conf": "GUARD_REPOS=('acme/x|bases=beta')\n"})
