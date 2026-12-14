@@ -129,7 +129,7 @@ for entry in $AUTOMERGE; do
   bases=$(jq -c --arg r "$repo" '.repos[$r].bases // empty' "$POLICY" 2>/dev/null)
   [ -n "$bases" ] || { say "skip $repo: not in $POLICY"; [ -z "$one" ] || rc=1; continue; }
   need=$(jq -r --arg r "$repo" '.repos[$r].status // ""' "$POLICY")
-  opt=$(jq -c --arg r "$repo" '[.repos[$r].optional // [] | .[] | strings]' "$POLICY")
+  opt=$(jq -c --arg r "$repo" '[.repos[$r].optional | arrays | .[] | strings]' "$POLICY")
   squash=$(gh api "repos/$repo" --jq 'if .allow_squash_merge then 1 else 0 end' 2>/dev/null) || { say "skip $repo: gh api failed" >&2; rc=1; continue; }
   if [ -n "$one" ]; then nums=$one
   else

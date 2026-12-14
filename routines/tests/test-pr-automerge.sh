@@ -35,7 +35,8 @@ EOS
 chmod +x "$T/bin/"*
 cat >"$T/policy.json" <<'EOS'
 {"repos": {"acme/app": {"bases": ["beta", "main"]}, "acme/ci": {"bases": ["dev"], "status": "local-ci"},
-           "acme/web": {"bases": ["dev"], "optional": ["Vercel", "Vercel Preview Comments"]}}}
+           "acme/web": {"bases": ["dev"], "optional": ["Vercel", "Vercel Preview Comments"]},
+           "acme/bad": {"bases": ["dev"], "optional": "Vercel"}}}
 EOS
 
 SHA=0123456789abcdef0123456789abcdef01234567
@@ -205,5 +206,8 @@ fresh opt_blocked; pr 56 '.baseRefName = "dev" | .mergeStateStatus = "BLOCKED" |
 [ ! -f "$FAKE/merged" ] && grep -q "merge state BLOCKED" "$FAKE/out" && ok "optional checks never excuse BLOCKED" || bad "opt_blocked: $(cat "$FAKE/out")"
 fresh opt_one; pr 57 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup += ['"$VERCEL_RED"']'; run "" 57 -R acme/web --sha 0123456
 [ $RC = 0 ] && [ "$(merged 57)" = 1 ] && ok "one PR (session path): optional red merges" || bad "opt_one: $RC $(cat "$FAKE/out")"
+
+fresh opt_malformed; pr 58 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup += ['"$VERCEL_RED"']'; run acme/bad
+[ ! -f "$FAKE/merged" ] && grep -q "acme/bad#58: merge state UNSTABLE" "$FAKE/out" && ok "malformed optional (a string, not a list): read as none, UNSTABLE skipped" || bad "opt_malformed: $(cat "$FAKE/out")"
 
 echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }
