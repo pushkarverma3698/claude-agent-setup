@@ -156,17 +156,34 @@ echo $(( $(cat "$DG/free") + add )) >"$DG/free"
 X
 cat >"$D/bin/sudo" <<'X'
 #!/bin/bash
+case "$*" in *worktree-holds*) [ -z "${DG_HELD:-}" ]; exit ;; *rev-parse*) echo "$DG/work/r/.git"; exit ;; *"status --porcelain --ignored"*) printf '!! node_modules/\n!! apps/web/.next/\n!! next-env.d.ts\n'; [ -z "${DG_ENV:-}" ] || echo '!! .env'; exit ;; *"worktree remove "*) l=${!#}; echo "remove ${l##*/}" >>"$DG/calls"; echo $(( $(cat "$DG/free") + 6000 )) >"$DG/free"; exit ;; esac
 echo "sudo $*" >>"$DG/calls"; echo $(( $(cat "$DG/free") + ${DG_NPM:-0} )) >"$DG/free"
 X
 chmod +x "$D/bin/"*
 dgrun() { # dgrun <free MB> [env...]: run the guard with a 10G threshold, print its exit code
   local f=$1; shift; echo "$f" >"$D/free"; : >"$D/calls"
-  env PATH="$D/bin:$PATH" DG="$D" DISK_GUARD_ENV=/nonexistent DISK_GUARD_LOCK="$D/lock" DISK_MIN_FREE_GB=10 "$@" bash "$dg" >"$D/out" 2>&1; echo "$?"
+  env PATH="$D/bin:$PATH" DG="$D" DISK_GUARD_ENV=/nonexistent DISK_GUARD_LOCK="$D/lock" WORK_DIR="$D/work" DISK_GUARD_PROC="$D/proc" DISK_MIN_FREE_GB=10 "$@" bash "$dg" >"$D/out" 2>&1; echo "$?"
 }
 [ "$(dgrun 20000)" = 0 ] && [ ! -s "$D/calls" ] && ok "disk-guard: above the threshold nothing runs" || bad "disk-guard pruned with space free: $(cat "$D/calls")"
 [ "$(dgrun 1000 DG_BUILDER=15000)" = 0 ] && [ "$(cat "$D/calls")" = "docker builder prune -af" ] && ok "disk-guard: stops after build cache once back above" || bad "disk-guard: $(cat "$D/calls")"
 [ "$(dgrun 1000 DG_BUILDER=2000 DG_IMAGE=9000)" = 0 ] && grep -q 'image prune -af --filter until=72h' "$D/calls" && ! grep -q npm "$D/calls" && ok "disk-guard: escalates to old unused images, not further" || bad "disk-guard escalation: $(cat "$D/calls")"
 [ "$(dgrun 1000)" = 1 ] && grep -q npm "$D/calls" && grep -q 'still' "$D/out" && ok "disk-guard: exits 1 and says so when nothing regenerable is left" || bad "disk-guard end state: $(cat "$D/out")"
 [ "$(dgrun 1000 DRY_RUN=1)" = 0 ] && [ ! -s "$D/calls" ] && grep -q 'would run: docker build cache' "$D/out" && ok "disk-guard: dry run changes nothing" || bad "disk-guard dry run ran: $(cat "$D/calls")"
+W="$D/work/r/.claude/worktrees"; mkdir -p "$W/old1" "$W/old2" "$W/busy" "$W/fresh" "$D/proc/7"; ln -s "$W/busy" "$D/proc/7/cwd"; mkdir -p "$D/proc/8"   # 8 has no cwd, like a process that just ended
+for w in old1 old2 busy; do touch "$W/$w/f"; touch -d '-5 hours' "$W/$w/f"; touch -d "-5 hours" "$W/$w"; done; touch -d '-6 hours' "$W/busy"; touch "$W/fresh/f"
+[ "$(dgrun 1000)" = 0 ] && [ "$(grep -c '^remove old' "$D/calls")" = 2 ] && ! grep -qE 'remove (busy|fresh)' "$D/calls" && grep -q 'removed finished worktree' "$D/out" && ok "disk-guard: removes finished worktrees, keeps one in use and one just changed" || bad "disk-guard worktrees: $(cat "$D/calls" "$D/out")"
+[ "$(dgrun 5000)" = 0 ] && [ "$(grep -c '^remove' "$D/calls")" = 1 ] && ok "disk-guard: stops removing worktrees once back above" || bad "disk-guard removed too many: $(cat "$D/calls")"
+[ "$(dgrun 1000 DG_HELD=1)" = 1 ] && ! grep -q '^remove' "$D/calls" && ok "disk-guard: keeps a worktree with work that is only on this disk" || bad "disk-guard removed held work: $(cat "$D/calls")"
+[ "$(dgrun 1000 DG_ENV=1)" = 1 ] && ! grep -q '^remove' "$D/calls" && ok "disk-guard: keeps a worktree with an ignored .env" || bad "disk-guard removed a .env: $(cat "$D/calls")"
+[ "$(dgrun 1000 DRY_RUN=1)" = 0 ] && [ ! -s "$D/calls" ] && ok "disk-guard: dry run removes no worktree" || bad "dry run: $(cat "$D/calls")"
+# claude-remote-update: a daemon started before its token was installed is restarted, only when it has no run
+U="$T/ru"; mkdir -p "$U/bin" "$U/tokens" "$U/proc/50"; echo t >"$U/tokens/main"; printf 'HOME=/x\0' >"$U/proc/50/environ"
+printf '#!/bin/bash\ncase "$*" in "show -p MainPID"*) echo 49;; "restart "*) echo "$*" >>"$RU/calls";; esac\n' >"$U/bin/systemctl"
+printf '#!/bin/bash\ncase "$*" in *"daemon status"*) printf "pid:     50\\nbg sessions:\\n  bg workers:   %%s running (control.sock), %%s in roster.json\\n" "${RU_LIVE:-0}" "${RU_IDLE:-0}";; esac\n' >"$U/bin/sudo"; chmod +x "$U/bin/"*
+rurun() { : >"$U/calls"; env PATH="$U/bin:$PATH" RU="$U" CLAUDE_TOKEN_DIR="$U/tokens" REMOTE_UPDATE_PROC="$U/proc" "$@" bash "$REPO/routines/bin/claude-remote-update" >"$U/out" 2>&1; cat "$U/calls"; }
+[ "$(rurun)" = "restart claude-bgd@main" ] && ok "remote-update: an idle daemon without its token is restarted" || bad "remote-update: $(cat "$U/calls" "$U/out")"
+[ -z "$(rurun RU_LIVE=1)" ] && grep -q 'busy, next night' "$U/out" && ok "remote-update: a daemon with a live run is left alone" || bad "remote-update live: $(cat "$U/out")"
+[ -z "$(rurun RU_IDLE=1)" ] && ok "remote-update: a daemon with a waiting session is left alone" || bad "remote-update killed a waiting session"
+printf 'CLAUDE_CODE_OAUTH_TOKEN=t\0' >"$U/proc/50/environ"; [ -z "$(rurun)" ] && ok "remote-update: a daemon with its token is left alone" || bad "remote-update restarted a good daemon"
 ! grep -v '^#' "$dg" | grep -q 'volume' && ok "disk-guard never prunes docker volumes" || bad "disk-guard touches volumes"
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }

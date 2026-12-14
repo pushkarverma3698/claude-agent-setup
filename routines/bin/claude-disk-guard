@@ -4,8 +4,10 @@
 # Docker build cache and old images had grown to 19G between the daily clutter-clean runs, which only
 # prunes cache older than 7 days. Every 10 minutes this checks free space on / and, below DISK_MIN_FREE_GB
 # (routines.env, default 10), frees regenerable data in order until it is back above: all docker build
-# cache, then images no container uses that are older than 72h, then the npm cache. It never touches
-# volumes, running or stopped containers' images, worktrees or anything under ~/work.
+# cache, then images no container uses that are older than 72h, then the npm cache, then finished build worktrees
+# (2026-12-14: 27 client worktrees at 0.7-1.2G each left 2.6G free; the daily sweep waits 2 days). A worktree goes only
+# when `worktree-holds --clean` says everything in it is on GitHub, its ignored files are only build output (a .env keeps
+# it), no process runs in it and nothing in it changed for WT_IDLE_MIN minutes (default 180). It never touches volumes, or running or stopped containers' images.
 # --dry-run (or DRY_RUN=1): print free space and what would run, change nothing.
 set -uo pipefail
 e=${DISK_GUARD_ENV:-/etc/claude-routines/routines.env}; [ -r "$e" ] && . "$e"   # optional: DISK_MIN_FREE_GB
@@ -28,6 +30,26 @@ if command -v docker >/dev/null 2>&1; then
   step "unused docker images older than 72h" docker image prune -af --filter until=72h
 fi
 step "npm cache" sudo -u claude-agent -i npm cache clean --force
+# finished_worktrees: remove them oldest first, stopping once above the threshold.
+finished_worktrees() {
+  local w c used ignored A="sudo -H -u claude-agent"
+  local built='^(.*/)?(node_modules|\.next|\.turbo|\.husky/_|dist|build|coverage|__pycache__)/$|(^|/)(next-env\.d\.ts|[^/]*\.tsbuildinfo)$'
+  SECONDS=0
+  while IFS= read -r w; do
+    [ "$(free_mb)" -lt "$min" ] && [ $SECONDS -lt 900 ] || return 0   # the next run, 10 min later, goes on
+    [ -z "$(find "$w" -path '*/node_modules' -prune -o -newermt "-${WT_IDLE_MIN:-180} minutes" -print -quit)" ] || continue
+    # captured first: in a pipe, one process that just ended (readlink exits 1) would read as "not in use"
+    used=$(readlink "${DISK_GUARD_PROC:-/proc}"/[0-9]*/cwd 2>/dev/null || true)
+    [[ $'\n'"$used"$'\n' != *$'\n'"$w"[$'\n'/]* ]] || continue
+    ignored=$($A git -C "$w" status --porcelain --ignored 2>/dev/null </dev/null) || continue
+    [ -z "$(sed -n 's/^!! //p' <<<"$ignored" | grep -vE "$built")" ] || continue
+    $A /usr/local/bin/worktree-holds --clean "$w" >/dev/null 2>&1 </dev/null || continue
+    c=$($A git -C "$w" rev-parse --path-format=absolute --git-common-dir 2>/dev/null </dev/null) || continue
+    $A git -C "${c%/.git}" worktree remove "$w" >/dev/null 2>&1 </dev/null && echo "disk-guard: removed finished worktree $w" >&3
+  done < <(ls -1dtr "${WORK_DIR:-/home/claude-agent/work}"/*/.claude/worktrees/*/ 2>/dev/null | sed 's#/$##')
+}
+exec 3>&1   # step silences its command; the removals still reach the journal
+step "finished build worktrees" finished_worktrees
 end=$(free_mb)
 [ $dry = 1 ] && { echo "disk-guard: dry run, nothing removed"; exit 0; }
 if [ "$end" -lt "$min" ]; then echo "disk-guard: still ${end}M free after every step; what is left is not regenerable" >&2; exit 1; fi

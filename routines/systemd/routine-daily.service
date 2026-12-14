@@ -1,0 +1,19 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# One Telegram every evening with the day's finished work per project in DAILY_PROJECTS (routines/bin/routine-daily).
+[Unit]
+Description=Evening report of finished work
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=6h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/routine-daily
+TimeoutStartSec=40min
+# Telegram or GitHub down at 21:00: try again, at most 4 times; the window stays open until a report was sent
+Restart=on-failure
+RestartSec=10min
