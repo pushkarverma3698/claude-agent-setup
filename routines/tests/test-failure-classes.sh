@@ -20,6 +20,13 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "ci-red:promotion-gate|CI red: Promotion gate on beta" \
          "auth-expired|2026-12-01T01:00:00 bh failed:auth: signed out" \
          "ignored|2026-12-01T01:00:00 bh failed:limit: usage limit" \
+         "auth-expired|2026-12-12T09:03:29 agent-setup blocked:needs-you: Login reached its time limit" \
+         "auth-expired|2026-12-12T19:43:29 agent-setup blocked:login: login required — run /login · Login reached its time limit" \
+         "ignored|2026-12-11T09:26:59 bh-client blocked:needs-you: 14 PRs stuck on Vercel check; refund text needed" \
+         "ignored|2026-12-12T17:16:38 pr-review blocked:approval: PR #166 UNSTABLE; waiting on your decision" \
+         "run-git|2026-12-12T02:45:13 supervisor failed:git: routine-worktree: mirror fetch failed: error: fetching ref" \
+         "run-stalled|2026-12-13T17:04:08 agent-setup failed:stalled: Showing related cards T-122 and T-116" \
+         "run-start|2026-12-09T00:13:22 agent-setup failed:start: " \
          "unclassified|something odd happened"; do
   want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"
 done
