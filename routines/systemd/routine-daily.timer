@@ -1,9 +1,9 @@
 # Written by setup-claude-routines on the founder's laptop; edit it there.
 [Unit]
-Description=Evening report: what was finished today, one Telegram
+Description=Evening report: what was finished today, one PDF on Telegram
 
 [Timer]
-OnCalendar=*-*-* 21:00:00 Asia/Kolkata
+OnCalendar=*-*-* 19:00:00 Asia/Kolkata
 Persistent=true
 
 [Install]
