@@ -28,8 +28,8 @@ for p in ${AUTH_CHECK_PROFILES:-main alt alt2}; do
       # sessions (Remote Control) need the login itself.
       a=$(cd /tmp && unset CLAUDE_CODE_OAUTH_TOKEN && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1 || true); l=${a,,}
       case $l in *"/login"*|*"auth login"*"to sign in again"*|*authenticat*|*"oauth session"*|*unauthorized*|*"login reached its"*|*"login has expired"*)
-          echo "$p: its login ended, so phone sessions on it cannot start; run claude auth login for it" ;;
-        *"sign-in ends"*) echo "$p: $(grep -io -m1 'sign-in ends[^.(]*' <<<"$a" | sed 's/ *$//'); run claude auth login for it before then" ;; esac
+          echo "$p: its login ended, so phone sessions on it cannot start; send /login $p to the bot" ;;
+        *"sign-in ends"*) echo "$p: $(grep -io -m1 'sign-in ends[^.(]*' <<<"$a" | sed 's/ *$//'); send /login $p to the bot before then" ;; esac
     fi
   ) >"/tmp/claude-auth-check.$$.$p" 2>/dev/null
   while IFS= read -r line; do [ -z "$line" ] || problems+=("$line"); done <"/tmp/claude-auth-check.$$.$p"; rm -f "/tmp/claude-auth-check.$$.$p"

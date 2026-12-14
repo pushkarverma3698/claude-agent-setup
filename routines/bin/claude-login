@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""claude-login: sign a Claude account in over a socket (claude-login.socket, one connection per attempt).
+
+Runs as claude-agent, stdin and stdout are the socket, notes go to stderr (journal). One JSON object per line, at most
+8 KB. Requests: {"op":"status"} and {"op":"login","profile":"main"}; then {"op":"code","code":"..."} after the link event.
+The login runs in a private temp config dir and is merged into the live profile only after `claude auth status` there shows
+the expected email. stderr never carries the code, the URL, a token or an email: only profile, event and reason.
+Test overrides: CLAUDE_LOGIN_CLAUDE, CLAUDE_LOGIN_HOME, CLAUDE_LOGIN_SYSTEMCTL, CLAUDE_LOGIN_LOCKDIR, CLAUDE_LOGIN_TIMEOUT,
+CLAUDE_LOGIN_PROC, CLAUDE_LOGIN_STATE.
+"""
+import fcntl, json, os, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+MAXLINE = 8192
+PROFILES = ("main", "alt", "alt2")
+HOSTS = ("claude.ai", "claude.com", "console.anthropic.com")
+HOME = os.environ.get("CLAUDE_LOGIN_HOME", "/home/claude-agent")
+CLAUDE = os.environ.get("CLAUDE_LOGIN_CLAUDE", os.path.join(HOME, ".local/bin/claude"))
+SYSTEMCTL = shlex.split(os.environ.get("CLAUDE_LOGIN_SYSTEMCTL", "sudo -n systemctl"))
+LOCKDIR = os.environ.get("CLAUDE_LOGIN_LOCKDIR", os.path.join(HOME, ".cache/claude-login"))
+TIMEOUT = float(os.environ.get("CLAUDE_LOGIN_TIMEOUT", "600"))
+PROC = os.environ.get("CLAUDE_LOGIN_PROC", "/proc")
+STATE = os.environ.get("CLAUDE_LOGIN_STATE", os.path.join(HOME, ".local/state/claude-login"))  # read by claude-remote-update
+
+
+class Cancel(BaseException):
+    """Client gone, SIGTERM or a failure already reported: unwind through the cleanup."""
+
+
+def note(profile, event, reason=""):
+    sys.stderr.write("claude-login: %s %s %s\n" % (profile, event, reason))
+    sys.stderr.flush()
+
+
+def emit(obj):
+    data = (json.dumps(obj) + "\n").encode()
+    try:
+        while data:
+            data = data[os.write(1, data):]
+    except OSError:
+        raise Cancel()
+
+
+def fail(profile, reason):
+    note(profile, "failed", reason)
+    try:
+        emit({"event": "failed", "reason": reason})
+    except Cancel:
+        pass
+    raise Cancel()
+
+
+def cfg_dir(profile):
+    return os.path.join(HOME, ".claude" if profile == "main" else ".claude-" + profile)
+
+
+def claude_env(cfg):
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")}
+    env.update(HOME=HOME, BROWSER="/bin/false", DISABLE_AUTOUPDATER="1")
+    if cfg:
+        env["CLAUDE_CONFIG_DIR"] = cfg
+    return env
+
+
+def auth_status(cfg):
+    """`claude auth status --json` as a dict; {} when it fails. cfg None = the default dir under HOME (main)."""
+    try:
+        r = subprocess.run([CLAUDE, "auth", "status", "--json"], env=claude_env(cfg), stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=30, cwd="/")
+        d = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def live_cfg(profile):
+    return None if profile == "main" else cfg_dir(profile)
+
+
+def expected_email(profile):
+    path = os.path.join(HOME, ".claude.json") if profile == "main" else os.path.join(cfg_dir(profile), ".claude.json")
+    try:
+        with open(path) as f:
+            e = json.load(f)["oauthAccount"]["emailAddress"]
+        return e if isinstance(e, str) and e else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def ended(st):
+    if not st.get("loggedIn"):
+        return True
+    exp = st.get("loginExpiresAt")
+    try:
+        return bool(exp) and datetime.fromisoformat(str(exp).replace("Z", "+00:00")).timestamp() <= time.time()
+    except ValueError:
+        return False
+
+
+def do_status():
+    out = []
+    for p in PROFILES:
+        st = auth_status(live_cfg(p))
+        out.append({"profile": p, "email": expected_email(p), "loggedIn": bool(st.get("loggedIn")),
+                    "loginExpiresAt": st.get("loginExpiresAt") if st.get("loggedIn") else None})
+    emit({"event": "status", "accounts": out})
+
+
+class Client:
+    """Own buffer over fd 0: a second line that arrives with the first is never lost."""
+    def __init__(self):
+        self.buf = b""
+        self.eof = False
+
+    def pull(self):
+        try:
+            d = os.read(0, 4096)
+        except OSError:
+            d = b""
+        if not d:
+            self.eof = True
+        self.buf += d
+
+    def line(self):
+        """One parsed request object, or None when no full line is buffered yet."""
+        i = self.buf.find(b"\n")
+        if i < 0:
+            return None if len(self.buf) <= MAXLINE else False
+        raw, self.buf = self.buf[:i], self.buf[i + 1:]
+        if len(raw) > MAXLINE:
+            return False
+        try:
+            o = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return False
+        return o if isinstance(o, dict) else False
+
+
+def children(pid):
+    out = []
+    try:
+        names = os.listdir(PROC)
+    except OSError:
+        return out
+    for n in names:
+        if not n.isdigit():
+            continue
+        try:
+            with open(os.path.join(PROC, n, "stat")) as f:
+                ppid = f.read().rsplit(")", 1)[1].split()[1]
+        except (OSError, IndexError):
+            continue
+        if ppid == str(pid):
+            out.append(int(n))
+    return sorted(out)
+
+
+def sysctl(*a):
+    return subprocess.run(SYSTEMCTL + list(a), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+
+
+def restart_remotes(profile, was_ended):
+    """All claude-remote@<profile>:* when the old login had ended, else only those with no session under them."""
+    try:
+        r = sysctl("list-units", "claude-remote@%s:*" % profile, "--no-legend", "--plain")
+    except (OSError, subprocess.SubprocessError):
+        return 0, 0
+    pat = re.compile(r"^claude-remote@%s:[A-Za-z0-9._-]+\.service$" % re.escape(profile))
+    done = busy = 0
+    for line in r.stdout.splitlines():
+        u = line.split()[0] if line.split() else ""
+        if not pat.match(u):
+            continue
+        try:
+            if not was_ended:
+                m = sysctl("show", "-p", "MainPID", "--value", u).stdout.strip()
+                srv = children(int(m)) if m.isdigit() and int(m) > 0 else []
+                if srv and children(srv[0]):
+                    busy += 1
+                    continue
+            # --no-block: a stop can take 90 s per server and the bot is waiting for the answer
+            if sysctl("restart", "--no-block", u).returncode == 0:
+                done += 1
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return done, busy
+
+
+def write_atomic(path, data):
+    tmp = "%s.new-%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def read_old(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def save_login(profile, tmp, expected):
+    """Merge claudeAiOauth into the live .credentials.json; True when the live profile then shows loggedIn."""
+    try:
+        with open(os.path.join(tmp, ".credentials.json")) as f:
+            oauth = json.load(f)["claudeAiOauth"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    live = cfg_dir(profile)
+    path = os.path.join(live, ".credentials.json")
+    old = read_old(path)
+    try:
+        merged = json.loads(old) if old else {}
+        if not isinstance(merged, dict):
+            merged = {}
+    except ValueError:
+        merged = {}
+    merged["claudeAiOauth"] = oauth
+    try:
+        os.makedirs(live, mode=0o700, exist_ok=True)
+        write_atomic(path, json.dumps(merged).encode())
+    except OSError:
+        return False
+    if auth_status(live_cfg(profile)).get("loggedIn"):
+        return True
+    try:
+        if old is None:
+            os.unlink(path)
+        else:
+            write_atomic(path, old)
+    except OSError:
+        pass
+    return False
+
+
+def host_ok(url):
+    try:
+        u = urlsplit(url)
+        return u.scheme == "https" and u.hostname in HOSTS and not u.username and u.port in (None, 443)
+    except ValueError:
+        return False
+
+
+def kill_child(child):
+    if child:
+        try:   # the whole group, also after the leader exited: a grandchild may remain
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=5)
+        except subprocess.SubprocessError:
+            pass
+        for s in (child.stdin, child.stdout):
+            try:
+                s.close()
+            except (OSError, ValueError):
+                pass
+
+
+def do_login(profile, client):
+    start = time.time()
+    email = expected_email(profile)
+    if not email:
+        fail(profile, "unavailable")
+    os.makedirs(LOCKDIR, mode=0o700, exist_ok=True)
+    lock = os.open(os.path.join(LOCKDIR, profile + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fail(profile, "busy")
+    tmp = tempfile.mkdtemp(prefix="claude-login-")
+    child = None
+    try:
+        child = subprocess.Popen([CLAUDE, "auth", "login", "--claudeai", "--email", email], env=claude_env(tmp), cwd="/",
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        fd = child.stdout.fileno()
+        text, linked, eof = "", False, False
+
+        def pump():  # read what is there; True at the end of the output (EOF, or the child exited and nothing is left)
+            nonlocal text
+            while select.select([fd], [], [], 0)[0]:
+                d = os.read(fd, 4096)
+                if not d:
+                    return True
+                text = (text + d.decode("utf-8", "replace"))[-65536:]
+            return child.poll() is not None
+        while True:
+            left = start + TIMEOUT - time.time()
+            if left <= 0:
+                fail(profile, "expired")
+            want = [] if eof else [fd]
+            if not client.eof:
+                want.append(0)
+            if not want:
+                break
+            ready = select.select(want, [], [], min(left, 0.2))[0]
+            if not eof and (fd in ready or child.poll() is not None):
+                eof = pump()
+            if 0 in ready:
+                client.pull()
+            if not linked:
+                m = re.search(r"https?://[^\s]+(?=\s)", text)
+                if m:
+                    if not host_ok(m.group(0)):
+                        fail(profile, "unavailable")
+                    linked, text = True, text[m.end():]
+                    emit({"event": "link", "url": m.group(0), "email": email, "expiresInSec": int(start + TIMEOUT - time.time())})
+                    note(profile, "link")
+                elif eof:
+                    fail(profile, "unavailable")
+            elif "like the full code" in text.lower():
+                text = ""
+                emit({"event": "incomplete"})
+                note(profile, "incomplete")
+            while linked:
+                req = client.line()
+                if req is None:
+                    break
+                if req is False or req.get("op") != "code" or not isinstance(req.get("code"), str) \
+                        or not 0 < len(req["code"].strip()) <= 4096 or re.search(r"[\x00-\x1f]", req["code"].strip()):
+                    fail(profile, "bad_request")
+                text = ""
+                try:
+                    child.stdin.write(req["code"].strip().encode() + b"\n")
+                    child.stdin.flush()
+                except OSError:
+                    pass
+            if client.eof and not client.buf.strip():
+                note(profile, "cancelled")
+                raise Cancel()
+            if eof and linked:
+                break
+        try:
+            rc = child.wait(timeout=10)
+        except subprocess.SubprocessError:
+            rc = 1
+        if rc != 0:
+            fail(profile, "rejected")
+        st = auth_status(tmp)
+        if not st.get("loggedIn"):
+            fail(profile, "not_saved")   # the code was taken but claude shows no login: not a wrong email
+        if str(st.get("email") or "").casefold() != email.casefold():
+            subprocess.run([CLAUDE, "auth", "logout"], env=claude_env(tmp), stdin=subprocess.DEVNULL, capture_output=True, timeout=30, cwd="/")
+            fail(profile, "wrong_account")
+        was_ended = ended(auth_status(live_cfg(profile)))
+        if not save_login(profile, tmp, email):
+            fail(profile, "not_saved")
+        try:   # claude-remote-update restarts, once idle, a server that started before this mark
+            os.makedirs(STATE, mode=0o755, exist_ok=True)
+            with open(os.path.join(STATE, profile), "w"):
+                pass
+        except OSError:
+            note(profile, "warn", "no_mark")
+        restarted, busy = restart_remotes(profile, was_ended)
+        exp = auth_status(live_cfg(profile)).get("loginExpiresAt")
+        note(profile, "done", "restarted=%d busy=%d" % (restarted, busy))
+        emit({"event": "done", "loginExpiresAt": exp, "restarted": restarted, "busy": busy})
+    finally:
+        kill_child(child)
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.close(lock)
+
+
+def main():
+    def term(*_):
+        raise Cancel()
+    signal.signal(signal.SIGTERM, term)
+    signal.signal(signal.SIGHUP, term)
+    client = Client()
+    profile = "-"
+    try:
+        req = None
+        while req is None and not client.eof:
+            client.pull()
+            req = client.line()
+        if not req:
+            fail(profile, "bad_request")
+        if req.get("op") == "status":
+            do_status()
+        elif req.get("op") == "login" and req.get("profile") in PROFILES:
+            profile = req["profile"]
+            do_login(profile, client)
+        else:
+            fail(profile, "bad_request")
+    except Cancel:
+        return 0
+    except Exception:  # never print a traceback: it could carry a path or a value
+        note(profile, "error", "internal")
+        try:
+            emit({"event": "failed", "reason": "unavailable"})
+        except Cancel:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,14 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# The jobs bot (another user, group users) connects here to sign a Claude account in. One connection = one request.
+[Unit]
+Description=Claude account sign-in socket (jobs bot /login)
+
+[Socket]
+ListenStream=/run/claude-login.sock
+SocketGroup=users
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

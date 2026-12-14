@@ -31,7 +31,7 @@ chk() { AUTH_CHECK_PROFILE_ENV="$T/penv" AUTH_CHECK_PROFILES="$1" AUTH_CHECK_NOT
 printf '#!/bin/bash\necho "$1" >>%s/sent\n' "$T" >"$T/notify"; chmod +x "$T/notify"
 touch "$T/login_ok"; echo good >"$T/tokens/alt"; rm -f "$T/sent"
 chk "alt alt2"; [ ! -e "$T/sent" ] && ok "healthy: silent" || bad "healthy sent: $(cat "$T/sent")"
-rm -f "$T/login_ok"; chk alt; grep -q "alt: its login ended, so phone sessions" "$T/sent" 2>/dev/null && ! grep -q "cannot sign in" "$T/sent" && ok "dead login behind a good token is reported" || bad "dead login hidden: $(cat "$T/sent" 2>/dev/null)"
+rm -f "$T/login_ok"; chk alt; grep -q "alt: its login ended, so phone sessions" "$T/sent" 2>/dev/null && grep -q "send /login alt to the bot" "$T/sent" && ! grep -q "auth login" "$T/sent" && ! grep -q "cannot sign in" "$T/sent" && ok "dead login behind a good token is reported, with the bot command" || bad "dead login hidden: $(cat "$T/sent" 2>/dev/null)"
 touch "$T/login_ok"; rm -f "$T/sent"
 touch -d '-340 days' "$T/tokens/alt"; chk alt; grep -q "alt: token expires in about 25 days" "$T/sent" 2>/dev/null && ok "expiry warning within 30 days" || bad "no expiry warning"
 rm -f "$T/sent"; echo invalid >"$T/tokens/alt"; chk alt; grep -q "alt: token rejected" "$T/sent" && ! grep -q invalid "$T/sent" && ok "rejected token reported, value not sent" || bad "rejected: $(cat "$T/sent" 2>/dev/null)"
