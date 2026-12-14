@@ -439,13 +439,14 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         # no labels anywhere
         self.assertNotIn("label", "\n".join(s["calls"]))
-        skill = read(f"{self.d}/skills/shop-daily-run/SKILL.md")
-        self.assertTrue(skill.startswith("---\nname: shop-daily-run\ndescription: "), skill[:120])
+        skill = read(f"{self.confs}/shop-daily.facts.md")
+        self.assertTrue(skill.startswith("## Project facts (shop-daily)"), skill[:120])
         self.assertNotIn("gh label", skill)
         self.assertNotIn("--label", skill)
         self.assertNotIn("agent-jobs/shop-daily", skill)
         self.assertNotIn("{{", skill)
-        self.assertIn("Load the `shop-daily-run` skill", read(f"{self.confs}/shop-daily.md"))
+        self.assertFalse(os.path.exists(f"{self.d}/skills"))
+        self.assertIn("Load the `project-run` skill", read(f"{self.confs}/shop-daily.md"))
         # the conf carries routine keys and tracker keys
         c = self.conf()
         for want in ('SCHEDULE="03:04 15:00"', "SCHEDULE_TZ=UTC", "REPO=shop", "BASE=beta", "VERDICT=shop-daily",
@@ -469,6 +470,46 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         # exactly two steps left: the job contract and the tracker rows
         self.assertIn("== left for you (2)", r.stdout)
         self.assertIn("https://github.com/acme/shop-tracker/edit/main/backlog.csv", r.stdout)
+
+    def test_prod_branch_wins_over_the_default_branch_and_project_run_loads(self):
+        # T-157: a repo whose default branch is its integration branch (beta) with --prod-branch production must say
+        # production everywhere, never "beta -> beta"; and the routine is the shared project-run skill plus a facts file,
+        # not per-project <name>-run / <name>-task skills (retired by T-95).
+        s = self.st(); s["repos"]["acme/shop"]["default"] = "beta"; write(self.state, json.dumps(s))
+        r = self.new("acme/shop", "beta", "13:30", "--no-deploy", "--prod-branch", "production", "--promote", "tap")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        facts = read(f"{self.confs}/shop-daily.facts.md")
+        self.assertTrue(facts.startswith("## Project facts (shop-daily)"), facts[:80])
+        self.assertIn("| production branch", facts)
+        row = next(l for l in facts.splitlines() if l.startswith("| production branch"))
+        self.assertIn("`production`", row)
+        self.assertIn("`beta` -> `production`", facts)
+        self.assertNotIn("`beta` -> `beta`", facts)
+        self.assertNotIn("`beta` → `beta`", facts)
+        self.assertNotIn("Never push to `beta`", facts)
+        self.assertNotIn("{{", facts)
+        prompt = read(f"{self.confs}/shop-daily.md")
+        self.assertIn("Load the `project-run` skill (Skill tool) with the argument `shop-daily`", prompt.splitlines()[0])
+        self.assertIn("/etc/claude-routines/shop-daily.facts.md", prompt)
+        self.assertLessEqual(len(prompt), 600)
+        for k in ("run", "task"):
+            self.assertFalse(os.path.exists(f"{self.d}/skills/shop-daily-{k}"), k)
+        self.assertNotIn("shop-daily-run", r.stdout + prompt + facts)
+
+    def test_without_prod_branch_difference_nothing_says_beta_to_beta(self):
+        # --prod-branch main with default main: the facts name main as production and beta as integration
+        r = self.new("acme/shop", "beta", "13:30", "--no-deploy")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        facts = read(f"{self.confs}/shop-daily.facts.md")
+        self.assertIn("`beta` -> `main`", facts)
+
+    def test_remove_deletes_facts_file_too(self):
+        self.assertEqual(self.new("acme/shop", "beta", "03:04", "--no-deploy").returncode, 0)
+        self.assertTrue(os.path.exists(f"{self.confs}/shop-daily.facts.md"))
+        write(f"{self.bin}/pgrep", "#!/bin/sh\nexit 1\n", 0o755)
+        r = subprocess.run([NEW, "--remove", "shop-daily"], capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([f for f in os.listdir(self.confs) if f.startswith("shop-daily")], [])
 
     def test_conf_carries_prod_branch_and_promote(self):
         r = self.new("acme/shop", "beta", "03:04", "--no-deploy", "--promote", "tap")
@@ -526,7 +567,7 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         self.assertFalse(os.path.exists(f"{self.d}/home/.claude/hooks/routine-policy.json"))
         for want in ("would: create the first commit", "would: create branch beta", "would: create the PRIVATE repo acme/shop-tracker",
                      "would: seed acme/shop-tracker/backlog.csv", "would: PUT branch protection on beta",
-                     "would: run tracker migrate", "/skills/shop-daily-run/SKILL.md (", "would: run sync-agent-rules",
+                     "would: run tracker migrate", "/shop-daily.facts.md (", "would: run setup-claude-routines",
                      "then setup-claude-routines (timers", r"| GUARD_REPOS=('acme/shop|bases=beta main|branch=^feat/t(\d+)-')",
                      "guard policy with shop-daily.conf: acme/shop", "== left for you (2)", "0 check(s) would stop"):
             self.assertIn(want, r.stdout)
