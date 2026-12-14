@@ -21,7 +21,7 @@
 #                         [--sync-script FILE] [--guard-dir DIR] [--host HOST] [--conf-dir DIR]
 # Env (flags win): HS_CLAUDE_DIR (~/.claude)  HS_SYNC_SCRIPT (~/Projects/scripts/ai-tools/agent-overlay/sync-agent-rules)
 #                  HS_GUARD_DIR (claude-remote-hooks; default: next to this script's repo, else the routine-autodeploy
-#                  checkout /var/lib/routine-autodeploy/claude-agent-setup, else ~/Projects/claude-agent-setup)  HS_HOST (founderos-vps)
+#                  checkout $HS_AUTODEPLOY_DIR (/var/lib/routine-autodeploy)/claude-agent-setup, else ~/Projects/claude-agent-setup)  HS_HOST (founderos-vps)
 #                  HS_CONF_DIR (check 8: /etc/claude-routines when it exists, else the overlay's claude-routines under ~/Projects/scripts)
 # Exit 0 = every check passed, 1 = at least one FAIL, 2 = bad usage.
 set -u
@@ -94,7 +94,7 @@ fi
 # Checks 4 and 7 read the guard: with no flag or env, take the first checkout that has it (installed to /usr/local/bin the
 # script is not inside one). Resolved before check 4; it used to sit in check 7, so check 4 always failed (2026-12-09).
 if [ -z "$GUARD_DIR" ]; then
-  for c in "$here/../../claude-remote-hooks" /var/lib/routine-autodeploy/claude-agent-setup/claude-remote-hooks "$HOME/Projects/claude-agent-setup/claude-remote-hooks"; do
+  for c in "$here/../../claude-remote-hooks" "${HS_AUTODEPLOY_DIR:-/var/lib/routine-autodeploy}/claude-agent-setup/claude-remote-hooks" "$HOME/Projects/claude-agent-setup/claude-remote-hooks"; do
     [ -d "$c" ] && { GUARD_DIR="$c"; break; }; tried7="${tried7:-} $c"
   done
 fi
@@ -109,11 +109,12 @@ if want 4; then
   else
     t=$(mktemp -d); mkdir "$t/bin"
     cat >"$t/defaults.json" <<'JSON'
-{"repos": {"solo-co/solo": {"bases": ["beta", "main"], "branch": "^feat/t(\\d+)-", "closes": "task"}}}
+{"repos": {"solo-co/solo": {"bases": ["beta", "main"], "branch": "^feat/t(\\d+)-", "closes": "task", "promote": "auto"}}}
 JSON
     cat >"$t/bin/gh" <<'GH'
 #!/bin/bash
 [ "$2" = view ] && grep -q -- '--json headRefName' <<<"$*" && { echo "chore/promote-x"; exit 0; }
+[ "$2" = view ] && grep -q -- '--json statusCheckRollup' <<<"$*" && { echo '[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]'; exit 0; }
 [ "$2" = view ] && { echo "https://github.com/solo-co/solo/pull/$3 main abc1234def5678"; exit 0; }
 exit 0
 GH

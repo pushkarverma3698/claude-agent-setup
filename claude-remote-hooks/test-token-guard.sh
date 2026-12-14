@@ -9,11 +9,14 @@ cat >"$T/defaults.json" <<'JSON'
   "widgets-co/widgets-api": {"bases": ["beta", "production"], "branch": "^feat/t(\\d+)-", "from": "production",
     "closes": "task"},
   "widgets-co/widgets-app": {"bases": ["beta", "production"], "branch": "^task/issue-(\\d+)-", "from": "production"},
-  "solo-co/solo": {"bases": ["beta", "main"], "branch": "^feat/t(\\d+)-", "closes": "task"},
+  "solo-co/solo": {"bases": ["beta", "main"], "branch": "^feat/t(\\d+)-", "closes": "task", "promote": "auto",
+    "optional": ["Vercel"]},
+  "tap-co/tap": {"bases": ["beta", "main"], "branch": "^feat/t(\\d+)-", "promote": "tap"},
   "staged-co/staged": {"bases": ["beta", "main"], "task": "T-NNN", "format": "task-contract.md step 7",
     "branch": "^feat/t(\\d+)-"}}}
 JSON
 export TOKEN_GUARD_DEFAULTS="$T/defaults.json" TOKEN_GUARD_POLICY="$T/no-policy.json"
+export CRED_ROOT="$T/cfg"   # T-154: saved founder credentials, written by the cases that need them
 seq 1 1000 >"$T/big.txt"; seq 1 20 >"$T/small.txt"; seq 1 20 >"$T/small2.txt"
 fail=0
 run() { # run <expect: deny|allow|wrap|ctx> <json>
@@ -138,6 +141,8 @@ mkdir -p "$T/bin"; cat >"$T/bin/gh" <<'GH'
 #!/bin/bash
 [ "$2" = view ] && grep -q -- '--json body' <<<"$*" && { printf '%b\n' "${FAKE_BODY-Closes T-1\n$REST}"; exit 0; }
 [ "$2" = view ] && grep -q -- '--json headRefName' <<<"$*" && { echo "${FAKE_HEAD-feat/t1-x}"; exit 0; }
+GREEN_ROLLUP='[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]'
+[ "$2" = view ] && grep -q -- '--json statusCheckRollup' <<<"$*" && { echo "${FAKE_ROLLUP-$GREEN_ROLLUP}"; exit 0; }
 [ "$2" = view ] && { echo "https://github.com/${FAKE_REPO-acme/task-api}/pull/$3 $FAKE_BASE abc1234def5678"; exit 0; }
 [ "$1" = api ] && grep -q '/compare/' <<<"$*" && { echo "$FAKE_CMP"; exit 0; }
 [ "$1" = api ] && { grep -q 'commits/abc1234def5678/status' <<<"$*" && echo "${FAKE_CI-success}"; exit 0; }
@@ -210,6 +215,27 @@ vp refused feat/t1-x       main "gh pr merge 9 -R $SO $PM" "non-promotion head i
 vp refused chore/promote-x main "gh pr merge 9 -R $SO --squash" "promotion squash into main refused at run time"
 vp refused chore/promote-x main "gh pr merge 9 -R $SO --merge" "promotion merge without a pinned sha refused at run time"
 vp merged  feat/t1-x       beta "gh pr merge 9 -R $SO $PM" "promotion flags into the first base still merge"
+# T-154 (founder, 2026-12-14): promotions merge on green CI with no tap when the conf says PROMOTE=auto; PROMOTE=tap
+# leaves them to the founder's card; any promotion waits until every check (optional ones aside) is green
+RED='[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"FAILURE"}]'
+PEND='[{"__typename":"CheckRun","name":"test","status":"IN_PROGRESS","conclusion":""}]'
+OPTRED='[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"StatusContext","context":"Vercel","state":"FAILURE"}]'
+SUPER='[{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"1"},{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2"}]'
+FAKE_ROLLUP=$RED     FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $SO $PM" "PROMOTE=auto promotion with a red check refused"
+FAKE_ROLLUP=$PEND    FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $SO $PM" "PROMOTE=auto promotion with a running check refused"
+FAKE_ROLLUP='[]'     FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R $SO $PM" "PROMOTE=auto promotion with no checks refused"
+FAKE_ROLLUP=$OPTRED  FAKE_HEAD=chore/promote-x lap allow main "gh pr merge 9 -R $SO $PM" "PROMOTE=auto promotion: only an optional check red merges"
+FAKE_ROLLUP=$SUPER   FAKE_HEAD=chore/promote-x lap allow main "gh pr merge 9 -R $SO $PM" "PROMOTE=auto promotion: a superseded cancelled run is ignored"
+FAKE_HEAD=chore/promote-x lap deny  main "gh pr merge 9 -R tap-co/tap $PM" "PROMOTE=tap promotion refused: the founder taps it"
+FAKE_HEAD=feat/t1-x lap allow beta "gh pr merge 9 -R tap-co/tap --squash" "PROMOTE=tap leaves merges into the first base alone"
+o=$(printf '%s' "$(b "gh pr merge 9 -R tap-co/tap $PM")" | FAKE_BASE=main FAKE_HEAD=chore/promote-x PATH="$T/bin:$PATH" python3 "$H" --pr-only 2>&1 >/dev/null)
+grep -q "PROMOTE=tap" <<<"$o" && echo "ok   msg   tap refusal names PROMOTE=tap" || { echo "FAIL tap msg: $o"; fail=1; }
+o=$(printf '%s' "$(b "gh pr merge 9 -R $SO $PM")" | FAKE_ROLLUP=$RED FAKE_BASE=main FAKE_HEAD=chore/promote-x PATH="$T/bin:$PATH" python3 "$H" --pr-only 2>&1 >/dev/null)
+grep -q "not green yet: test=failure" <<<"$o" && echo "ok   msg   red refusal names the check" || { echo "FAIL red msg: $o"; fail=1; }
+FAKE_ROLLUP=$RED    vp refused chore/promote-x main "gh pr merge 9 -R $SO $PM" "PROMOTE=auto promotion with a red check refused at run time"
+FAKE_ROLLUP=$OPTRED vp merged  chore/promote-x main "gh pr merge 9 -R $SO $PM" "PROMOTE=auto promotion, optional red only, merges at run time"
+VR=tap-co/tap       vp refused chore/promote-x main "gh pr merge 9 -R tap-co/tap $PM" "PROMOTE=tap promotion refused at run time"
+FAKE_ROLLUP=$RED    vp merged  feat/t1-x       beta "gh pr merge 9 -R $SO --squash" "the green gate is only for promotions (first base unchanged)"
 # a task-line repo checks the body of a task merge; a promotion body names no single task (2026-11-30: FounderOS #1394)
 ST=staged-co/staged
 FAKE_BODY='## What changed' FAKE_HEAD=chore/promote-x lap allow main "gh pr merge 9 -R $ST $PM" "task-line promotion merge needs no task line"
@@ -550,4 +576,16 @@ export TOKEN_GUARD_ROUTINE_ROOT="$T/wt"
 rt deny "bash -c '$m 5 -R solo-co/solo'" "routine: merge inside bash -c refused"
 rt deny "x=\$($m 5 -R solo-co/solo)" "routine: merge in a command substitution refused"
 unset TOKEN_GUARD_ROUTINE_ROOT
+# T-154: `tracker block --needs founder` for a key that ~/.config/<project>/*.env already holds is refused
+mkdir -p "$T/cfg/bachelorhouse"; : >"$T/cfg/bachelorhouse/razorpay-test.env"
+cb() { printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":%s}}' "$1" "$(jq -Rn --arg c "$2" '$c')"; }
+run deny "$(cb /tmp "tracker block --project bh-morning T-9 'need the Razorpay test keys' --needs founder --why secret")" "tracker block: saved key named by service"
+run deny "$(cb /tmp "tracker --project bh-client block T-9 'payment keys missing' --needs founder")" "tracker block: project from --project"
+run deny "$(cb /x/wt/bh-client-t9 "tracker block T-9 'no API key for payments' --needs founder --why access")" "tracker block: project from the cwd"
+run allow "$(cb /tmp "tracker block --project bh-morning T-9 'RAZORPAY_WEBHOOK_SECRET is not in ~/.config/bachelorhouse/razorpay-test.env' --needs founder --why secret")" "tracker block: cites the path it checked"
+run allow "$(cb /tmp "tracker block --project oplify-api T-9 'need the Stripe key' --needs founder --why secret")" "tracker block: a key nobody saved"
+run allow "$(cb /tmp "tracker block --project bh-morning T-9 'pick a price for the plan' --needs founder --why money")" "tracker block: not about a key"
+run allow "$(cb /tmp "tracker block --project bh-morning T-9 'Razorpay keys for the vendor' --needs stakeholder")" "tracker block: a stakeholder ask is not the founder's"
+out=$(printf '%s' "$(cb /tmp "tracker block --project bh-morning T-9 'need Razorpay keys' --needs founder")" | python3 "$H" 2>&1 >/dev/null)
+grep -q "razorpay-test.env" <<<"$out" && grep -q "never asked for again" <<<"$out" && echo "ok   deny  tracker block message names the file" || { echo "FAIL tracker block message: $out"; fail=1; }
 exit $fail

@@ -3,11 +3,11 @@ status and body check on the VPS (guard_merge). Merging without `gh pr merge` sk
 audit: `gh api -X PUT .../pulls/90/merge` and the GraphQL mergePullRequest mutation passed with no output, and the
 integration branch has no GitHub protection, so this hook is the only gate). Agents already fall back to `gh api`
 when a gh subcommand fails."""
-import os, re, shlex, subprocess, sys
+import json, os, re, shlex, subprocess, sys
 
 from .common import deny, remote_of, repo_of
-from .policy import (PR_BASES, RUNNER, STATUS, TASK_LINE_REPOS, body_missing, slug, status_help, status_q,
-                     task_format)
+from .policy import (OPTIONAL, PR_BASES, PROMOTE, RUNNER, STATUS, TASK_LINE_REPOS, body_missing, slug, status_help,
+                     status_q, task_format)
 
 API_MERGE_GQL = r"\b(?:mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest)\b"
 API_MERGE_HELP = ("; merge with `gh pr merge <n> -R <owner/repo> --squash`, which checks the PR's base, task line and "
@@ -129,6 +129,58 @@ def promotion_refusal(repo, n, base, head, args):
     return None
 
 
+# T-154 (founder, 2026-12-14): promotions merge on green CI with no tap. The routine conf's PROMOTE decides who merges a
+# promotion: auto = any agent, once every check on the head is done and green (the policy's optional checks aside);
+# tap = only the founder's tap on the Telegram card (decision-worker -> pr-automerge, which never passes this hook).
+GREEN = ("SUCCESS", "SKIPPED", "NEUTRAL")
+
+
+def rollup_not_green(rollup, optional=()):
+    """The checks of a statusCheckRollup that keep a merge waiting, as "name=state" strings; [] when all are green.
+    No checks at all is not green. A CANCELLED run counts only when no later run of the same check exists (as in
+    pr-automerge, 2026-12-03)."""
+    if not isinstance(rollup, list):
+        return ["(could not read the checks)"]
+    live = [c for c in rollup if isinstance(c, dict) and (c.get("name") or c.get("context")) not in optional]
+    if not live:
+        return ["(no checks on the head)"]
+    out = []
+    for c in live:
+        name = c.get("name") or c.get("context") or "?"
+        if c.get("__typename") == "StatusContext":
+            if c.get("state") != "SUCCESS":
+                out.append(f"{name}={(c.get('state') or 'none').lower()}")
+            continue
+        if c.get("conclusion") == "CANCELLED" and any(
+                o is not c and o.get("__typename") != "StatusContext" and o.get("name") == c.get("name")
+                and (o.get("workflowName") or "") == (c.get("workflowName") or "")
+                and (o.get("startedAt") or "") > (c.get("startedAt") or "") for o in live):
+            continue
+        if c.get("status") != "COMPLETED" or c.get("conclusion") not in GREEN:
+            out.append(f"{name}={(c.get('conclusion') or c.get('status') or 'pending').lower()}")
+    return out
+
+
+def promotion_gate(repo, n, run=None):
+    """Why promotion PR n of repo may not merge yet (PROMOTE=tap, or a check not green); None when it may."""
+    label = n or "(current branch)"
+    if PROMOTE.get(repo) == "tap":
+        return (f"merge refused: {repo} has PROMOTE=tap, so the founder merges promotion PR {label} with a tap on its "
+                "Telegram card. Set PROMOTE=auto in the routine conf to let agents merge promotions on green CI.")
+    args = ["gh", "pr", "view"] + ([n] if n else []) + ["-R", repo, "--json", "statusCheckRollup", "-q",
+                                                         ".statusCheckRollup"]
+    try:
+        rollup = json.loads(subprocess.run(args, **(run or dict(capture_output=True, text=True, timeout=8))).stdout
+                            or "null")
+    except Exception:
+        rollup = None  # allow-failopen: an unreadable rollup is reported as not green below (fail closed)
+    red = rollup_not_green(rollup, OPTIONAL.get(repo, ()))
+    if red:
+        return (f"merge refused: promotion PR {label} in {repo} is not green yet: {', '.join(red[:6])}. "
+                f"Wait with `gh pr checks {n} -R {repo} --watch --interval 30`, fix a red, then merge.")
+    return None
+
+
 # A sync (main -> beta) brings a later base back into the merge base after a promotion. Its body names no task, so
 # it skips the task-line body check, under the same flags as a promotion (2026-11-30: FounderOS #1392 was refused
 # for a missing `Closes T-NNN`, so a person had to merge it).
@@ -165,7 +217,7 @@ def check_merge_now(cmd, cwd):
                 head = subprocess.run(args + ["--json", "headRefName", "-q", ".headRefName"], **run).stdout.strip()
             except Exception:
                 head = ""  # allow-failopen: an unknown head is no promotion, so the merge is refused
-            why = promotion_refusal(repo, n, base, head, margs)
+            why = promotion_refusal(repo, n, base, head, margs) or promotion_gate(repo, n, run)
             if why:
                 deny(why)
         elif base != PR_BASES[repo][0]:
@@ -219,6 +271,7 @@ def guard_merge(cmd, cwd, hook_file):
     if src and repo is None and not any(slug(u) for u in urls):
         return None  # a known repo that is not guarded (the design pack, scripts): nothing to check
     rflag = f" -R {repo}" if repo else ""
+    me = f"{shlex.quote(sys.executable)} {shlex.quote(hook_file)}"
     ok = "|".join(f'*/{r}/pull/*" {b[0]}"' for r, b in PR_BASES.items())
     guarded = "|".join(f"*/{r}/pull/*" for r in PR_BASES)
     # a later base gets through only for a promotion: --merge pinned to a sha (read here from the command) and a
@@ -227,9 +280,9 @@ def guard_merge(cmd, cwd, hook_file):
     promo = lambda n, a: (
         f'{later}) _p=$(gh pr view {n}{rflag} --json headRefName -q .headRefName); case "$_p" in {PROMOTION_HEAD}*) ;; '
         f'*) _ok=0; echo "token-guard: merge refused: PR {n} targets ${{_b##* }} from ${{_p:-unknown}}; only a '
-        f'{PROMOTION_HEAD}* head merges there" >&2 ;; esac ;; ') if later and promotion_sha(a) else ""
+        f'{PROMOTION_HEAD}* head merges there" >&2 ;; esac; _r=${{_b#https://github.com/}}; '
+        f'{me} --check-promotion "${{_r%%/pull/*}}" {shlex.quote(n)} >&2 || _ok=0 ;; ') if later and promotion_sha(a) else ""
     # the body check is the hook's body_missing(), so the wrapper and the laptop apply the same rule
-    me = f"{shlex.quote(sys.executable)} {shlex.quote(hook_file)}"
     # a later base skips the body check (a promotion; anything else there is already refused by the base check)
     # and a sync (head = a later base, promotion flags) skips it too
     chk = lambda n, r: f'gh pr view {n}{rflag} --json body -q .body | {me} --check-body {r} {n} >&2 || _ok=0'

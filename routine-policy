@@ -21,7 +21,9 @@ Each conf may set
            other check is green; the status= context can never be optional
 Fields are `key=value` split on `|`, so a regex cannot contain `|`.
 A conf that sets CODE_REPO (a tracker routine) must have a GUARD_REPOS entry for that repo in some conf, or this exits 1.
-Its PROD_BRANCH, when set, is added to that entry's bases (after the first), so the promotion PR always gets through.
+Its PROD_BRANCH, when set, is added to that entry's bases (after the first), so the promotion PR always gets through,
+and its PROMOTE (auto|tap) is stored as the entry's `promote`: the guard lets an agent merge a promotion only on auto,
+once every check is green, and pr-automerge merges one on auto without `:promote` in AUTOMERGE (T-154).
 
   routine-policy             print the JSON (exit 1 with the reason on a bad line)
   routine-policy --install   write it to the laptop hook dir and to $AGENT_RULES_HOST (both files)
@@ -55,14 +57,14 @@ KEYS = {"bases", "status", "runner", "task", "format", "branch", "from", "builde
 
 
 def conf_lines(path):
-    """(CODE_REPO, PROD_BRANCH, GUARD_REPOS entries) of one conf, read the way claude-routine reads it (bash source)."""
-    out = subprocess.run(["bash", "-c", 'source "$1" >/dev/null && printf "%s\\0" "${CODE_REPO:-}" "${PROD_BRANCH:-}" && '
+    """(CODE_REPO, PROD_BRANCH, PROMOTE, GUARD_REPOS entries) of one conf, read the way claude-routine reads it (bash source)."""
+    out = subprocess.run(["bash", "-c", 'source "$1" >/dev/null && printf "%s\\0" "${CODE_REPO:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}" && '
                           'for x in "${GUARD_REPOS[@]}"; do printf "%s\\0" "$x"; done', "_", path],
                          capture_output=True, text=True, timeout=10)
     if out.returncode:
         sys.exit(f"routine-policy: {path} does not source: {out.stderr.strip()}")
-    code, prod, *lines = out.stdout.split("\0")
-    return code, prod, [x for x in lines if x]
+    code, prod, promote, *lines = out.stdout.split("\0")
+    return code, prod, promote, [x for x in lines if x]
 
 
 def parse(line, where):
@@ -107,15 +109,19 @@ def parse(line, where):
 def build():
     if not CONFS or not os.path.isdir(CONFS):
         sys.exit("routine-policy: no conf folder: set ROUTINE_CONF_DIR or AGENT_OVERLAY_DIR")
-    repos, seen, code, prod = {}, {}, {}, {}
+    repos, seen, code, prod, promote = {}, {}, {}, {}, {}
     for conf in sorted(glob.glob(os.path.join(CONFS, "*.conf"))):
-        repo_of_tracker, prod_branch, lines = conf_lines(conf)
+        repo_of_tracker, prod_branch, promote_by, lines = conf_lines(conf)
         if repo_of_tracker:
             code[repo_of_tracker] = os.path.basename(conf)
             if prod_branch:
                 if not re.fullmatch(r"[\w./-]+", prod_branch):
                     sys.exit(f"routine-policy: {os.path.basename(conf)}: PROD_BRANCH `{prod_branch}` is not a branch name")
                 prod[repo_of_tracker] = prod_branch
+                if promote_by and promote_by not in ("auto", "tap"):
+                    sys.exit(f"routine-policy: {os.path.basename(conf)}: PROMOTE must be auto or tap, got `{promote_by}`")
+                if promote_by:
+                    promote[repo_of_tracker] = promote_by
         for line in lines:
             repo, p = parse(line, os.path.basename(conf))
             if repo in repos:
@@ -131,6 +137,9 @@ def build():
     for repo, branch in prod.items():
         if repo in repos and branch not in repos[repo]["bases"]:
             repos[repo]["bases"].append(branch)
+    for repo, by in promote.items():
+        if repo in repos:
+            repos[repo]["promote"] = by
     return {"repos": repos}
 
 

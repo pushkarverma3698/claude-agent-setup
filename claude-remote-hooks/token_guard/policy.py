@@ -65,6 +65,9 @@ TASK_LINE_REPOS = tuple(r for r, p in POLICY.items() if p.get("task") == "T-NNN"
 CLAIMED = {r: p["branch"] for r, p in POLICY.items() if p.get("branch")}
 CLOSES_TASK = tuple(r for r, p in POLICY.items() if p.get("closes") == "task" and p.get("branch"))
 RUNNER = {p["status"]: p["runner"] for p in POLICY.values() if p.get("status") and p.get("runner")}
+# T-154: the routine conf's PROMOTE (auto|tap) for its code repo, and checks that never block a merge (T-141)
+PROMOTE = {r: p["promote"] for r, p in POLICY.items() if p.get("promote") in ("auto", "tap")}
+OPTIONAL = {r: tuple(x for x in p.get("optional") or () if isinstance(x, str)) for r, p in POLICY.items()}
 TASK_LINE_HELP = "a line `Closes T-NNN` (whole task) or `Part of T-NNN` plus `Left: <criteria>` (a slice)"
 
 

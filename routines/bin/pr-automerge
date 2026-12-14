@@ -2,11 +2,13 @@
 # pr-automerge [--dry-run]   (hourly, pr-automerge.timer)
 # pr-automerge [--dry-run] <n> -R <owner/repo>: the one merge path for a session (T-96; the guard refuses a direct
 #   merge in routine sessions). Applies the same checks to that PR only, whether or not the repo is in AUTOMERGE, and
-#   merges or prints exactly what is missing (exit 0 merged, 1 not merged). `:promote` still comes from AUTOMERGE.
+#   merges or prints exactly what is missing (exit 0 merged, 1 not merged). Promotions: see PROMOTE below.
 #   `--sha <reviewed sha>` after -R: refuse unless the head is still the commit that was reviewed.
 #   AUTOMERGE_FOUNDER_TAP=<tap id> with a full --sha: the founder tapped Promote on that PR's card (see below).
 # Merges finished PRs so nobody has to press the button. Opt-in per repo: AUTOMERGE in /etc/claude-routines/routines.env,
 # space-separated `owner/repo` entries; `owner/repo:promote` also merges promotions into the repo's later bases.
+# The routine conf's PROMOTE (policy `promote`, T-154) overrides that: auto merges green promotions (founder order
+# 2026-12-14: he no longer taps them), tap merges one only with a verified founder tap, whatever AUTOMERGE says.
 # The bases come from the token guard's routine-policy.json (bases[0] = integration branch, later ones = promotion
 # targets), so this script and the guard read one rule set. A PR merges only when ALL of these hold:
 #   - open, not a draft, not from a fork, no `hold` or `do-not-merge` label
@@ -62,7 +64,7 @@ if [ -n "$one" ] && [ -n "${AUTOMERGE_FOUNDER_TAP:-}" ]; then
      && [ -n "$owner" ] && [ "$owner" != "$(id -u)" ] \
      && jq -nRe --arg t "$AUTOMERGE_FOUNDER_TAP" --arg c "$cid" \
           '[inputs | fromjson? | select(type == "object")] | any(.[]; .tapId == $t and .cardId == $c and .key == "go")' <"$taps" >/dev/null; then
-    AUTOMERGE="$one_repo:promote"
+    AUTOMERGE="$one_repo:promote"; tapped=1
   else
     echo "pr-automerge: $one_repo#$one: no founder tap $AUTOMERGE_FOUNDER_TAP for this PR at ${one_sha:-no sha} in $taps; not promoted" >&2; exit 1
   fi
@@ -107,7 +109,7 @@ decide() {
   [ "$state" = CLEAN ] || { [ "$state" = UNSTABLE ] && [ "$opt" != "[]" ]; } || { echo "skip merge state $state"; return; }
   checks_green "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$need" "$opt" || { echo "skip checks not all green"; return; }
   if [ $later = 1 ]; then
-    [ "$promote" = 1 ] || { echo "skip promotion into $base is not opted in (owner/repo:promote)"; return; }
+    [ "$promote" = 1 ] || { echo "skip promotion into $base is not opted in (PROMOTE=auto, owner/repo:promote, or a founder tap)"; return; }
     [[ "$head" == chore/promote-* ]] || { echo "skip only a chore/promote-* head merges into $base"; return; }
     echo "merge --merge --match-head-commit $sha"; return
   fi
@@ -126,6 +128,10 @@ decide() {
 FIELDS=number,title,isDraft,isCrossRepository,labels,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,body,url
 for entry in $AUTOMERGE; do
   repo=${entry%%:*}; promote=0; [ "$entry" = "$repo:promote" ] && promote=1
+  case "$(jq -r --arg r "$repo" '.repos[$r].promote // ""' "$POLICY" 2>/dev/null)" in
+    auto) promote=1 ;;
+    tap) promote=${tapped:-0} ;;
+  esac
   bases=$(jq -c --arg r "$repo" '.repos[$r].bases // empty' "$POLICY" 2>/dev/null)
   [ -n "$bases" ] || { say "skip $repo: not in $POLICY"; [ -z "$one" ] || rc=1; continue; }
   need=$(jq -r --arg r "$repo" '.repos[$r].status // ""' "$POLICY")

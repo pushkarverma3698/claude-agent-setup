@@ -36,7 +36,8 @@ chmod +x "$T/bin/"*
 cat >"$T/policy.json" <<'EOS'
 {"repos": {"acme/app": {"bases": ["beta", "main"]}, "acme/ci": {"bases": ["dev"], "status": "local-ci"},
            "acme/web": {"bases": ["dev"], "optional": ["Vercel", "Vercel Preview Comments"]},
-           "acme/bad": {"bases": ["dev"], "optional": "Vercel"}}}
+           "acme/bad": {"bases": ["dev"], "optional": "Vercel"},
+           "acme/auto": {"bases": ["beta", "main"], "promote": "auto"}, "acme/tap": {"bases": ["beta", "main"], "promote": "tap"}}}
 EOS
 
 SHA=0123456789abcdef0123456789abcdef01234567
@@ -209,5 +210,24 @@ fresh opt_one; pr 57 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .s
 
 fresh opt_malformed; pr 58 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup += ['"$VERCEL_RED"']'; run acme/bad
 [ ! -f "$FAKE/merged" ] && grep -q "acme/bad#58: merge state UNSTABLE" "$FAKE/out" && ok "malformed optional (a string, not a list): read as none, UNSTABLE skipped" || bad "opt_malformed: $(cat "$FAKE/out")"
+
+# T-154: the routine conf's PROMOTE (policy `promote`) decides promotions; auto needs no :promote, tap needs a founder tap.
+promo() { pr "$1" '.baseRefName = "main" | .headRefName = "chore/promote-x" | .body = ""'; }
+fresh pa_auto; promo 60; run acme/auto
+[ "$(cat "$FAKE/merged" 2>/dev/null)" = "60 -R acme/auto --merge --match-head-commit $SHA" ] && ok "PROMOTE=auto: green promotion merges without :promote" || bad "pa_auto: $(cat "$FAKE/out")"
+fresh pa_auto_one; promo 61; run "" 61 -R acme/auto --sha 0123456
+[ $RC = 0 ] && [ "$(merged 61)" = 1 ] && ok "PROMOTE=auto: one PR (session path) merges the promotion" || bad "pa_auto_one: $RC $(cat "$FAKE/out")"
+fresh pa_auto_red; pr 62 '.baseRefName = "main" | .headRefName = "chore/promote-x" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup[0].conclusion = "FAILURE"'; run acme/auto
+[ ! -f "$FAKE/merged" ] && ok "PROMOTE=auto: a red promotion stays" || bad "pa_auto_red: $(cat "$FAKE/out")"
+fresh pa_tap; promo 63; run acme/tap:promote
+[ ! -f "$FAKE/merged" ] && grep -q "not opted in" "$FAKE/out" && ok "PROMOTE=tap: :promote in AUTOMERGE does not merge a promotion" || bad "pa_tap: $(cat "$FAKE/out")"
+fresh pa_tap_one; promo 64; run "" 64 -R acme/tap --sha 0123456
+[ $RC = 1 ] && [ ! -f "$FAKE/merged" ] && ok "PROMOTE=tap: one PR without a tap is refused" || bad "pa_tap_one: $RC $(cat "$FAKE/out")"
+fresh pa_tap_ok; promo 65; CID=$(printf '%s' "acme/tap#65@$SHA" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-10)
+taps "{\"tapId\":\"k9\",\"cardId\":\"$CID\",\"key\":\"go\"}"
+AUTOMERGE_TAPS="$FAKE/taps.jsonl" AUTOMERGE_FOUNDER_TAP=k9 run "" 65 -R acme/tap --sha "$SHA"
+[ $RC = 0 ] && [ "$(merged 65)" = 1 ] && ok "PROMOTE=tap: a verified founder tap merges" || bad "pa_tap_ok: $RC $(cat "$FAKE/out")"
+fresh pa_feat; pr 66; run acme/tap
+[ "$(merged 66)" = 1 ] && ok "PROMOTE=tap: work PRs into the first base still merge" || bad "pa_feat: $(cat "$FAKE/out")"
 
 echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }

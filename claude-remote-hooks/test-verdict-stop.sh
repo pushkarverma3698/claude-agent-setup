@@ -2,20 +2,22 @@
 # Run: ./test-verdict-stop.sh   (no network, no tokens). Exit 0 = all cases pass.
 H="$(dirname "$0")/verdict-stop.py"; T=$(mktemp -d); trap 'rm -r "$T"' EXIT
 fail=0
+export CRED_ROOT="$T/cfg"   # T-154: saved founder credentials; empty unless a case writes one
 user() { printf '{"type":"user","message":{"content":%s}}\n' "$(jq -Rn --arg c "$1" '$c')"; }
 result() { echo '{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}'; }
 tool() { printf '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"%s","input":%s}]}}\n' "$1" "$2"; }
 say() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":%s}]}}\n' "$(jq -Rn --arg c "$1" '$c')"; }
 run() { # run <block|pass> <final message> <label>; the transcript is on stdin
   cat >"$T/t.jsonl"
-  jq -n --arg t "$T/t.jsonl" --arg m "$2" --argjson a "${ACTIVE:-false}" \
-    '{hook_event_name:"Stop",transcript_path:$t,last_assistant_message:$m,stop_hook_active:$a}' >"$T/in.json"
+  jq -n --arg t "$T/t.jsonl" --arg m "$2" --argjson a "${ACTIVE:-false}" --arg c "${CWD:-/tmp}" \
+    '{hook_event_name:"Stop",transcript_path:$t,last_assistant_message:$m,stop_hook_active:$a,cwd:$c}' >"$T/in.json"
   python3 "$H" <"$T/in.json" >/dev/null 2>"$T/err"; rc=$?
   case "$1" in
     block) [ $rc -eq 2 ] && grep -q 'Verdict: YES' "$T/err" ;;
     ask) [ $rc -eq 2 ] && grep -q 'Decide it and carry on, or name the class' "$T/err" ;;
     refuse) [ $rc -eq 2 ] && grep -qE 'Handoff refused|handoff line must|Cannot tell which repo' "$T/err" ;;
     pass) [ $rc -eq 0 ] && [ ! -s "$T/err" ] ;;
+    creds) [ $rc -eq 2 ] && grep -q 'Saved founder credentials exist' "$T/err" ;;
   # run sits at the end of a pipe (a subshell), so a variable set here would be lost: leave a file
   esac && echo "ok   $1  $3" || { echo "FAIL $1  $3 (rc=$rc)"; : >"$T/failed"; }
 }
@@ -119,5 +121,22 @@ jq -n --arg t "$T/f.jsonl" '{hook_event_name:"Stop",transcript_path:$t}' | pytho
 printf 'not json' | python3 "$H" >/dev/null 2>&1; [ $? -eq 0 ] && echo "ok   pass  malformed input" || { echo "FAIL malformed input"; fail=1; }
 jq -n '{transcript_path:"/nope/x.jsonl",last_assistant_message:"x"}' | python3 "$H" >/dev/null 2>&1
 [ $? -eq 0 ] && echo "ok   pass  missing transcript" || { echo "FAIL missing transcript"; fail=1; }
+# T-154: a blocker that asks the founder for a key already saved in ~/.config/<project>/*.env is refused
+mkdir -p "$T/cfg/bachelorhouse"; : >"$T/cfg/bachelorhouse/razorpay-test.env"
+edit | run creds "Payments wired.
+access: send the Razorpay test keys" "access: for a saved key (named by service)"
+edit | run creds "Stuck.
+Verdict: NO: needs the BachelorHouse API key, checked with grep -r KEY ." "NO verdict naming the project's key"
+edit | CWD=/home/claude-agent/work/wt/bh-client-t9 run creds "Stuck.
+Verdict: NO: needs founder for the payment secret, checked with ls" "project from the cwd"
+edit | run pass "Stuck.
+Verdict: NO: razorpay-test.env has no RAZORPAY_WEBHOOK_SECRET, checked with grep -c WEBHOOK ~/.config/bachelorhouse/razorpay-test.env" "cites the .config path it checked"
+{ user "go"; } | run pass "Done.
+access: the Stripe key for Oplify" "a key nobody saved"
+edit | run pass "Fixed the razorpay webhook.
+Verdict: YES" "a key word outside a blocker line"
+{ user "go"; } | CRED_ROOT="$T/none" run pass "Blocked.
+access: send the Razorpay test keys" "no saved files: the ask stands"
+
 [ -e "$T/failed" ] && fail=1
 exit $fail
