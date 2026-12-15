@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+#
+# agent-doctor: one line per check for the laptop and the server, each failure with its fix (T-160). Read-only: it
+# changes nothing, calls no model and spends nothing. Exit 1 when any check FAILs; WARN lines do not fail.
+#
+#   agent-doctor              laptop, then the server (AGENT_RULES_HOST from ~/.config/claude-agent-setup/env)
+#   agent-doctor --laptop     laptop only
+#   agent-doctor --server     server only (run on the server itself with AGENT_RULES_HOST=local)
+set -uo pipefail
+
+MODE=all
+case "${1:-}" in --laptop) MODE=laptop;; --server) MODE=server;; "") ;; -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+  *) echo "usage: agent-doctor [--laptop|--server]" >&2; exit 64;; esac
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${AGENT_SETUP_ENV:-$HOME/.config/claude-agent-setup/env}"
+# shellcheck disable=SC1090
+[ ! -r "$ENV_FILE" ] || { set -a; . "$ENV_FILE"; set +a; }
+HOST="${AGENT_RULES_HOST:-}"
+CLAUDE_DIR="$HOME/.claude"
+fails=0; warns=0
+line() { # line PASS|FAIL|WARN <check> <detail> [fix]
+  printf '%-4s  %-34s %s\n' "$1" "$2" "$3"
+  [ "$1" = PASS ] || [ -z "${4:-}" ] || printf '      fix: %s\n' "$4"
+  case "$1" in FAIL) fails=$((fails + 1));; WARN) warns=$((warns + 1));; esac
+}
+
+laptop() {
+  echo "== laptop"
+  local t
+  for t in git python3 jq gh claude; do
+    if command -v "$t" >/dev/null 2>&1; then line PASS "tool $t" "$(command -v "$t")"
+    else line FAIL "tool $t" "not on PATH" "install $t (macOS: brew install $t; claude: https://claude.com/claude-code)"; fi
+  done
+  command -v gitleaks >/dev/null 2>&1 && line PASS "tool gitleaks" "$(command -v gitleaks)" \
+    || line WARN "tool gitleaks" "not on PATH: the pre-commit secret scan is skipped (CI still scans)" "brew install gitleaks"
+  if command -v gh >/dev/null 2>&1; then
+    gh auth status >/dev/null 2>&1 && line PASS "gh signed in" "gh auth status ok" || line FAIL "gh signed in" "gh auth status failed" "gh auth login"
+  fi
+  local f missing=""
+  for f in token-guard.py guard-bash.sh verdict-stop.py wip-save.py; do [ -x "$CLAUDE_DIR/hooks/$f" ] || missing="$missing $f"; done
+  [ -f "$CLAUDE_DIR/hooks/token_guard/__init__.py" ] || missing="$missing token_guard/"
+  [ -z "$missing" ] && line PASS "hook files" "${CLAUDE_DIR/#$HOME/~}/hooks" || line FAIL "hook files" "missing:$missing" "$HERE/install-laptop"
+  local reg
+  reg=$(python3 - "$CLAUDE_DIR/settings.json" <<'PY'
+import json, sys
+want = [("PreToolUse", "guard-bash.sh"), ("PreToolUse", "token-guard.py"), ("Stop", "verdict-stop.py"), ("Stop", "wip-save.py"), ("SessionEnd", "wip-save.py")]
+try:
+    s = json.load(open(sys.argv[1]))
+except Exception as e:
+    print("unreadable (%s)" % type(e).__name__); sys.exit(0)
+h = s.get("hooks") if isinstance(s, dict) else None
+cmds = lambda ev: [str(x.get("command", "")) for g in (h or {}).get(ev, []) if isinstance(g, dict) for x in g.get("hooks", []) if isinstance(x, dict)]
+print(" ".join("%s:%s" % (ev, k) for ev, k in want if not any(k in c for c in cmds(ev))))
+PY
+)
+  [ -z "$reg" ] && line PASS "hooks registered" "settings.json" || line FAIL "hooks registered" "not in settings.json: $reg" "$HERE/install-laptop"
+  local guard
+  guard=$(echo '{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}' | "$CLAUDE_DIR/hooks/guard-bash.sh" 2>/dev/null; echo "rc=$?")
+  [ "${guard##*rc=}" = 2 ] && line PASS "guard blocks a push to main" "guard-bash.sh exit 2" \
+    || line FAIL "guard blocks a push to main" "guard-bash.sh exit ${guard##*rc=}" "$HERE/install-laptop (guard-bash.sh needs jq)"
+  for t in tracker claim-branch; do
+    command -v "$t" >/dev/null 2>&1 && line PASS "tool $t" "$(command -v "$t")" || line WARN "tool $t" "not on PATH" "$HERE/install-laptop, then add ~/.local/bin to PATH"
+  done
+  [ -r "$ENV_FILE" ] && line PASS "config file" "${ENV_FILE/#$HOME/~}" || line FAIL "config file" "missing" "$HERE/install-laptop, then set AGENT_RULES_HOST in it"
+  if [ -z "$HOST" ]; then line FAIL "server host" "AGENT_RULES_HOST unset" "set AGENT_RULES_HOST=<ssh host> in ${ENV_FILE/#$HOME/~}"
+  elif [ "$HOST" != local ]; then
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" true >/dev/null 2>&1 && line PASS "ssh $HOST" "reachable" \
+      || line FAIL "ssh $HOST" "no key-based login" "ssh-copy-id $HOST, and a Host entry in ~/.ssh/config"
+  fi
+}
+
+# The server half runs as one script over ssh. Paths can be moved for tests (DOCTOR_* variables); a real run sets none.
+server_script() {
+cat <<'REMOTE'
+set -uo pipefail
+R=${DOCTOR_ROUTINES:-/etc/claude-routines}; N=${DOCTOR_NOTIFY_ENV:-/etc/claude-notify.env}
+S=${DOCTOR_LOGIN_SOCK:-/run/claude-login.sock}; A=${DOCTOR_AGENT_HOME:-/home/claude-agent}
+out() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}"; }
+if id claude-agent >/dev/null 2>&1; then out PASS "user claude-agent" "exists"
+else out FAIL "user claude-agent" "missing" "sudo useradd -m -s /bin/bash claude-agent (see docs/GETTING-STARTED.md)"; fi
+id -nG claude-agent 2>/dev/null | grep -qw users && out PASS "claude-agent in group users" "yes" \
+  || out FAIL "claude-agent in group users" "no: the bot cannot reach the sign-in socket" "sudo usermod -aG users claude-agent"
+{ sudo -n test -x "$A/.local/bin/claude" 2>/dev/null || test -x "$A/.local/bin/claude"; } && out PASS "claude for claude-agent" "$A/.local/bin/claude" \
+  || out FAIL "claude for claude-agent" "not installed" "sudo -iu claude-agent bash -c 'curl -fsSL https://claude.ai/install.sh | bash'"
+n=$(ls "$R"/*.conf 2>/dev/null | wc -l | tr -d ' ')
+[ "$n" -gt 0 ] && out PASS "routine confs" "$n in $R" || out FAIL "routine confs" "none in $R" "write one (examples/claude-routines/), then setup-claude-routines; or routine-new"
+if sudo -n test -r "$N" 2>/dev/null || test -r "$N"; then
+  k=$( (sudo -n cat "$N" 2>/dev/null || cat "$N") | grep -cE '^(TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID)=.+' )
+  [ "$k" = 2 ] && out PASS "Telegram keys" "$N has both" || out FAIL "Telegram keys" "$N has $k of 2" "set NOTIFY_ENV_SRC in your env file, then setup-claude-routines"
+else out FAIL "Telegram keys" "$N missing" "set NOTIFY_ENV_SRC in your env file, then setup-claude-routines"; fi
+systemctl is-active -q claude-login.socket 2>/dev/null && out PASS "sign-in socket" "claude-login.socket listening" \
+  || out FAIL "sign-in socket" "claude-login.socket not active" "setup-claude-routines"
+to=""; command -v timeout >/dev/null 2>&1 && to="timeout 40"
+acc=$($to python3 - "$S" <<'PY' 2>/dev/null
+import json, socket, sys, time
+from datetime import datetime
+s = socket.socket(socket.AF_UNIX); s.settimeout(35)
+try:
+    s.connect(sys.argv[1]); s.sendall(b'{"op":"status"}\n'); buf = b""
+    while b"\n" not in buf:
+        c = s.recv(4096)
+        if not c: break
+        buf += c
+    m = json.loads(buf.split(b"\n")[0])
+except Exception:
+    print("NOANSWER"); sys.exit(0)
+for a in m.get("accounts", []):
+    exp = a.get("loginExpiresAt")
+    try:
+        end = datetime.fromisoformat(str(exp).replace("Z", "+00:00")).timestamp() if exp else None
+    except ValueError:
+        end = None
+    live = a.get("loggedIn") and not (end is not None and end <= time.time())
+    print("%s %s %s" % (a.get("profile"), "ok" if live else "ended", (exp or "")[:10]))
+PY
+)
+if [ -z "$acc" ] || [ "$acc" = NOANSWER ]; then out FAIL "accounts" "the sign-in helper did not answer" "setup-claude-routines; journalctl -u 'claude-login@*'"
+else while read -r p st exp; do
+  [ "$st" = ok ] && out PASS "account $p" "signed in${exp:+ until $exp}" || out FAIL "account $p" "sign-in ended" "send /login $p to your bot in Telegram"
+done <<<"$acc"; fi
+ab=$(bash -c '[ ! -r "$1" ] || . "$1"; echo "${AGENT_BOT:-0}"' _ "$R/routines.env" 2>/dev/null)
+if [ "$ab" = 1 ]; then
+  systemctl is-active -q agent-bot.service 2>/dev/null && out PASS "agent-bot" "running" || out FAIL "agent-bot" "AGENT_BOT=1 but not running" "journalctl -u agent-bot -n 20"
+else out WARN "agent-bot" "off: /login and cards need another bot on this token" "AGENT_BOT=1 in routines.env if no other bot polls the token"; fi
+for t in routine-sweep pr-automerge pr-watch claude-auth-check claude-session-reaper claude-wip-sweep routine-autodeploy; do
+  systemctl is-enabled -q "$t.timer" 2>/dev/null || missing="${missing:-} $t"
+done
+[ -z "${missing:-}" ] && out PASS "housekeeping timers" "enabled" || out FAIL "housekeeping timers" "not enabled:$missing" "setup-claude-routines"
+f=$(systemctl list-units --failed --no-legend --plain 'claude*' 'routine*' 'pr-*' 'decision-*' 'agent-bot*' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+[ -z "${f// }" ] && out PASS "failed units" "none" || out FAIL "failed units" "$f" "journalctl -u <unit> -n 30; systemctl reset-failed <unit> once fixed"
+free=$(df -Pk / | awk 'NR==2 {print int($4/1048576)}')
+[ "${free:-0}" -ge 10 ] && out PASS "disk free on /" "${free} GB" || out WARN "disk free on /" "${free} GB" "claude-disk-guard prunes below DISK_MIN_FREE_GB; check du -sh /home/claude-agent/work"
+REMOTE
+}
+
+server() {
+  echo "== server ${HOST:-?}"
+  [ -n "$HOST" ] || { line FAIL "server host" "AGENT_RULES_HOST unset" "set it in ${ENV_FILE/#$HOME/~}"; return; }
+  local res
+  if [ "$HOST" = local ]; then res=$(server_script | bash -s 2>/dev/null)
+  else res=$(server_script | ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" 'bash -s' 2>/dev/null) || true; fi
+  [ -n "$res" ] || { line FAIL "server checks" "no answer from $HOST" "ssh $HOST true"; return; }
+  while IFS=$'\t' read -r st name detail fix; do line "$st" "$name" "$detail" "$fix"; done <<<"$res"
+}
+
+case $MODE in laptop) laptop;; server) server;; all) laptop; server;; esac
+echo "agent-doctor: $fails failed, $warns warning(s)"
+[ "$fails" = 0 ]

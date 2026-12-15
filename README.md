@@ -21,59 +21,23 @@ Hooks, routines and helper scripts for running Claude Code (and other coding age
 - `agent-bot` (in `routines/bin/`): the Telegram bot for a server with no FounderOS jobs bot (T-159). In the owner's private chat: `/login [profile]` signs a Claude account on the server in again (the link, then the pasted code; the code message is deleted at once and never logged), `/status` lists each account's sign-in and `runs where`, and the decision cards from `decision-bridge` arrive as messages with buttons. It speaks the same socket (`claude-login.socket`) and files (`DECISIONS_DIR`) as the FounderOS bot. Turn it on with `AGENT_BOT=1` in the overlay's `routines.env`, then `setup-claude-routines`: that starts `agent-bot.service` and `decision-bridge.timer` (every minute, in place of the cron line). Only one program may poll a bot token, so leave it off where the FounderOS bot runs. Needs `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (your own user id) in `/etc/claude-notify.env` (`NOTIFY_ENV_SRC`). Test: `python3 routines/tests/test_agent_bot.py`.
 - `decision-bridge` (in `routines/bin/`): the tracker half of the Telegram decision cards. Cron runs it every minute as claude-agent (`* * * * * ~/.local/bin/decision-bridge >> ~/.local/state/decision-bridge.log 2>&1`); it feeds waiting questions to the jobs bot and applies his taps. `--once-dry` shows what would be asked. Promotion cards (T-110): `decision-worker.timer` (every 3 min) turns a ready `chore/promote-*` PR of a `PROMOTE=tap` repo into one card with [Promote to prod] [Hold]; the bridge shows it, and a tap runs `decision-worker tap`, which merges through `pr-automerge --sha` only after pr-automerge finds that tap in the bot's `taps.jsonl`. A `PROMOTE=auto` repo gets one info line instead.
 
+## Start here
+
+New owner: `docs/GETTING-STARTED.md` goes from nothing to the first routine run, with a check after each step. What is not covered yet is in `docs/LEFTOVERS.md`.
+
 ## Laptop install: hooks and skills
 
 Needs `git`, `python3`, `jq` and `gh`. No VPS needed. Run from the clone:
 
 ```bash
 git clone https://github.com/pushkarverma3698/claude-agent-setup && cd claude-agent-setup
-mkdir -p ~/.claude/hooks ~/.claude/skills
-install -m 755 claude-remote-hooks/token-guard.py claude-remote-hooks/guard-bash.sh claude-remote-hooks/verdict-stop.py claude-remote-hooks/wip-save.py ~/.claude/hooks/
-[ ! -d ~/.claude/hooks/token_guard ] || rm -r ~/.claude/hooks/token_guard
-cp -R claude-remote-hooks/token_guard ~/.claude/hooks/   # must sit next to token-guard.py
-cp -R skills/work-the-tracker skills/onboard-repo ~/.claude/skills/
-mkdir -p ~/.local/bin && for f in tracker claim-branch worktree-holds; do ln -sf "$PWD/routines/bin/$f" ~/.local/bin/; done
+./install-laptop            # --check: show what would change, change nothing
+./agent-doctor --laptop     # one PASS/FAIL line per check, each failure with its fix
 ```
 
-Register the hooks in `~/.claude/settings.json`. With no settings file yet, this writes one (the clone path is filled in for `session-brief`); with an existing file, merge its `hooks` key by hand:
+`install-laptop` copies the four hooks and `token_guard/` to `~/.claude/hooks/`, the `work-the-tracker` and `onboard-repo` skills to `~/.claude/skills/` (a skill that is a symlink is left alone), links `tracker`, `claim-branch`, `worktree-holds`, `pr-watch` and `runs` into `~/.local/bin/`, writes `~/.config/claude-agent-setup/env` from the example when missing, and registers the hooks in `~/.claude/settings.json`. An existing settings file keeps every other key and hook; a `settings.json.bak-<time>` copy is written before the first change, and a file that is not valid JSON stops the install untouched. A second run changes nothing. Test: `bash claude-remote-hooks/test-install-laptop.sh`.
 
-```bash
-[ -e ~/.claude/settings.json ] && echo "settings.json exists: merge the hooks key by hand" || cat > ~/.claude/settings.json <<JSON
-{
-  "hooks": {
-    "PreToolUse": [
-      {"matcher": "Bash", "hooks": [
-        {"type": "command", "command": "\$HOME/.claude/hooks/guard-bash.sh", "timeout": 5},
-        {"type": "command", "command": "\$HOME/.claude/hooks/token-guard.py --pr-only", "timeout": 30}]},
-      {"matcher": "Agent|Task", "hooks": [
-        {"type": "command", "command": "\$HOME/.claude/hooks/token-guard.py --pr-only", "timeout": 30}]}
-    ],
-    "SessionStart": [
-      {"matcher": "startup|clear", "hooks": [
-        {"type": "command", "command": "$PWD/session-brief", "timeout": 8}]}
-    ],
-    "Stop": [
-      {"hooks": [
-        {"type": "command", "command": "\$HOME/.claude/hooks/verdict-stop.py", "timeout": 10},
-        {"type": "command", "command": "\$HOME/.claude/hooks/wip-save.py", "async": true, "timeout": 120}]}
-    ],
-    "StopFailure": [
-      {"hooks": [{"type": "command", "command": "\$HOME/.claude/hooks/wip-save.py", "async": true, "timeout": 120}]}
-    ],
-    "SessionEnd": [
-      {"hooks": [{"type": "command", "command": "\$HOME/.claude/hooks/wip-save.py", "timeout": 60}]}
-    ]
-  }
-}
-JSON
-```
-
-Check it works (the second line must print BLOCKED and exit 2):
-
-```bash
-echo '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | ~/.claude/hooks/token-guard.py --pr-only; echo "exit=$?"
-echo '{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}' | ~/.claude/hooks/guard-bash.sh; echo "exit=$?"
-```
+`agent-doctor` (no flag) checks the laptop, then the server over ssh: the `claude-agent` user and its groups, `claude` installed, routine confs, the Telegram keys (counted, never printed), the sign-in socket and each Claude account's sign-in, `agent-bot`, the housekeeping timers, failed units and free disk. It is read-only and exits 1 only on a FAIL. Test: `bash routines/tests/test-agent-doctor.sh`.
 
 Per-repo PR rules come from `~/.claude/hooks/routine-policy.json`. Without it the guard has no repo rules and lets PR calls through. To write it on the laptop only, from your routine confs (format in `examples/claude-routines/`):
 
@@ -82,7 +46,7 @@ ROUTINE_CONF_DIR=<your confs> ./routine-policy > ~/.claude/hooks/routine-policy.
 cp ~/.claude/hooks/routine-policy.json ~/.claude/hooks/routine-policy.defaults.json
 ```
 
-`tracker`, `claim-branch` and the `work-the-tracker` skill need `routines/bin` on your `PATH` and a tracker conf (see "Tracker").
+`tracker`, `claim-branch` and the `work-the-tracker` skill need `~/.local/bin` on your `PATH` and a tracker conf (see "Tracker").
 
 ## VPS setup: routines
 
@@ -118,6 +82,9 @@ pr-watch add <n> -R <owner/repo> --then merge|promote [--task T-n --project <p>]
 ./claude-remote-hooks/test-token-guard-golden.sh
 ./claude-remote-hooks/test-verdict-stop.sh
 ./claude-remote-hooks/test-wip-save.sh
+bash claude-remote-hooks/test-install-laptop.sh
+bash routines/tests/test-agent-doctor.sh
+python3 routines/tests/test_agent_bot.py
 python3 routines/ready/test_claim_branch.py
 python3 routines/ready/test_tracker.py
 python3 routines/ready/test_telegram_log.py

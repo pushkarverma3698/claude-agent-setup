@@ -1,0 +1,6 @@
+# Install as /etc/sudoers.d/claude-agent-ops (0440), then `visudo -c` (docs/GETTING-STARTED.md step 2).
+# The VPS agents run services, read logs and look at the box without asking the owner. claude-login needs `sudo -n systemctl` to restart phone sessions after a sign-in.
+# No shell, editor, cat, tee, cp or chown: files stay behind their owners' permissions.
+Cmnd_Alias CLAUDE_AGENT_OPS = /usr/bin/systemctl, /usr/bin/journalctl, /usr/bin/crontab -l, /usr/bin/crontab -l -u *, \
+  /usr/bin/docker, /usr/bin/ss, /usr/sbin/ufw status, /usr/sbin/ufw status *, /usr/bin/du, /usr/bin/df, /usr/bin/ls, /usr/bin/tail
+claude-agent ALL=(root) NOPASSWD: CLAUDE_AGENT_OPS

@@ -1,0 +1,72 @@
+#!/bin/bash
+# agent-doctor against a temp HOME (after install-laptop) and a fake server (AGENT_RULES_HOST=local, fake systemctl, id
+# and sudo, a fake sign-in socket). Checks it passes a healthy setup, names each fault with its fix, exits 1 only on a
+# FAIL, and never prints a Telegram key. No network. Usage: bash routines/tests/test-agent-doctor.sh
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$HERE/../.."
+T=$(mktemp -d)
+fails=0
+ok()  { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fails=$((fails+1)); }
+H="$T/home"; mkdir -p "$H" "$T/bin" "$T/routines" "$T/agent/.local/bin"
+env -u CLAUDE_CONFIG_DIR -u AGENT_SETUP_ENV HOME="$H" bash "$REPO/install-laptop" >/dev/null 2>&1 || bad "install-laptop failed"
+printf 'AGENT_RULES_HOST=local\n' >"$H/.config/claude-agent-setup/env"
+printf '#!/bin/bash\nexit 0\n' >"$T/agent/.local/bin/claude"; chmod +x "$T/agent/.local/bin/claude"
+echo 'SCHEDULE="03:00"' >"$T/routines/demo.conf"
+printf 'TELEGRAM_BOT_TOKEN=123:SECRETTOKEN\nTELEGRAM_CHAT_ID=42\n' >"$T/notify.env"
+cat >"$T/bin/systemctl" <<'EOS'
+#!/bin/bash
+case "$1" in
+  is-active) [ "$3" = claude-login.socket ] && [ -z "${FAKE_SOCKET_DOWN:-}" ] ;;
+  is-enabled) [ -z "${FAKE_TIMER_OFF:-}" ] || [ "$3" != "pr-watch.timer" ] ;;
+  list-units) [ -z "${FAKE_FAILED:-}" ] || echo "routine-sweep.service loaded failed failed x" ;;
+esac
+EOS
+printf '#!/bin/bash\n[ "$1" = -nG ] && echo "claude-agent ${FAKE_GROUPS:-users}" || echo "uid=1001(claude-agent)"\n' >"$T/bin/id"
+printf '#!/bin/bash\nexit 1\n' >"$T/bin/sudo"
+for t in gh claude; do printf '#!/bin/bash\nexit 0\n' >"$T/bin/$t"; done
+chmod +x "$T/bin/"*
+SOCK="$T/login.sock"
+python3 - "$SOCK" <<'PY' &
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8)
+while True:
+    c, _ = s.accept(); c.recv(4096)
+    c.sendall((json.dumps({"event": "status", "accounts": [
+        {"profile": "main", "loggedIn": True, "loginExpiresAt": "2999-01-01T00:00:00Z", "email": "x@example.invalid"},
+        {"profile": "alt", "loggedIn": False, "loginExpiresAt": None, "email": None}]}) + "\n").encode()); c.close()
+PY
+SRV=$!; disown $SRV 2>/dev/null || true
+trap 'kill $SRV 2>/dev/null; rm -r -- "$T"' EXIT
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$SOCK" ] && break; sleep 0.2; done
+
+doc() { env HOME="$H" PATH="$T/bin:$PATH" DOCTOR_ROUTINES="$T/routines" DOCTOR_NOTIFY_ENV="$T/notify.env" DOCTOR_LOGIN_SOCK="$SOCK" \
+  DOCTOR_AGENT_HOME="$T/agent" "$@" bash "$REPO/agent-doctor" >"$T/out" 2>&1; echo $?; }
+
+rc=$(doc)
+grep -q '^PASS  hooks registered' "$T/out" && grep -q '^PASS  guard blocks a push to main' "$T/out" && grep -q '^PASS  Telegram keys' "$T/out" \
+  && grep -q '^PASS  account main  *signed in until 2999-01-01' "$T/out" && ok "a healthy setup passes each check" || bad "healthy: $(cat "$T/out")"
+[ "$rc" = 1 ] && grep -q '^FAIL  account alt' "$T/out" && grep -q 'fix: send /login alt to your bot' "$T/out" \
+  && ok "an ended sign-in fails with the /login fix" || bad "ended account rc=$rc: $(grep alt "$T/out")"
+grep -q '^WARN  agent-bot' "$T/out" && grep -q 'warning' "$T/out" && ok "agent-bot off is a warning, not a failure" || bad "agent-bot line: $(grep agent-bot "$T/out")"
+! grep -q 'SECRETTOKEN' "$T/out" && ok "no Telegram key in the output" || bad "token printed"
+
+rc=$(doc FAKE_SOCKET_DOWN=1 FAKE_GROUPS=wheel FAKE_TIMER_OFF=1 FAKE_FAILED=1 DOCTOR_LOGIN_SOCK="$T/none.sock")
+for want in 'FAIL  sign-in socket' 'FAIL  accounts  *the sign-in helper did not answer' 'FAIL  claude-agent in group users' 'not enabled: pr-watch' 'FAIL  failed units  *routine-sweep.service'; do
+  grep -q "$want" "$T/out" || bad "fault not named: $want"
+done
+[ "$rc" = 1 ] && ok "server faults are each named with a fix" || bad "faults rc=$rc"
+
+printf 'AGENT_BOT=1\n' >"$T/routines/routines.env"
+rc=$(doc); grep -q '^FAIL  agent-bot  *AGENT_BOT=1 but not running' "$T/out" && ok "AGENT_BOT=1 with the bot down fails" || bad "agent-bot on: $(grep agent-bot "$T/out")"
+rm "$T/routines/routines.env"
+
+rm "$H/.claude/hooks/guard-bash.sh"
+rc=$(doc); [ "$rc" = 1 ] && grep -q 'FAIL  hook files  *missing: guard-bash.sh' "$T/out" && grep -q 'install-laptop' "$T/out" \
+  && ok "a missing hook fails with install-laptop as the fix" || bad "missing hook rc=$rc: $(grep hook "$T/out")"
+rc=$(doc AGENT_SETUP_ENV="$T/none.env" AGENT_RULES_HOST=)
+grep -q 'FAIL  server host  *AGENT_RULES_HOST unset' "$T/out" && ok "no server host is named" || bad "no host: $(cat "$T/out")"
+[ "$(doc --laptop >/dev/null; grep -c '== server' "$T/out")" = 0 ] && ok "--laptop skips the server" || bad "--laptop ran the server"
+
+[ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }
