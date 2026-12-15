@@ -27,6 +27,7 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "run-git|2026-12-12T02:45:13 supervisor failed:git: routine-worktree: mirror fetch failed: error: fetching ref" \
          "run-stalled|2026-12-13T17:04:08 agent-setup failed:stalled: Showing related cards T-122 and T-116" \
          "access|2026-12-15T01:07:04 account-check failed:unknown: Your organization has disabled Claude subscription access for Claude Code" \
+         "access|2026-12-15T02:43:35 founderos-jobs blocked:login: org disabled OAuth — use API key or ask admin · Your organization has disabled Claude subscription access for Claude Code" \
          "run-start|2026-12-09T00:13:22 agent-setup failed:start: " \
          "ignored|2026-12-14T01:00:00 bh blocked:needs-you: is login required on checkout?" \
          "ignored|2026-12-14T01:00:00 bh blocked:needs-you: main promotion PR blocked by guard; PR #1401 needs your review" \
