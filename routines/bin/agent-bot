@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""agent-bot: the Telegram half of claude-agent-setup, for a server that has no FounderOS jobs bot (T-159).
+
+The owner talks to it in a private chat:
+  /login [profile]   sign a Claude account in (talks to claude-login.socket, routines/bin/claude-login)
+  /status            each account's sign-in, then `runs where` (open runs and each routine's last result)
+  /help              this list
+and it shows the decision cards decision-bridge writes (DECISIONS_DIR/feed.json): one message per question, a tap or a
+reply goes to taps.jsonl, the card says what the tracker did. Same files and socket as the FounderOS bot, so only one of
+the two may run against one bot token (setup-claude-routines starts this one only with AGENT_BOT=1 in routines.env).
+
+Only the owner, only in his private chat: TELEGRAM_CHAT_ID must be his user id (a private chat's id is the user id).
+The sign-in code, the sign-in link, tokens and emails never reach stderr or the Telegram log.
+
+Env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (from /etc/claude-notify.env); optional NOTIFY_TZ (day names, awake hours),
+AGENT_BOT_HOURS (default 7-23: new cards only then), CLAUDE_LOGIN_SOCKET, DECISIONS_DIR, TELEGRAM_LOG_DIR, RUNS_BIN.
+Tests: AGENT_BOT_API (Telegram base URL). `agent-bot --once` reads one batch of updates, syncs the cards once and exits.
+"""
+import html, json, os, re, secrets, signal, socket, subprocess, sys, threading, time
+import urllib.error, urllib.request
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # python < 3.9
+    ZoneInfo = None
+
+API = os.environ.get("AGENT_BOT_API", "https://api.telegram.org")
+SOCKET = os.environ.get("CLAUDE_LOGIN_SOCKET", "/run/claude-login.sock")
+DECISIONS = os.environ.get("DECISIONS_DIR", "/var/log/telegram/decisions")
+LOG_DIR = os.environ.get("TELEGRAM_LOG_DIR", "/var/log/telegram")
+RUNS = os.environ.get("RUNS_BIN", "runs")
+POLL_S = 20             # long-poll wait; also the card loop's beat
+MAX_LINE = 8192         # socket contract: one JSON object per line, at most 8 KB
+LOG_MAX = 5 * 1024 * 1024
+
+# ── decision cards: same rules as FounderOS src/gateway/decision-cards.ts ─────────────────────────────────────────────
+DQ = "dq:"
+LATER_KEY = "later"
+MAX_OPEN = 5
+LATER_S = 24 * 3600
+FEED_STALE_S = 45 * 60
+SAVING_SLOW_S = 10 * 60
+FORGET_S = 14 * 24 * 3600
+MAX_NOTE = 500
+
+# ── sign-in: same rules as FounderOS src/gateway/claude-login.ts ──────────────────────────────────────────────────────
+CL = "cl:"
+HOSTS = ("claude.ai", "claude.com", "console.anthropic.com")
+FAIL = {"bad_request", "busy", "unavailable", "rejected", "wrong_account", "expired", "not_saved"}
+PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+REFUSED = "Sign-in only works in my private chat with you."
+INCOMPLETE = "That code looks cut off. Paste the whole code, including the part after the #."
+OVER = "That sign-in is over. Send /login to start a new one."
+DELETE_FAILED = "I could not delete your message with the code. Delete it yourself."
+UNKNOWN_PROFILE = "I do not know that account. Send /login to see the list."
+HELP = ("/login: sign a Claude account on the server in again\n/status: accounts and routine runs\n"
+        "Questions from the trackers arrive here as cards: tap an answer, or reply to the card with your own.")
+FAIL_TEXT = {
+    "busy": "Another sign-in for this account is already running. Wait a minute, then send /login again.",
+    "unavailable": "Claude did not give a sign-in link. Send /login again in a minute.",
+    "rejected": "Claude refused that code. Send /login for a new link and paste the new code.",
+    "wrong_account": "You signed in with a different email than this account uses. Nothing was changed. Send /login and use the email I show.",
+    "expired": "The 10 minutes ran out. Send /login to start again.",
+    "not_saved": "The code worked but the sign-in could not be saved. The old sign-in is still in place. Send /login to try again.",
+    "bad_request": "The server did not understand the request. Send /login to try again.",
+    "not_answering": "The server's sign-in helper is not answering. Try again in a minute.",
+}
+
+
+def note(event, **kv):
+    """stderr is the journal. Only ids, events and reasons go here: never a code, link, token, email or message text."""
+    sys.stderr.write("agent-bot: %s %s\n" % (event, " ".join("%s=%s" % i for i in sorted(kv.items()))))
+    sys.stderr.flush()
+
+
+def esc(s):
+    return html.escape(str(s), quote=False)
+
+
+def zone():
+    name = os.environ.get("NOTIFY_TZ", "")
+    if name and ZoneInfo:
+        try:
+            return ZoneInfo(name)
+        except Exception:  # allow-failopen: an unknown zone name falls back to the machine's zone
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+def parse_iso(s):
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def fmt_date(iso):
+    d = parse_iso(iso) if iso else None
+    if not d or not d.tzinfo:
+        return None
+    d = d.astimezone(zone())
+    return "%d %s" % (d.day, MONTHS[d.month - 1])
+
+
+def is_trusted_url(raw):
+    try:
+        u = urlsplit(raw)
+        port = u.port
+    except ValueError:
+        return False
+    if u.scheme != "https" or u.username or u.password or port or not u.hostname:
+        return False
+    return any(u.hostname == h or u.hostname.endswith("." + h) for h in HOSTS)
+
+
+def is_code_token(text):
+    t = text.strip()
+    return len(t) >= 20 and not re.search(r"\s", t) and not t.startswith("/") and not re.match(r"(?i)https?://", t)
+
+
+def looks_like_code(text):
+    return bool(re.match(r"^[A-Za-z0-9_-]{15,}#[A-Za-z0-9_-]{15,}$", text.strip()))
+
+
+def status_line(a, now=None):
+    now = now or time.time()
+    exp = parse_iso(a.get("loginExpiresAt")) if a.get("loginExpiresAt") else None
+    live = bool(a.get("loggedIn")) and not (exp and exp.tzinfo and exp.timestamp() <= now)
+    until = fmt_date(a.get("loginExpiresAt"))
+    state = "ended" if not live else ("signed in until %s" % until if until else "signed in")
+    email = " (%s)" % esc(a["email"]) if a.get("email") else ""
+    return "<b>%s</b>%s: %s" % (esc(a.get("profile")), email, state)
+
+
+def plural(n, one, many):
+    return "%d %s" % (n, one if n == 1 else many)
+
+
+def done_text(r):
+    until = fmt_date(r.get("loginExpiresAt"))
+    parts = ["Signed in until %s." % until if until else "Signed in."]
+    restarted, busy = int(r.get("restarted") or 0), int(r.get("busy") or 0)
+    if restarted:
+        parts.append("%s restarted and use the new sign-in." % plural(restarted, "phone session was", "phone sessions were"))
+    if busy:
+        it = "it" if busy == 1 else "them"
+        parts.append("%s in use, so I left %s running. The nightly restart moves %s to the new sign-in."
+                     % (plural(busy, "phone session is", "phone sessions are"), it, it))
+    if not restarted and not busy:
+        parts.append("No phone sessions were running.")
+    return " ".join(parts)
+
+
+def awake(now):
+    m = re.match(r"^(\d{1,2})-(\d{1,2})$", os.environ.get("AGENT_BOT_HOURS", "7-23"))
+    wake, sleep = (int(m.group(1)), int(m.group(2))) if m else (7, 23)
+    h = datetime.fromtimestamp(now, zone()).hour
+    return wake <= h < sleep
+
+
+def card_text(c):
+    return "<b>%s</b>\n%s\n\n<i>%s</i>\nReply to this message to give another answer." % (esc(c["label"]), esc(c["question"]), esc(c["ifNothing"]))
+
+
+def outcome_text(c, outcome):
+    return "<b>%s</b>\n%s\n\n%s" % (esc(c["label"]), esc(c["question"]), esc(outcome))
+
+
+def card_keyboard(c):
+    return [[{"text": b["label"], "callback_data": "%s%s:%s" % (DQ, c["id"], b["key"])}]
+            for b in list(c["buttons"]) + [{"key": LATER_KEY, "label": "Not now"}]]
+
+
+def parse_dq(data):
+    m = re.match(r"^dq:([0-9a-f]{10}):([a-z0-9]{1,8})$", data or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def parse_feed(raw):
+    """Raises on a feed that is there and wrong: an empty list would close every card."""
+    v = json.loads(raw)
+    if not isinstance(v, dict) or not isinstance(v.get("generatedAt"), (int, float)) or not isinstance(v.get("cards"), list) \
+            or not isinstance(v.get("readProjects"), list) or not isinstance(v.get("results"), dict):
+        raise ValueError("decision feed has the wrong shape")
+    cards = []
+    for c in v["cards"]:
+        ok = isinstance(c, dict) and isinstance(c.get("id"), str) and re.match(r"^[0-9a-f]{10}$", c["id"]) \
+            and all(isinstance(c.get(k), str) for k in ("project", "label", "question", "ifNothing")) and isinstance(c.get("buttons"), list) \
+            and all(isinstance(b, dict) and isinstance(b.get("key"), str) and re.match(r"^[a-z0-9]{1,8}$", b["key"])
+                    and isinstance(b.get("label"), str) for b in c["buttons"])
+        if not ok:
+            raise ValueError("decision feed has a card with the wrong shape")
+        cards.append({k: c[k] for k in ("id", "project", "label", "question", "ifNothing", "buttons")})
+    results = {k: {"ok": r["ok"], "text": r["text"]} for k, r in v["results"].items()
+               if isinstance(r, dict) and isinstance(r.get("ok"), bool) and isinstance(r.get("text"), str)}
+    # generatedAt is epoch ms, as the FounderOS bot reads it
+    return {"generatedAt": v["generatedAt"] / 1000.0, "readProjects": [p for p in v["readProjects"] if isinstance(p, str)],
+            "cards": cards, "results": results}
+
+
+def plan_cards(feed, state, now):
+    """What to do now: ("send", card) | ("edit", id, text, with_buttons, next) | ("forget", id)."""
+    out, fresh = [], now - feed["generatedAt"] <= FEED_STALE_S
+    listed = {c["id"]: c for c in feed["cards"]}
+    open_n = 0
+    for cid, s in state.items():
+        res = feed["results"].get(s.get("tapId")) if s["status"] == "saving" and s.get("tapId") else None
+        gone = fresh and cid not in listed and s["card"]["project"] in feed["readProjects"]
+        if s["status"] == "saving" and res:
+            if res["ok"] or gone:
+                out.append(("edit", cid, outcome_text(s["card"], res["text"]), False, dict(s, status="closed", at=now)))
+            else:
+                open_n += 1
+                nxt = {k: v for k, v in s.items() if k not in ("tapId", "answer", "warned")}
+                out.append(("edit", cid, "%s\n\n%s" % (card_text(s["card"]), esc(res["text"])), True, dict(nxt, status="open", at=now)))
+        elif s["status"] == "saving":
+            open_n += 1
+            if not s.get("warned") and now - s["at"] > SAVING_SLOW_S:
+                t = 'Your answer "%s" is kept but not applied yet: the helper on the server has not picked it up.' % s.get("answer", "")
+                out.append(("edit", cid, outcome_text(s["card"], t), False, dict(s, warned=True)))
+        elif gone and s["status"] in ("open", "later"):
+            out.append(("edit", cid, outcome_text(s["card"], "Closed: this was settled somewhere else."), False, dict(s, status="closed", at=now)))
+        elif s["status"] == "open":
+            open_n += 1
+        elif s["status"] == "closed" and gone and now - s["at"] > FORGET_S:
+            out.append(("forget", cid))
+    if not fresh or not awake(now):
+        return out
+    for c in feed["cards"]:
+        if open_n >= MAX_OPEN:
+            break
+        s = state.get(c["id"])
+        if s and not (s["status"] == "later" and now - s["at"] >= LATER_S):
+            continue
+        open_n += 1
+        out.append(("send", c))
+    return out
+
+
+def answer_card(s, tap_id, answer, now):
+    if not s or s["status"] not in ("open", "later"):
+        return None
+    return dict({k: v for k, v in s.items() if k != "warned"}, status="saving", at=now, tapId=tap_id, answer=answer)
+
+
+# ── files ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def decisions_dir():
+    return DECISIONS if DECISIONS and os.path.isdir(DECISIONS) else None
+
+
+def read_feed(d):
+    p = os.path.join(d, "feed.json")
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8") as fh:
+        return parse_feed(fh.read())
+
+
+def read_cards(d):
+    """cards.json stores `at` in epoch ms like the FounderOS bot, so either bot can take over the other's cards."""
+    p = os.path.join(d, "cards.json")
+    if not os.path.exists(p):
+        return {}
+    with open(p, encoding="utf-8") as fh:
+        v = json.load(fh)
+    if not isinstance(v, dict):
+        raise ValueError("cards.json is not an object")
+    return {k: dict(s, at=s["at"] / 1000.0) for k, s in v.items()}
+
+
+def write_cards(d, state):
+    p = os.path.join(d, "cards.json")
+    data = json.dumps({k: dict(s, at=int(s["at"] * 1000)) for k, s in state.items()})
+    fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(data)
+    os.replace(p + ".tmp", p)
+
+
+def append_tap(d, tap):
+    fd = os.open(os.path.join(d, "taps.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(tap) + "\n")
+
+
+def tg_log(rec):
+    """One line in TELEGRAM_LOG_DIR/agent-bot.jsonl (read by telegram-log). No folder, no log."""
+    if not os.path.isdir(LOG_DIR):
+        return
+    p = os.path.join(LOG_DIR, "agent-bot.jsonl")
+    try:
+        if os.path.exists(p) and os.path.getsize(p) > LOG_MAX:
+            os.replace(p, p + ".1")
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(dict(rec, ts=datetime.now(timezone.utc).isoformat(), repo="agent-bot")) + "\n")
+    except OSError as e:  # allow-failopen: the log is a record, never a reason to drop a message
+        note("log_failed", err=type(e).__name__)
+
+
+# ── Telegram ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+class TgError(Exception):
+    def __init__(self, code, desc):
+        super().__init__("%s %s" % (code, desc))
+        self.code = code
+
+
+class Tg:
+    def __init__(self, token, api=API):
+        self.base = "%s/bot%s/" % (api.rstrip("/"), token)
+
+    def call(self, method, _http_timeout=30, **params):
+        params = {k: v for k, v in params.items() if v is not None}
+        req = urllib.request.Request(self.base + method, data=json.dumps(params).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=_http_timeout) as r:
+                body = json.load(r)
+        except urllib.error.HTTPError as e:  # the URL holds the token: never put e or its URL in a message
+            try:
+                body = json.load(e)
+            except ValueError:
+                raise TgError(e.code, "http error")
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise TgError(0, type(e).__name__)
+        if not isinstance(body, dict) or not body.get("ok"):
+            raise TgError(body.get("error_code", 0) if isinstance(body, dict) else 0, str(body.get("description", ""))[:200] if isinstance(body, dict) else "")
+        return body.get("result")
+
+
+# ── the sign-in helper's socket ──────────────────────────────────────────────────────────────────────────────────────
+class LoginConn:
+    """One connection to claude-login = one request. recv() gives a dict, or "closed" / "timeout" / "bad"."""
+
+    def __init__(self, path=None, connect_timeout=5):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(connect_timeout)
+        try:
+            self.s.connect(path or SOCKET)
+        except OSError:
+            self.s.close()
+            raise
+        self.buf = b""
+
+    def send(self, obj):
+        self.s.sendall((json.dumps(obj) + "\n").encode())
+
+    def recv(self, timeout):
+        end = time.monotonic() + timeout
+        while b"\n" not in self.buf:
+            if len(self.buf) > MAX_LINE:
+                return "bad"
+            left = end - time.monotonic()
+            if left <= 0:
+                return "timeout"
+            self.s.settimeout(left)
+            try:
+                chunk = self.s.recv(4096)
+            except socket.timeout:
+                return "timeout"
+            except OSError:
+                return "closed"
+            if not chunk:
+                return "closed"
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        try:
+            v = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return "bad"
+        return v if isinstance(v, dict) else "bad"
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+def fetch_status():
+    """(accounts, None) or (None, reason)."""
+    try:
+        c = LoginConn()
+    except OSError:
+        return None, "not_answering"
+    try:
+        c.send({"op": "status"})
+        m = c.recv(30)
+    except OSError:
+        return None, "not_answering"
+    finally:
+        c.close()
+    if isinstance(m, dict) and m.get("event") == "status" and isinstance(m.get("accounts"), list):
+        return [a for a in m["accounts"] if isinstance(a, dict) and PROFILE_RE.match(str(a.get("profile", "")))], None
+    return None, "not_answering"
+
+
+def start_login(profile):
+    """(conn, url, email, expires_s, None) or (None, …, reason)."""
+    try:
+        c = LoginConn()
+    except OSError:
+        return None, None, None, 0, "not_answering"
+    try:
+        c.send({"op": "login", "profile": profile})
+        m = c.recv(30)
+    except OSError:
+        c.close()
+        return None, None, None, 0, "not_answering"
+    if isinstance(m, dict) and m.get("event") == "link" and isinstance(m.get("url"), str) and isinstance(m.get("email"), str):
+        return c, m["url"], m["email"], int(m.get("expiresInSec") or 600), None
+    c.close()
+    if isinstance(m, dict) and m.get("event") == "failed" and m.get("reason") in FAIL:
+        return None, None, None, 0, m["reason"]
+    return None, None, None, 0, "not_answering"
+
+
+def send_code(conn, code):
+    """("incomplete",) | ("done", result) | ("failed", reason)."""
+    try:
+        conn.send({"op": "code", "code": code})
+        m = conn.recv(90)
+    except OSError:
+        return ("failed", "not_answering")
+    if isinstance(m, dict) and m.get("event") == "incomplete":
+        return ("incomplete",)
+    if isinstance(m, dict) and m.get("event") == "done":
+        return ("done", m)
+    if isinstance(m, dict) and m.get("event") == "failed" and m.get("reason") in FAIL:
+        return ("failed", m["reason"])
+    return ("failed", "not_answering")
+
+
+# ── the bot ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+class Bot:
+    def __init__(self, tg, owner):
+        self.tg, self.owner = tg, str(owner)
+        self.lock = threading.RLock()
+        self.login = None    # {"profile", "chat", "conn", "deadline", "working"}
+        self.threads = []
+
+    # -- sending --
+    def send(self, chat, text, markup=None, quiet=False):
+        params = {"chat_id": chat, "text": text, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}}
+        if markup:
+            params["reply_markup"] = markup
+        try:
+            msg = self.tg.call("sendMessage", **params)
+        except TgError as e:  # allow-failopen: the owner sees no reply and asks again
+            note("send_failed", code=e.code)
+            return None
+        mid = msg.get("message_id") if isinstance(msg, dict) else None
+        if not quiet:
+            tg_log({"src": "agent-bot", "chat": str(chat), "mid": mid, "text": text})
+        return mid
+
+    def edit(self, chat, mid, text, buttons=None):
+        try:
+            self.tg.call("editMessageText", chat_id=chat, message_id=mid, text=text, parse_mode="HTML",
+                         reply_markup={"inline_keyboard": buttons or []})
+            tg_log({"src": "agent-bot", "chat": str(chat), "mid": mid, "text": text})
+        except TgError as e:  # allow-failopen: cards.json says what is true; one gone message must not stop the others
+            note("edit_failed", code=e.code)
+
+    def toast(self, cq_id, text):
+        try:
+            self.tg.call("answerCallbackQuery", callback_query_id=cq_id, text=text)
+        except TgError as e:  # allow-failopen: a toast is a courtesy
+            note("toast_failed", code=e.code)
+
+    def owner_dm(self, chat, frm):
+        return chat.get("type") == "private" and str(frm.get("id")) == self.owner and str(chat.get("id")) == self.owner
+
+    # -- updates --
+    def handle(self, upd):
+        if "callback_query" in upd:
+            self.on_callback(upd["callback_query"])
+        elif isinstance(upd.get("message"), dict):
+            self.on_message(upd["message"])
+
+    def on_message(self, m):
+        chat, frm, text = m.get("chat") or {}, m.get("from") or {}, m.get("text")
+        if not isinstance(text, str):
+            return
+        mine = self.owner_dm(chat, frm)
+        # The code check runs first, before anything is logged.
+        if mine and self.on_code(m, text):
+            return
+        cmd = text.strip().split()[0].split("@")[0].lower() if text.strip().startswith("/") else ""
+        if cmd:
+            tg_log({"src": "user", "chat": str(chat.get("id")), "mid": m.get("message_id"), "text": cmd})
+        if cmd == "/login":
+            if not mine:
+                self.send(chat.get("id"), REFUSED)
+            else:
+                self.on_login(chat["id"], " ".join(text.split()[1:]))
+            return
+        if not mine:
+            return
+        if cmd == "/status":
+            self.on_status(chat["id"])
+        elif cmd in ("/start", "/help"):
+            self.send(chat["id"], esc(HELP))
+        elif isinstance(m.get("reply_to_message"), dict) and not cmd:
+            self.on_reply(chat["id"], m["reply_to_message"].get("message_id"), text.strip())
+
+    def on_callback(self, cq):
+        data, msg = cq.get("data") or "", cq.get("message") or {}
+        chat, frm = msg.get("chat") or {}, cq.get("from") or {}
+        if not self.owner_dm(chat, frm):
+            self.toast(cq.get("id"), "Only the owner can answer this, in the private chat.")
+        elif data.startswith(CL):
+            self.toast(cq.get("id"), "Starting…")
+            self.begin_login(chat["id"], data[len(CL):])
+        elif data.startswith(DQ):
+            self.toast(cq.get("id"), self.on_tap(chat["id"], data))
+        else:
+            self.toast(cq.get("id"), "That button is out of date.")
+
+    # -- /status --
+    def on_status(self, chat):
+        accts, reason = fetch_status()
+        lines = [status_line(a) for a in accts] if accts else [esc(FAIL_TEXT[reason or "not_answering"])]
+        try:
+            r = subprocess.run([RUNS, "where"], capture_output=True, text=True, timeout=20)
+            runs = r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            runs = ""
+        body = "<b>Accounts</b>\n%s" % "\n".join(lines)
+        if runs:
+            body += "\n\n<b>Runs</b>\n<pre>%s</pre>" % esc(runs[:3000] + ("\n…" if len(runs) > 3000 else ""))
+        self.send(chat, body)
+
+    # -- /login --
+    def close_login(self):
+        with self.lock:
+            o, self.login = self.login, None
+        if o:
+            o["conn"].close()
+
+    def on_login(self, chat, arg):
+        if arg:
+            self.begin_login(chat, arg.strip().lower())
+            return
+        accts, reason = fetch_status()
+        if reason or not accts:
+            note("login_list_failed", reason=reason or "empty")
+            self.send(chat, esc(FAIL_TEXT[reason or "not_answering"]), quiet=True)
+            return
+        self.send(chat, "Which account do you want to sign in?\n\n" + "\n".join(status_line(a) for a in accts),
+                  {"inline_keyboard": [[{"text": a["profile"], "callback_data": CL + a["profile"]}] for a in accts]}, quiet=True)
+
+    def begin_login(self, chat, profile):
+        if not PROFILE_RE.match(profile):
+            self.send(chat, esc(UNKNOWN_PROFILE), quiet=True)
+            return
+        self.close_login()
+        conn, url, email, expires, reason = start_login(profile)
+        if reason:
+            note("login_start_failed", profile=profile, reason=reason)
+            self.send(chat, esc(UNKNOWN_PROFILE if reason == "bad_request" else FAIL_TEXT[reason]), quiet=True)
+            return
+        if not is_trusted_url(url):
+            conn.close()
+            note("login_start_failed", profile=profile, reason="untrusted_link")
+            self.send(chat, esc(FAIL_TEXT["unavailable"]), quiet=True)
+            return
+        with self.lock:
+            self.login = {"profile": profile, "chat": chat, "conn": conn, "deadline": time.monotonic() + expires + 30, "working": False}
+        note("login_link", profile=profile)
+        self.send(chat, "Sign in <b>%s</b> with this email: <b>%s</b>\n\n1. Tap the button and sign in.\n2. Copy the code it shows.\n"
+                        "3. Paste the code here within %d minutes." % (esc(profile), esc(email), round(expires / 60)),
+                  {"inline_keyboard": [[{"text": "Open the sign-in page", "url": url}]]}, quiet=True)
+
+    def delete(self, m):
+        try:
+            self.tg.call("deleteMessage", chat_id=m["chat"]["id"], message_id=m["message_id"])
+            return True
+        except TgError as e:  # allow-failopen: he is told to delete it himself
+            note("delete_failed", code=e.code)
+            return False
+
+    def on_code(self, m, text):
+        """True when the text was a sign-in code: deleted at once, then sent to the helper in the background."""
+        with self.lock:
+            o = self.login
+            if o and time.monotonic() > o["deadline"]:
+                o = None
+            mine = o is not None and o["chat"] == m["chat"]["id"]
+        if not mine:
+            if not looks_like_code(text):
+                return False
+            ok = self.delete(m)
+            self.send(m["chat"]["id"], esc(OVER if ok else OVER + "\n\n" + DELETE_FAILED), quiet=True)
+            return True
+        if not is_code_token(text):
+            return False
+        deleted = self.delete(m)
+        tail = "" if deleted else "\n\n" + DELETE_FAILED
+        with self.lock:
+            if o["working"]:
+                busy = True
+            else:
+                busy, o["working"] = False, True
+        if busy:
+            self.send(o["chat"], esc("Still signing in. Wait for the answer." + tail), quiet=True)
+            return True
+        self.send(o["chat"], "Signing in…", quiet=True)
+        t = threading.Thread(target=self.finish_code, args=(o, text.strip(), tail), daemon=True)
+        self.threads.append(t)
+        t.start()
+        return True
+
+    def finish_code(self, o, code, tail):
+        try:
+            r = send_code(o["conn"], code)
+        except Exception as e:  # allow-failopen: reported as "not answering"; the traceback could quote the code, so none
+            note("code_failed", profile=o["profile"], err=type(e).__name__)
+            r = ("failed", "not_answering")
+        with self.lock:
+            o["working"] = False
+            current = self.login is o
+            if current and r[0] != "incomplete":
+                self.login = None
+        if not current:
+            if tail:
+                self.send(o["chat"], esc(DELETE_FAILED), quiet=True)
+            return
+        if r[0] == "incomplete":
+            self.send(o["chat"], esc(INCOMPLETE + tail), quiet=True)
+            return
+        o["conn"].close()
+        if r[0] == "done":
+            note("login_done", profile=o["profile"], restarted=r[1].get("restarted", 0), busy=r[1].get("busy", 0))
+            self.send(o["chat"], esc(done_text(r[1]) + tail), quiet=True)
+        else:
+            note("login_failed", profile=o["profile"], reason=r[1])
+            self.send(o["chat"], esc(FAIL_TEXT[r[1]] + tail), quiet=True)
+
+    # -- decision cards --
+    def sync_cards(self, now=None):
+        now = now or time.time()
+        d = decisions_dir()
+        if not d:
+            return
+        with self.lock:
+            feed = read_feed(d)
+            if not feed:
+                return
+            state = read_cards(d)
+            for a in plan_cards(feed, state, now):
+                if a[0] == "forget":
+                    state.pop(a[1], None)
+                    write_cards(d, state)
+                elif a[0] == "edit":
+                    _, cid, text, buttons, nxt = a
+                    state[cid] = nxt          # written first: a crash here shows an old text, never does a thing twice
+                    write_cards(d, state)
+                    self.edit(self.owner, nxt["mid"], text, card_keyboard(nxt["card"]) if buttons else None)
+                else:
+                    c = a[1]
+                    mid = self.send(self.owner, card_text(c), {"inline_keyboard": card_keyboard(c)})
+                    if mid is None:
+                        continue
+                    state[c["id"]] = {"mid": mid, "card": c, "status": "open", "at": now}
+                    write_cards(d, state)
+
+    def take(self, chat, d, cid, key, answer, now):
+        state = read_cards(d)
+        tap_id = secrets.token_hex(8)
+        nxt = answer_card(state.get(cid), tap_id, answer, now)
+        if not nxt:
+            return False
+        append_tap(d, {"tapId": tap_id, "cardId": cid, "key": key, "note": answer if key is None else None,
+                       "ts": datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z")})
+        state[cid] = nxt
+        write_cards(d, state)
+        self.edit(chat, nxt["mid"], outcome_text(nxt["card"], "Saving: %s" % answer))
+        return True
+
+    def on_tap(self, chat, data, now=None):
+        now = now or time.time()
+        tap, d = parse_dq(data), decisions_dir()
+        if not tap or not d:
+            return "That button is out of date."
+        cid, key = tap
+        try:
+            with self.lock:
+                state = read_cards(d)
+                s = state.get(cid)
+                if not s or s["status"] not in ("open", "later"):
+                    return "Already answered."
+                if key == LATER_KEY:
+                    state[cid] = dict(s, status="later", at=now)
+                    write_cards(d, state)
+                    self.edit(chat, s["mid"], outcome_text(s["card"], "Not now. I will ask again tomorrow."))
+                    return "I will ask again tomorrow."
+                b = next((b for b in s["card"]["buttons"] if b["key"] == key), None)
+                if not b:
+                    return "That button is out of date."
+                return "Saving." if self.take(chat, d, cid, b["key"], b["label"], now) else "Already answered."
+        except (OSError, ValueError, KeyError) as e:
+            note("tap_failed", card=cid, err=type(e).__name__)
+            return "Could not save that. Tap again in a minute."
+
+    def on_reply(self, chat, mid, answer, now=None):
+        now = now or time.time()
+        d = decisions_dir()
+        if not d or mid is None:
+            return
+        try:
+            with self.lock:
+                found = next((cid for cid, s in read_cards(d).items() if s.get("mid") == mid), None)
+                if not found:
+                    return
+                if len(answer) > MAX_NOTE:
+                    self.send(chat, "That answer is too long (%d characters, at most %d). Nothing was saved." % (len(answer), MAX_NOTE))
+                elif not self.take(chat, d, found, None, answer, now):
+                    self.send(chat, "That question is already answered. Nothing was saved.")
+        except (OSError, ValueError, KeyError) as e:
+            note("reply_failed", err=type(e).__name__)
+            self.send(chat, "Could not save that answer. Send it again in a minute.")
+
+    # -- loop --
+    def tick_cards(self):
+        try:
+            self.sync_cards()
+        except (OSError, ValueError, KeyError, TypeError) as e:  # allow-failopen: logged; the next pass tries again
+            note("cards_failed", err=type(e).__name__)
+
+    def run(self, once=False):
+        offset, conflict_noted = None, False
+        while True:
+            try:
+                ups = self.tg.call("getUpdates", _http_timeout=POLL_S + 10, offset=offset, timeout=0 if once else POLL_S,
+                                   allowed_updates=["message", "callback_query"]) or []
+                conflict_noted = False
+            except TgError as e:
+                if e.code == 409 and not conflict_noted:
+                    note("conflict", hint="another program reads this bot's updates; run only one bot per token")
+                    conflict_noted = True
+                elif e.code in (401, 404):
+                    note("bad_token")
+                    return 78
+                elif e.code != 409:
+                    note("poll_failed", code=e.code)
+                if once:
+                    return 1
+                time.sleep(60 if e.code == 409 else 5)
+                continue
+            for u in ups:
+                offset = u.get("update_id", 0) + 1
+                try:
+                    self.handle(u)
+                except Exception as e:  # allow-failopen: one bad update must not stop the bot; logged without its text
+                    note("update_failed", err=type(e).__name__)
+            self.tick_cards()
+            if once:
+                for t in self.threads:
+                    t.join(120)
+                if offset is not None:  # confirm what was read
+                    try:
+                        self.tg.call("getUpdates", offset=offset, timeout=0)
+                    except TgError:
+                        pass
+                return 0
+
+
+def main(argv):
+    if argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    token, owner = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(), os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not re.match(r"^\d+$", owner):
+        sys.stderr.write("agent-bot: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (your own user id, not a group id) "
+                         "in /etc/claude-notify.env\n")
+        return 78
+    bot = Bot(Tg(token), owner)
+    signal.signal(signal.SIGTERM, lambda *_: (bot.close_login(), sys.exit(0)))
+    note("start", cards="on" if decisions_dir() else "off (no %s)" % DECISIONS)
+    return bot.run(once="--once" in argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

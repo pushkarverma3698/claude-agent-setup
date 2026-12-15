@@ -71,6 +71,9 @@
 #                                       then unused images older than 72h, then the npm cache (2026-12-01: / hit 11 MB free)
 #     claude-login.socket               /run/claude-login.sock (group users, 0660): the jobs bot's /login sends one JSON line per
 #                                       connection; claude-login@.service runs routines/bin/claude-login as claude-agent
+#     agent-bot.service                 only with AGENT_BOT=1 in routines.env: routines/bin/agent-bot, the Telegram bot for /login,
+#                                       /status and decision cards on a server with no FounderOS jobs bot (T-159); with it
+#                                       decision-bridge.timer (every minute) feeds the cards. Off otherwise.
 #     claude-remote-update.timer        nightly: claude update, then restart only idle, outdated Remote Control servers
 #     claude-session-reaper.timer       every 5 min: stop Remote Control sessions with no transcript write for IDLE_HOURS,
 #                                       and routine runs done or blocked with none for ROUTINE_IDLE_MIN (default 30)
@@ -245,6 +248,9 @@ put 755 /usr/local/bin/claude-notify "$STAGE/claude-notify"
 # Long-lived Claude tokens (claude-profile-env): the founder installs /etc/claude-tokens/<profile> himself.
 [ "$(stat -c '%a %U:%G' /etc/claude-tokens 2>/dev/null)" = "750 root:claude-agent" ] || { mkdir -p /etc/claude-tokens; chown root:claude-agent /etc/claude-tokens; chmod 750 /etc/claude-tokens; echo "  set /etc/claude-tokens to 750 root:claude-agent"; }
 put 755 /usr/local/bin/routine-verdict "$STAGE/routine-verdict"
+# agent-bot restarts only when its script or unit changed: a restart drops a sign-in that is waiting for its code.
+bot_changed=0
+{ cmp -s "$r/bin/agent-bot" /usr/local/bin/agent-bot && cmp -s "$r/systemd/agent-bot.service" /etc/systemd/system/agent-bot.service; } || bot_changed=1
 for f in "$r"/bin/*; do
   [ -f "$f" ] || continue   # a test run leaves routines/bin/__pycache__ in the checkout
   n=$(basename "$f"); m=755; [ "$n" = claude-profile-env ] && m=644
@@ -352,6 +358,19 @@ if [ "$sock_changed" = 1 ] && systemctl is-active -q claude-login.socket; then
   systemctl restart claude-login.socket; echo "  claude-login.socket restarted (unit changed)"
 else
   systemctl start claude-login.socket; echo "  claude-login.socket listening"
+fi
+# agent-bot (T-159): the Telegram half of /login and the decision cards for a server with no FounderOS jobs bot, plus
+# decision-bridge every minute to feed it. Only with AGENT_BOT=1 in routines.env: two programs polling one bot token take
+# each other's updates. Without it both stay off (the founder's server runs the jobs bot and decision-bridge from cron).
+if [ "$(bash -c 'source /etc/claude-routines/routines.env 2>/dev/null; echo "${AGENT_BOT:-0}"')" = 1 ]; then
+  { id -nG claude-agent 2>/dev/null | grep -qw users; } || { usermod -aG users claude-agent && echo "  added claude-agent to users (sign-in socket, Telegram log)"; } || echo "  WARN: could not add claude-agent to users"
+  arm decision-bridge.timer
+  systemctl enable agent-bot.service >/dev/null 2>&1
+  if ! systemctl is-active -q agent-bot.service; then systemctl start agent-bot.service; echo "  agent-bot started (AGENT_BOT=1)"
+  elif [ "$bot_changed" = 1 ]; then systemctl restart agent-bot.service; echo "  agent-bot restarted (script or unit changed)"
+  else echo "  agent-bot running"; fi
+else
+  systemctl disable --now agent-bot.service decision-bridge.timer >/dev/null 2>&1 || true
 fi
 # VPS housekeeping timers, moved into git 2026-11-02 (they were enabled on the VPS before; arm = enable, and start with the
 # stamp at now, so a re-install never fires a catch-up run). Their files come from routines/bin and routines/systemd above.

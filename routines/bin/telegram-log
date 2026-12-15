@@ -137,7 +137,7 @@ def read_records(d, warn):
                 if not isinstance(o.get("text"), str):
                     continue
                 who = "user" if src in ("user", "founder") else "bot"
-                rec = {"ts": t, "who": who, "src": src, "routine": "", "task": "", "repo": "FounderOS" if who == "bot" else "", "branch": "",
+                rec = {"ts": t, "who": who, "src": src, "routine": "", "task": "", "repo": (str(o.get("repo") or "") or "FounderOS") if who == "bot" else "", "branch": "",
                        "chat": "group" if chat.startswith("-") else "dm", "text": o["text"] if who == "user" else strip_html(o["text"]),
                        "sent": True, "error": ""}
                 if key in by_mid:  # an edit: the message now reads like this

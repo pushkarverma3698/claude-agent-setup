@@ -58,6 +58,7 @@ mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 rc=$(run)
 [ -z "${VERBOSE:-}" ] || { cat "$T/out" "$T/calls.log"; }
 [ "$rc" = 0 ] && ok "setup-claude-routines runs against the fakes" || bad "setup rc=$rc: $(tail -5 "$T/out")"
+cp "$T/calls.log" "$T/calls-first.log"
 
 # T-111: a build conf (has BASE) with no PROD_BRANCH or a bad PROMOTE stops the install: non-zero, reason on stderr, nothing installed
 for case in "BASE=beta\nPROMOTE=auto\n|PROD_BRANCH is missing" "BASE=beta\nPROD_BRANCH=main\nPROMOTE=maybe\n|PROMOTE must be auto or tap"; do
@@ -193,4 +194,18 @@ printf '#!/bin/bash\n[ "$2" = 49 ] && echo 51 || [ -n "${RU_BUSY:-}" ]\n' >"$U/b
 [ -z "$(rurun CLAUDE_LOGIN_STATE="$U/st" RU_BUSY=1 RU_SINCE='Thu 2026-01-01 00:00:00 UTC')" ] && grep -q 'busy, next night' "$U/out" && ok "remote-update: the same server with a session is left alone" || bad "remote-update sign-in busy: $(cat "$U/out")"
 [ -z "$(rurun CLAUDE_LOGIN_STATE="$U/st" RU_SINCE='Sat 2026-01-03 00:00:00 UTC')" ] && [ -z "$(rurun CLAUDE_LOGIN_STATE="$U/none" RU_SINCE='Thu 2026-01-01 00:00:00 UTC')" ] && ok "remote-update: a newer server, or no sign-in mark, is left alone" || bad "remote-update restarted a current server: $(cat "$U/out")"
 ! grep -v '^#' "$dg" | grep -q 'volume' && ok "disk-guard never prunes docker volumes" || bad "disk-guard touches volumes"
+# T-159: agent-bot and decision-bridge.timer run only with AGENT_BOT=1 in routines.env; without it both are turned off
+grep -q 'systemctl disable --now agent-bot.service decision-bridge.timer' "$T/calls-first.log" && ! grep -q 'systemctl start agent-bot' "$T/calls-first.log" \
+  && ok "agent-bot: off without AGENT_BOT=1" || bad "agent-bot without AGENT_BOT: $(grep agent-bot "$T/calls-first.log")"
+mkdir -p "$R/etc/claude-routines"; echo 'AGENT_BOT=1' >"$R/etc/claude-routines/routines.env"; : >"$T/calls.log"
+printf '#!/bin/bash\necho claude-agent\n' >"$T/bin/id"; chmod +x "$T/bin/id"   # a claude-agent not yet in group users, on any box
+rc=$(run); rm -f "$T/bin/id"
+[ "$rc" = 0 ] && grep -q 'systemctl enable agent-bot.service' "$T/calls.log" && grep -q 'systemctl start agent-bot.service' "$T/calls.log" \
+  && grep -q 'systemctl enable decision-bridge.timer' "$T/calls.log" && grep -q 'usermod -aG users claude-agent' "$T/calls.log" \
+  && ! grep -q 'disable --now agent-bot' "$T/calls.log" && ok "agent-bot: AGENT_BOT=1 starts it and arms decision-bridge.timer" \
+  || bad "agent-bot with AGENT_BOT=1 (rc=$rc): $(grep -E 'agent-bot|decision-bridge|usermod' "$T/calls.log")"
+cmp -s "$REPO/routines/systemd/agent-bot.service" "$R/etc/systemd/system/agent-bot.service" && cmp -s "$REPO/routines/bin/agent-bot" "$R/usr/local/bin/agent-bot" \
+  && ok "agent-bot script and unit installed byte-identical" || bad "agent-bot not installed"
+! grep -niE 'oplify|founderos-vps|bachelor|pushkar' "$REPO/routines/bin/agent-bot" "$REPO/routines/systemd/agent-bot.service" "$REPO/routines/systemd/decision-bridge."* >/dev/null \
+  && ok "no private names in agent-bot" || bad "private name in agent-bot files"
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }
