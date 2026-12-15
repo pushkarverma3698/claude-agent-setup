@@ -1,7 +1,7 @@
 #!/bin/bash
 # install-laptop on a temp HOME: a fresh install works (the installed guard blocks a push to main), a second run changes
 # nothing, an existing settings.json keeps its keys and hooks and gets a backup, --check reports without writing, bad JSON
-# stops it. No network. Usage: bash claude-remote-hooks/test-install-laptop.sh
+# stops it, and every folder under skills/ is installed. No network. Usage: bash claude-remote-hooks/test-install-laptop.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$HERE/.."
@@ -23,6 +23,10 @@ for f in token-guard.py guard-bash.sh verdict-stop.py wip-save.py token_guard/__
 done
 [ -x "$H/.claude/hooks/guard-bash.sh" ] && [ -d "$H/.claude/skills/work-the-tracker" ] && [ -L "$H/.local/bin/tracker" ] && [ -f "$H/.config/claude-agent-setup/env" ] \
   && ok "hooks, skills, tools and env file in place" || bad "files missing: $(ls -R "$H" | head -20)"
+missing=""
+for sd in "$REPO"/skills/*/; do n=$(basename "$sd"); diff -rq "$sd" "$H/.claude/skills/$n" >/dev/null 2>&1 || missing="$missing $n"; done
+[ -z "$missing" ] && [ "$(ls "$REPO"/skills | wc -l)" -ge 9 ] && [ -f "$H/.claude/skills/pr-adversary/reference.md" ] \
+  && ok "every skill under skills/ is installed whole (not a fixed list)" || bad "skills not installed:$missing"
 [ "$(count "$H/.claude/settings.json" token-guard.py)" = 2 ] && [ "$(count "$H/.claude/settings.json" wip-save.py)" = 3 ] \
   && [ "$(count "$H/.claude/settings.json" session-brief)" = 1 ] && ok "settings.json registers every hook" || bad "settings: $(cat "$H/.claude/settings.json")"
 o=$(echo '{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}' | HOME="$H" "$H/.claude/hooks/guard-bash.sh" 2>&1); rc=$?
