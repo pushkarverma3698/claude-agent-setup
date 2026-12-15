@@ -41,6 +41,7 @@ jobs:
       - run: python3 routines/tests/test_runs.py
       - run: python3 routines/tests/test_routine_dispatch.py
       - run: python3 routines/tests/test_claude_login.py
+      - run: python3 routines/tests/test_agent_bot.py
       - run: bash routines/tests/test-account-check.sh
       - run: bash routines/tests/test-routine-worktree-mirror.sh
       - run: bash routines/tests/test-routine-worktree-hooks.sh
