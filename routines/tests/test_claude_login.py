@@ -49,6 +49,7 @@ if a[:2] == ["auth", "login"]:
     out(url[25:] + "\nPaste code here if prompted > ")   # no trailing newline
     for line in sys.stdin:
         c = line.strip()
+        open(os.path.join(root, "codes.log"), "a").write(c + "\n")
         if "#" not in c:
             # the real claude (2.1.332) prints this on stderr when it has no terminal
             sys.stderr.write("That doesn't look like the full code. Copy all of it, including the # in the middle.\n"); sys.stderr.flush(); continue
@@ -277,6 +278,26 @@ class T(unittest.TestCase):
         self.assertEqual(c.recv(), {"event": "incomplete"})
         self.assertEqual(c.recv()["event"], "done")
         self.assert_clean(c.finish())
+
+    def test_cut_off_or_wrapped_codes_are_fixed_or_held_back_and_the_attempt_survives(self):
+        st = "S" * 43
+        url = "https://claude.ai/oauth/authorize?code=true&state=" + st
+        good = "G" * 40 + "#" + st
+        self.profile("main")
+        c = self.conn({"op": "login", "profile": "main"}, FAKE_URL=url)
+        self.to_link(c)
+        for cut in ("G" * 40 + "#", "G" * 40 + "#" + st[:17], "#" + st):   # a phone's word-select stops at the #
+            c.send({"op": "code", "code": cut})
+            self.assertEqual(c.recv(), {"event": "incomplete"}, cut)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "codes.log")))   # none of them reached claude
+        c.send({"op": "code", "code": "\u200b\u201c".replace("\u201c", '"') + good[:20] + " " + good[20:] + '"\n'})
+        self.assertEqual(c.recv()["event"], "done")
+        self.assertEqual(self.rb(os.path.join(self.root, "codes.log")).decode().split(), [good])
+        err = c.finish()
+        self.assertIn("incomplete cut_off state=prefix", err)
+        self.assertIn("code state=match", err)
+        self.assertNotIn("G" * 10, err)
+        self.assert_clean(err)
 
     def test_rejected_code_leaves_live_file_identical(self):
         path = self.profile("main")

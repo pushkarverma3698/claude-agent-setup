@@ -8,9 +8,9 @@ the expected email. stderr never carries the code, the URL, a token or an email:
 Test overrides: CLAUDE_LOGIN_CLAUDE, CLAUDE_LOGIN_HOME, CLAUDE_LOGIN_SYSTEMCTL, CLAUDE_LOGIN_LOCKDIR, CLAUDE_LOGIN_TIMEOUT,
 CLAUDE_LOGIN_PROC, CLAUDE_LOGIN_STATE.
 """
-import fcntl, json, os, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time
+import fcntl, json, os, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time, unicodedata
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 MAXLINE = 8192
 PROFILES = ("main", "alt", "alt2")
@@ -259,6 +259,34 @@ def host_ok(url):
         return False
 
 
+def url_state(url):
+    try:
+        v = parse_qs(urlsplit(url).query).get("state")
+    except ValueError:
+        return ""
+    return v[0] if v else ""
+
+
+def clean_code(raw):
+    """What a phone and Telegram do to a pasted code: zero-width and other invisible characters, inner spaces, a wrapping
+    quote, backtick or bracket. The code itself is only [A-Za-z0-9_-] and one #, so _ and - are never stripped."""
+    s = "".join(c for c in raw if unicodedata.category(c) not in ("Cf", "Cc", "Zs", "Zl", "Zp"))
+    return s.strip("\"'`<>()[]*.,;:")
+
+
+def check_code(code, state):
+    """(problem, how the state part relates to the link's). A problem keeps the attempt open: claude ends the whole
+    attempt on a code its server refuses, so a cut-off one must never be sent."""
+    if "#" not in code:
+        return "no_hash", "-"
+    head, _, tail = code.partition("#")
+    rel = "match" if state and tail == state else "empty" if not tail else \
+        "prefix" if state and state.startswith(tail) else "differs"
+    if not head or rel in ("empty", "prefix"):
+        return "cut_off", rel
+    return None, rel
+
+
 def kill_child(child):
     if child:
         try:   # the whole group, also after the leader exited: a grandchild may remain
@@ -294,7 +322,7 @@ def do_login(profile, client):
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,   # "not the full code" comes on stderr
                                  start_new_session=True)
         fd = child.stdout.fileno()
-        text, linked, eof = "", False, False
+        text, linked, eof, state = "", False, False, ""
 
         def pump():  # read what is there; True at the end of the output (EOF, or the child exited and nothing is left)
             nonlocal text
@@ -324,6 +352,7 @@ def do_login(profile, client):
                     if not host_ok(m.group(0)):
                         fail(profile, "unavailable")
                     linked, text = True, text[m.end():]
+                    state = url_state(m.group(0))
                     emit({"event": "link", "url": m.group(0), "email": email, "expiresInSec": int(start + TIMEOUT - time.time())})
                     note(profile, "link")
                 elif eof:
@@ -340,8 +369,16 @@ def do_login(profile, client):
                         or not 0 < len(req["code"].strip()) <= 4096 or re.search(r"[\x00-\x1f]", req["code"].strip()):
                     fail(profile, "bad_request")
                 text = ""
+                code = clean_code(req["code"])
+                problem, rel = check_code(code, state)
+                lens = "%d,%d" % (len(code.partition("#")[0]), len(code.partition("#")[2]))
+                if problem:   # never reaches claude: it would end the attempt on a cut-off code
+                    emit({"event": "incomplete"})
+                    note(profile, "incomplete", "%s state=%s lens=%s" % (problem, rel, lens))
+                    continue
+                note(profile, "code", "state=%s lens=%s" % (rel, lens))
                 try:
-                    child.stdin.write(req["code"].strip().encode() + b"\n")
+                    child.stdin.write(code.encode() + b"\n")
                     child.stdin.flush()
                 except OSError:
                     pass
@@ -355,6 +392,7 @@ def do_login(profile, client):
         except subprocess.SubprocessError:
             rc = 1
         if rc != 0:
+            note(profile, "claude_said", "not_accepted" if "wasn't accepted" in text else "other")
             fail(profile, "rejected")
         st = auth_status(tmp)
         if not st.get("loggedIn"):
