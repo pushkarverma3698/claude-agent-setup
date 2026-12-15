@@ -1,0 +1,10 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+[Unit]
+Description=Every minute: decision cards for agent-bot (T-159)
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

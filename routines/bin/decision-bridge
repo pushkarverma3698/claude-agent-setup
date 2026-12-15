@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """decision-bridge: the tracker half of the founder's Telegram decision cards. Cron runs it every minute as claude-agent.
 
-The jobs bot (FounderOS src/gateway/decision-*.ts) runs as another user, shows the cards and writes his taps down. This worker
+The bot shows the cards and writes his taps down: the FounderOS jobs bot (src/gateway/decision-*.ts, another user), or
+routines/bin/agent-bot on a server without it (AGENT_BOT=1, where decision-bridge.timer runs this instead of cron). This worker
   1. applies each new tap once with `tracker unblock` or `tracker park`, after re-reading the row: an answer to a question that
      changed, or to a row that is no longer blocked, is refused and says so;
   2. writes the waiting questions to feed.json (every REFRESH s, and right after a tap).
