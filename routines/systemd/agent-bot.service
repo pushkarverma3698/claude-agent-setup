@@ -1,0 +1,26 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# routines/bin/agent-bot: the Telegram bot for /login, /status and decision cards on a server with no FounderOS jobs bot.
+# Started only with AGENT_BOT=1 in routines.env: two programs polling one bot token take each other's updates.
+[Unit]
+Description=agent-bot: Telegram /login, /status and decision cards (T-159)
+After=network-online.target claude-login.socket
+Wants=network-online.target
+
+[Service]
+Slice=claude.slice
+User=claude-agent
+# group users: the sign-in socket (0660) and the shared Telegram log and decision folders (2770)
+SupplementaryGroups=users
+Environment=HOME=/home/claude-agent
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/claude-notify.env
+# routines.env (NOTIFY_TZ, AGENT_BOT_HOURS) is bash, with comments after values: source it, do not EnvironmentFile it
+ExecStart=/bin/bash -c 'set -a; [ ! -r /etc/claude-routines/routines.env ] || . /etc/claude-routines/routines.env; set +a; exec /usr/local/bin/agent-bot'
+Restart=always
+RestartSec=10
+# 78: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID missing or wrong; restarting cannot fix it
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -126,6 +126,12 @@ class TelegramLog(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("--to", r.stderr)
 
+    def test_10_agent_bot_lines_carry_their_own_repo(self):
+        self.write("agent-bot.jsonl", [{"ts": ago(5), "chat": "42", "src": "agent-bot", "repo": "agent-bot", "text": "<b>Shop</b> card", "mid": 3},
+                                       {"ts": ago(4), "chat": "42", "src": "user", "text": "/status", "mid": 4}])
+        got = [(r["who"], r["repo"], r["text"]) for r in self.records()]
+        self.assertEqual(got, [("bot", "agent-bot", "Shop card"), ("user", "", "/status")])
+
 
 if __name__ == "__main__":
     unittest.main()
