@@ -17,7 +17,8 @@
 #      ~claude-agent/.claude-<name>, mode 700): CLAUDE.md and skills linked into /opt/agent-rules; settings.json
 #      written when missing or when it lacks our hooks (every other key is kept; a settings.json.bak-<time> is
 #      written first). The first profile owns settings.json, the others link to it.
-#   5. native claude for claude-agent (~/.local/bin/claude), git identity (copied from this laptop's git config, or
+#   5. ~claude-agent/work (the clones; the Remote Control servers start there), native claude for claude-agent
+#      (~/.local/bin/claude), git identity (copied from this laptop's git config, or
 #      --git-name/--git-email), core.hooksPath -> /opt/agent-rules/git-hooks
 #   6. --remote <profile>:<target> (repeatable): enable and start claude-remote@<profile>:<target>
 #      (the unit comes from setup-claude-routines, so run that first)
@@ -27,7 +28,7 @@
 # Usage: setup-vps [--dry-run] [--rules <file>] [--git-name <n>] [--git-email <e>] [--remote <profile>:<target>]...
 #   --dry-run   change nothing; list what a real run would write; exit 1 if it would change something
 #   AGENT_RULES_HOST=<ssh host> (from ~/.config/claude-agent-setup/env), or AGENT_RULES_HOST=local on the server itself
-#   CLAUDE_PROFILES="main alt"   profile names to build (env or the env file)
+#   CLAUDE_PROFILES="main alt alt2"   profile names to build (env or the env file); name every account you sign in
 # Then: sign each profile in once (docs/GETTING-STARTED.md step 2), setup-claude-routines, agent-doctor.
 set -euo pipefail
 
@@ -114,7 +115,8 @@ die() { echo "setup-vps: $*" >&2; exit 2; }
 todo() { changes=$((changes + 1)); if [ "$DRY" = 1 ]; then echo "  would $*"; return 1; fi; echo "  $*"; }
 mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 own() { chown "$@" 2>/dev/null || true; }
-as_agent() { sudo -n -u claude-agent -H "$@"; }
+# from /: the caller's cwd (an ssh home, 750 on Ubuntu 24.04) is not readable to claude-agent, and git stats it
+as_agent() { (cd / && sudo -n -u claude-agent -H "$@"); }
 shown() { echo "${1#"$ROOT"}"; }
 
 put() { # put <mode> <dest> <src>: writes only when the bytes or the mode differ; sets wrote=1
@@ -296,7 +298,9 @@ PY
   fi
 done
 
-echo "== 5. claude, git"
+echo "== 5. claude, git, ~/work"
+# ~/work holds the clones; claude-remote@<profile>:work starts there and fails on a fresh box without it
+if [ ! -d "$AH/work" ] && todo "create $(shown "$AH")/work/ (755, claude-agent)"; then mkdir -p "$AH/work"; chmod 755 "$AH/work"; own claude-agent:claude-agent "$AH/work"; fi
 if [ -x "$AH/.local/bin/claude" ]; then say "claude is installed ($(shown "$AH")/.local/bin/claude)"
 else
   if todo "install claude for claude-agent (native installer)"; then
@@ -349,7 +353,7 @@ COPYFILE_DISABLE=1 tar -cf - -C "$P" . | vps "$REMOTE_CMD" || rc=$?
 if [ "$rc" = 0 ] && [ "$DRY" = 0 ]; then
   cat <<EOF
 Next (once per profile, by hand): sign in, then check.
-  ssh $HOST   # then, as claude-agent:  sudo -iu claude-agent claude   (/login, /exit); alt profiles: CLAUDE_CONFIG_DIR=~/.claude-<name> claude
+  $([ "$HOST" = local ] && echo "on this server:" || echo "ssh $HOST   # then,") as claude-agent:  sudo -iu claude-agent claude   (/login, /exit); alt profiles: CLAUDE_CONFIG_DIR=~/.claude-<name> claude
   sudo -iu claude-agent gh auth login
   ./setup-claude-routines     # timers and the claude-remote@ unit, then ./agent-doctor
 EOF

@@ -22,7 +22,7 @@ EOS
 cat >"$T/bin/sudo" <<'EOS'
 #!/bin/bash
 [ "$1" = -n ] && shift
-if [ "$1" = -u ]; then export HOME="$SETUP_VPS_ROOT/home/claude-agent"; shift 2; fi
+if [ "$1" = -u ]; then export HOME="$SETUP_VPS_ROOT/home/claude-agent"; echo "$PWD" >>"$STATE/agent-cwd"; shift 2; fi
 [ "$1" = -H ] && shift
 exec "$@"
 EOS
@@ -78,6 +78,8 @@ newroot() { R="$T/root-$1"; STATE="$T/state-$1"; mkdir -p "$R" "$STATE"; PROFS="
 # --- fresh run builds everything
 newroot a
 rc=$(run "$R" "${ID[@]}"); [ -z "${VERBOSE:-}" ] || cat "$T/out"
+# commands as claude-agent start in /: the caller's cwd (an ssh home, 750 on Ubuntu 24.04) is not readable to that user
+[ -s "$STATE/agent-cwd" ] && [ -z "$(grep -vx / "$STATE/agent-cwd")" ] && ok "commands as claude-agent run from /" || bad "claude-agent cwd: $(sort -u "$STATE/agent-cwd" 2>&1 | head -3)"
 [ "$rc" = 0 ] && grep -q 'setup-vps: done' "$T/out" && ok "a fresh run exits 0" || bad "fresh rc=$rc: $(tail -8 "$T/out")"
 grep -q 'useradd -m -s /bin/bash claude-agent' "$T/calls.log" && grep -q 'usermod -aG users claude-agent' "$T/calls.log" && grep -q 'usermod -aG systemd-journal claude-agent' "$T/calls.log" \
   && ok "user created and added to users and systemd-journal" || bad "user calls: $(cat "$T/calls.log")"
@@ -110,6 +112,7 @@ n = cmds("Notification"); assert n[0][1] == "/usr/local/bin/claude-stuck" and "p
 assert s["permissions"]["defaultMode"] == "bypassPermissions" and s["permissions"]["disableAutoMode"] == "disable"
 PY
 [ -x "$H/.local/bin/claude" ] && ok "claude installed for claude-agent" || bad "claude missing"
+[ -d "$H/work" ] && [ "$(mode "$H/work")" = 755 ] && ok "~/work made for the clones and the Remote Control servers" || bad "no ~/work: $(ls -ld "$H/work" 2>&1)"
 (cd "$H" && HOME="$H" git config --global user.name) | grep -qx 'Agent Owner' && (cd "$H" && HOME="$H" git config --global core.hooksPath) | grep -qx /opt/agent-rules/git-hooks \
   && ok "git identity and core.hooksPath set" || bad "git config: $(cat "$H/.gitconfig" 2>&1)"
 ! grep -qiE 'password|secret|api[_-]?key' "$T/out" && ok "no secret-looking text in the output" || bad "output mentions a secret: $(grep -iE 'password|secret|api[_-]?key' "$T/out" | head -3)"
@@ -189,6 +192,10 @@ newroot j
 rc=$(run "$R" --remote nonsense); [ "$rc" = 64 ] && ok "--remote without profile:target is refused" || bad "remote arg rc=$rc"
 PROFS="Bad_Name"; rc=$(run "$R"); [ "$rc" = 64 ] && grep -q "bad profile name" "$T/out" && ok "a bad CLAUDE_PROFILES name is refused" || bad "profile name rc=$rc"
 PROFS=""
+# the example routine is what a new owner copies (docs/GETTING-STARTED.md step 3): the installer must accept it
+erc=0; env -u CLAUDE_PROFILES HOME="$T/home" PATH="$T/bin:$PATH" AGENT_SETUP_ENV="$T/env" ROUTINES_ALLOW_UNMERGED=1 ROUTINE_CONF_DIR="$REPO/examples/claude-routines" \
+  bash "$REPO/setup-claude-routines" --dry-run >"$T/out" 2>&1 || erc=$?
+[ "$erc" = 0 ] && grep -q '^  nightly$' "$T/out" && ok "setup-claude-routines --dry-run accepts examples/claude-routines" || bad "example routine refused (rc=$erc): $(tail -2 "$T/out")"
 bash -n "$REPO/setup-vps" && ok "bash -n setup-vps" || bad "syntax"
 
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }
