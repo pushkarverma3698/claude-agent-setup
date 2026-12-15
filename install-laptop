@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+#
+# install-laptop: put this repo's Claude Code hooks, skills and tools on a laptop, in one idempotent run (T-160).
+#
+#   ~/.claude/hooks/        token-guard.py + token_guard/, guard-bash.sh, verdict-stop.py, wip-save.py (copies)
+#   ~/.claude/skills/       work-the-tracker, onboard-repo (copies; a skill that is a symlink is yours and left alone)
+#   ~/.local/bin/           tracker, claim-branch, worktree-holds, pr-watch, runs (links into this clone)
+#   ~/.claude/settings.json the hooks registered; an existing file keeps every other key and hook, and a backup
+#                           settings.json.bak-<time> is written before the first change
+#   ~/.config/claude-agent-setup/env   from examples/agent-setup.env when missing (fill in AGENT_RULES_HOST)
+#
+# Usage: install-laptop [--check]
+#   --check   print what would change and exit 1 if anything would; changes nothing
+# Then: agent-doctor (one PASS/FAIL line per check). Needs git, python3, jq and gh.
+set -euo pipefail
+
+CHECK=0
+case "${1:-}" in --check) CHECK=1;; "") ;; -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; *) echo "usage: install-laptop [--check]" >&2; exit 64;; esac
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+BIN_DIR="${INSTALL_BIN_DIR:-$HOME/.local/bin}"
+ENV_FILE="${AGENT_SETUP_ENV:-$HOME/.config/claude-agent-setup/env}"
+changes=0
+say() { echo "  $*"; }
+would() { changes=$((changes + 1)); if [ "$CHECK" = 1 ]; then say "would $*"; else say "$*"; fi; }
+
+missing=""
+for t in git python3 jq gh; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
+[ -z "$missing" ] || { echo "install-laptop: missing:$missing (install them first; macOS: brew install$missing)" >&2; exit 1; }
+
+echo "== hooks -> ${CLAUDE_DIR/#$HOME/~}/hooks"
+for f in token-guard.py guard-bash.sh verdict-stop.py wip-save.py; do
+  src="$HERE/claude-remote-hooks/$f"; dst="$CLAUDE_DIR/hooks/$f"
+  if cmp -s "$src" "$dst" && [ -x "$dst" ]; then continue; fi
+  would "install $f"
+  [ "$CHECK" = 1 ] || { mkdir -p "$CLAUDE_DIR/hooks"; cp "$src" "$dst.new"; chmod 755 "$dst.new"; mv -f "$dst.new" "$dst"; }
+done
+# token-guard.py refuses every call when token_guard/ is missing next to it, so the package is replaced whole.
+if ! diff -rq -x __pycache__ "$HERE/claude-remote-hooks/token_guard" "$CLAUDE_DIR/hooks/token_guard" >/dev/null 2>&1; then
+  would "install token_guard/"
+  if [ "$CHECK" = 0 ]; then
+    rm -rf "$CLAUDE_DIR/hooks/token_guard.new"; cp -R "$HERE/claude-remote-hooks/token_guard" "$CLAUDE_DIR/hooks/token_guard.new"
+    rm -rf "$CLAUDE_DIR/hooks/token_guard"; mv "$CLAUDE_DIR/hooks/token_guard.new" "$CLAUDE_DIR/hooks/token_guard"
+  fi
+fi
+
+echo "== skills -> ${CLAUDE_DIR/#$HOME/~}/skills"
+for s in work-the-tracker onboard-repo; do
+  dst="$CLAUDE_DIR/skills/$s"
+  if [ -L "$dst" ]; then say "$s is a link ($(readlink "$dst")): left alone"; continue; fi
+  diff -rq "$HERE/skills/$s" "$dst" >/dev/null 2>&1 && continue
+  would "install skill $s"
+  [ "$CHECK" = 1 ] || { mkdir -p "$CLAUDE_DIR/skills"; rm -rf "$dst"; cp -R "$HERE/skills/$s" "$dst"; }
+done
+
+echo "== tools -> ${BIN_DIR/#$HOME/~}"
+for b in tracker claim-branch worktree-holds pr-watch runs; do
+  dst="$BIN_DIR/$b"
+  [ "$(readlink "$dst" 2>/dev/null)" = "$HERE/routines/bin/$b" ] && continue
+  if [ -e "$dst" ] && [ ! -L "$dst" ]; then say "$b exists and is not a link: left alone"; continue; fi
+  would "link $b"
+  [ "$CHECK" = 1 ] || { mkdir -p "$BIN_DIR"; ln -sfn "$HERE/routines/bin/$b" "$dst"; }
+done
+case ":$PATH:" in *":$BIN_DIR:"*) ;; *) say "note: ${BIN_DIR/#$HOME/~} is not on PATH; add it to your shell profile";; esac
+
+echo "== settings -> ${CLAUDE_DIR/#$HOME/~}/settings.json"
+plan=$(python3 - "$CLAUDE_DIR/settings.json" "$HERE/session-brief" "$CHECK" <<'PY'
+import json, os, sys, time
+path, brief, check = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+H = "$HOME/.claude/hooks/"
+WANT = [  # event, matcher, file name that identifies the hook, hook entry
+    ("PreToolUse", "Bash", "guard-bash.sh", {"type": "command", "command": H + "guard-bash.sh", "timeout": 5}),
+    ("PreToolUse", "Bash", "token-guard.py", {"type": "command", "command": H + "token-guard.py --pr-only", "timeout": 30}),
+    ("PreToolUse", "Agent|Task", "token-guard.py", {"type": "command", "command": H + "token-guard.py --pr-only", "timeout": 30}),
+    ("SessionStart", "startup|clear", "session-brief", {"type": "command", "command": brief, "timeout": 8}),
+    ("Stop", None, "verdict-stop.py", {"type": "command", "command": H + "verdict-stop.py", "timeout": 10}),
+    ("Stop", None, "wip-save.py", {"type": "command", "command": H + "wip-save.py", "async": True, "timeout": 120}),
+    ("StopFailure", None, "wip-save.py", {"type": "command", "command": H + "wip-save.py", "async": True, "timeout": 120}),
+    ("SessionEnd", None, "wip-save.py", {"type": "command", "command": H + "wip-save.py", "timeout": 60}),
+]
+try:
+    with open(path, encoding="utf-8") as fh:
+        raw = fh.read()
+    s = json.loads(raw) if raw.strip() else {}
+except FileNotFoundError:
+    raw, s = None, {}
+except ValueError as e:
+    print("ERROR %s is not valid JSON (%s); fix it, then run again" % (path, e)); sys.exit(2)
+if not isinstance(s, dict) or not isinstance(s.get("hooks", {}), dict):
+    print("ERROR %s: top level or its hooks key is not an object" % path); sys.exit(2)
+hooks = s.setdefault("hooks", {})
+done = []
+for event, matcher, key, entry in WANT:
+    groups = hooks.setdefault(event, [])
+    def has(g):
+        return (g.get("matcher") or None) == matcher and any(key in str(h.get("command", "")) for h in g.get("hooks", []) if isinstance(h, dict))
+    if any(isinstance(g, dict) and has(g) for g in groups):
+        continue
+    g = next((g for g in groups if isinstance(g, dict) and (g.get("matcher") or None) == matcher and isinstance(g.get("hooks"), list)), None)
+    if g is None:
+        g = {"matcher": matcher, "hooks": []} if matcher else {"hooks": []}
+        groups.append(g)
+    g["hooks"].append(entry)
+    done.append("%s%s: %s" % (event, " [%s]" % matcher if matcher else "", key))
+for d in done:
+    print("CHANGE register " + d)
+if done and not check:
+    if raw is not None:
+        bak = "%s.bak-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+        with open(bak, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        print("NOTE backup " + bak)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w", encoding="utf-8") as fh:
+        json.dump(s, fh, indent=2)
+        fh.write("\n")
+    os.replace(path + ".new", path)
+PY
+) || { echo "install-laptop: $plan" >&2; exit 1; }
+while IFS= read -r l; do
+  case "$l" in CHANGE\ *) would "${l#CHANGE }";; NOTE\ *) say "${l#NOTE }";; ERROR\ *) echo "install-laptop: ${l#ERROR }" >&2; exit 1;; esac
+done <<<"$plan"
+
+echo "== config -> ${ENV_FILE/#$HOME/~}"
+if [ -e "$ENV_FILE" ]; then say "exists: left alone"
+else
+  would "write it from examples/agent-setup.env (then set AGENT_RULES_HOST to your server's ssh host)"
+  [ "$CHECK" = 1 ] || { mkdir -p "$(dirname "$ENV_FILE")"; cp "$HERE/examples/agent-setup.env" "$ENV_FILE"; chmod 600 "$ENV_FILE"; }
+fi
+
+if [ "$CHECK" = 1 ]; then
+  [ "$changes" = 0 ] && { echo "install-laptop --check: up to date"; exit 0; }
+  echo "install-laptop --check: $changes change(s) pending"; exit 1
+fi
+echo "install-laptop: done ($changes change(s)). Next: $HERE/agent-doctor"
