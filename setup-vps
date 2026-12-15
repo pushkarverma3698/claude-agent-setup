@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+#
+# setup-vps: build the server structure the agents run in, from the laptop, in one idempotent run (T-162).
+# Each step skips what already exists and prints every write. Run it once on a fresh server, again after a pull.
+#
+#   1. user claude-agent (useradd -m -s /bin/bash), in groups users and systemd-journal;
+#      /etc/sudoers.d/claude-agent-ops from examples/claude-agent-ops.sudoers (0440, checked with visudo first)
+#   2. /etc/systemd/system/claude.slice (routines/systemd/claude.slice: memory, CPU and disk caps for every session)
+#   3. /opt/agent-rules (root-owned, world-readable)
+#        hooks/            token-guard.py + token_guard/, verdict-stop.py, wip-save.py, guard-bash.sh, session-brief
+#        skills/           this repo's skills/*
+#        skills-routines/  routines/skills/* when this repo has them
+#        skills-remote/    links to every skill in the two folders above
+#        git-hooks/        pre-commit (gitleaks on staged changes, then the repo's own pre-commit)
+#        CLAUDE.remote.md  your rules: --rules <file>, else ~/.agents/AGENTS.md, else examples/AGENTS.example.md
+#   4. one Claude profile per name in CLAUDE_PROFILES (default "main"; main = ~claude-agent/.claude, any other
+#      ~claude-agent/.claude-<name>, mode 700): CLAUDE.md and skills linked into /opt/agent-rules; settings.json
+#      written when missing or when it lacks our hooks (every other key is kept; a settings.json.bak-<time> is
+#      written first). The first profile owns settings.json, the others link to it.
+#   5. native claude for claude-agent (~/.local/bin/claude), git identity (copied from this laptop's git config, or
+#      --git-name/--git-email), core.hooksPath -> /opt/agent-rules/git-hooks
+#   6. --remote <profile>:<target> (repeatable): enable and start claude-remote@<profile>:<target>
+#      (the unit comes from setup-claude-routines, so run that first)
+#
+# Not touched: swap, sysctl, journald (box-wide settings, out of scope), the Claude sign-ins, gh auth login.
+#
+# Usage: setup-vps [--dry-run] [--rules <file>] [--git-name <n>] [--git-email <e>] [--remote <profile>:<target>]...
+#   --dry-run   change nothing; list what a real run would write; exit 1 if it would change something
+#   AGENT_RULES_HOST=<ssh host> (from ~/.config/claude-agent-setup/env), or AGENT_RULES_HOST=local on the server itself
+#   CLAUDE_PROFILES="main alt"   profile names to build (env or the env file)
+# Then: sign each profile in once (docs/GETTING-STARTED.md step 2), setup-claude-routines, agent-doctor.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DRY=0; RULES=""; GNAME=""; GEMAIL=""; REMOTES=""
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1;;
+    --rules) RULES="${2:?--rules needs a file}"; shift;;
+    --git-name) GNAME="${2:?--git-name needs a value}"; shift;;
+    --git-email) GEMAIL="${2:?--git-email needs a value}"; shift;;
+    --remote) case "${2:-}" in [a-z]*:?*) REMOTES="$REMOTES ${2}";; *) echo "setup-vps: --remote wants <profile>:<target>, e.g. main:work" >&2; exit 64;; esac; shift;;
+    -h|--help) usage; exit 0;;
+    *) echo "usage: setup-vps [--dry-run] [--rules <file>] [--git-name <n>] [--git-email <e>] [--remote <profile>:<target>]..." >&2; exit 64;;
+  esac
+  shift
+done
+
+. "$HERE/lib/agent-env.sh"; need_host
+HOST="$AGENT_RULES_HOST"
+# vps "<shell command>": runs it on the server (stdin passes through). Host "local" means we are already there.
+vps() { if [ "$HOST" = local ]; then bash -c "$1"; else ssh "$HOST" "$1"; fi; }
+die() { echo "setup-vps: $*" >&2; exit "${2:-64}"; }
+
+PROFILES="${CLAUDE_PROFILES:-main}"
+for p in $PROFILES; do case "$p" in [a-z]*) case "$p" in *[!a-z0-9]*) die "bad profile name '$p' in CLAUDE_PROFILES (lowercase letters and digits)";; esac;; *) die "bad profile name '$p' in CLAUDE_PROFILES";; esac; done
+[ -n "${PROFILES// }" ] || die "CLAUDE_PROFILES is empty"
+for r in $REMOTES; do case "${r#*:}" in *[!A-Za-z0-9._-]*) die "bad --remote target in '$r'";; esac; done
+command -v tar >/dev/null 2>&1 || die "tar is required" 1
+
+# Rules for the server's CLAUDE.md.
+if [ -n "$RULES" ]; then [ -f "$RULES" ] || die "--rules: no such file: $RULES"
+elif [ -f "$HOME/.agents/AGENTS.md" ]; then RULES="$HOME/.agents/AGENTS.md"
+else RULES="$HERE/examples/AGENTS.example.md"; fi
+[ -s "$RULES" ] || die "rules file is empty: $RULES"
+echo "setup-vps: host $HOST, profiles: $PROFILES, rules: ${RULES/#$HOME/~}$([ "$DRY" = 1 ] && echo ', dry run')"
+
+# Git identity for claude-agent: flags, else this laptop's global config. Empty is fine when the server already has one.
+[ -n "$GNAME" ] || GNAME=$(git config --global user.name 2>/dev/null || true)
+[ -n "$GEMAIL" ] || GEMAIL=$(git config --global user.email 2>/dev/null || true)
+
+# A real run installs files from this clone: refuse a stale or modified one (the dry run only reads).
+if [ "$DRY" = 0 ]; then fresh_or_die "$HERE" claude-remote-hooks skills session-brief routines/systemd/claude.slice examples/claude-agent-ops.sudoers; fi
+
+# Everything the server needs travels in one tar stream, with the server half of this script.
+P=$(mktemp -d); trap 'rm -rf "$P"' EXIT
+cp "$HERE/examples/claude-agent-ops.sudoers" "$P/claude-agent-ops.sudoers"
+cp "$HERE/routines/systemd/claude.slice" "$P/claude.slice"
+mkdir -p "$P/hooks" "$P/skills" "$P/skills-routines" "$P/git-hooks"
+for f in token-guard.py verdict-stop.py wip-save.py guard-bash.sh; do cp "$HERE/claude-remote-hooks/$f" "$P/hooks/$f"; done
+cp "$HERE/session-brief" "$P/hooks/session-brief"
+cp -R "$HERE/claude-remote-hooks/token_guard" "$P/hooks/token_guard"; find "$P/hooks/token_guard" -name __pycache__ -prune -exec rm -rf {} +
+cp "$HERE/claude-remote-hooks/git-pre-commit" "$P/git-hooks/pre-commit"
+for d in "$HERE"/skills/*/; do [ -f "$d/SKILL.md" ] && cp -R "$d" "$P/skills/$(basename "$d")"; done
+for d in "$HERE"/routines/skills/*/; do [ -f "$d/SKILL.md" ] && cp -R "$d" "$P/skills-routines/$(basename "$d")"; done
+{
+  cat "$RULES"
+  cat <<'NOTES'
+
+## On the server (claude-agent)
+You run as `claude-agent` through a Remote Control server or a routine.
+- Repos are clones in `~/work`, shared with other sessions and the routines. Never edit a clone in place: work in your own worktree under `<repo>/.claude/worktrees/`.
+- `sudo -n` works for `systemctl`, `journalctl`, `docker`, `crontab -l`, `ss`, `ufw status`, `du`, `df`, `ls` and `tail`, nothing else.
+- The token-guard hook blocks wasteful reads and wrong PR bases or bodies. Follow its message; do not work around it.
+- `/opt/agent-rules` is written by `setup-vps` and the autodeploy; edits there are overwritten.
+NOTES
+} >"$P/CLAUDE.remote.md"
+
+server_script() {
+cat <<'SERVER'
+# setup-vps, server half: runs as root from a staging folder holding the files to install. Paths are under
+# $SETUP_VPS_ROOT (empty on a real server; the tests point it at a temp folder).
+set -euo pipefail
+S="$(cd "$(dirname "$0")" && pwd)"
+ROOT="${SETUP_VPS_ROOT:-}"
+DRY="${SETUP_DRY:-0}"
+RAR=/opt/agent-rules; AHR=/home/claude-agent
+AR="$ROOT$RAR"; AH="$ROOT$AHR"; SYSD="$ROOT/etc/systemd/system"; SUDOERS_F="$ROOT/etc/sudoers.d/claude-agent-ops"
+changes=0
+say() { echo "  $*"; }
+die() { echo "setup-vps: $*" >&2; exit 2; }
+# todo <what>: counts one change; returns 0 when it should be made now, 1 on a dry run (after printing "would ...")
+todo() { changes=$((changes + 1)); if [ "$DRY" = 1 ]; then echo "  would $*"; return 1; fi; echo "  $*"; }
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+own() { chown "$@" 2>/dev/null || true; }
+as_agent() { sudo -n -u claude-agent -H "$@"; }
+shown() { echo "${1#"$ROOT"}"; }
+
+put() { # put <mode> <dest> <src>: writes only when the bytes or the mode differ; sets wrote=1
+  local m=$1 d=$2 s=$3
+  if [ -f "$d" ] && cmp -s "$s" "$d" && [ "$(mode "$d")" = "$m" ]; then return 0; fi
+  if todo "write $(shown "$d") ($m)"; then
+    mkdir -p "$(dirname "$d")"; cp "$s" "$d.new"; chmod "$m" "$d.new"; mv -f "$d.new" "$d"; wrote=1
+  fi
+}
+put_tree() { # put_tree <src dir> <dest dir>: replaces the dest folder when anything in it differs; readable by everyone
+  local s=$1 d=$2
+  if [ -d "$d" ] && diff -rq -x __pycache__ "$s" "$d" >/dev/null 2>&1; then return 0; fi
+  if todo "install $(shown "$d")/"; then
+    mkdir -p "$(dirname "$d")"; rm -rf "$d.new"; cp -R "$s" "$d.new"; chmod -R u+rwX,go+rX,go-w "$d.new"
+    rm -rf "$d"; mv "$d.new" "$d"
+  fi
+}
+mkd() { # mkd <dir>: a root-owned 755 folder
+  [ -d "$1" ] && return 0
+  if todo "create $(shown "$1")/"; then mkdir -p "$1"; chmod 755 "$1"; fi
+}
+
+echo "== 1. user claude-agent"
+if id claude-agent >/dev/null 2>&1; then say "user claude-agent exists"
+else if todo "create user claude-agent (useradd -m -s /bin/bash)"; then useradd -m -s /bin/bash claude-agent; fi; fi
+have=$(id -nG claude-agent 2>/dev/null || true)
+for g in users systemd-journal; do
+  case " $have " in *" $g "*) ;; *) if todo "add claude-agent to group $g"; then usermod -aG "$g" claude-agent; fi;; esac
+done
+if [ -f "$SUDOERS_F" ] && cmp -s "$S/claude-agent-ops.sudoers" "$SUDOERS_F" && [ "$(mode "$SUDOERS_F")" = 440 ]; then say "$(shown "$SUDOERS_F") is current"
+else
+  # sudo ignores a file name with a dot, so the temp copy is inert until the rename; visudo checks it first.
+  visudo -cqf "$S/claude-agent-ops.sudoers" || die "visudo refused examples/claude-agent-ops.sudoers; nothing was installed"
+  if todo "write $(shown "$SUDOERS_F") (0440, visudo ok)"; then
+    mkdir -p "$(dirname "$SUDOERS_F")"; cp "$S/claude-agent-ops.sudoers" "$SUDOERS_F.new"; chmod 440 "$SUDOERS_F.new"; own root:root "$SUDOERS_F.new"; mv -f "$SUDOERS_F.new" "$SUDOERS_F"
+  fi
+fi
+
+echo "== 2. claude.slice"
+wrote=0
+put 644 "$SYSD/claude.slice" "$S/claude.slice"
+if [ "$wrote" = 1 ]; then systemctl daemon-reload; say "systemd reloaded"; fi
+
+echo "== 3. $RAR"
+mkd "$AR"; for d in hooks skills skills-routines skills-remote git-hooks; do mkd "$AR/$d"; done
+for f in token-guard.py verdict-stop.py wip-save.py guard-bash.sh session-brief; do put 755 "$AR/hooks/$f" "$S/hooks/$f"; done
+put_tree "$S/hooks/token_guard" "$AR/hooks/token_guard"
+for kind in skills skills-routines; do
+  for d in "$S/$kind"/*/; do [ -d "$d" ] && put_tree "${d%/}" "$AR/$kind/$(basename "$d")"; done
+done
+# skills-remote: a link to every skill in skills/ and skills-routines/ (a dangling link goes)
+names=" "
+for d in "$S/skills"/*/ "$AR/skills"/*/; do [ -d "$d" ] && names="$names$(basename "$d") "; done
+for n in $names; do
+  l="$AR/skills-remote/$n"; t="../skills/$n"
+  [ "$(readlink "$l" 2>/dev/null)" = "$t" ] && continue
+  if [ -e "$l" ] && [ ! -L "$l" ]; then say "$(shown "$l") is not a link: left alone"; continue; fi
+  if todo "link $(shown "$l") -> $t"; then rm -f "$l"; ln -s "$t" "$l"; fi
+done
+rnames=" "
+for d in "$S/skills-routines"/*/ "$AR/skills-routines"/*/; do [ -d "$d" ] && rnames="$rnames$(basename "$d") "; done
+for n in $rnames; do
+  case "$names" in *" $n "*) continue;; esac
+  l="$AR/skills-remote/$n"; t="../skills-routines/$n"
+  [ "$(readlink "$l" 2>/dev/null)" = "$t" ] && continue
+  if [ -e "$l" ] && [ ! -L "$l" ]; then say "$(shown "$l") is not a link: left alone"; continue; fi
+  if todo "link $(shown "$l") -> $t"; then rm -f "$l"; ln -s "$t" "$l"; fi
+done
+for l in "$AR/skills-remote"/*; do
+  [ -L "$l" ] && [ ! -e "$l" ] || continue
+  if todo "remove dangling link $(shown "$l")"; then rm -f "$l"; fi
+done
+put 755 "$AR/git-hooks/pre-commit" "$S/git-hooks/pre-commit"
+put 644 "$AR/CLAUDE.remote.md" "$S/CLAUDE.remote.md"
+
+echo "== 4. claude-agent profiles: ${PROFILES}"
+bdir="$AH/.claude/backups/pre-setup-vps-$(date +%F)"
+link() { # link <target> <path>: back up a hand-made file or folder once, then point the path at the target
+  local t=$1 p=$2
+  [ "$(readlink "$p" 2>/dev/null)" = "$t" ] && return 0
+  if [ -e "$p" ] || [ -L "$p" ]; then
+    if todo "back up $(shown "$p") to $(shown "$bdir")/"; then
+      mkdir -p "$bdir"; mv "$p" "$bdir/$(echo "${p#"$AH"/}" | tr / _)"; own -R claude-agent:claude-agent "$bdir"
+    fi
+  fi
+  if todo "link $(shown "$p") -> $t"; then mkdir -p "$(dirname "$p")"; ln -s "$t" "$p"; own -h claude-agent:claude-agent "$p"; fi
+}
+first=""
+for p in $PROFILES; do
+  if [ "$p" = main ]; then pd="$AH/.claude"; pr="$AHR/.claude"; else pd="$AH/.claude-$p"; pr="$AHR/.claude-$p"; fi
+  echo " profile $p ($(shown "$pd" | sed "s#^$AHR#~#"))"
+  if [ ! -d "$pd" ]; then
+    if todo "create $(shown "$pd")/ (700)"; then mkdir -p "$pd"; chmod 700 "$pd"; own claude-agent:claude-agent "$pd"; fi
+  elif [ "$(mode "$pd")" != 700 ]; then
+    if todo "chmod 700 $(shown "$pd")"; then chmod 700 "$pd"; fi
+  fi
+  link "$RAR/CLAUDE.remote.md" "$pd/CLAUDE.md"
+  link "$RAR/skills-remote" "$pd/skills"
+  if [ -z "$first" ]; then
+    first=$p; first_real="$pr"
+    cat >"$S/merge-settings.py" <<'PY'
+import json, os, sys, time
+path, dry = sys.argv[1], sys.argv[2] == "1"
+M = "/opt/agent-rules/hooks/"
+STUCK = "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|quota_auto_resume_disabled|quota_auto_resume_stale"
+def cmd(f, **kw):
+    d = {"type": "command", "command": M + f if not f.startswith("/") else f}
+    d.update(kw)
+    return d
+WANT = [  # event, matcher, command that identifies the hook, entry
+    ("PreToolUse", "Bash|Read|Agent|Task|mcp__.*", M + "token-guard.py", cmd("token-guard.py", timeout=30)),
+    ("PreToolUse", "Bash", M + "guard-bash.sh", cmd("guard-bash.sh", timeout=5)),
+    ("SessionStart", "compact", M + "token-guard.py", cmd("token-guard.py", timeout=30)),
+    ("SessionStart", "startup|clear", M + "session-brief", cmd("session-brief", timeout=8)),
+    ("Stop", None, M + "verdict-stop.py", cmd("verdict-stop.py", timeout=10)),
+    ("Stop", None, M + "wip-save.py", cmd("wip-save.py", **{"async": True, "timeout": 120})),
+    ("StopFailure", None, M + "wip-save.py", cmd("wip-save.py", **{"async": True, "timeout": 120})),
+    ("SessionEnd", None, M + "wip-save.py", cmd("wip-save.py", timeout=60)),
+    ("Notification", STUCK, "/usr/local/bin/claude-stuck", cmd("/usr/local/bin/claude-stuck", timeout=15)),
+]
+DENY = ["Bash(git push --force)", "Bash(git push --force *)", "Bash(git push * --force)", "Bash(git push * --force *)",
+        "Bash(git push -f)", "Bash(git push -f *)", "Bash(git push * -f)", "Bash(git push * -f *)",
+        "Bash(gh secret delete *)", "Bash(gh secret remove *)",
+        "Read(~/.ssh/id_*)", "Edit(~/.ssh/id_*)", "Read(~/.config/gh/hosts.yml)", "Edit(~/.config/gh/hosts.yml)",
+        "Read(~/.claude*/.credentials.json)", "Edit(~/.claude*/.credentials.json)", "Bash(cat ~/.claude*/.credentials.json)"]
+raw = None
+try:
+    with open(path, encoding="utf-8") as fh:
+        raw = fh.read()
+    s = json.loads(raw) if raw.strip() else {}
+except FileNotFoundError:
+    s = {}
+except ValueError as e:
+    print("ERROR %s is not valid JSON (%s); fix or remove it, then run again" % (path, e)); sys.exit(2)
+if not isinstance(s, dict) or not isinstance(s.get("hooks", {}), dict):
+    print("ERROR %s: the top level or its hooks key is not an object" % path); sys.exit(2)
+def present(event, key):
+    for g in s.get("hooks", {}).get(event, []) or []:
+        for h in (g.get("hooks", []) if isinstance(g, dict) else []):
+            if isinstance(h, dict) and key in str(h.get("command", "")):
+                return True
+    return False
+missing = [w for w in WANT if not present(w[0], w[3]["command"])]
+if raw is None or missing:
+    hooks = s.setdefault("hooks", {})
+    for event, matcher, key, entry in missing:
+        groups = hooks.setdefault(event, [])
+        g = next((g for g in groups if isinstance(g, dict) and (g.get("matcher") or None) == matcher and isinstance(g.get("hooks"), list)), None)
+        if g is None:
+            g = {"matcher": matcher, "hooks": []} if matcher else {"hooks": []}
+            groups.append(g)
+        g["hooks"].append(entry)
+    perms = s.setdefault("permissions", {})
+    perms.setdefault("defaultMode", "bypassPermissions")
+    perms.setdefault("disableAutoMode", "disable")
+    perms["deny"] = sorted(set(perms.get("deny", []) or []) | set(DENY))
+    s.setdefault("skipDangerousModePermissionPrompt", True)
+    print("CHANGE %s settings.json: %s" % ("create" if raw is None else "update", ", ".join("%s %s" % (e, os.path.basename(k)) for e, _, k, _ in missing) or "base"))
+    if not dry:
+        if raw is not None:
+            with open("%s.bak-%s" % (path, time.strftime("%Y%m%d-%H%M%S")), "w", encoding="utf-8") as fh:
+                fh.write(raw)
+        with open(path + ".new", "w", encoding="utf-8") as fh:
+            json.dump(s, fh, indent=2); fh.write("\n")
+        os.chmod(path + ".new", 0o600)
+        os.replace(path + ".new", path)
+PY
+    out=$(python3 "$S/merge-settings.py" "$pd/settings.json" "$DRY") || die "${out#ERROR }"
+    case "$out" in ERROR*) die "${out#ERROR }";; esac
+    if [ -n "$out" ]; then
+      while IFS= read -r l; do
+        case "$l" in CHANGE\ *) changes=$((changes + 1)); if [ "$DRY" = 1 ]; then say "would ${l#CHANGE } ($(shown "$pd")/settings.json)"; else say "${l#CHANGE } ($(shown "$pd")/settings.json)"; fi;; esac
+      done <<<"$out"
+      [ "$DRY" = 1 ] || own claude-agent:claude-agent "$pd/settings.json"
+    else say "settings.json registers the hooks"
+    fi
+  else
+    link "$first_real/settings.json" "$pd/settings.json"
+  fi
+done
+
+echo "== 5. claude, git"
+if [ -x "$AH/.local/bin/claude" ]; then say "claude is installed ($(shown "$AH")/.local/bin/claude)"
+else
+  if todo "install claude for claude-agent (native installer)"; then
+    as_agent bash -c 'curl -fsSL https://claude.ai/install.sh | bash' >"$S/claude-install.log" 2>&1 || { tail -20 "$S/claude-install.log" >&2; die "claude installer failed"; }
+    [ -x "$AH/.local/bin/claude" ] || die "claude installer ran but $(shown "$AH")/.local/bin/claude is missing"
+  fi
+fi
+gitset() { # gitset <key> <wanted value>
+  local cur; cur=$(as_agent git config --global "$1" 2>/dev/null || true)
+  if [ -z "$2" ]; then
+    [ -n "$cur" ] && return 0
+    if [ "$DRY" = 1 ]; then say "no git $1 given and none set (pass --git-name/--git-email); a real run stops here"; changes=$((changes + 1)); return 0; fi
+    die "claude-agent has no git $1: set user.name and user.email on the laptop or pass --git-name and --git-email"
+  fi
+  [ "$cur" = "$2" ] && return 0
+  if todo "git config --global $1 set for claude-agent"; then as_agent git config --global "$1" "$2"; fi
+}
+gitset user.name "${GIT_NAME:-}"
+gitset user.email "${GIT_EMAIL:-}"
+gitset core.hooksPath "$RAR/git-hooks"
+
+echo "== 6. Remote Control servers"
+if [ -z "${REMOTES// }" ]; then say "none asked for (--remote <profile>:<target>)"; fi
+for r in ${REMOTES:-}; do
+  u="claude-remote@$r.service"
+  if [ ! -f "$SYSD/claude-remote@.service" ]; then
+    [ "$DRY" = 1 ] && { say "would fail: $u needs setup-claude-routines first (it installs the unit)"; changes=$((changes + 1)); continue; }
+    die "claude-remote@.service is not installed: run setup-claude-routines first, then setup-vps --remote $r"
+  fi
+  if systemctl is-enabled -q "$u" 2>/dev/null && systemctl is-active -q "$u" 2>/dev/null; then say "$u is running"
+  elif todo "enable and start $u"; then systemctl enable --now "$u"; fi
+done
+
+if [ "$DRY" = 1 ]; then
+  if [ "$changes" = 0 ]; then echo "setup-vps --dry-run: nothing to change"; exit 0; fi
+  echo "setup-vps --dry-run: $changes change(s) pending; run setup-vps to make them"; exit 1
+fi
+echo "setup-vps: done ($changes change(s))"
+SERVER
+}
+server_script >"$P/server.sh"
+
+q() { printf '%q' "$1"; }
+ENVS="SETUP_DRY=$DRY PROFILES=$(q "$PROFILES") REMOTES=$(q "${REMOTES# }") GIT_NAME=$(q "$GNAME") GIT_EMAIL=$(q "$GEMAIL")"
+[ -z "${SETUP_VPS_ROOT:-}" ] || ENVS="$ENVS SETUP_VPS_ROOT=$(q "$SETUP_VPS_ROOT")"
+# shellcheck disable=SC2016
+REMOTE_CMD='d=$(mktemp -d) && trap "rm -rf $d" EXIT && tar -xf - -C "$d" && sudo -n env '"$ENVS"' bash "$d/server.sh"'
+rc=0
+COPYFILE_DISABLE=1 tar -cf - -C "$P" . | vps "$REMOTE_CMD" || rc=$?
+if [ "$rc" = 0 ] && [ "$DRY" = 0 ]; then
+  cat <<EOF
+Next (once per profile, by hand): sign in, then check.
+  ssh $HOST   # then, as claude-agent:  sudo -iu claude-agent claude   (/login, /exit); alt profiles: CLAUDE_CONFIG_DIR=~/.claude-<name> claude
+  sudo -iu claude-agent gh auth login
+  ./setup-claude-routines     # timers and the claude-remote@ unit, then ./agent-doctor
+EOF
+fi
+exit "$rc"
