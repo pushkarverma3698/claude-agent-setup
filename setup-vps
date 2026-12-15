@@ -199,7 +199,7 @@ link() { # link <target> <path>: back up a hand-made file or folder once, then p
   [ "$(readlink "$p" 2>/dev/null)" = "$t" ] && return 0
   if [ -e "$p" ] || [ -L "$p" ]; then
     if todo "back up $(shown "$p") to $(shown "$bdir")/"; then
-      mkdir -p "$bdir"; mv "$p" "$bdir/$(echo "${p#"$AH"/}" | tr / _)"; own -R claude-agent:claude-agent "$bdir"
+      mkdir -p "$bdir"; mv "$p" "$bdir/$(echo "${p#"$AH"/}" | tr / _)"; own claude-agent:claude-agent "$AH/.claude" "$AH/.claude/backups"; own -R claude-agent:claude-agent "$bdir"
     fi
   fi
   if todo "link $(shown "$p") -> $t"; then mkdir -p "$(dirname "$p")"; ln -s "$t" "$p"; own -h claude-agent:claude-agent "$p"; fi
