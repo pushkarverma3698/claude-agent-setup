@@ -5,7 +5,7 @@ description: Use when told "verify after deploy", "close the open prod checks", 
 
 # Verify after deploy
 
-Builders can't see some outcomes before prod has run for a while. Their PRs merge as `Part of T-NNN` and the row goes to `Waiting` with the check and the date it can be read (`tracker wait T-NNN --pr <n> --check "<check>" --from <YYYY-MM-DD>`). This skill owns those rows: the daily `verify-after-deploy` routine runs it across every tracker project, so no merged task waits on the founder or sits Parked.
+Builders can't see some outcomes before prod has run for a while. Their PRs merge as `Part of T-NNN` and the row goes to `Waiting` with the check and the date it can be read (`tracker wait T-NNN --pr <n> --check "<check>" --from <YYYY-MM-DD>`). This skill owns those rows: the daily `verify-after-deploy` routine runs it across every tracker project, so no merged task waits on the owner or sits Parked.
 
 ## 1. Find the waiting tasks
 ```bash

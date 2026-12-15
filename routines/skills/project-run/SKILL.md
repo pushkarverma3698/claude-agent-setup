@@ -1,6 +1,6 @@
 ---
 name: project-run
-description: Lead loop for one tracked project, scheduled or by hand: tracker next, claim, Sonnet builders, review, merge on green, promote and deploy, live check, close the card. The project's routine prompt names the project. Load it when a routine starts you or the founder says "run <project>".
+description: Lead loop for one tracked project, scheduled or by hand: tracker next, claim, Sonnet builders, review, merge on green, promote and deploy, live check, close the card. The project's routine prompt names the project. Load it when a routine starts you or the owner says "run <project>".
 argument-hint: <routine name, e.g. nightly | widgets-api>
 ---
 # Project run (lead)
@@ -16,15 +16,15 @@ Rules for shell, worktrees, evidence and the CI watch: `/home/claude-agent/agent
 
 ## 0. Context, once
 - After a compaction (this text is restored) re-run `tracker next` and list your open PRs, then carry on; stop only after step 6.
-- One Haiku agent reads the DoD, this project's items in `founder-actions.md` and the repo's AGENTS.md, and replies in at most 40 lines: the rules that decide a review and the open founder items. `search_memory` once with the picked titles.
+- One Haiku agent reads the DoD, this project's items in `founder-actions.md` and the repo's AGENTS.md, and replies in at most 40 lines: the rules that decide a review and the open owner items. `search_memory` once with the picked titles.
 - Pass `model` on every Agent call: builders, fixers, verifiers `"sonnet"`; context and CI-log summaries `"haiku"`. You plan, review, decide and merge. Nothing to do (`NEXT NONE`) = one-line report.
 
 ## 1. Pick and claim
 1. `tracker sync`, then `tracker next`: `NEXT LEFTOVER|NEW T-<n>`, `NEXT NONE` or `AT CAP`. The tracker owns claim, worktree, cap, lease and leftover order; follow what it prints and its exit codes.
 2. A leftover goes to a Sonnet fixer (open PR that is draft, red, CONFLICTING or a review FAIL) or a resuming builder (branch with no PR), then step 3. A row held by someone else is a live session: skip it.
 3. `tracker claim T-<n>` before any builder starts. It prints `CLAIMED T-<n> branch <b> claim <sha> worktree=…`.
-4. Criteria that do not say what done looks like, or a question only the founder can answer: `tracker block T-<n> "<question>" --needs founder --default "<what you build with no answer>" --reversible` (`--why money|secret|send|personal|data|access` when only he can answer), then `tracker next`. A reversible choice outside those five classes is yours: decide it, write `Decided <date> by Claude (reversible): …` on the card, `tracker unblock`.
-5. High risk (the project facts list its triggers) follows `production-ready`: new behaviour behind a default-off flag tested both ways, `security-review` in step 3. Human-only parts (a key, a console): ship all the code, end the PR with numbered "Founder steps".
+4. Criteria that do not say what done looks like, or a question only the owner can answer: `tracker block T-<n> "<question>" --needs founder --default "<what you build with no answer>" --reversible` (`--why money|secret|send|personal|data|access` when only they can answer), then `tracker next`. A reversible choice outside those five classes is yours: decide it, write `Decided <date> by Claude (reversible): …` on the card, `tracker unblock`.
+5. High risk (the project facts list its triggers) follows `production-ready`: new behaviour behind a default-off flag tested both ways, `security-review` in step 3. Human-only parts (a key, a console): ship all the code, end the PR with numbered "Owner steps".
 
 ## 2. Build (the `orchestrate-builders` loop; this skill wins where they differ)
 One builder per claimed task: `model: "sonnet"`, `run_in_background: true`, no `isolation`. A freed slot gets the next `tracker next` row at once. Prompt, filled in (never paste the contract or the card):
@@ -50,7 +50,7 @@ The project's `BASE`, `PROD_BRANCH` and `PROMOTE` are in its conf; the facts fil
 Read `BASE`, `PROD_BRANCH` and `PROMOTE` from `/etc/claude-routines/<name>.conf` (`claude-routines/<name>.conf` in your overlay repo). Skip this step when `PROD_BRANCH` equals `BASE`, or when `git fetch origin && git rev-list --count origin/<PROD_BRANCH>..origin/<BASE>` prints 0. Otherwise keep ONE ready (not draft) promotion PR into `PROD_BRANCH`:
 1. Reuse the open PR into `PROD_BRANCH` whose head is `chore/promote-*` or `BASE` itself (an older promotion PR) (`gh pr list -R <owner/repo> --base <PROD_BRANCH> --state open --json number,headRefName`): a `chore/promote-*` head gets `git merge --no-edit origin/<BASE>` in a scratch worktree and a push; a `BASE` head is already current. None open: `git worktree add -B chore/promote-<YYYY-MM-DD> <scratch> origin/<PROD_BRANCH> && git -C <scratch> merge --no-edit origin/<BASE>`, push, then `gh pr create -R <owner/repo> --base <PROD_BRANCH> --head chore/promote-<YYYY-MM-DD> --title "chore: promote <BASE> <YYYY-MM-DD>"`. The body lists each merged PR and the NOT VERIFIED items. A merge conflict: `git merge --abort`, report it under `Needs you`, and stop this step.
 2. `PROMOTE=auto`: after the review below, `pr-watch add <n> -R <owner/repo> --then promote` (the VPS timer merges it with `pr-automerge` on green CI).
-3. `PROMOTE=tap`: one `claude-notify "Promotion ready: <PR URL>" || true` line. The founder merges it; never merge a tap promotion yourself.
+3. `PROMOTE=tap`: one `claude-notify "Promotion ready: <PR URL>" || true` line. The owner merges it; never merge a tap promotion yourself.
 Always a merge commit, never --squash. Never merge to `PROD_BRANCH` any other way.
 Review: one Sonnet `/code-review` per promotion head (`<!-- promo-reviewed sha=<headRefOid> -->` in the body, skip when unchanged); a finding counts only if a failing test proves it, then it becomes a `tracker add --type bug` row and a fix PR through steps 1-3. If the last deploy or a staging check is red, that is the first thing to fix.
 
@@ -61,4 +61,4 @@ Confirm the change reached its environment (the project's deploy check), then dr
 - Red or missing: `tracker release` or `tracker block` with the failing evidence, and put it first in the report.
 
 ## 6. Report
-Outcomes go to the tracker and the ledger. Never save a run-status row to the brain; `save_bug` only for a root-caused bug. No news: send nothing when nothing was built and nothing needs him (no PR opened or merged, no tracker change, `Needs you: 0`): do not call `claude-notify`; print only `[no-news]` and stop. The daily verdict counts these runs. Otherwise at most 6 lines, in the project's wording: line 1 marker (✅ done / ⏳ working, nothing needed / ⚠️ needs you / ❌ broke) plus one plain sentence; line 2 `Needs you: <n> — You need to: <exact action + link>` or `Needs you: 0 — Nothing needed from you.` (the verdict script looks for `Needs you:`); at most 3 bullets with PR links. Send once with `claude-notify "<report>" || true` (line breaks as `\n`), then print it.
+Outcomes go to the tracker and the ledger. Never save a run-status row to the brain; `save_bug` only for a root-caused bug. No news: send nothing when nothing was built and nothing needs them (no PR opened or merged, no tracker change, `Needs you: 0`): do not call `claude-notify`; print only `[no-news]` and stop. The daily verdict counts these runs. Otherwise at most 6 lines, in the project's wording: line 1 marker (✅ done / ⏳ working, nothing needed / ⚠️ needs you / ❌ broke) plus one plain sentence; line 2 `Needs you: <n> — You need to: <exact action + link>` or `Needs you: 0 — Nothing needed from you.` (the verdict script looks for `Needs you:`); at most 3 bullets with PR links. Send once with `claude-notify "<report>" || true` (line breaks as `\n`), then print it.

@@ -1,29 +1,29 @@
 ---
 name: orchestrate-builders
-description: Use when the founder says "dispatch builders", "build T-xxx, T-yyy in parallel", "you orchestrate and review", "work the backlog", or hands over several backlog tasks at once. Claude drains the ready queue across projects without the founder: claims each task, runs builders, reviews each PR with pr-adversary, fixes or sends back, merges on green, closes the card, and owns the result.
+description: Use when the owner says "dispatch builders", "build T-xxx, T-yyy in parallel", "you orchestrate and review", "work the backlog", or hands over several backlog tasks at once. Claude drains the ready queue across projects without the owner: claims each task, runs builders, reviews each PR with pr-adversary, fixes or sends back, merges on green, closes the card, and owns the result.
 ---
 
 # Orchestrate builders
 
 Claude is the orchestrator and is accountable. Builders write code; Claude decides if it is done. Anything merged here that is wrong is Claude's miss.
 
-**Roles.** The lead runs on Opus: a Mac session on Opus, or a VPS routine whose conf has `ARGS=(--model opus ...)`. Builders run on Sonnet (Agent tool `model: "sonnet"`); a builder never reviews, merges or verifies. The lead is the only reviewer and verifier (pr-adversary), merges on green, promotes and deploys per the repo's `ship` rules, drives the real path, and closes the card. A finished PR is never Parked and never waits on the founder: what prod has yet to show goes to `tracker wait` with its date (section 7), and only the 5 ask classes go to him.
+**Roles.** The lead runs on Opus: a Mac session on Opus, or a VPS routine whose conf has `ARGS=(--model opus ...)`. Builders run on Sonnet (Agent tool `model: "sonnet"`); a builder never reviews, merges or verifies. The lead is the only reviewer and verifier (pr-adversary), merges on green, promotes and deploys per the repo's `ship` rules, drives the real path, and closes the card. A finished PR is never Parked and never waits on the owner: what prod has yet to show goes to `tracker wait` with its date (section 7), and only the 5 ask classes go to them.
 A repo's task skill (for example `project-task`) overrides this skill where they differ.
 
-The founder hands over the queue and walks away. The run ends when the ready queue is empty or every account is out of usage, not when one batch is done. He hears from you only for the 5 ask classes (money, a send as him, an irreversible data change, access you lack, a fact about him) and at the end.
+The owner hands over the queue and walks away. The run ends when the ready queue is empty or every account is out of usage, not when one batch is done. They hear from you only for the 5 ask classes (money, a send as them, an irreversible data change, access you lack, a fact about them) and at the end.
 
 ## 1. Pick work
 - Queue per project: `tracker next --project <p>` (a project's own ready script, if its facts file names one, runs too). Projects with confs: `ls "$AGENT_OVERLAY_DIR"/claude-routines/*.conf` (or `/etc/claude-routines/*.conf` on the server). Take P0 before P1 across projects, not project by project.
 - Skip a task a live session holds: `git -C <repo> worktree list`, then for each worktree `find <path> -newermt '-2 hours' -not -path '*/node_modules/*' -not -path '*/.git/*' | head -1`. A hit is live work.
 - `search_memory` with the task ids and project tag; hits go into the brief.
-- Leftover first is the tracker's rule. A leftover whose PR merged and that waits on prod data (a week of ledger, the next cron) is not buildable: `tracker wait --project <p> T-n --pr <n> --check "<the check>" --from <YYYY-MM-DD>`; the daily verify-after-deploy run owns it from that date. An unmerged leftover that waits on an outside fact (IND figures) is `tracker block --project <p> T-n "<what, earliest date>" --needs stakeholder --default "<what stays>"`. Never `tracker park`: that is the founder's "later" only, and it refuses a merged row.
-- A row the tracker reports Blocked on the founder outside the 5 classes is yours: decide, write `Decided <date> by Claude (reversible): …` on the card, `tracker unblock`, build it.
+- Leftover first is the tracker's rule. A leftover whose PR merged and that waits on prod data (a week of ledger, the next cron) is not buildable: `tracker wait --project <p> T-n --pr <n> --check "<the check>" --from <YYYY-MM-DD>`; the daily verify-after-deploy run owns it from that date. An unmerged leftover that waits on an outside fact (IND figures) is `tracker block --project <p> T-n "<what, earliest date>" --needs stakeholder --default "<what stays>"`. Never `tracker park`: that is the owner's "later" only, and it refuses a merged row.
+- A row the tracker reports Blocked on the owner outside the 5 classes is yours: decide, write `Decided <date> by Claude (reversible): …` on the card, `tracker unblock`, build it.
 
 ## 2. Where builders run
 Usage, not task count, is the binding limit. The Mac session has only the main account; the VPS has main, alt and alt2.
 - **Default: the VPS.** Start the project's routine now instead of building in this session: `ssh "$AGENT_RULES_HOST" 'sudo -n systemctl start claude-routine@<project>.service'`. It picks an account with usage left, claims, builds, opens the PR. Its PR comes back to you for review (section 5).
 - **The VPS routine** runs this skill as an Opus lead (conf `ARGS=(--model opus ...)`) and dispatches Sonnet builders itself; its run/task skills say `model: "sonnet"` for every builder Agent call.
-- **In-session Sonnet builders** (Agent tool, `model: sonnet`; never omit it, an omitted model inherits the lead's Opus) only when the VPS routine can't do it: Mac-only access, or the founder is watching this one task. Rolling pool, at most 4 at once across all projects.
+- **In-session Sonnet builders** (Agent tool, `model: sonnet`; never omit it, an omitted model inherits the lead's Opus) only when the VPS routine can't do it: Mac-only access, or the owner is watching this one task. Rolling pool, at most 4 at once across all projects.
 - Per-project caps live in the conf (`MAX_BUILDERS`; agent-setup is 1 because the tracker edits itself). Exit 6 from `tracker claim` = at cap: queue it behind the running one, don't raise the cap.
 - Before each new dispatch check the window (`ccd_session_mgmt get_usage` on the Mac; the routine probes the VPS accounts itself). Under ~15% left on main: stop starting Mac builders and move the rest to the VPS.
 
@@ -53,14 +53,14 @@ Claim first, always. The token-guard hook refuses a builder whose prompt lacks `
 
 ## 6. Review (pr-adversary)
 - Read the diff against the card, not the builder's summary. Builder claims are inputs.
-- Grep for `eslint-disable`, `@ts-ignore`, `as unknown as`, `process.env`, new founder blocks.
+- Grep for `eslint-disable`, `@ts-ignore`, `as unknown as`, `process.env`, new owner blocks.
 - Money, auth, concurrency, jobs: name one way it breaks and find the test that proves it can't.
 - Run the PR's tests yourself in its worktree. Small fix: push it with a test. Big gap: SendMessage back with the evidence.
 - Post `Review: APPROVE <head sha>` + evidence as a PR comment. A later push makes it stale.
 
 ## 7. Merge and close
 - Serial, dependency order; merge the updated base in first, renumber colliding migrations.
-- CI: `gh pr checks <n> --watch --interval 30` in the background (a project's own local CI command, if its facts file names one, replaces it). Merge on green with `--match-head-commit <reviewed sha>`; the founder handing over the queue authorises it.
+- CI: `gh pr checks <n> --watch --interval 30` in the background (a project's own local CI command, if its facts file names one, replaces it). Merge on green with `--match-head-commit <reviewed sha>`; the owner handing over the queue authorises it.
 - Promotion and deploy are the lead's, per the repo's `ship` rules. Then drive the change on the real path (probe, bot, API) and read the output.
 - After merge and the live check: `tracker done T-NNN --pr <n>`, `git worktree remove`, drop its test DB.
 - A `Part of` PR whose last check needs prod time: `tracker wait T-NNN --pr <n> --check "<read-only check and target>" --from <YYYY-MM-DD>`. The daily `verify-after-deploy` routine runs it from that date and closes or reopens the row. Never park it and never leave it in chat.
@@ -79,4 +79,4 @@ After each merge, and once per run over the whole queue, read what the run captu
 - Use `tracker note --label <Scope|Next step|Evidence>` and `tracker set`. Each change carries the date and its source, for example `Evidence 2026-12-08: 40 main skips in 14 d (routine cache)`.
 
 ## 9. Loop, then report
-Back to section 1 until the queue is empty or usage is out. Then report to the founder in at most 5 lines: what merged, what each PR leaves (`Left:`), what runs on the VPS now, and only 5-class asks, each with its exact command. Then the `Verdict:` line.
+Back to section 1 until the queue is empty or usage is out. Then report to the owner in at most 5 lines: what merged, what each PR leaves (`Left:`), what runs on the VPS now, and only 5-class asks, each with its exact command. Then the `Verdict:` line.

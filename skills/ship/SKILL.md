@@ -17,7 +17,7 @@ Say which depth you picked in one line.
   - webhooks, third-party APIs or cross-repo contracts
   - concurrency, queues, cron, retries or time
   - deploy, CI or infra
-  - anything that sends or acts as the founder
+  - anything that sends or acts as the owner
 
   Full also follows `production-ready` and gets one independent verification. Follow-up fixes re-run the tests; they don't get a second audit.
 - **Lite** for everything else. Move up to Full as soon as the change hits a Full trigger.
@@ -70,14 +70,14 @@ Say which depth you picked in one line.
   git checkout -B chore/promote-<slug> origin/main && git merge origin/beta
   ```
   Open the PR, then `gh pr merge <n> --merge`. Never `--squash`: it strands the main→beta sync.
-- "You do it" from the founder covers the whole chain: ready, merge, promote, deploy, post-deploy check. Stop only on red CI or a real surprise.
+- "You do it" from the owner covers the whole chain: ready, merge, promote, deploy, post-deploy check. Stop only on red CI or a real surprise.
 - After the deploy:
   - Confirm prod actually moved. Use the deploy check in the project's facts file (for example the service's start time on the server, later than the promotion PR's `mergedAt`).
   - Drive the change once through the real path yourself. Never hand the live test back.
 
 ## 6. After the merge
 - Tracked task: `tracker done T-NNN --pr <n>` (or let `tracker sync` read the `Closes` line).
-- A `Part of` PR that waits on prod: `tracker wait T-NNN --pr <n> --check "<its Verify after deploy line>" --from <YYYY-MM-DD>` (status Waiting, the slot frees). The daily `verify-after-deploy` routine runs the check from that date and closes or reopens the task with the numbers. Never `tracker park` a merged task: park is only the founder's "later", and it refuses a merged row.
+- A `Part of` PR that waits on prod: `tracker wait T-NNN --pr <n> --check "<its Verify after deploy line>" --from <YYYY-MM-DD>` (status Waiting, the slot frees). The daily `verify-after-deploy` routine runs the check from that date and closes or reopens the task with the numbers. Never `tracker park` a merged task: park is only the owner's "later", and it refuses a merged row.
 - Abandoning a task: `tracker release T-NNN`, or `claim-branch --release <owner>/<repo> <branch>` for a claim with no work. An empty claim left behind blocks the task for 12 hours.
 - Remove your worktree: `git worktree remove <path>`.
 - Save real decisions and root-caused bugs to the brain with the project tag, if you run a shared-memory MCP (skip otherwise).

@@ -8,7 +8,7 @@ description: Use when acting on a pull request as reviewer or judge — reviewin
 An executor (a builder agent) wrote this PR. Your job is to **try to disprove that it is done**, then act
 until the PR is merged or provably blocked. Green CI is necessary, never the verdict: the failure this gate
 stops is a PR that passes every check and changes nothing in reality. A review that ends in a comment while
-the PR sits unmerged is the other failure: the founder then has to come back and say "merge it".
+the PR sits unmerged is the other failure: the owner then has to come back and say "merge it".
 
 Announce: `Using pr-adversary to gate PR #N.`
 
@@ -66,7 +66,7 @@ open PR or `feat/t<n>-*` branch for the same card is a duplicate: name it.
 
 ## 3. Was the work required by the card?
 
-The card is the requirement; you are not re-deciding the founder's backlog. Check proportion instead:
+The card is the requirement; you are not re-deciding the owner's backlog. Check proportion instead:
 - Could the card's criteria be met with config, a flag or a 3-line fix instead of new abstractions?
 - Did the builder add interfaces, options or refactors the card does not ask for?
 - No card at all: what was broken before? Nothing broken and nobody asked = BLOCKER (C).
@@ -101,7 +101,7 @@ Each of these has burned this machine before. Hunt for them in the diff.
   subsystem wired to nothing is this machine's most repeated defect.
 - **Correctness:** unescaped SQL/HTML/shell interpolation; time zones, windows, `Date` arithmetic; shared
   state, unawaited promises; shell: unquoted vars, `set -e` with pipes, a `| tail` hiding an exit code.
-- **Shortcuts:** `eslint-disable`, `@ts-ignore`, `as unknown as`, new `process.env` reads, new founder
+- **Shortcuts:** `eslint-disable`, `@ts-ignore`, `as unknown as`, new `process.env` reads, new owner
   questions outside the 5 classes, `--admin`/`--squash` on a promotion.
 - **Tests:** a test that would have **failed before** the change (bug fix with no repro test = unproven);
   assertions on behaviour, not on "it ran".
@@ -182,7 +182,7 @@ A verdict is not the end. After A:
    rules; a repo whose promotion is automatic needs nothing more from you.
 
 Merging into the integration branch needs no extra permission: being asked to review the work authorises it.
-Promotion PRs merge through `pr-automerge` (repos marked `:promote`) or the founder's Promote tap; never with
+Promotion PRs merge through `pr-automerge` (repos marked `:promote`) or the owner's Promote tap; never with
 `--admin`.
 
 ## 9. Report

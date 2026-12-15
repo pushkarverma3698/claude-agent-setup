@@ -52,7 +52,7 @@ As an intelligent agent, you are trusted to dynamically determine the best workf
 - Open a draft PR to the integration branch.
 - PR body: the repo's PR template or job contract. Without one: what changed, the commands you ran with their output, what you could not run, and deploy/rollback notes.
 - Ensure CI runs and passes on the PR head commit. 
-- Merge only when the founder asks or the repo's own rules allow it. After merging, verify the deploy completed and perform a smoke test.
+- Merge only when the owner asks or the repo's own rules allow it. After merging, verify the deploy completed and perform a smoke test.
 
 ## Shared Brain Updates
 - Before reporting completion, save decisions (`save_decision`) and root-caused bugs (`save_bug`) via your shared-memory MCP, if you run one. One durable fact per call.

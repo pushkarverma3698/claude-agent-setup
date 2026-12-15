@@ -18,7 +18,7 @@ Every agent follows this file; job files point here. Where a job file differs, t
 2. Heavy commands (install, lint, typecheck, test, build) run two at a time across all agents: token-guard and the pre-push hook make them wait for a slot, so run long ones in the background (unlimited checks froze the server; one at a time held five builders for hours). One full test run per PR: the pre-push hook's. PR bodies and comments: Write to `/tmp/<job>-<n>.md`, then `--body-file`.
 
 ## 1. Facts and sources
-- Cite the source of each fact and criterion: command output, `file:line`, issue/spec quote, CI log, or a founder answer. Unknown behaviour: run it or read its source. A criterion with no source, or two readings that change what users see, becomes a founder question (section 4): pick the better reading, build it if we can undo it and say so in the PR; ask only when you cannot judge, with that reading as the `--default`. Build the rest.
+- Cite the source of each fact and criterion: command output, `file:line`, issue/spec quote, CI log, or an owner answer. Unknown behaviour: run it or read its source. A criterion with no source, or two readings that change what users see, becomes an owner question (section 4): pick the better reading, build it if we can undo it and say so in the PR; ask only when you cannot judge, with that reading as the `--default`. Build the rest.
 - A third-party call new to the repo: fetch its docs via context7 (`resolve-library-id`, then the docs tool) for the `package.json` version and quote the line in the PR; not in context7: the official docs page or the SDK source. SDK wins on disagreement; say so.
 
 ## 2. What counts as evidence
@@ -35,19 +35,19 @@ Every agent follows this file; job files point here. Where a job file differs, t
 1. Every acceptance criterion met, each with evidence.
 2. A regression test failed before and passes after; full CI green, no unexplained skips.
 3. Reviewed by someone who didn't write it: the lead reviews agent work; a lead fix beyond one line or mechanical gets a fresh-context Sonnet verifier on the final diff. Reviews flag correctness and requirement gaps only.
-4. Works end to end on the real path. A project with a staging deploy: the staging deploy after the merge to the integration branch is green (red = revert), and the task's own acceptance criteria are exercised on staging (API with `curl`, UI with Playwright against the staging URL the facts file names), responses and screenshots in the PR. Staging unreachable or not deployed is a blocker to route around (read its logs, run the deploy workflow's steps by hand), not a "Not verified" line; only a founder-only step (a cloud console, billing, a store submission) goes to founder-actions.md. GitHub Actions not starting (jobs with no steps, billing): run the repo's full suite and lint on the merge commit yourself (pass/fail/skip counts) before calling it green. A project with a database: integration tests on real local services over HTTP.
+4. Works end to end on the real path. A project with a staging deploy: the staging deploy after the merge to the integration branch is green (red = revert), and the task's own acceptance criteria are exercised on staging (API with `curl`, UI with Playwright against the staging URL the facts file names), responses and screenshots in the PR. Staging unreachable or not deployed is a blocker to route around (read its logs, run the deploy workflow's steps by hand), not a "Not verified" line; only an owner-only step (a cloud console, billing, a store submission) goes to founder-actions.md. GitHub Actions not starting (jobs with no steps, billing): run the repo's full suite and lint on the merge commit yourself (pass/fail/skip counts) before calling it green. A project with a database: integration tests on real local services over HTTP.
 5. Nothing half done: no stubs, TODOs or follow-ups. Work behind a default-off flag is done once merged, with the flag-on steps in founder-actions.md.
 6. PR body holds the evidence, "Not verified", and Risk.
 7. Tracker is truthful: the PR body's first line is `Closes T-<n>` (or `Part of T-<n>` plus `Left:`); the row is `Done` only when 1-6 hold. GitHub issues and `agent:*` labels are not the queue.
 If 1-6 can't be met: don't merge. Leave a draft PR saying what is missing and what unblocks it, and `tracker block T-<n> "<what is missing>" --needs founder --default "<what happens with no answer>"` plus one flag:
-`--reversible` (we can undo it: 48 h later `tracker next` takes the default and the task is built) or `--why money|secret|send|personal|data|access` (only he can answer; it waits).
+`--reversible` (we can undo it: 48 h later `tracker next` takes the default and the task is built) or `--why money|secret|send|personal|data|access` (only they can answer; it waits).
 
 ## 4. Blockers
-- Try every route first. Only founder-only steps stay blocked (console, secret, payment/account setting, a product choice with two valid answers). Append one line to `/home/claude-agent/agent-jobs/founder-actions.md`:
+- Try every route first. Only owner-only steps stay blocked (console, secret, payment/account setting, a product choice with two valid answers). Append one line to `/home/claude-agent/agent-jobs/founder-actions.md`:
   `- [ ] YYYY-MM-DD | <project> | <link> | <ask> | <numbered steps or the question with options> | <what the agent does after>`
 - Each run start: verify the unchecked items of your project (don't trust), tick done ones, resume that work.
 - The report's last line starts with "Needs you: <n>" (the verdict script looks for it) and names every open item in plain words after "You need to:" (or "nothing needed from you").
-- A blocking failure you cannot route around: one `claude-notify "❌ <plain job name> is blocked: <why, plain words, no ids>\nYou need to: <what only the founder can do, or: nothing, it retries on its next run>" || true`, then finish the report.
+- A blocking failure you cannot route around: one `claude-notify "❌ <plain job name> is blocked: <why, plain words, no ids>\nYou need to: <what only the owner can do, or: nothing, it retries on its next run>" || true`, then finish the report.
 
 ## 5. Start, end, resume
 - Start: confirm the base is green (`gh run list -R <owner/repo> --branch <BASE> -L 1`, or the `local-ci` status on its head when Actions cannot start: `gh api repos/<owner/repo>/commits/<BASE>/status -q '.statuses[]|select(.context=="local-ci")|.state'`; none = run the project's local CI command). Red base = task 1.

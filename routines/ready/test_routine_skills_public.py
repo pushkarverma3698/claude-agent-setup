@@ -99,6 +99,16 @@ class PublicRoutineSkills(unittest.TestCase):
                     self.assertIsNone(PRIVATE.search(line), f"{os.path.relpath(f, ROOT)}:{i} names something private: {line[:100]}")
         self.assertGreater(seen, 25)
 
+    def test_skill_prose_says_owner_not_founder(self):
+        # Tokens the tracker and scan.py parse keep the word: `--needs founder`, a "needs founder:" blocker, the "founder's ok" gate,
+        # founder-actions.md, the FOUNDER sender label. Everything else in the Markdown skills names the role: the owner.
+        kept = re.compile(r"--needs founder|needs founder|founder-actions|--founder-said|the founder's ok|FOUNDER")
+        paths = ["routines/skills/" + n for n in ROUTINE_SKILLS] + ["skills/" + n for n in COPIED_SKILLS] + ["routines/jobs/definition-of-done.md"]
+        for rel in paths:
+            for f in (f for f in files_under(rel) if f.endswith(".md")):
+                for i, line in enumerate(read(f).splitlines(), 1):
+                    self.assertNotRegex(kept.sub("", line), r"(?i)\bfounders?\b", f"{os.path.relpath(f, ROOT)}:{i} says founder: {line[:100]}")
+
     def test_the_overlay_skill_list_is_not_a_fixed_list_in_install_laptop(self):
         self.assertNotIn("work-the-tracker onboard-repo", read(os.path.join(ROOT, "install-laptop")))
 
