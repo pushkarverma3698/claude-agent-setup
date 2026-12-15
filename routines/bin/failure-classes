@@ -36,7 +36,7 @@ CLASSES = [  # (class or template with \1, pattern)
     ("dirty-clone", r"dirty|uncommitted changes|refus\w+ .*clone"),
     (r"ci-red:\1", r"CI red: ([A-Za-z0-9 _./-]+?)(?: on | \(|$)"),
     ("test-flaky", r"flaky|timed out|timeout"),
-    ("access", r"blocked:access|needs sudo|no access"),
+    ("access", r"blocked:access|needs sudo|no access|disabled Claude subscription access"),
     ("did-not-start", r"did not start|not started"),
     (r"run-\1", r"\bfailed:([a-z][a-z-]*)"),  # last resort: the run ledger's own class (T-142)
 ]
