@@ -20,6 +20,7 @@ v "empty" "" retry
 v "rate limit" "You've hit your usage limit" limit
 v "expired login" "OAuth token has expired. Please run /login" auth
 v "past due" "Your payment is past due" billing
+v "organization disabled access" "Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access" auth
 v "ok inside a sentence" "token ok but expired" retry
 # claude-routine runs under set -euo pipefail; an empty or warning-only answer must not abort it.
 r=$(bash -c 'set -euo pipefail; source "$1"; v=$(probe_verdict ""); ans=""; L=$2; signin_warn main; echo "$v"' _ "$T/fns" "$T") && [ "$r" = retry ] && ok "set -e: empty answer does not abort" || bad "set -e abort: $r"
@@ -37,4 +38,7 @@ signin_warn alt >/dev/null; [ "$(grep -c '^--$' "$T/sent")" = 2 ] && ok "other a
 rm -f "$T/sent"; ans=ok; out=$(signin_warn main); [ -z "$out" ] && [ ! -e "$T/sent" ] && ok "no warning: silent" || bad "silent: $out"
 # The selection loop calls signin_warn after every probe and still starts on an ok account.
 grep -q '^  signin_warn "\$p"$' "$HERE/../bin/claude-routine" && ok "selection loop warns per account" || bad "signin_warn not called in the loop"
+# An org-disabled account is skipped as auth, but gets no per-routine "run /login" Telegram (a login does not fix it).
+grep -q 'probe_why" != auth ] || \[\[ "${ans,,}" == \*"organization has disabled"\* \]\] || ! once_today "auth-' "$HERE/../bin/claude-routine" \
+  && ok "org-disabled: no /login Telegram" || bad "org-disabled auth notice not suppressed"
 [ $fails = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }

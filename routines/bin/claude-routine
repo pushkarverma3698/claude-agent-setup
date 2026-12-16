@@ -40,11 +40,13 @@ once_today() {
 # and the run went to main on Opus. probe_verdict <answer> prints ok | auth | limit | retry.
 # 2026-12-07 (T-90): an account whose sign-in is near its end answers "Warning: this sign-in ends between … and …"
 # and then "ok". Only an exact "ok" counted, so main was skipped 35 times in 14 days. Now the last non-empty line decides.
+# 2026-12-16: "Your organization has disabled Claude subscription access" (main and alt2 since 12-14 20:44Z) read as retry,
+# so account-check wrote failed:unknown and dispatch kept starting on them. It is an auth failure.
 probe_verdict() {
   local a
   a=$(printf '%s\n' "${1,,}" | grep -v '^[[:space:]]*$' | tail -n 1 | tr -d '[:space:]') || true; a=${a%.}
   if [ "$a" = ok ]; then echo ok
-  elif [[ "${1,,}" == *"/login"* || "${1,,}" == *"oauth token"* || "${1,,}" == *authenticat* || "${1,,}" == *"oauth session"* || "${1,,}" == *"invalid api key"* ]]; then echo auth
+  elif [[ "${1,,}" == *"/login"* || "${1,,}" == *"oauth token"* || "${1,,}" == *authenticat* || "${1,,}" == *"oauth session"* || "${1,,}" == *"invalid api key"* || "${1,,}" == *"organization has disabled"* ]]; then echo auth
   elif [[ "${1,,}" == *"past due"* || "${1,,}" == *"can't use your claude subscription"* ]]; then echo billing
   elif [[ "${1,,}" == *limit* ]]; then echo limit
   else echo retry; fi
@@ -126,7 +128,7 @@ if [ "${1:-}" = --order ]; then
     echo "$2: next run tries $(rotate "$(cat "$L/last-profile" 2>/dev/null || true)" "${pl[@]}") (last run started on $(cat "$L/last-profile" 2>/dev/null || echo none))" )
   exit 0
 fi
-MODE= BASE= GOAL=
+MODE= BASE= GOAL= PRECHECK= PUSH_CHECK=
 # PAUSED=1 in the conf: the routine stays defined but does nothing, even on a manual `systemctl start`.
 exit_if_paused() {
   [ "${PAUSED:-0}" != 1 ] || { echo "claude-routine: $1 is paused (PAUSED=1)" >&2; exit 0; }
@@ -156,7 +158,7 @@ ledger_start() {
   local id="" st="" i
   for i in 1 2 3; do id=$(job_id) && [ -n "$id" ] && break; sleep "${STUCK_POLL:-3}"; done
   [ -z "$id" ] || st="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/jobs/$id/state.json"
-  ledger start --routine "$name" --project "$repo" --account "$profile" --model "$model" ${id:+--job "$id"} ${st:+--state-file "$st"}
+  ledger start --routine "$name" --project "$repo" --account "$profile" --model "$model" ${id:+--job "$id"} ${st:+--state-file "$st"} ${DISPATCH_ARG:+--arg "$DISPATCH_ARG"}
 }
 ledger_add() { ledger add --routine "$name" --project "$repo" --account "$profile" --model "$model" --result "$1" --why "${2:-}"; }
 # <<< ledger
@@ -198,6 +200,36 @@ for p in "${plist[@]}"; do
     if [ -f "$st" ] && [ -f "$f" ] && slot_busy "$name" "$p" "$id" "$st" "$f"; then exit 0; fi
   done
 done
+# >>> gates (the test runs this block with stubs)
+# Before anything that costs: no previous run is removed, no account probed, no session started (2026-12-16 audit).
+# The lines say "skipped", not "not started": routine-sweep feeds "not started" journal lines to failure-classes as failures.
+# PRECHECK=<shell command> in the conf: exit 1 = no work, so the run is ledgered idle with no tokens and no Telegram;
+# exit 0, any other exit or no key = run as usual. Runs in the shared clone, 5 min at most.
+gate_precheck() {
+  [ -n "${PRECHECK:-}" ] || return 0
+  local prc=0
+  (cd "$dir" && timeout 300 bash -c "$PRECHECK") </dev/null >/dev/null 2>&1 || prc=$?
+  case $prc in
+    0) return 0 ;;
+    1) echo "claude-routine: $name skipped, PRECHECK found no work"; ledger_add idle "precheck: no work"; return 1 ;;
+    # allow-failopen: a broken check must not stop the routine; the run decides as it did before PRECHECK
+    *) echo "claude-routine: $name PRECHECK exited $prc (neither 0 nor 1); starting as usual" >&2; return 0 ;;
+  esac
+}
+# GitHub must take pushes (gh-push-canary, cached 10 min); it ledgers blocked:github itself. PUSH_CHECK=0 in the conf
+# skips it for a routine that never pushes code.
+gate_github() {
+  [ "${PUSH_CHECK:-1}" != 0 ] || return 0
+  local w grc=0
+  w=$(gh-push-canary --routine "$name" --project "$repo" 2>/dev/null) || grc=$?
+  # allow-failopen: only the canary's own "no" (exit 2) stops a run; a missing or broken canary starts it as before
+  [ $grc = 2 ] || return 0
+  echo "claude-routine: $name skipped, GitHub refuses pushes (${w:-error}); no Telegram, claude-auth-check reports it"
+  return 1
+}
+gate_precheck || exit 0
+gate_github || exit 0
+# <<< gates
 # `claude rm` deletes state.json, so the ledger reads the previous runs' end state first.
 ledger close --routine "$name" --final
 for p in "${plist[@]}"; do
@@ -239,7 +271,7 @@ for p in "${order[@]}"; do
   if [ $prc = 0 ]; then profile=$p; break; fi
   echo "skip $(probe_msg "$p")"
   [ "$probe_why" != billing ] || ! once_today "billing-$p" || notify "$(title_of "$name") — you need to: pay or renew the Claude subscription of the $(label_of "$p") account."$'\n'"Claude says its payment is past due, so the run skipped it ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC})."
-  [ "$probe_why" != auth ] || ! once_today "auth-$p" || notify "$(title_of "$name") — you need to: run /login for the $(label_of "$p") account in the Claude app or on the server."$'\n'"Its login expired, so the run skipped it ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC})."
+  [ "$probe_why" != auth ] || [[ "${ans,,}" == *"organization has disabled"* ]] || ! once_today "auth-$p" || notify "$(title_of "$name") — you need to: run /login for the $(label_of "$p") account in the Claude app or on the server."$'\n'"Its login expired, so the run skipped it ($(now_ist) ${NOTIFY_TZ_LABEL:-UTC})."
 done
 [ -n "$profile" ] || { class=no-account; why="no Claude account answered with usage left (out of usage, signed out or overloaded; see the journal)"; need="nothing now. Start it by hand once an account has usage again, if you want it before the next scheduled run.";  echo "claude-routine: $name not started, no account ($profiles) answered with usage left" >&2; exit 75; }
 [ ${#plist[@]} -lt 2 ] || echo "$profile" >"$L/last-profile"

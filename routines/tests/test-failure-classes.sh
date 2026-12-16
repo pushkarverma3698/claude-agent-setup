@@ -20,6 +20,7 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "ci-red:promotion-gate|CI red: Promotion gate on beta" \
          "auth-expired|2026-12-01T01:00:00 bh failed:auth: signed out" \
          "ignored|2026-12-01T01:00:00 bh failed:limit: usage limit" \
+         "ignored|2026-12-16T01:00:00 agent-setup blocked:github: email_unverified" \
          "unclassified|something odd happened"; do
   want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"
 done

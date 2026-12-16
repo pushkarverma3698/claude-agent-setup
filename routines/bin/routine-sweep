@@ -6,6 +6,8 @@
 #   - leftovers: rows that are active but past their lease. Runs `claude-routine <name>`, which skips itself while the
 #     routine's lead is still working (live_run, a record under 45 min old) and which probes the account when PROFILE
 #     is a comma list. Not repeated here. New work stays with the routine's own SCHEDULE.
+#     A leftover that cools is not started: its last run ended blocked on the task, or its PR is green and unmerged,
+#     less than 12 h ago and the card has not changed since (`routine-dispatch --cooling`, the same rule as dispatch).
 #   - run ledger: `runs close` once per sweep writes the end state of finished runs (`runs --help`).
 #   - hook drift (T-39): harness-selftest check 7 on this host; one Telegram per claude-agent-setup origin/main sha.
 #   - Blocked rows: not sent here. `tracker block` sends the first notice and routine-verdict lists them daily under
@@ -62,6 +64,11 @@ sweep_one() { # sweep_one <conf>
     dead_runs "$n" "${PROFILE:-main}" "$json"
     left=$(jq -r '[.leftover[].task] | join(", ")' <<<"$json")
     if [ -z "$left" ]; then say "skip $n: no leftovers"; exit 0; fi
+    # 2026-12-16 audit: the hourly sweep restarted runs that could not finish (T-142 six times, green drafts re-reviewed)
+    crc=0; cool=$(routine-dispatch --cooling "$n" "$c" <<<"$json" 2>&1) || crc=$?
+    if [ $crc = 1 ]; then say "skip $n: $cool"; exit 0; fi
+    # allow-failopen: a cooling check that cannot answer (exit not 0 or 1) leaves the start as it was
+    [ $crc = 0 ] || say "cooling check for $n failed (exit $crc), starting anyway: $(tr '\n' ' ' <<<"$cool" | cut -c1-160)" >&2
     if [ $dry = 1 ]; then say "would start $n: leftovers $left (claude-routine skips it if a lead is live)"; exit 0; fi
     say "start $n: leftovers $left"
     claude-routine "$n" || { say "claude-routine $n failed (exit $?)" >&2; exit 1; } )
