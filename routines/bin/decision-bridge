@@ -153,10 +153,30 @@ def write_json(path, value, mode):
     os.replace(tmp, path)
 
 
+def projects():
+    """LABELS first, then every other conf that names a tracker and a code repo (as `tracker needs` finds them): tracker block sends
+    no text for a founder ask (T-177), so a project read nowhere would reach him by no route. TRACKER_CONF_DIR set by hand is used alone."""
+    only = os.environ.get("TRACKER_CONF_DIR", "")
+    dirs = [only] if os.path.isdir(only) else [d for d in (only, "/etc/claude-routines") if d and os.path.isdir(d)]
+    out = list(LABELS)
+    for d in dirs:
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".conf") or f[:-5] in out:
+                continue
+            try:
+                with open(os.path.join(d, f)) as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            if all(re.search(rf"(?m)^{k}=\S", text) for k in ("TRACKER_REPO", "CODE_REPO")):
+                out.append(f[:-5])
+    return out
+
+
 def collect():
     """(cards in the order to ask, actions by card id, projects read, [(project, task, why)] without a card)"""
     ready, actions, read, skipped = [], {}, [], []
-    for project in LABELS:
+    for project in projects():
         try:
             rows = rows_of(project)
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
@@ -332,7 +352,7 @@ def main():
         results = {k: {"ok": v["ok"], "text": v["text"]} for k, v in state["handled"].items() if now - v["at"] < KEEP_RESULT}
         write_json(os.path.join(SHARED, "feed.json"),
                    {"generatedAt": int(now * 1000), "readProjects": read, "cards": cards, "results": results}, 0o640)
-        log(f"fed {len(cards)} cards, {len(skipped)} without one, {len(read)}/{len(LABELS)} projects")
+        log(f"fed {len(cards)} cards, {len(skipped)} without one, {len(read)} projects read")
     return 0
 
 

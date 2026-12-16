@@ -147,6 +147,20 @@ class Run(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.shared + "/feed.json").st_mode), 0o640)
         self.assertEqual([b["key"] for b in self.feed()["cards"][0]["buttons"]], ["yes", "default"])
 
+    def test_a_project_missing_from_the_labels_still_gets_its_cards(self):
+        """T-177: tracker block sends no text for a founder ask, so a project the bridge does not read would reach him by no route."""
+        confs = self.d + "/conf"
+        os.makedirs(confs)
+        for name, body in (("new-proj", "TRACKER_REPO=acme/tracker\nCODE_REPO=acme/new\n"), ("no-tracker", "SCHEDULE=daily\n")):
+            with open(f"{confs}/{name}.conf", "w") as f:
+                f.write(body)
+        self.env["TRACKER_CONF_DIR"] = confs
+        self.rows({"founderos-jobs": [row()], "new-proj": [row("T-7")]})
+        r = self.run_bridge()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = {(c["project"], c["label"]) for c in self.feed()["cards"]}
+        self.assertEqual(got, {("founderos-jobs", "Job hunt"), ("new-proj", "new-proj")})
+
     def test_yes_unblocks_once_with_the_question_in_the_note(self):
         cid = self.first()
         self.tap(cid)
