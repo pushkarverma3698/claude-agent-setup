@@ -34,6 +34,11 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "ignored|2026-12-14T01:00:00 bh blocked:limit: hit the weekly limit" \
          "run-oom|2026-12-09T13:13:42 bh-morning failed:oom: PR #238 review findings sent" \
          "ignored|2026-12-16T01:00:00 agent-setup blocked:github: email_unverified" \
+         "ignored|2026-12-16T01:00:00 bh blocked:needs-you: should /login redirect to the dashboard after signup?" \
+         "ignored|2026-12-16T01:00:00 bh blocked:approval: user login expired page copy needs your sign-off" \
+         "run-error|2026-12-16T01:00:00 bh-morning failed:error: e2e GET /login returned 500" \
+         "run-error|2026-12-16T01:00:00 bh-morning failed:error: tests hit the limit of 3 retries" \
+         "ignored|2026-12-16T01:00:00 bh blocked:limit: hit your session limit" \
          "access|2026-12-16T09:25:41+00:00 host claude-routine[1]: skip alt2: login expired or invalid, run /login for this account (Your organization has disabled Claude subscription access for Claude Code)" \
          "unclassified|something odd happened"; do
   want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"

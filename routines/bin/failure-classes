@@ -24,9 +24,9 @@ Written by setup-claude-routines on the founder's laptop; edit it there.
 import hashlib, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
-IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) limit|blocked:github", re.I)
+IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) (\w+ )?limit\b(?! of)|blocked:github", re.I)
 ORG_OFF = re.compile(r"disabled Claude subscription access|org disabled OAuth", re.I)  # a re-login cannot fix it: access
-LOGIN = re.compile(r"blocked:login|failed:auth|/login|login (?:has )?(?:reached|expired|ended)", re.I)  # checked before QUESTION
+LOGIN = re.compile(r"blocked:login|failed:auth|\brun /login\b|login (?:has )?reached its time limit", re.I)  # CLI wording only; before QUESTION
 QUESTION = re.compile(r"blocked:(needs-you|approval)\b", re.I)  # free text, so no class below applies
 CLASSES = [  # (class or template with \1, pattern)
     (r"guard-deny:\1", r"BLOCKED by ([a-z0-9-]+)"),
@@ -35,7 +35,7 @@ CLASSES = [  # (class or template with \1, pattern)
     ("gh-quota", r"API rate limit|secondary rate limit|rate limit exceeded|gh.*quota"),
     ("commitlint", r"commitlint"),
     ("apify-token", r"apify"),
-    ("auth-expired", r"signed out|not logged in|\b401\b|invalid (api )?(key|token)|token (has )?expired"),
+    ("auth-expired", r"signed out|login (has )?(expired|ended)|not logged in|\b401\b|invalid (api )?(key|token)|token (has )?expired"),
     ("probe", r"probe|no (claude )?account .*answered|skipp(ing|ed) .*account"),
     ("dirty-clone", r"dirty|uncommitted changes|refus\w+ .*clone"),
     (r"ci-red:\1", r"CI red: ([A-Za-z0-9 _./-]+?)(?: on | \(|$)"),
