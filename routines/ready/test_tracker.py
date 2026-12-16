@@ -1222,6 +1222,8 @@ class Asks(Sandbox):
         r = self.tracker("unblock", "T-101")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.rows()["T-101"]["Status"], "Building" if got["Branch"] else "Not started")  # a branch is resumed as a leftover
+        # routine-dispatch reads when it was answered: a leftover's Updated stays empty
+        self.assertRegex(self.rows()["T-101"]["Answered"], r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
 
     def test_81_reversible_is_refused_for_money_secrets_data_and_sending(self):
         for text, default in (("which refund amount?", "full"), ("pick one", "delete the old rows"), ("rotate the API key?", "yes"),
