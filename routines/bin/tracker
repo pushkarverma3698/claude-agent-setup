@@ -828,7 +828,7 @@ def summary(t, rec):
     g = lambda c: t.get(rec, c)
     return {"task": g(t.cfg["ID_COL"]), "title": g(t.cfg["TITLE_COL"]), "status": t.status(rec), "holder": g("Holder"),
             "environment": g("Environment"), "run": g("Run"), "branch": g("Branch"), "pr": g("PR"), "next_step": g("Next step"),
-            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "agent": g(AGENT_COL), "updated": g("Updated"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible"), "class": g("Class")}
+            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "agent": g(AGENT_COL), "updated": g("Updated"), "answered": g("Answered"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible"), "class": g("Class")}
 
 
 def new_rec(t):
@@ -1514,6 +1514,10 @@ def requeue(t, rec):
     for c in ASK_COLS:
         if t.index(c) >= 0:
             t.set(rec, c, "")
+    # when it went back in the queue: a leftover's Updated stays empty (a stamped one reads as a live claim), so routine-dispatch
+    # reads this to tell "answered after the blocked run" from "the same block again" (2026-12-16: T-116 unblocked, still cooling)
+    t.add_cols(["Answered"])
+    t.set(rec, "Answered", stamp())
     if t.get(rec, "Branch"):
         t.setmany(rec, Status="Building", Holder="", Environment="", Run="", Blocker="", Updated="")
     else:

@@ -284,8 +284,8 @@ def cooling(name, d, rows, code_repo):
     since = stamp((last or {}).get("end")) or stamp(row.get("updated"))
     if since is None or time.time() - since >= COOL_HOURS * 3600:
         return ""
-    if last and (stamp(row.get("updated")) or 0) > since:
-        return ""   # the card changed after that run: someone answered or moved it
+    if last and max(stamp(row.get("updated")) or 0, stamp(row.get("answered")) or 0) > since:
+        return ""   # the card changed after that run: someone answered or moved it (a leftover's Updated is empty: Answered)
     until = datetime.datetime.fromtimestamp(since + COOL_HOURS * 3600, datetime.timezone.utc).strftime("%H:%M UTC")
     res = (last or {}).get("result") or ""
     if res.startswith("blocked:") and res not in ACCOUNT_SIDE:
