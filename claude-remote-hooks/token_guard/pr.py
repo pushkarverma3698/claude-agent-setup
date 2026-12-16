@@ -2,6 +2,7 @@
 import os, re, shlex
 
 from .common import deny, head_of, repo_of
+from .merge import PROMOTION_HEAD
 from .policy import CLAIMED, CLOSES_TASK, PR_BASES, body_missing, claim_cmd, task_format
 
 
@@ -38,6 +39,12 @@ def check_pr_create(cmd, cwd):
         # A PR to a later base (beta -> production, beta -> main) is a promotion: it carries work that already passed
         # its own task PR, so it has no task sections. 2026-11-27: only `production` was exempt, so FounderOS
         # promotions to `main` were refused.
+        # T-121: only a promotion goes there: a chore/promote-* head (the one merge.py lets merge) or another base
+        # branch. 2026-12-16: any head was let through, so a task PR could be opened straight into main.
+        head = head_of(cmd, cwd, args)
+        if not (head.startswith(PROMOTION_HEAD) or head in PR_BASES[repo]):
+            deny(f"PRs in {repo} into `{m.group(1)}` are promotions only: open it from a `{PROMOTION_HEAD}<date>` "
+                 f"branch (`--head {PROMOTION_HEAD}<date>`); task PRs target `{PR_BASES[repo][0]}`.")
         return
     body = cmd
     f = re.search(r"(?<![\w-])(?:--body-file|-F)[ =]['\"]?([^\s'\"]+)", args)

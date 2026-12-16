@@ -96,6 +96,9 @@ run deny  "$(b "gh pr create -R widgets-co/widgets-api --base beta --title t --b
 run allow "$(b "gh pr create -R widgets-co/widgets-api --base production --head beta --title promote --body x")" "widgets promotion PR to production"
 # 2026-11-27: FounderOS promotes beta -> main; only `production` was exempt, so every promotion PR was refused for task sections
 run allow "$(b "gh pr create -R solo-co/solo --base main --head chore/promote-x --title promote --body x")" "promotion PR to main (a later base) needs no task sections"
+# T-121: a later base (main, production) takes only a promotion: a chore/promote-* head or another base branch.
+run deny  "$(b "gh pr create -R solo-co/solo --base main --head feat/t9-x --title t --body x")" "a task branch PR into a later base is refused at create"
+run deny  "$(b "gh pr create -R widgets-co/widgets-api --base production --head fix/y --title t --body x")" "any non-promotion head into production is refused at create"
 run deny  "$(b "gh pr create -R solo-co/solo --base beta --head feat/t5-x --title t --body x")" "a PR to the integration base still needs them"
 run allow "$(b "gh pr create -R someone/other --base main --title t --body x")" "other repos untouched"
 # closes=task (2026-10-30, T-ids since 2026-11-27): a PR that closes T-N comes from feat/t<N>-*, the branch the queue and the claim see

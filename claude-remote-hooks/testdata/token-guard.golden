@@ -467,6 +467,28 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
+ "stderr": "BLOCKED by token-guard: PRs in solo-co/solo into `main` are promotions only: open it from a `chore/promote-<date>` branch (`--head chore/promote-<date>`); task PRs target `beta`.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr create -R solo-co/solo --base main --head feat/t9-x --title t --body x\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: PRs in widgets-co/widgets-api into `production` are promotions only: open it from a `chore/promote-<date>` branch (`--head chore/promote-<date>`); task PRs target `beta`.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr create -R widgets-co/widgets-api --base production --head fix/y --title t --body x\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
  "stderr": "BLOCKED by token-guard: the PR body for solo-co/solo needs: What changed; How it was verified; Not verified. Write it to a file, then `--body-file`.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr create -R solo-co/solo --base beta --head feat/t5-x --title t --body x\"}}",
  "stdout": ""
