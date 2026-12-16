@@ -21,6 +21,8 @@ loader.exec_module(db)
 FAKE_TRACKER = """#!/usr/bin/env python3
 import json, os, sys
 d = os.environ["FAKE_DIR"]; a = sys.argv[1:]
+if a[0] == "projects":
+    print(open(d + "/projects.json").read() if os.path.exists(d + "/projects.json") else "[]"); sys.exit(0)
 rows = json.load(open(d + "/rows.json")); project = a[a.index("--project") + 1]
 open(d + "/calls.log", "a").write(json.dumps(a) + "\\n")
 if os.path.exists(d + "/fail-" + a[0]) or os.path.exists(d + "/fail-" + project): sys.exit(1)
@@ -149,12 +151,8 @@ class Run(unittest.TestCase):
 
     def test_a_project_missing_from_the_labels_still_gets_its_cards(self):
         """T-177: tracker block sends no text for a founder ask, so a project the bridge does not read would reach him by no route."""
-        confs = self.d + "/conf"
-        os.makedirs(confs)
-        for name, body in (("new-proj", "TRACKER_REPO=acme/tracker\nCODE_REPO=acme/new\n"), ("no-tracker", "SCHEDULE=daily\n")):
-            with open(f"{confs}/{name}.conf", "w") as f:
-                f.write(body)
-        self.env["TRACKER_CONF_DIR"] = confs
+        with open(self.d + "/projects.json", "w") as f:  # what `tracker projects --json` finds in every conf dir
+            json.dump([{"project": "founderos-jobs"}, {"project": "new-proj"}], f)
         self.rows({"founderos-jobs": [row()], "new-proj": [row("T-7")]})
         r = self.run_bridge()
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -154,23 +154,16 @@ def write_json(path, value, mode):
 
 
 def projects():
-    """LABELS first, then every other conf that names a tracker and a code repo (as `tracker needs` finds them): tracker block sends
-    no text for a founder ask (T-177), so a project read nowhere would reach him by no route. TRACKER_CONF_DIR set by hand is used alone."""
-    only = os.environ.get("TRACKER_CONF_DIR", "")
-    dirs = [only] if os.path.isdir(only) else [d for d in (only, "/etc/claude-routines") if d and os.path.isdir(d)]
+    """LABELS first, then every other project `tracker projects` finds (its conf dirs and bash parsing, so an overlay conf or an
+    `export` line counts): tracker block sends no text for a founder ask (T-177), so a project read nowhere would reach him by no route."""
     out = list(LABELS)
-    for d in dirs:
-        for f in sorted(os.listdir(d)):
-            if not f.endswith(".conf") or f[:-5] in out:
-                continue
-            try:
-                with open(os.path.join(d, f)) as fh:
-                    text = fh.read()
-            except OSError:
-                continue
-            if all(re.search(rf"(?m)^{k}=\S", text) for k in ("TRACKER_REPO", "CODE_REPO")):
-                out.append(f[:-5])
-    return out
+    try:
+        r = tracker("projects", "--json")
+        found = json.loads(r.stdout) if r.returncode == 0 else []
+    except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+        found = []
+        log(f"tracker projects: {e}")
+    return out + [p["project"] for p in found if p.get("project") and p["project"] not in out]
 
 
 def collect():

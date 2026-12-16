@@ -1386,7 +1386,8 @@ def cmd_block(cfg, a):
         return
     # T-177: a founder ask reaches him as a Telegram card (decision-bridge reads the Blocked row); the 6-line text sent here repeated
     # the card with ids and no reply route (56 in 7 days, 9 in one minute on 2026-12-16), so the card is the only message
-    if a.needs == "founder":
+    # a check-only ask skipped card_problem; if its PR changed since, route() wrote it Blocked and the card drops it, so it keeps the text
+    if a.needs == "founder" and not card_problem(a.text, default):
         print(f"blocked {a.task}: his Telegram card is the message (decision-bridge), no text sent")
         return
     # a failed send leaves no marker in the claim file, so running the same command again sends it again
