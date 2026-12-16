@@ -54,7 +54,28 @@ class Pure(unittest.TestCase):
             self.assertIn("not plain", db.why_no_card(q, ""), q)
         self.assertIn("not plain", db.why_no_card("May I?", "Merge PR 5"))
         self.assertIn("too long", db.why_no_card("a " * 200 + "?", ""))
-        self.assertIn("not a question", db.why_no_card("Answer go or say what is missing", ""))
+        self.assertEqual(db.why_no_card("Put the AWS key on the server", ""), "")   # T-177: a thing to do is a card (Done button)
+
+    def test_every_card_has_a_button_that_settles_it(self):
+        """T-177, 2026-12-16: 11 of 12 asks had no card; a do-this ask had no question mark and no button."""
+        card, acts = db.make_card("p", row(blocker="needs founder: Put the AWS key on the server", default=""))
+        self.assertEqual([b["key"] for b in card["buttons"]], ["done"])
+        self.assertEqual(acts["done"][0], "unblock")
+        card, acts = db.make_card("p", row(blocker="needs founder: Which outcome metric should planning aim at?", default="", **{"class": "access"}))
+        self.assertEqual([b["key"] for b in card["buttons"]], ["decide"])
+        self.assertIn("You decide", acts["decide"][1])
+        for cls in ("money", "send", "irreversible", "personal"):
+            card, _ = db.make_card("p", row(blocker="needs founder: Which plan should we buy?", default="", **{"class": cls}))
+            self.assertEqual(card["buttons"], [], cls)   # only he settles these: a typed reply or Not now
+
+    def test_tracker_refuses_what_a_card_cannot_show(self):
+        loader = importlib.machinery.SourceFileLoader("tracker_mod", os.path.join(HERE, "..", "bin", "tracker"))
+        tr = importlib.util.module_from_spec(importlib.util.spec_from_loader("tracker_mod", loader))
+        loader.exec_module(tr)
+        self.assertEqual([p.pattern for p in tr.CARD_PLAIN], [p.pattern for p in db.PLAIN])
+        self.assertEqual(tr.CARD_MAX, db.MAX_QUESTION)
+        for q in ("May I rename it now?", "Put the AWS key on the server", "Is PR #12 fine?", "a " * 200, "See ~/x/y ok?"):
+            self.assertEqual(bool(tr.card_problem(q, "")), bool(db.why_no_card(" ".join(q.split()), "")), q)
 
     def test_yes_only_when_yes_is_the_whole_answer(self):
         self.assertTrue(db.yes_fits("May I rename it now? Links may change."))

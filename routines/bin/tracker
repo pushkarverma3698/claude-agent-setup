@@ -439,6 +439,30 @@ DECIDE_IT = "decide it: take the default, write 'Decided <date> by Claude (rever
 DEPLOY_WAIT = re.compile(r"\bwait(?:s|ing)?\s+(?:for|until|on)\s+(?:the\s+|a\s+)?(?:deploy\w*|merge\w*|release|ci|prod\w*)\b", re.I)
 
 
+# What a phone card can show (T-177). Same rules and limit as decision-bridge's PLAIN and MAX_QUESTION (a test keeps them equal): an ask
+# that fails them never reached him as a card (11 of 12 on 2026-12-16), so `block` refuses it where it is written.
+CARD_MAX = 260
+CARD_PLAIN = [re.compile(p) for p in (
+    r"(?i)\bt-\d+\b", r"\b(?!COVID-19\b)[A-Z]{1,6}-\d+\b", r"#\d+", r"(?i)\bPRs?\s*\d+", r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b",
+    r"(?i)https?://|\bwww\.", r"(?i)\b[a-z0-9-]+\.(?:com|in|io|org|net|dev|app|ai|co)\b", r"(?i)\b(?:HTTP|status|error)\s*[1-5]\d\d\b",
+    r"\b[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+\b", r"(?:^|[\s(])(?:~|\.{1,2})?/[\w.~-]+", r"\b(?:feat|fix|chore|hotfix|docs|refactor|test)/[\w.-]+",
+    r"(?i)\b[\w-]+\.(?:csv|json|sql|ya?ml|env|md|log|lock|sh|py|ts|js)\b", r"(?i)\bhand-?offs?\b|\bneeds founder\b|\bagent:\w+",
+    r"`", r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")]
+
+
+def card_problem(text, default):
+    """Why this ask to the founder cannot be a phone card, or ""."""
+    text, default = " ".join((text or "").split()), " ".join((default or "").split())
+    if len(text) > CARD_MAX:
+        return f"it is {len(text)} characters; a phone card shows {CARD_MAX}"
+    for part in (text, default):
+        for p in CARD_PLAIN:
+            m = p.search(part)
+            if m:
+                return f"{m.group(0).strip()!r} is not something he can read on a phone (ids, PR numbers, links, paths, file names, code)"
+    return ""
+
+
 def ask_problem(needs, text, default, reversible, why):
     """Why this block may not be written, or ""."""
     if needs == "founder" and DEPLOY_WAIT.search(text):
@@ -1324,6 +1348,11 @@ def cmd_block(cfg, a):
         bad = ask_problem(a.needs, a.text, default, a.reversible, a.why)
         if bad:
             raise Fail(2, bad)
+        card = a.needs == "founder" and card_problem(a.text, default)
+        if card:
+            raise Fail(2, f"he answers this on his phone as a Telegram card, and {card}. Rewrite the ask and the default in plain words: "
+                          "one or two sentences, a question he can answer or one thing for him to do (that card gets a Done button). "
+                          "Put ids, paths and logs in the task notes instead")
 
     def route(t, rec):
         """T-108: the code merged and only a check is left: verify-after-deploy runs it (In review, merged PR), not him."""
@@ -1464,7 +1493,11 @@ def add_row(t, title, notes, kind, priority=DEFAULT_PRIORITY):
     why = t.unready(rec)
     if why:  # filed, so the idea is not lost, but as a question for him instead of a build; Asked dates it for `needs`
         t.add_cols(["Asked"])
-        t.setmany(rec, Status="Blocked", Blocker=f"needs founder: {why}; answer with tracker unblock {tid} --note '<what done looks like>'", Asked=stamp())
+        # T-177: a question his phone card can show; the tracker command was never something he could tap
+        ask = f"Before anyone builds \u201c{' '.join(title.split())}\u201d, what should done look like?"
+        if card_problem(ask, ""):
+            ask = "A new task waits on you before anyone builds it. What should done look like?"
+        t.setmany(rec, Status="Blocked", Blocker=f"needs founder: {ask}", Asked=stamp())   # the reason is printed by `add` and is in the criteria
     if cfg.get("ROW_FILTER"):
         col, _, val = cfg["ROW_FILTER"].partition("=")
         t.set(rec, col.strip(), val.strip())

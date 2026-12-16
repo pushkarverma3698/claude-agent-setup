@@ -26,7 +26,8 @@ SHARED = os.environ.get("DECISIONS_DIR", "/var/log/telegram/decisions")
 STATE = os.environ.get("DECISION_BRIDGE_STATE", os.path.expanduser("~/.local/state/decision-bridge.json"))
 TRACKER = os.environ.get("TRACKER_BIN", "tracker")
 LABELS = {"founderos-app": "FounderOS product", "founderos-jobs": "Job hunt", "agent-setup": "Agent setup",
-          "bh-morning": "BachelorHouse backend", "bh-client": "BachelorHouse website", "oplify-api": "Oplify server", "oplify-app": "Oplify app"}
+          "bh-morning": "BachelorHouse backend", "bh-client": "BachelorHouse website", "oplify-api": "Oplify server", "oplify-app": "Oplify app",
+          "oplify-admin": "Oplify admin", "linkedin-growth": "LinkedIn growth", "founderos-ui": "FounderOS app screens"}
 REFRESH = 600            # s between two reads of the trackers
 MAX_QUESTION = 260       # characters: what a phone shows without scrolling
 MAX_LABEL = 36           # characters of a button before Telegram cuts it
@@ -53,6 +54,8 @@ PLAIN = [re.compile(p) for p in (
 GATE = re.compile(r"(?i)(?:needs?|waits? (?:on|for)) (?:the )?(?:founder|pushkar|his|stakeholder)|founder'?s? (?:ok|okay|approval|decision|call|answer)"
                   r"|if (?:he )?approves?d?\b|spec first|\bTBD\b|decide (?:whether|if)|to be decided|open question")
 SECRET = re.compile(r"(?<!\S)(?=\S*\d)(?=\S*[A-Za-z])[\w:./+=-]{24,}(?!\S)")
+# Classes only he can settle: no "You decide" button on them.
+HIS_ONLY = {"money", "send", "irreversible", "personal"}
 # A default that means "do not build it". `unblock` would hand the task to a builder, so it is parked instead.
 NO_ACTION = re.compile(r"(?i)^(?:keep|stay|leave|wait|do nothing|don'?t|not|no)\b")
 
@@ -77,10 +80,10 @@ def card_id(project, row):
 
 
 def why_no_card(question, default):
+    """Why this ask cannot be a phone card, or "". `tracker block` refuses the same asks (its card_problem), so a new one is fixed
+    where it is written; an ask with no "?" is a thing to do and gets a Done button (T-177: 11 of 12 asks had no card, 2026-12-16)."""
     if len(question) > MAX_QUESTION:
         return f"too long ({len(question)} characters)"
-    if "?" not in question:
-        return "not a question"
     for text in (question, default):
         for p in PLAIN:
             m = p.search(text)
@@ -104,6 +107,14 @@ def make_card(project, row):
     if default:
         buttons.append({"key": "default", "label": default if len(default) <= MAX_LABEL else "Go with the suggestion"})
         actions["default"] = ["park" if NO_ACTION.match(default) else "unblock", default]
+    # T-177: every card has a button that settles it. A thing to do (no "?") gets Done; a question that is not money, a send,
+    # an irreversible change or a personal fact can be handed back with "You decide" (his standing order: decide and build on).
+    if "?" not in question:
+        buttons.append({"key": "done", "label": "Done"})
+        actions["done"] = ["unblock", "Done: I did it. Check it and carry on."]
+    elif not default and clean(row.get("class")).lower() not in HIS_ONLY:   # a default is already the suggestion to tap
+        buttons.append({"key": "decide", "label": "You decide"})
+        actions["decide"] = ["unblock", "You decide: pick the best option, write down why, and build it."]
     if rev and default:
         nothing = f"If you do nothing: “{default}” is taken 72 hours after it was asked. It can be undone."
     else:
