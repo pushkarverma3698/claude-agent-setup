@@ -12,14 +12,15 @@ once. For each class:
   - every later event: a note on that card with the date and the 7-day count (`tracker note`);
   - 5th event within 7 days: the card goes to P0 (`tracker set`), once.
 Nothing is sent to Telegram; the cards reach the founder in the Monday review.
-Expected events are not failures and are dropped: an account at its usage limit (the dispatcher moves on, T-92/T-98).
+Expected events are not failures and are dropped: an account at its usage limit (the dispatcher moves on, T-92/T-98), and
+a run skipped because GitHub refuses pushes (blocked:github, gh-push-canary; claude-auth-check reports it daily).
 Env (tests): FAILURE_STATE, FAILURE_TRACKER (tracker command), FAILURE_NOW (epoch).
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
 import hashlib, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
-IGNORE = re.compile(r"failed:limit|usage limit|out of (extra )?usage|hit (your|the) limit", re.I)
+IGNORE = re.compile(r"failed:limit|usage limit|out of (extra )?usage|hit (your|the) limit|blocked:github", re.I)
 CLASSES = [  # (class or template with \1, pattern)
     (r"guard-deny:\1", r"BLOCKED by ([a-z0-9-]+)"),
     ("guard-deny:permission", r"Permission to use .* (has been )?denied"),

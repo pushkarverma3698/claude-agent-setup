@@ -28,7 +28,12 @@
 #                   DISPATCH=1 (optional, needs TRACKER_REPO): no fixed timer; routine-dispatch (every 10 min) starts
 #                   it when `tracker next` has a ready row and a slot and an account are free (T-92).
 #                   DISPATCH=arg: no fixed timer and no tracker; routine-dispatch starts it with DISPATCH_ARG=<project>
-#                   (project-plan, T-94: a project with fewer than 3 ready rows, once a day).
+#                   (project-plan, T-94: a project with fewer than 3 ready rows, at most once per 3 days and only
+#                   when its tracker changed since the last plan run).
+#                   PRECHECK='<shell command>' (optional): run before the account probe; exit 1 = no work, so the run
+#                   is ledgered idle with no tokens, no session and no Telegram; exit 0, other exits or no key = runs.
+#                   PUSH_CHECK=0 (optional): skip the GitHub push check (gh-push-canary) that every run passes first;
+#                   for a routine that never pushes code.
 #                   GOAL="<what done looks like>, or stop after N turns" (optional): the session starts as
 #                   `/goal <prompt> Done when: <GOAL>`, so a small model, not the lead, decides when the run is done.
 #                   VERDICT=<group>, VERDICT_AT=HH:MM:SS (UTC), VERDICT_REPOS=("tag|owner/repo|bases" …),

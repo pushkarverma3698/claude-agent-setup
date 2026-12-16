@@ -20,7 +20,8 @@ for p in ${ACCOUNT_CHECK_PROFILES:-main alt alt2}; do
     case $v in
       ok)      line="signed-in yes, usage yes, billing ok"; res=done ;;
       limit)   line="signed-in yes, usage NO (window resets within 5 h), billing ok"; res=failed:limit ;;
-      auth)    line="signed-in NO (run /login), usage ?, billing ?"; res=failed:auth ;;
+      auth)    line="signed-in NO (run /login), usage ?, billing ?"; res=failed:auth
+               [[ "${ans,,}" != *"organization has disabled"* ]] || line="unusable: the organization disabled Claude subscription access (/login does not fix it)" ;;
       billing) line="signed-in yes, usage ?, billing PAST DUE"; res=failed:billing ;;
       *)       line="no usable answer (empty, overloaded or timeout)"; res=failed:unknown ;;
     esac
