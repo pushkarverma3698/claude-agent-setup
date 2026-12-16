@@ -8,7 +8,8 @@ fails=0; ok() { echo "ok   $1"; }; bad() { echo "FAIL $1"; fails=$((fails+1)); }
 # Fake claude: token "good" or no token + $T/login_ok -> ok; anything else -> auth error.
 cat >"$T/claude" <<EOS
 #!/bin/bash
-if [ -n "\${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then [ "\$CLAUDE_CODE_OAUTH_TOKEN" = good ] && echo ok || echo "Invalid API key · Please run /login"
+if [ "\${CLAUDE_CODE_OAUTH_TOKEN:-}" = orgoff ]; then echo "Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access"
+elif [ -n "\${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then [ "\$CLAUDE_CODE_OAUTH_TOKEN" = good ] && echo ok || echo "Invalid API key · Please run /login"
 elif [ -e "$T/login_ok" ]; then echo ok; else echo "OAuth token has expired. Please run /login"; fi
 EOS
 chmod +x "$T/claude"
@@ -23,6 +24,10 @@ echo good >"$T/tokens/alt"
 echo invalid >"$T/tokens/alt"
 r=$(run alt 'profile_token_check; echo "rc=$? tok=${CLAUDE_CODE_OAUTH_TOKEN:-none} no=$CLAUDE_PROFILE_NO_TOKEN"; source '"$T/penv"' alt; echo "resourced=${CLAUDE_CODE_OAUTH_TOKEN:-none}"')
 [ "$r" = $'rc=1 tok=none no=alt\nresourced=none' ] && ok "rejected token falls back to login and stays off" || bad "fallback: $r"
+echo orgoff >"$T/tokens/alt"
+r=$(run alt 'profile_token_check; echo "rc=$? tok=${CLAUDE_CODE_OAUTH_TOKEN:-none}"')
+[ "$r" = "rc=1 tok=none" ] && ok "org-disabled token falls back to the login" || bad "org-disabled fallback: $r"
+echo invalid >"$T/tokens/alt"
 out=$(run alt 'profile_token_check' 2>&1; bash -c "source '$T/penv' alt; profile_token_check" 2>&1)
 [[ "$out" != *invalid* ]] && ok "token never printed" || bad "token printed"
 
