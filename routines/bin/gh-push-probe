@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""gh-push-probe: would GitHub accept a push from this user right now? Runs as the calling user with its own gh login
+(GH_CONFIG_DIR and GH_TOKEN as the caller has them), no arguments.
+
+Prints exactly one word: ok | email_unverified | denied | no_token | error. Exit 0 only for ok, 2 for every other word.
+How: a dry-run push of a one-commit temp repo to a ref that does not exist (refs/heads/zz-push-probe). The receive-pack
+auth step answers before anything is sent, so an unverified email (2026-12-16: "You must verify your email address",
+403) or a missing push right shows here, while `gh auth status` stays green. Nothing is written on GitHub. No retry,
+hard limit 20 s. Never prints a token or an email. Callers: gh-login, claude-auth-check, the routines.
+Test overrides: GH_PUSH_PROBE_REPO, GH_PUSH_PROBE_TIMEOUT.
+"""
+import os, re, shutil, subprocess, sys, tempfile, time
+
+REPO = os.environ.get("GH_PUSH_PROBE_REPO", "https://github.com/pushkarverma3698/founderos-tracker.git")
+DEADLINE = time.time() + float(os.environ.get("GH_PUSH_PROBE_TIMEOUT", "20"))
+
+
+def run(args, env):
+    left = DEADLINE - time.time()
+    if left <= 0:
+        raise subprocess.TimeoutExpired(args, 0)
+    return subprocess.run(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          timeout=left, cwd="/")
+
+
+def probe():
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GH_PROMPT_DISABLED="1",
+               GIT_AUTHOR_NAME="push probe", GIT_AUTHOR_EMAIL="probe@invalid",
+               GIT_COMMITTER_NAME="push probe", GIT_COMMITTER_EMAIL="probe@invalid")
+    try:
+        if run(["gh", "auth", "token", "--hostname", "github.com"], env).returncode != 0:
+            return "no_token"
+    except (OSError, subprocess.SubprocessError):
+        return "no_token"   # no gh at all: nothing signs git in either
+    tmp = tempfile.mkdtemp(prefix="gh-push-probe-")
+    git = ["git", "-C", tmp, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"]
+    try:
+        for a in (["init", "-q"], ["commit", "-q", "--no-verify", "--allow-empty", "-m", "push probe"]):
+            if run(git + a, env).returncode != 0:
+                return "error"
+        r = run(git + ["push", "--dry-run", "--no-verify", "--porcelain", REPO, "HEAD:refs/heads/zz-push-probe"], env)
+    except (OSError, subprocess.SubprocessError):
+        return "error"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    out = r.stdout.decode("utf-8", "replace").lower()
+    if r.returncode == 0:
+        return "ok"
+    if "verify your email" in out:
+        return "email_unverified"
+    if "terminal prompts disabled" in out or "could not read username" in out:
+        return "no_token"
+    if re.search(r"\b40[13]\b", out) or "permission to" in out or "authentication failed" in out:
+        return "denied"
+    return "error"
+
+
+if __name__ == "__main__":
+    word = probe()
+    print(word)
+    sys.exit(0 if word == "ok" else 2)
