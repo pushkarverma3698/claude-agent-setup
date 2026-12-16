@@ -1331,7 +1331,10 @@ class Asks(Sandbox):
         r = subprocess.run([sys.executable, TRACKER, "needs", "--all", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.log("notify.log").count("---"), 1)
-        self.assertIn("proj-b T-102", self.log("notify.log"))
+        sent = self.log("notify.log")
+        self.assertIn("questions wait for you as cards in this chat", sent)   # T-177: points at the cards
+        self.assertIn("\u2022 proj-b, ", sent)
+        self.assertNotIn("Claude app", sent)
         self.put([row("T-103")])
         r = subprocess.run([sys.executable, TRACKER, "needs", "--all", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
         self.assertEqual((r.returncode, self.log("notify.log").count("---")), (0, 1))  # nothing waits: no message

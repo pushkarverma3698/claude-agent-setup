@@ -1817,7 +1817,7 @@ def project_confs(a):
 
 def cmd_needs(a):
     """Every Blocked row with its age and default, oldest first: the one daily list of what waits on him (read-only; --send messages it)."""
-    out, old, notify = [], dt.datetime.min.replace(tzinfo=dt.timezone.utc), None
+    out, old, notify, phone = [], dt.datetime.min.replace(tzinfo=dt.timezone.utc), None, []
     for name, path in project_confs(a):
         try:
             cfg = load_conf(argparse.Namespace(conf=path, project=name))
@@ -1825,6 +1825,7 @@ def cmd_needs(a):
         except Fail as e:  # one unreadable tracker must not hide the others
             log(f"{name}: {e}")
             out.append((old, f"{name} | tracker could not be read: {e}"))
+            phone.append((old, f"\u2022 {name}: its task list could not be read, so its questions may be missing"))
             continue
         notify = notify or cfg
         for rec in t.rows():
@@ -1840,14 +1841,20 @@ def cmd_needs(a):
             if s["default"] and s["reversible"].lower() == "yes":
                 d += f" ({note or 'taken 72h after it was asked'})"
             out.append((ts or old, f"{name} {s['task']} | {days} | {s['title']} | {s['blocker']} | {d}"))
+            ask = re.sub(r"^needs founder:\s*", "", " ".join(s["blocker"].split()))
+            phone.append((ts or old, f"\u2022 {name}, {days}: {ask if len(ask) <= 110 else ask[:107].rstrip() + '...'}"))
     out.sort(key=lambda x: x[0])
     if a.json:
         print(json.dumps([x for _, x in out], indent=1))
     else:
         print("\n".join(x for _, x in out) or "nothing waits")
     if a.send and out and notify:
-        why = run_notify(notify, f"NEEDS YOU: {len(out)} waiting, oldest first. Answer in the Claude app: `<project> T-n: ok` takes the default, or your own answer.\n\n"
-                         + "\n\n".join(x for _, x in out))
+        # T-177: each of these is a card with buttons in the same chat; this list only points at them, oldest first
+        phone.sort(key=lambda x: x[0])
+        n = len(phone) or len(out)
+        head = f"{n} questions wait for you" if n != 1 else "1 question waits for you"
+        why = run_notify(notify, f"{head} as cards in this chat. Tap a button on the card, or My own answer.\n\n"
+                         + "\n".join(x for _, x in phone or out))
         if why:
             print(f"not notified: {why}", file=sys.stderr)
 
