@@ -19,6 +19,7 @@ v "Ok. with trailing blank line" $'Ok.\n\n' ok
 v "empty" "" retry
 v "rate limit" "You've hit your usage limit" limit
 v "expired login" "OAuth token has expired. Please run /login" auth
+v "org turned off subscription use" "Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access" auth
 v "past due" "Your payment is past due" billing
 v "ok inside a sentence" "token ok but expired" retry
 # claude-routine runs under set -euo pipefail; an empty or warning-only answer must not abort it.

@@ -27,7 +27,7 @@ CLASSES = [  # (class or template with \1, pattern)
     ("gh-quota", r"API rate limit|secondary rate limit|rate limit exceeded|gh.*quota"),
     ("commitlint", r"commitlint"),
     ("apify-token", r"apify"),
-    ("auth-expired", r"failed:auth|signed out|not logged in|please run /login|401|invalid (api )?(key|token)|token (has )?expired"),
+    ("auth-expired", r"failed:auth|blocked:login|disabled claude subscription access|signed out|not logged in|please run /login|401|invalid (api )?(key|token)|token (has )?expired"),
     ("probe", r"probe|no (claude )?account .*answered|skipp(ing|ed) .*account"),
     ("dirty-clone", r"dirty|uncommitted changes|refus\w+ .*clone"),
     (r"ci-red:\1", r"CI red: ([A-Za-z0-9 _./-]+?)(?: on | \(|$)"),

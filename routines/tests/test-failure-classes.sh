@@ -19,6 +19,8 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "guard-deny:token-guard|BLOCKED by token-guard: foreground CI watch" \
          "ci-red:promotion-gate|CI red: Promotion gate on beta" \
          "auth-expired|2026-12-01T01:00:00 bh failed:auth: signed out" \
+         "auth-expired|2026-12-16T02:04:11 FounderOS blocked:access: Your organization has disabled Claude subscription access for Claude Code" \
+         "auth-expired|2026-12-16T03:04:06 agent-setup blocked:login: Run /login" \
          "ignored|2026-12-01T01:00:00 bh failed:limit: usage limit" \
          "unclassified|something odd happened"; do
   want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"

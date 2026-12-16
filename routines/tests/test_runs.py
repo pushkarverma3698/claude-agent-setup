@@ -97,6 +97,11 @@ class Ledger(unittest.TestCase):
             "blocked:login ": dict(state="blocked", needs="Login reached its time limit · Please run /login"),
             "blocked:login  ": dict(state="blocked", detail="Login reached its time limit"),
             "failed:auth ": dict(state="failed", detail="Login expired"),
+            # the CLI's words when an account's org turns off subscription use (2026-12-14..16): read as access,
+            # so the dispatcher never benched main or alt2 and 26 runs ended on it (T-116)
+            "blocked:login   ": dict(state="blocked", needs="Your organization has disabled Claude subscription access "
+                                    "for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access"),
+            "failed:auth  ": dict(state="failed", detail="Your organization has disabled Claude subscription access"),
             "failed:stalled": dict(state="working", idle=600, detail="starting…"),
         }
         for i, (want, job) in enumerate(cases.items()):
