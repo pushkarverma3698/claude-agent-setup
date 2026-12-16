@@ -452,18 +452,33 @@ class Behaviour(Sandbox):
         self.assertIn("NEXT LEFTOVER T-102", out)
         self.assertIn("LEFTOVER T-102 | Thing |  | #13 | wire up the webhook |", out)
 
-    def test_10_block_notifies_once_and_failed_notify_is_loud(self):
-        self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
+    def test_10_founder_block_sends_no_text_his_card_is_the_message(self):
+        """T-177, messaging standard item 4: decision-bridge turns a founder ask into a card; the 6-line BLOCKED text repeated it."""
+        self.put([row("T-101", "Alpha")])
         self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
         wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
         r = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access", cwd=wt)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log("notify.log"), "")
+        self.assertIn("blocked T-101: his Telegram card is the message", r.stdout)
+        self.assertEqual((self.rows()["T-101"]["Status"], self.rows()["T-101"]["Blocker"]), ("Blocked", "needs founder: need the DNS login; add it to the vault"))
+        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access", cwd=wt)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.log("notify.log"), "")
+
+    def test_10a_stakeholder_block_notifies_once_and_failed_notify_is_loud(self):
+        self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
+        self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
+        wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
+        args = ("--needs", "stakeholder", "--default", "keep the old record")
+        r = self.tracker("block", "T-101", "need the DNS login; add it to the vault", *args, cwd=wt)
         self.assertEqual(r.returncode, 0, r.stderr)
         msg = self.log("notify.log")
         for needle in ("proj-a", "T-101", "Alpha", "laptop", "runA", "feat/t101-alpha", "need the DNS login; add it to the vault"):
             self.assertIn(needle, msg)
         self.assertEqual(msg.count("need the DNS login; add it to the vault"), 1)  # the text is printed once, not as blocker and action
-        self.assertEqual(self.rows()["T-101"]["Blocker"], "needs founder: need the DNS login; add it to the vault")
-        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access", cwd=wt)
+        self.assertEqual(self.rows()["T-101"]["Blocker"], "needs stakeholder: need the DNS login; add it to the vault")
+        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", *args, cwd=wt)
         self.assertEqual(again.returncode, 0)
         self.assertIn("already sent", again.stdout)
         self.assertEqual(self.log("notify.log").count("---"), 1)
@@ -486,7 +501,7 @@ class Behaviour(Sandbox):
         writef(os.path.join(self.bin, "ssh"), fake_ssh)
         os.chmod(os.path.join(self.bin, "ssh"), 0o755)
         self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
-        args = ("--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access")
+        args = ("--needs", "stakeholder", "--default", "keep the old record")
         self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
         wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
         r = self.tracker("block", "T-101", "need the DNS login", *args, cwd=wt)
@@ -1246,7 +1261,9 @@ class Asks(Sandbox):
         self.assertEqual((got["T-101"]["Default"], got["T-101"]["Reversible"]), ("sort by date", "yes"))
         self.assertRegex(got["T-101"]["Asked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
         self.assertEqual((got["T-102"]["Title"], got["T-102"]["Default"]), ("Other", ""))
-        self.assertIn("if no answer in 72h: sort by date", self.log("notify.log"))
+        self.assertEqual(self.log("notify.log"), "")  # T-177: a founder ask is a card, never a text
+        self.assertEqual(self.block("--default", "use the old colour", needs="stakeholder", task="T-102").returncode, 0)
+        self.assertIn("until you answer: use the old colour", self.log("notify.log"))
 
     def test_82b_block_refuses_an_ask_his_phone_card_cannot_show(self):
         """T-177, 2026-12-16: 11 of 12 founder asks never became a Telegram card (too long, a file name, no plain words)."""

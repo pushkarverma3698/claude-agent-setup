@@ -1384,6 +1384,11 @@ def cmd_block(cfg, a):
         print(f"not blocked: {a.task}'s code merged in {s} and only a check is left, so it waits for verify-after-deploy "
               "(In review, Next step says the check). Run the check yourself if you can reach it")
         return
+    # T-177: a founder ask reaches him as a Telegram card (decision-bridge reads the Blocked row); the 6-line text sent here repeated
+    # the card with ids and no reply route (56 in 7 days, 9 in one minute on 2026-12-16), so the card is the only message
+    if a.needs == "founder":
+        print(f"blocked {a.task}: his Telegram card is the message (decision-bridge), no text sent")
+        return
     # a failed send leaves no marker in the claim file, so running the same command again sends it again
     if dup and not (claim and claim.get("notified") != blocker):
         print(f"already sent: {a.task} is Blocked with the same text")
