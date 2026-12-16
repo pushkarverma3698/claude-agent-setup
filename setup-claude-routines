@@ -76,6 +76,9 @@
 #                                       then unused images older than 72h, then the npm cache (2026-12-01: / hit 11 MB free)
 #     claude-login.socket               /run/claude-login.sock (group users, 0660): the jobs bot's /login sends one JSON line per
 #                                       connection; claude-login@.service runs routines/bin/claude-login as claude-agent
+#     gh-login.socket                   /run/gh-login.sock (group users, 0660): the jobs bot's /github, same shape;
+#                                       gh-login@.service runs routines/bin/gh-login as claude-agent (GitHub device flow,
+#                                       push check through routines/bin/gh-push-probe)
 #     agent-bot.service                 only with AGENT_BOT=1 in routines.env: routines/bin/agent-bot, the Telegram bot for /login,
 #                                       /status and decision cards on a server with no FounderOS jobs bot (T-159); with it
 #                                       decision-bridge.timer (every minute) feeds the cards. Off otherwise.
@@ -263,6 +266,7 @@ for f in "$r"/bin/*; do
 done
 # A changed socket unit only takes effect on a restart of the socket; remember that before the copy below overwrites it.
 sock_changed=0; cmp -s "$r/systemd/claude-login.socket" /etc/systemd/system/claude-login.socket || sock_changed=1
+ghsock_changed=0; cmp -s "$r/systemd/gh-login.socket" /etc/systemd/system/gh-login.socket || ghsock_changed=1
 for f in "$r"/systemd/*; do put 644 "/etc/systemd/system/$(basename "$f")" "$f"; done
 [ ! -d /etc/needrestart/conf.d ] || put 644 /etc/needrestart/conf.d/claude.conf "$r/needrestart/claude.conf"   # never restart claude-* units
 # Retired 2026-10-31: the nightly claude-bgd-update restart. The wrapper lets the daemon upgrade itself in
@@ -363,6 +367,13 @@ if [ "$sock_changed" = 1 ] && systemctl is-active -q claude-login.socket; then
   systemctl restart claude-login.socket; echo "  claude-login.socket restarted (unit changed)"
 else
   systemctl start claude-login.socket; echo "  claude-login.socket listening"
+fi
+# The GitHub sign-in socket for the jobs bot's /github (routines/bin/gh-login).
+systemctl enable gh-login.socket >/dev/null 2>&1
+if [ "$ghsock_changed" = 1 ] && systemctl is-active -q gh-login.socket; then
+  systemctl restart gh-login.socket; echo "  gh-login.socket restarted (unit changed)"
+else
+  systemctl start gh-login.socket; echo "  gh-login.socket listening"
 fi
 # agent-bot (T-159): the Telegram half of /login and the decision cards for a server with no FounderOS jobs bot, plus
 # decision-bridge every minute to feed it. Only with AGENT_BOT=1 in routines.env: two programs polling one bot token take

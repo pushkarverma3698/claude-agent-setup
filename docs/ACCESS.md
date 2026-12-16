@@ -8,7 +8,7 @@ A row marked **founder grants** is a missing credential: do that step once, then
 |---|---|---|---|---|---|
 | Claude (routines, per profile) | `CLAUDE_CODE_OAUTH_TOKEN` from `$CLAUDE_TOKEN_DIR/<profile>` | VPS `/etc/claude-tokens` (0600), loaded by `routines/bin/claude-profile-env` | model use for one account | ~1 year; `claude-auth-check` warns 30 days ahead | in place |
 | Claude (interactive /login fallback) | `CLAUDE_CONFIG_DIR` per profile | VPS `~/.claude*` | same account | lapses on its own (about monthly); renew by sending `/login <profile>` to the jobs bot (`claude-login`) | in place (fallback only) |
-| GitHub | `gh` login | VPS `~/.config/gh/hosts.yml` | `repo`, `workflow`, `read:org`, `gist` | no expiry (OAuth) | in place |
+| GitHub | `gh` login | VPS `~/.config/gh/hosts.yml` | `repo`, `workflow`, `read:org`, `gist` | no expiry (OAuth); `claude-auth-check` runs `gh-push-probe` daily (a token can be valid while pushes are refused, e.g. an unverified email); renew by sending `/github` to the jobs bot (`gh-login`) | in place |
 | GitHub org billing / Actions minutes | none | n/a | org billing admin | n/a | **founder grants:** org Settings, Billing, add a spending limit so CI does not stop on minutes |
 | Telegram notices | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | VPS `/etc/claude-notify.env` (0640 root:claude-agent), read by `claude-notify` | send to the founder chat | none | in place |
 | Google Drive uploads | `rclone` remote `gdrive` | VPS `~/.config/rclone` | Drive file access | refresh token, revoked if unused 6 months | in place |

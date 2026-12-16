@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""gh-login: sign claude-agent's GitHub CLI in over a socket (gh-login.socket, one connection per request), and check that
+GitHub really accepts a push from it.
+
+Runs as claude-agent, stdin and stdout are the socket, notes go to stderr (journal). One JSON object per line, at most
+8 KB. Requests: {"op":"status"} and {"op":"login"}. The device flow runs in a private temp GH_CONFIG_DIR; its hosts.yml
+replaces the live one only when `gh api user` there shows EXPECTED, and goes back when `gh auth status` then fails.
+stderr never carries the one-time code, a token or an email: only account, event and reason.
+The push check is routines/bin/gh-push-probe, run against the live config (or the new one after a sign-in).
+Test overrides: GH_LOGIN_GH, GH_LOGIN_HOME, GH_LOGIN_CONFIG, GH_LOGIN_LOCKDIR, GH_LOGIN_TIMEOUT, GH_LOGIN_PROBE.
+"""
+import fcntl, json, os, re, select, shutil, signal, subprocess, sys, tempfile, time
+
+MAXLINE = 8192
+ACCOUNT = "claude-agent"
+EXPECTED = "pushkarverma3698"
+DEVICE_URL = "https://github.com/login/device"
+HOME = os.environ.get("GH_LOGIN_HOME", "/home/claude-agent")
+GH = os.environ.get("GH_LOGIN_GH", "gh")
+LIVE = os.environ.get("GH_LOGIN_CONFIG", os.path.join(HOME, ".config/gh"))
+LOCKDIR = os.environ.get("GH_LOGIN_LOCKDIR", os.path.join(HOME, ".cache/gh-login"))
+TIMEOUT = float(os.environ.get("GH_LOGIN_TIMEOUT", "900"))   # GitHub's device code lives 15 minutes
+PROBE = os.environ.get("GH_LOGIN_PROBE", os.path.join(os.path.dirname(os.path.realpath(__file__)), "gh-push-probe"))
+CODE_RE = re.compile(r"one-time code:\s*([A-Z0-9]{4}-[A-Z0-9]{4})\b")
+
+
+class Cancel(BaseException):
+    """Client gone, SIGTERM or a failure already reported: unwind through the cleanup."""
+
+
+def note(event, reason=""):
+    sys.stderr.write("gh-login: %s %s %s\n" % (ACCOUNT, event, reason))
+    sys.stderr.flush()
+
+
+def emit(obj):
+    data = (json.dumps(obj) + "\n").encode()
+    try:
+        while data:
+            data = data[os.write(1, data):]
+    except OSError:
+        raise Cancel()
+
+
+def fail(reason):
+    note("failed", reason)
+    try:
+        emit({"event": "failed", "reason": reason})
+    except Cancel:
+        pass
+    raise Cancel()
+
+
+def gh_env(cfg):
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                                                            "GITHUB_ENTERPRISE_TOKEN", "GH_HOST")}
+    env.update(HOME=HOME, GH_CONFIG_DIR=cfg, BROWSER="true", GH_BROWSER="true", GH_PROMPT_DISABLED="1",
+               GH_NO_UPDATE_NOTIFIER="1", GIT_TERMINAL_PROMPT="0", NO_COLOR="1")
+    return env
+
+
+def gh(cfg, *args, timeout=30):
+    """(exit code, stdout+stderr text); 1 when gh cannot run."""
+    try:
+        r = subprocess.run([GH] + list(args), env=gh_env(cfg), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout, cwd="/")
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def api_login(cfg):
+    rc, out = gh(cfg, "api", "user", "--jq", ".login")
+    s = out.strip()
+    return s if rc == 0 and re.fullmatch(r"[A-Za-z0-9-]{1,39}", s) else None
+
+
+def push_probe(cfg):
+    """gh-push-probe's word for the given gh config (it asks GitHub for push rights with a dry run, 20 s at most)."""
+    try:
+        r = subprocess.run([PROBE], env=gh_env(cfg), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=30, cwd="/")
+        w = r.stdout.decode("utf-8", "replace").strip()
+        return w if w in ("ok", "email_unverified", "denied", "no_token", "error") else "error"
+    except (OSError, subprocess.SubprocessError):
+        return "error"
+
+
+def do_status():
+    login = api_login(LIVE)
+    push = push_probe(LIVE)
+    note("status", "push=%s" % push)
+    emit({"event": "status", "accounts": [{"account": ACCOUNT, "login": login, "tokenOk": login is not None, "push": push}]})
+
+
+class Client:
+    """Own buffer over fd 0: a second line that arrives with the first is never lost."""
+    def __init__(self):
+        self.buf = b""
+        self.eof = False
+
+    def pull(self):
+        try:
+            d = os.read(0, 4096)
+        except OSError:
+            d = b""
+        if not d:
+            self.eof = True
+        self.buf = (self.buf + d)[-2 * MAXLINE:]
+
+    def line(self):
+        i = self.buf.find(b"\n")
+        if i < 0:
+            return None if len(self.buf) <= MAXLINE else False
+        raw, self.buf = self.buf[:i], self.buf[i + 1:]
+        if len(raw) > MAXLINE:
+            return False
+        try:
+            o = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return False
+        return o if isinstance(o, dict) else False
+
+
+def write_atomic(path, data):
+    tmp = "%s.new-%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def install(tmp):
+    """Copy the temp hosts.yml over the live one; True when `gh auth status` on the live config then passes."""
+    try:
+        with open(os.path.join(tmp, "hosts.yml"), "rb") as f:
+            new = f.read()
+    except OSError:
+        return False
+    path = os.path.join(LIVE, "hosts.yml")
+    try:
+        with open(path, "rb") as f:
+            old = f.read()
+    except OSError:
+        old = None
+    try:
+        os.makedirs(LIVE, mode=0o700, exist_ok=True)
+        write_atomic(path, new)
+    except OSError:
+        return False
+    if gh(LIVE, "auth", "status", "--hostname", "github.com")[0] == 0:
+        return True
+    try:
+        if old is None:
+            os.unlink(path)
+        else:
+            write_atomic(path, old)
+    except OSError:
+        pass
+    return False
+
+
+def kill_child(child):
+    if child:
+        try:   # the whole group, also after the leader exited: a grandchild may remain
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=5)
+        except subprocess.SubprocessError:
+            pass
+        for s in (child.stdin, child.stdout):
+            try:
+                s.close()
+            except (OSError, ValueError):
+                pass
+
+
+def do_login(client):
+    start = time.time()
+    os.makedirs(LOCKDIR, mode=0o700, exist_ok=True)
+    lock = os.open(os.path.join(LOCKDIR, "login.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock)
+        fail("busy")
+    tmp = tempfile.mkdtemp(prefix="gh-login-")
+    child = None
+    try:
+        # --insecure-storage: the token must land in the temp hosts.yml, never in a keyring shared with the live login
+        child = subprocess.Popen([GH, "auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web",
+                                  "--scopes", "workflow", "--insecure-storage"], env=gh_env(tmp), cwd="/",
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+        fd = child.stdout.fileno()
+        text, coded, entered, eof = "", False, False, False
+        while not eof:
+            left = start + TIMEOUT - time.time()
+            if left <= 0:
+                fail("expired")
+            want = [fd] + ([] if client.eof else [0])
+            ready = select.select(want, [], [], min(left, 0.2))[0]
+            if fd in ready:
+                d = os.read(fd, 4096)
+                if d:
+                    text = (text + d.decode("utf-8", "replace"))[-65536:]
+                else:
+                    eof = True
+            elif child.poll() is not None and not select.select([fd], [], [], 0)[0]:
+                eof = True   # gh exited; a stray grandchild may still hold the pipe open
+            if 0 in ready:
+                client.pull()
+                client.buf = b""   # nothing more is asked of the client: only its closing matters
+                if client.eof:
+                    note("cancelled")
+                    raise Cancel()
+            if not coded:
+                m = CODE_RE.search(text)
+                if m:
+                    coded = True
+                    emit({"event": "code", "userCode": m.group(1), "url": DEVICE_URL,
+                          "expiresInSec": int(min(900, start + TIMEOUT - time.time()))})
+                    note("code")
+            if not entered and "press enter" in text.lower():   # only with a terminal; harmless otherwise
+                entered = True
+                try:
+                    child.stdin.write(b"\n")
+                    child.stdin.flush()
+                except OSError:
+                    pass
+        try:
+            rc = child.wait(timeout=max(1, min(10, start + TIMEOUT - time.time())))
+        except subprocess.SubprocessError:
+            fail("expired")
+        if rc != 0 or not coded:
+            low = text.lower()
+            reason = "denied" if "denied" in low else "expired" if ("expired" in low or "timed out" in low) else "unavailable"
+            note("gh_said", "rc=%d coded=%s" % (rc, coded))
+            fail(reason)
+        login = api_login(tmp)
+        if login is None:
+            fail("not_saved")
+        if login.casefold() != EXPECTED.casefold():
+            fail("wrong_account")   # the live config was never touched
+        if not install(tmp):
+            fail("not_saved")
+        if gh(LIVE, "auth", "setup-git", "--hostname", "github.com")[0] != 0:
+            note("warn", "setup_git")
+        push = push_probe(LIVE)
+        note("done", "push=%s" % push)
+        emit({"event": "done", "login": login, "push": push})
+    finally:
+        kill_child(child)
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.close(lock)
+
+
+def main():
+    def term(*_):
+        raise Cancel()
+    signal.signal(signal.SIGTERM, term)
+    signal.signal(signal.SIGHUP, term)
+    client = Client()
+    try:
+        req = None
+        while req is None and not client.eof:
+            client.pull()
+            req = client.line()
+        if not req:
+            fail("bad_request")
+        if req.get("op") == "status":
+            do_status()
+        elif req.get("op") == "login":
+            do_login(client)
+        else:
+            fail("bad_request")
+    except Cancel:
+        return 0
+    except Exception:  # never print a traceback: it could carry a path or a value
+        note("error", "internal")
+        try:
+            emit({"event": "failed", "reason": "unavailable"})
+        except Cancel:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
