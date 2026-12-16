@@ -546,7 +546,9 @@ class VerdictThreeFacts(unittest.TestCase):
                 self.set_session(state)
                 self.runs((300, 280, "merged"), (90, 40, result))
                 _, sent = self.run_verdict()
-                end = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=40)).strftime("%H:%M UTC")
+                # Read the end time back from the ledger line: recomputing now() fails when the minute ticks mid-test (T-182).
+                with open(f"{self.d}/runs.jsonl") as f:
+                    end = json.loads(f.readlines()[1])["end"][11:16] + " UTC"
                 self.assertIn(f"1. Finished: yes, ended {end}, took 0h 50m.", sent)
                 os.remove(f"{self.fake}/sent.txt")
 
