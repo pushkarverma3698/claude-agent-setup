@@ -2,12 +2,15 @@
 # claude-auth-check: daily (claude-auth-check.timer). For each profile (main alt alt2): one haiku call with the
 # profile's env (token file if any, else the login). One Telegram line via claude-notify only when an account fails
 # to authenticate, its token was rejected, or its token is within 30 days of its 1-year life (from the file's mtime,
-# which `install` sets when the founder installs it), or the login behind a good token ended or is about to. Silent when healthy. Never prints a token.
-# Test overrides: AUTH_CHECK_PROFILE_ENV, AUTH_CHECK_PROFILES, AUTH_CHECK_NOTIFY, CLAUDE_TOKEN_DIR, TOKEN_LIFE_DAYS.
+# which `install` sets when the founder installs it), or the login behind a good token ended or is about to. Then one
+# gh-push-probe: GitHub refusing pushes (2026-12-16: unverified email, 403, while `gh auth status` stayed green) adds
+# `GitHub: <reason>. Send /github here.` Silent when healthy. Never prints a token.
+# Test overrides: AUTH_CHECK_PROFILE_ENV, AUTH_CHECK_PROFILES, AUTH_CHECK_NOTIFY, AUTH_CHECK_GH_PROBE, CLAUDE_TOKEN_DIR, TOKEN_LIFE_DAYS.
 set -uo pipefail
 [ "$(id -un)" = claude-agent ] || [ -n "${AUTH_CHECK_PROFILE_ENV:-}" ] || exec sudo -n -u claude-agent -H "$0" "$@"
 PENV=${AUTH_CHECK_PROFILE_ENV:-/usr/local/bin/claude-profile-env}
 NOTIFY=${AUTH_CHECK_NOTIFY:-/usr/local/bin/claude-notify}
+GHPROBE=${AUTH_CHECK_GH_PROBE:-/usr/local/bin/gh-push-probe}
 life=${TOKEN_LIFE_DAYS:-365} warn=30
 problems=()
 for p in ${AUTH_CHECK_PROFILES:-main alt alt2}; do
@@ -34,8 +37,16 @@ for p in ${AUTH_CHECK_PROFILES:-main alt alt2}; do
   ) >"/tmp/claude-auth-check.$$.$p" 2>/dev/null
   while IFS= read -r line; do [ -z "$line" ] || problems+=("$line"); done <"/tmp/claude-auth-check.$$.$p"; rm -f "/tmp/claude-auth-check.$$.$p"
 done
-[ ${#problems[@]} -gt 0 ] || { echo "claude-auth-check: all accounts sign in"; exit 0; }
+g=$(cd /tmp && "$GHPROBE" </dev/null 2>/dev/null); g=${g:-error}
+case $g in
+  ok) ;;
+  email_unverified) problems+=("GitHub: pushes are refused because the account email is not verified. Send /github here.") ;;
+  denied) problems+=("GitHub: pushes are refused (the token or its push right). Send /github here.") ;;
+  no_token) problems+=("GitHub: not signed in, routines cannot push. Send /github here.") ;;
+  *) problems+=("GitHub: the push check could not get an answer from GitHub. Send /github here.") ;;
+esac
+[ ${#problems[@]} -gt 0 ] || { echo "claude-auth-check: all accounts sign in and GitHub accepts pushes"; exit 0; }
 printf '%s\n' "${problems[@]}"
-msg="Claude accounts on the server — you need to: $(IFS=';'; echo "${problems[*]}" | sed 's/;/; /g')"
+msg="Accounts on the server — you need to: $(IFS=';'; echo "${problems[*]}" | sed 's/;/; /g')"
 CLAUDE_NOTIFY_SRC=runner:claude-auth-check "$NOTIFY" "$msg" >/dev/null 2>&1 || true
 exit 0

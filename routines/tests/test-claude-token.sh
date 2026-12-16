@@ -27,7 +27,8 @@ out=$(run alt 'profile_token_check' 2>&1; bash -c "source '$T/penv' alt; profile
 [[ "$out" != *invalid* ]] && ok "token never printed" || bad "token printed"
 
 # claude-auth-check
-chk() { AUTH_CHECK_PROFILE_ENV="$T/penv" AUTH_CHECK_PROFILES="$1" AUTH_CHECK_NOTIFY="$T/notify" bash "$HERE/../bin/claude-auth-check" >/dev/null; }
+chk() { AUTH_CHECK_PROFILE_ENV="$T/penv" AUTH_CHECK_PROFILES="$1" AUTH_CHECK_NOTIFY="$T/notify" AUTH_CHECK_GH_PROBE="$T/ghprobe" bash "$HERE/../bin/claude-auth-check" >/dev/null; }
+printf '#!/bin/bash\necho "${FAKE_GH_PROBE:-ok}"; [ "${FAKE_GH_PROBE:-ok}" = ok ] || exit 2\n' >"$T/ghprobe"; chmod +x "$T/ghprobe"
 printf '#!/bin/bash\necho "$1" >>%s/sent\n' "$T" >"$T/notify"; chmod +x "$T/notify"
 touch "$T/login_ok"; echo good >"$T/tokens/alt"; rm -f "$T/sent"
 chk "alt alt2"; [ ! -e "$T/sent" ] && ok "healthy: silent" || bad "healthy sent: $(cat "$T/sent")"
@@ -36,6 +37,15 @@ touch "$T/login_ok"; rm -f "$T/sent"
 touch -d '-340 days' "$T/tokens/alt"; chk alt; grep -q "alt: token expires in about 25 days" "$T/sent" 2>/dev/null && ok "expiry warning within 30 days" || bad "no expiry warning"
 rm -f "$T/sent"; echo invalid >"$T/tokens/alt"; chk alt; grep -q "alt: token rejected" "$T/sent" && ! grep -q invalid "$T/sent" && ok "rejected token reported, value not sent" || bad "rejected: $(cat "$T/sent" 2>/dev/null)"
 rm -f "$T/sent" "$T/login_ok" "$T/tokens/alt"; chk alt2; grep -q "alt2: cannot sign in" "$T/sent" && [ "$(wc -l <"$T/sent")" -eq 1 ] && ok "expired login: one line" || bad "login fail: $(cat "$T/sent" 2>/dev/null)"
+# GitHub push probe (gh-push-probe): healthy Claude accounts, push refused -> one GitHub line naming /github
+touch "$T/login_ok"; echo good >"$T/tokens/alt"; touch "$T/tokens/alt"
+for w in email_unverified:"account email is not verified" denied:"pushes are refused (the token" no_token:"not signed in" error:"could not get an answer"; do
+  rm -f "$T/sent"; FAKE_GH_PROBE=${w%%:*} chk alt
+  [ "$(wc -l <"$T/sent" 2>/dev/null)" -eq 1 ] && grep -q "GitHub: .*${w#*:}.*\. Send /github here\.$" "$T/sent" && ok "push probe ${w%%:*}: one GitHub line" || bad "push probe ${w%%:*}: $(cat "$T/sent" 2>/dev/null)"
+done
+rm -f "$T/sent"; AUTH_CHECK_PROFILE_ENV="$T/penv" AUTH_CHECK_PROFILES=alt AUTH_CHECK_NOTIFY="$T/notify" AUTH_CHECK_GH_PROBE="$T/missing" bash "$HERE/../bin/claude-auth-check" >/dev/null
+grep -q "GitHub: the push check could not get an answer" "$T/sent" 2>/dev/null && ok "missing probe is reported, not silent" || bad "missing probe: $(cat "$T/sent" 2>/dev/null)"
+rm -f "$T/sent" "$T/tokens/alt"
 # 2026-12-07: setup-claude-routines replaces /etc/claude-routines wholesale, which deleted tokens kept inside it.
 sync_dir=$(grep -o 'rm -rf /etc/[a-z-]*;' "$HERE/../../setup-claude-routines" | sed 's/rm -rf //; s/;//' | sort -u)
 def_dir=$(grep -o 'CLAUDE_TOKEN_DIR:-[^}]*' "$HERE/../bin/claude-profile-env" | cut -d- -f2-)
