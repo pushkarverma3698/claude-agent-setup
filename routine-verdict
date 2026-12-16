@@ -219,6 +219,7 @@ run_status() { # routine
     case $v in
       blocked:limit) RUN_WHY="$r run not finished: session state=blocked (ledger $v)" ;;
       blocked:login) RUN_WHY="$r run ledger: signed out of Claude" ;;
+      blocked:github) RUN_WHY="$r run skipped: GitHub refuses pushes ($(jq -r '.why // "?"' <<<"$LROW"))" ;;
       failed:*) RUN_WHY="$r run ledger: failed (${v#failed:})" ;;
       *) RUN_OK=1 ;;
     esac

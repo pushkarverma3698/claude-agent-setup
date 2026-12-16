@@ -29,12 +29,17 @@ class Dispatch(unittest.TestCase):
             'echo "freed T-1 (run $2)"; exit 0; }\ncat "$FAKE_NEXT/${@: -1}.json" 2>/dev/null || echo \'{"next":{"kind":"NONE"}}\'\n')
         (t / "start").write_text('#!/bin/bash\necho "$1 $DISPATCH_PROFILE${DISPATCH_ARG:+ $DISPATCH_ARG}" >>"$FAKE_STARTS"\n')
         (t / "notify").write_text('#!/bin/bash\necho "$1" >>"$FAKE_SENT"\n')
-        for f in ("tracker", "start", "notify"):
+        # gh-push-canary: the word in $FAKE_NEXT/canary (default ok); exit 2 unless ok. gh: `pr view` answers $FAKE_NEXT/pr.json
+        (t / "canary").write_text('#!/bin/bash\necho "$*" >>"$FAKE_NEXT/canary.log"; w=$(cat "$FAKE_NEXT/canary" 2>/dev/null || echo ok)\n'
+                                  'echo "$w"; [ "$w" = ok ]  || exit 2\n')
+        (t / "gh").write_text('#!/bin/bash\necho "$*" >>"$FAKE_NEXT/gh.log"; cat "$FAKE_NEXT/pr.json" 2>/dev/null || exit 1\n')
+        for f in ("tracker", "start", "notify", "canary", "gh"):
             (t / f).chmod(0o755)
         self.env = dict(os.environ, DISPATCH_CONF_DIR=str(t / "conf"), RUNS_FILE=str(t / "runs.jsonl"),
                         DISPATCH_HOME=str(t / "home"), DISPATCH_TRACKER=str(t / "tracker"),
                         DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", DISPATCH_RUNS="true", DISPATCH_STATE=str(t / "state"), DISPATCH_NOTIFY=str(t / "notify"), FAKE_NEXT=str(t / "next"),
-                        FAKE_STARTS=str(t / "starts"), FAKE_SENT=str(t / "sent"), DISPATCH_PROC=str(t / "proc"))
+                        FAKE_STARTS=str(t / "starts"), FAKE_SENT=str(t / "sent"), DISPATCH_PROC=str(t / "proc"),
+                        DISPATCH_CANARY=str(t / "canary"), DISPATCH_GH=str(t / "gh"))
 
     def routine(self, name, prio=None, updated="2026-12-01T00:00Z", dispatch=1, profile="main,alt,alt2"):
         (self.t / "conf" / f"{name}.conf").write_text(
@@ -226,7 +231,7 @@ class Dispatch(unittest.TestCase):
         self.run_dispatch()
         self.assertEqual(len((self.t / "next" / "freed.log").read_text().splitlines()), 1)   # once per run
 
-    def test_short_queue_gets_one_plan_run_a_day(self):
+    def test_short_queue_gets_a_plan_run(self):
         self.routine("a", "P1")   # 1 ready row (< 3)
         starts, out = self.run_dispatch()
         self.assertEqual(starts, ["a main"], out)   # no project-plan conf: no plan run
@@ -234,9 +239,155 @@ class Dispatch(unittest.TestCase):
         (self.t / "conf" / "project-plan.conf").write_text("PROFILE=main,alt,alt2\nREPO=x\nDISPATCH=arg\n")
         starts, out = self.run_dispatch()
         self.assertEqual(starts, ["a main", "project-plan alt a"], out)
-        (self.t / "starts").unlink()
+
+    def plan_setup(self):
+        self.routine("a", "P1")
+        (self.t / "conf" / "project-plan.conf").write_text("PROFILE=main,alt,alt2\nREPO=x\nDISPATCH=arg\n")
+
+    def plan_row(self, minutes_ago, tokens=1000, result="done", run="p1", arg="a"):
+        return {"run": run, "routine": "project-plan", "arg": arg, "start": iso(minutes_ago),
+                "end": iso(minutes_ago - 10) if result else None, "account": "alt", "tokens_in": tokens, "result": result}
+
+    def plans(self):
         starts, out = self.run_dispatch()
-        self.assertEqual(starts, ["a main"], out)   # once a day per project
+        if (self.t / "starts").exists():
+            (self.t / "starts").unlink()
+        return [x for x in starts if x.startswith("project-plan")], out
+
+    def test_plan_at_most_once_per_three_days(self):
+        """2026-12-16 audit: 17 plan runs in 7 days found 0 ready rows (~4M ledger tokens a day)."""
+        self.plan_setup()
+        self.ledger(self.plan_row(26 * 60))   # a real plan run of project a a day ago
+        plans, out = self.plans()
+        self.assertEqual(plans, [], out)
+        self.assertIn("project-plan a: last plan run 26 h ago", out)
+        self.ledger(self.plan_row(26 * 60, arg="other"))   # another project's plan run does not count for a
+        self.assertEqual(self.plans()[0], ["project-plan alt a"])
+
+    def test_plan_only_when_the_tracker_changed(self):
+        self.plan_setup()
+        self.ledger(self.plan_row(4 * 1440))   # ended 4 days ago: the first tick records the tracker as it is now
+        plans, out = self.plans()
+        self.assertEqual(plans, [], out)
+        self.assertIn("tracker unchanged since the last plan run", out)
+        self.assertEqual(self.plans()[0], [])   # still unchanged
+        nxt = json.loads((self.t / "next" / "a.json").read_text())
+        nxt["new"].append({"task": "T-new", "status": "Not started", "priority": "P2"})   # a card was added
+        (self.t / "next" / "a.json").write_text(json.dumps(nxt))
+        self.assertEqual(self.plans()[0], ["project-plan alt a"])
+
+    def test_dead_plan_start_does_not_use_the_slot(self):
+        """2026-12-16: the plan marker was written on exit 0 even when the run died at once on a disabled account."""
+        self.plan_setup()
+        self.ledger(self.plan_row(30, tokens=None, result="blocked:login"))   # ended with no tokens: never really ran
+        self.assertEqual(self.plans()[0], ["project-plan alt2 a"])   # alt sits out its login failure
+        self.ledger(self.plan_row(30, tokens=None, result=None))   # still open: counts until it ends
+        self.assertEqual(self.plans()[0], [])
+        self.assertFalse(any(p.name.startswith("dispatch-plan-a-") for p in (self.t / "state").glob("*")))   # no day marker
+
+    def test_org_disabled_account_out_for_24_hours(self):
+        """2026-12-16: main and alt2 answered "organization has disabled" since 12-14 20:44Z; dispatch retried each hourly."""
+        self.routine("a", "P1", profile="main,alt")
+        why = "Your organization has disabled Claude subscription access for Claude Code"
+        self.ledger({"run": "d", "start": iso(180), "end": iso(180), "account": "main", "result": "blocked:access", "why": why},
+                    {"run": "c", "start": iso(600), "end": iso(600), "account": "alt", "result": "failed:auth",
+                     "routine": "account-check", "why": "OAuth token has expired"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        self.assertIn("main: unusable (blocked:access, 3 h ago)", out)
+        self.assertIn("alt: unusable (failed:auth, 10 h ago)", out)
+        # a passing account-check clears it early; a plain auth failure keeps its 1 h window
+        self.ledger({"run": "d", "start": iso(180), "end": iso(180), "account": "main", "result": "blocked:access", "why": why},
+                    {"run": "k", "start": iso(60), "end": iso(60), "account": "main", "result": "done", "routine": "account-check"},
+                    {"run": "e", "start": iso(120), "end": iso(120), "account": "alt", "result": "failed:auth"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main"], out)
+        (self.t / "starts").unlink()
+        self.ledger({"run": "d", "start": iso(25 * 60), "end": iso(25 * 60), "account": "main", "result": "failed:auth",
+                     "routine": "account-check", "why": why})
+        self.assertEqual(self.run_dispatch()[0], ["a main"])   # past 24 h: free again
+
+    def leftover(self, name, task="T-1", pr="", updated="2026-12-01T00:00Z"):
+        self.routine(name)
+        (self.t / "next" / f"{name}.json").write_text(json.dumps(
+            {"next": {"kind": "LEFTOVER", "task": task}, "new": [],
+             "leftover": [{"task": task, "priority": "P1", "updated": updated, "pr": pr, "status": "Building"}]}))
+
+    def test_leftover_whose_last_run_ended_blocked_cools_12_hours(self):
+        """2026-12-16 audit: agent-setup re-claimed T-142 6 times; bh-client 16 runs, 179M ledger tokens on one blocker."""
+        self.leftover("a")
+        row = {"run": "r", "routine": "a", "tasks": ["T-1"], "start": iso(200), "end": iso(120), "account": "alt",
+               "result": "blocked:needs-you", "why": "Vercel check needs a seat"}
+        self.ledger(row)
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        self.assertIn("a: T-1 waits until", out)
+        self.assertIn("its last run ended blocked:needs-you (Vercel check needs a seat)", out)
+        for change in ({"end": iso(13 * 60)},                      # 12 h passed
+                       {"result": "blocked:limit"},                # the account ran out, not the task: next account
+                       {"routine": "b"}):                          # another routine's T-1
+            with self.subTest(change):
+                (self.t / "starts").unlink(missing_ok=True)
+                self.ledger({**row, **change})
+                self.assertEqual(self.run_dispatch()[0], ["a main"])
+        # the card changed after the run (someone answered it): start
+        (self.t / "starts").unlink()
+        self.leftover("a", updated=iso(30))
+        self.ledger(row)
+        self.assertEqual(self.run_dispatch()[0], ["a main"])
+
+    def test_leftover_with_green_unmerged_pr_waits_for_a_merge(self):
+        self.leftover("a", pr="7")
+        (self.t / "conf" / "a.conf").write_text((self.t / "conf" / "a.conf").read_text() + "CODE_REPO=o/code\n")
+        self.ledger({"run": "r", "routine": "a", "tasks": ["T-1"], "start": iso(200), "end": iso(100), "account": "alt",
+                     "result": "pr-open"})
+        green = {"state": "OPEN", "statusCheckRollup": [{"conclusion": "SUCCESS"}, {"state": "SUCCESS"}, {"conclusion": "SKIPPED"}]}
+        (self.t / "next" / "pr.json").write_text(json.dumps(green))
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        self.assertIn("its PR 7 is green and unmerged", out)
+        self.assertIn("pr view 7 -R o/code", (self.t / "next" / "gh.log").read_text())
+        for pr in ({**green, "statusCheckRollup": [{"conclusion": "FAILURE"}]}, {**green, "statusCheckRollup": []},
+                   {**green, "state": "MERGED"}):
+            with self.subTest(pr):
+                (self.t / "starts").unlink(missing_ok=True)
+                (self.t / "next" / "pr.json").write_text(json.dumps(pr))
+                self.assertEqual(self.run_dispatch()[0], ["a main"])
+        (self.t / "starts").unlink()
+        (self.t / "next" / "pr.json").unlink()   # gh fails: start as before
+        self.assertEqual(self.run_dispatch()[0], ["a main"])
+
+    def test_cooling_cli_for_the_sweep(self):
+        self.leftover("a")
+        self.ledger({"run": "r", "routine": "a", "tasks": ["T-1"], "start": iso(200), "end": iso(120), "result": "blocked:access"})
+        nxt = (self.t / "next" / "a.json").read_text()
+        cli = lambda inp: subprocess.run([str(DISPATCH), "--cooling", "a", str(self.t / "conf" / "a.conf")], input=inp,
+                                         env=self.env, capture_output=True, text=True)
+        p = cli(nxt)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("T-1 waits until", p.stdout)
+        self.assertEqual(cli('{"next":{"kind":"NEW","task":"T-2"}}').returncode, 0)
+        self.assertEqual(cli("not json").returncode, 2)   # cannot answer: the sweep starts as before
+
+    def test_github_refusing_pushes_starts_nothing(self):
+        """2026-12-16: GitHub refused every push from 00:18Z; six runs did their work (24M ledger tokens) and landed no PR."""
+        self.routine("a", "P0")
+        self.routine("b", "P1")
+        (self.t / "next" / "canary").write_text("email_unverified\n")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        self.assertIn("a: T-a P0 waits, GitHub refuses pushes (email_unverified)", out)
+        self.assertIn("--routine a --project a", (self.t / "next" / "canary.log").read_text())
+        (self.t / "conf" / "b.conf").write_text((self.t / "conf" / "b.conf").read_text() + "PUSH_CHECK=0\n")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["b main"], out)   # PUSH_CHECK=0: a routine that never pushes is not held back
+        (self.t / "starts").unlink()
+        (self.t / "conf" / "b.conf").write_text((self.t / "conf" / "b.conf").read_text().replace("PUSH_CHECK=0\n", ""))
+        (self.t / "next" / "canary").write_text("ok\n")
+        self.assertEqual(self.run_dispatch()[0], ["a main", "b alt"])
+        (self.t / "starts").unlink()
+        self.env["DISPATCH_CANARY"] = str(self.t / "no-such-canary")   # not installed: start as before
+        self.assertEqual(self.run_dispatch()[0], ["a main", "b alt"])
 
     def test_dry_run_starts_nothing(self):
         self.routine("a", "P0")

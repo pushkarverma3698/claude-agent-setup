@@ -13,6 +13,7 @@ once. For each class:
   - 5th event within 7 days: the card goes to P0 (`tracker set`), once.
 Nothing is sent to Telegram; the cards reach the founder in the Monday review.
 Expected events are not failures and are dropped: an account at its usage limit (the dispatcher moves on, T-92/T-98),
+a run skipped because GitHub refuses pushes (blocked:github, gh-push-canary; claude-auth-check reports it daily),
 and a run that ends on a question for the founder (blocked:needs-you|approval; the digest carries it, T-113), unless its
 text is an expired login (T-142). A question is free text, so the other classes are not tried on it.
 An organization that turned off subscription access is 'access' even on a blocked:login row: signing in again
@@ -23,7 +24,7 @@ Written by setup-claude-routines on the founder's laptop; edit it there.
 import hashlib, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
-IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) limit", re.I)
+IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) limit|blocked:github", re.I)
 ORG_OFF = re.compile(r"disabled Claude subscription access|org disabled OAuth", re.I)  # a re-login cannot fix it: access
 LOGIN = re.compile(r"blocked:login|failed:auth|/login|login (?:has )?(?:reached|expired|ended)", re.I)  # checked before QUESTION
 QUESTION = re.compile(r"blocked:(needs-you|approval)\b", re.I)  # free text, so no class below applies

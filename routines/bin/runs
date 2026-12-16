@@ -3,7 +3,7 @@
 
   runs [--since 7d] [--by project,result]   table: runs and tokens per group
   runs where                                live runs, then each routine's last ended run
-  runs start --routine R --project P --account A --model M --job ID --state-file F    (claude-routine, on start)
+  runs start --routine R --project P --account A --model M --job ID --state-file F [--arg X]   (claude-routine, on start)
   runs add --routine R --project P --result X [--account A --model M --why TEXT]      (a run with no session)
   runs close [--routine R] [--final]        fill in ended runs from jobs/<id>/state.json (routine-sweep, hourly)
                                             --final: the jobs are about to be removed, so end them now
@@ -12,6 +12,7 @@ Line fields (readers must ignore ones they do not know):
   run        job id (made up for a run that never had a session)
   start,end  UTC ISO times; end is null while the run is open
   routine, project (the conf's REPO), account (main|alt|alt2|null), model
+  arg        DISPATCH_ARG of a DISPATCH=arg routine (project-plan: the project it plans); absent otherwise
   tasks      tracker ids the run claimed, beat, finished or blocked
   tokens_in  input tokens, cache reads and writes included; tokens_out. Lead and subagents.
   result     null while open, else merged | pr-open | done | idle | blocked:<class> | failed:<class>
@@ -19,6 +20,7 @@ Line fields (readers must ignore ones they do not know):
              blocked: login | limit | access | approval | needs-you
              failed:  oom | auth | limit | error | stalled | unknown | no-account | start | lock | daemon |
                       dirty-clone | worktree | print
+             blocked:github = not started, GitHub refuses pushes (gh-push-canary); idle also = PRECHECK found no work
   prs        PR urls        why  the run's own short reason        unit  only with failed:oom
   state_file, oom_kills     internal, for `close`
 
@@ -49,10 +51,11 @@ TASK = re.compile(r"\btracker\s+(?:claim|beat|done|block)\s+(?:--[\w-]+(?:=|\s+)
 CHANGE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+(?:commit|push)\b|"
                     r"\btracker\s+(?:add|note|claim|beat|done|block|unblock|release|park|cancel|reopen|set)\b")
 LOGIN_ENDED = r"login (?:has )?(?:reached|expired|ended)"   # "Login reached its time limit" ran 49 dead starts as needs-you (2026-12-14)
-BLOCKED = (("login", r"/login|sign.?in|oauth|" + LOGIN_ENDED), ("limit", r"usage limit|session limit|weekly limit|hit your"),
+ORG_OFF = r"organization has disabled"   # "Your organization has disabled Claude subscription access": main, alt2 since 2026-12-14
+BLOCKED = (("login", r"/login|sign.?in|oauth|" + LOGIN_ENDED + "|" + ORG_OFF), ("limit", r"usage limit|session limit|weekly limit|hit your"),
            ("access", r"sudo|permission|access|token|secret|credential|api key|\.env"),
            ("approval", r"approv|decid|decision|confirm|release ok|review"))
-FAILED = (("auth", r"/login|oauth|authenticat|invalid api key|" + LOGIN_ENDED), ("limit", r"usage limit|session limit|hit your"))
+FAILED = (("auth", r"/login|oauth|authenticat|invalid api key|" + LOGIN_ENDED + "|" + ORG_OFF), ("limit", r"usage limit|session limit|hit your"))
 
 
 def now():
@@ -341,6 +344,7 @@ def main():
         if name == "start":
             s.add_argument("--job")
             s.add_argument("--state-file")
+            s.add_argument("--arg")
         else:
             s.add_argument("--result", required=True)
             s.add_argument("--why")
@@ -351,7 +355,7 @@ def main():
     a = p.parse_args()
 
     if a.cmd == "start":
-        append(new_row(a, state_file=a.state_file, oom_kills=oom_kills(unit_of(a.account))))
+        append(new_row(a, state_file=a.state_file, oom_kills=oom_kills(unit_of(a.account)), **({"arg": a.arg} if a.arg else {})))
     elif a.cmd == "add":
         row = new_row(a, result=a.result, why=a.why)
         row["end"] = row["start"]

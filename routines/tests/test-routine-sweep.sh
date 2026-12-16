@@ -38,10 +38,11 @@ cat >"$T/profile-env" <<'EOS'
 claude="$FAKE/claude"; export CLAUDE_CONFIG_DIR="$FAKE/cfg"
 EOS
 chmod +x "$T/bin/"* "$T/claude"
+ln -s "$HERE/../bin/routine-dispatch" "$T/bin/routine-dispatch"   # the real cooling check, against $FAKE/runs.jsonl
 
 # fresh <name> [conf body]: new fake world; sets FAKE
 fresh() {
-  FAKE="$T/$1"; export FAKE; mkdir -p "$FAKE/conf" "$FAKE/cfg/jobs" "$FAKE/home"
+  FAKE="$T/$1"; export FAKE RUNS_FILE="$T/$1/runs.jsonl"; mkdir -p "$FAKE/conf" "$FAKE/cfg/jobs" "$FAKE/home"
   cp "$T/claude" "$FAKE/claude"; echo '[]' >"$FAKE/agents.json"
   echo '{"next":{"kind":"NONE"},"leftover":[],"held":[],"blocked":[],"new":[],"notready":[]}' >"$FAKE/next.json"
   printf '%s\n' "${2-TRACKER_REPO=acme/tasks
@@ -74,6 +75,16 @@ fresh a4; sweep --dry-run
 [ ! -e "$FAKE/runs.log" ] && ok "--dry-run leaves the ledger alone" || bad "dry-run ledger: $(cat "$FAKE/runs.log")"
 fresh a5; echo "$LEFT" >"$FAKE/next.json"; echo 1 >"$FAKE/runs_rc"; sweep
 [ "$RC" != 0 ] && [ "$(lines started '^proj$')" = 1 ] && ok "failed ledger close: still starts, exit non-zero" || bad "ledger rc: rc=$RC out=$(cat "$FAKE/out")"
+
+# 1d. cooling (2026-12-16 audit: the sweep restarted T-142 six times): the leftover's last run ended blocked on the task
+# an hour ago and the card has not changed since -> no start, says why; 13 h ago -> starts
+cool_row() { printf '{"run":"r1","routine":"proj","tasks":["T-207"],"start":"%s","end":"%s","result":"blocked:needs-you","why":"needs the Vercel seat"}\n' \
+  "$(date -u -d "-$1 min" +%FT%TZ)" "$(date -u -d "-$1 min" +%FT%TZ)" >"$FAKE/runs.jsonl"; }
+fresh a6; echo "$LEFT" >"$FAKE/next.json"; cool_row 60; sweep
+[ "$RC" = 0 ] && [ ! -e "$FAKE/started" ] && grep -q 'skip proj: T-207 waits until .*its last run ended blocked:needs-you (needs the Vercel seat)' "$FAKE/out" \
+  && ok "leftover blocked an hour ago: not restarted, says why" || bad "cooling: rc=$RC out=$(cat "$FAKE/out")"
+fresh a7; echo "$LEFT" >"$FAKE/next.json"; cool_row 780; sweep
+[ "$RC" = 0 ] && [ "$(lines started '^proj$')" = 1 ] && ok "blocked 13 h ago: restarted" || bad "cooled too long: rc=$RC out=$(cat "$FAKE/out")"
 
 # 2. nothing left over (new work is the routine's own schedule) -> no start
 fresh b; sweep

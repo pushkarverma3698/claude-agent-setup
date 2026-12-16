@@ -41,6 +41,7 @@ jobs:
       - run: python3 routines/tests/test_runs.py
       - run: python3 routines/tests/test_routine_dispatch.py
       - run: python3 routines/tests/test_claude_login.py
+      - run: python3 routines/tests/test_gh_login.py
       - run: python3 routines/tests/test_agent_bot.py
       - run: bash claude-remote-hooks/test-install-laptop.sh
       - run: bash routines/tests/test-agent-doctor.sh
@@ -65,3 +66,4 @@ jobs:
       - run: bash routines/tests/test-harness-selftest.sh
       - run: bash routines/tests/test-routine-autodeploy.sh
       - run: bash routines/tests/test-no-news.sh
+      - run: bash routines/tests/test-routine-gates.sh

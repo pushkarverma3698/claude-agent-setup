@@ -79,6 +79,13 @@ class Ledger(unittest.TestCase):
             self.assertIn(k, row)
         self.assertIsNone(row["end"])
         self.assertIsNone(row["result"])
+        self.assertNotIn("arg", row)
+
+    def test_start_records_the_dispatch_arg(self):
+        """project-plan's row names the project it plans, so routine-dispatch can find the last real plan run per project."""
+        self.runs("start", "--routine", "project-plan", "--project", "repo", "--job", "p1", "--state-file", "x", "--arg", "bh-client")
+        (row,) = self.rows()
+        self.assertEqual(row["arg"], "bh-client")
 
     def test_each_end_state_gives_its_class(self):
         cases = {
@@ -97,6 +104,10 @@ class Ledger(unittest.TestCase):
             "blocked:login ": dict(state="blocked", needs="Login reached its time limit · Please run /login"),
             "blocked:login  ": dict(state="blocked", detail="Login reached its time limit"),
             "failed:auth ": dict(state="failed", detail="Login expired"),
+            # 2026-12-16: main and alt2 since 12-14 20:44Z; "access" in it made these blocked:access, which nothing blocked
+            "blocked:login   ": dict(state="blocked", needs="Your organization has disabled Claude subscription access for "
+                                    "Claude Code · Use an Anthropic API key instead, or ask your admin to enable access"),
+            "failed:auth  ": dict(state="failed", detail="Your organization has disabled Claude subscription access"),
             "failed:stalled": dict(state="working", idle=600, detail="starting…"),
         }
         for i, (want, job) in enumerate(cases.items()):

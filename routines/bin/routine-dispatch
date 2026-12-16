@@ -5,21 +5,33 @@ Starts tracker routines when they have ready work, instead of one fixed timer sl
 Each tick:
   1. ready rows: for each /etc/claude-routines/<name>.conf with DISPATCH=1, TRACKER_REPO set and not PAUSED=1,
      `tracker next --json --project <name>`; ready = next.kind LEFTOVER or NEW (NONE covers empty queue and builder cap).
+     A LEFTOVER row cools for 12 h (cooling()): its newest run in the ledger ended blocked:* on the task (not on the
+     account: login, limit, github), or its PR is open with every check green (a draft waiting for a merge). A change
+     to the card ends the cool-down early. routine-sweep asks the same (--cooling).
   2. accounts: main, alt, alt2, minus any with a live routine run (ledger line with no end, under 6 h old), a limit
-     result in the last DISPATCH_LIMIT_HOURS (5, the usage window), an auth or billing failure in the last hour, or
-     an interactive (phone, Mac) transcript written in the last 30 min. No haiku probe.
+     result in the last DISPATCH_LIMIT_HOURS (5, the usage window), an auth or billing failure in the last hour, an
+     unusable account in the last 24 h (an "organization has disabled" answer, or an account-check failed:auth or
+     failed:billing; a later passing run or account-check clears it), or an interactive (phone, Mac) transcript
+     written in the last 30 min. No haiku probe.
   3. slots: DISPATCH_SLOTS (3: the VPS fits about 3 builder sessions in 7 GB) minus live routine runs.
   4. order: P0 first, then agent-setup (it fixes the automation, so it keeps the first slot while it has ready
      P0/P1 rows), then the oldest row. One start per free slot and free account, each on its own account:
-     `claude-routine <name>` with DISPATCH_PROFILE=<account>, which then skips its own probe.
+     `claude-routine <name>` with DISPATCH_PROFILE=<account>, which then skips its own probe. Before a start,
+     gh-push-canary must say GitHub takes pushes (cached 10 min); if not, nothing starts this tick.
   5. every account out of usage with work waiting: one Telegram line per UTC day with the earliest reset; the first
      tick after it starts the work (T-98). A run that ends on a limit marks its account out for 5 h, so its leftover
      row goes to the next account once the row's lease ends.
 Routines without DISPATCH=1 keep their timer; supervisor, telegram-triage and agent-audit are never dispatched.
-Env (tests): DISPATCH_RUNS, DISPATCH_NOTIFY, DISPATCH_STATE, DISPATCH_CONF_DIR, RUNS_FILE, DISPATCH_HOME, DISPATCH_TRACKER, DISPATCH_START, DISPATCH_SLOTS.
+  6. project-plan (DISPATCH=arg): a project with fewer than 3 ready rows, at most once per 3 days, and only when its
+     tracker changed since the last plan run ended (plan_cands). Only a run that really started counts: its ledger
+     row (arg = the project) has tokens or is still open.
+  routine-dispatch --cooling <name> [<conf>] < `tracker next --json`: prints why the next leftover waits, exit 1; else 0.
+Env (tests): DISPATCH_RUNS, DISPATCH_NOTIFY, DISPATCH_STATE, DISPATCH_CONF_DIR, RUNS_FILE, DISPATCH_HOME, DISPATCH_TRACKER,
+DISPATCH_START, DISPATCH_SLOTS, DISPATCH_GH, DISPATCH_CANARY.
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
 import datetime
+import hashlib
 import json
 import os
 import subprocess
@@ -34,6 +46,8 @@ TRACKER = os.environ.get("DISPATCH_TRACKER") or "tracker"
 START = os.environ.get("DISPATCH_START") or "claude-routine"
 RUNS = os.environ.get("DISPATCH_RUNS") or "runs"
 NOTIFY = os.environ.get("DISPATCH_NOTIFY") or "claude-notify"
+GH = os.environ.get("DISPATCH_GH") or "gh"
+CANARY = os.environ.get("DISPATCH_CANARY") or "gh-push-canary"
 PROC = Path(os.environ.get("DISPATCH_PROC") or "/proc")
 STATE = Path(os.environ.get("DISPATCH_STATE") or "/home/claude-agent/.cache/claude-routine")
 SLOTS = int(os.environ.get("DISPATCH_SLOTS") or 3)
@@ -42,6 +56,11 @@ ACCOUNTS = ("main", "alt", "alt2")
 NEVER = {"supervisor", "telegram-triage", "agent-audit"}
 LIVE_MAX = 6 * 3600
 INTERACTIVE_MIN = 30 * 60
+DEAD_HOURS = 24      # an unusable account (organization turned subscription access off) does not come back within the hour
+ORG_OFF = "organization has disabled"
+COOL_HOURS = 12      # a leftover whose last run ended blocked waits this long, or until its card changes
+ACCOUNT_SIDE = ("blocked:login", "blocked:limit", "blocked:github")   # blocked on the account or GitHub, not on the task
+PLAN_DAYS = 3
 
 
 def age(stamp):
@@ -54,7 +73,7 @@ def age(stamp):
 
 def conf(path):
     """The conf's plain variables, read by bash so quoting and comments work as in claude-routine."""
-    keys = ("PROFILE", "REPO", "TRACKER_REPO", "PAUSED", "DISPATCH")
+    keys = ("PROFILE", "REPO", "TRACKER_REPO", "PAUSED", "DISPATCH", "CODE_REPO", "PUSH_CHECK")
     out = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; for k in ' + " ".join(keys)
                           + '; do printf "%s=%s\\n" "$k" "${!k:-}"; done', "_", str(path)],
                          capture_output=True, text=True).stdout
@@ -115,6 +134,12 @@ def account_blocked(acct, rows, interactive=True):
             continue
         if res.endswith(":limit") and age(when) < LIMIT_HOURS * 3600:
             return f"limit hit {int(age(when) // 60)} min ago, resets ~{reset_at(when)}"
+        # 2026-12-16: main and alt2 answered "organization has disabled" since 12-14 20:44Z; the 1 h window below let
+        # dispatch start a dead run on each about hourly. A later passing run (account-check done) ends it early.
+        dead = ORG_OFF in (r.get("why") or "").lower() or (
+            r.get("routine") == "account-check" and res in ("failed:auth", "failed:billing"))
+        if dead and age(when) < DEAD_HOURS * 3600:
+            return f"unusable ({res}, {int(age(when) // 3600)} h ago), skipped for 24 h or until an account-check passes"
         if res in ("failed:auth", "blocked:login", "failed:billing") and age(when) < 3600:
             return f"{res} {int(age(when) // 60)} min ago"
         break
@@ -195,7 +220,7 @@ def all_out_notice(free, waiting):
     print(f"all accounts out; notified, earliest reset ~{first}")
 
 
-def ready(name):
+def ready(name, rows, code_repo):
     """(priority, updated, task) of the routine's next row, or None."""
     p = subprocess.run([TRACKER, "next", "--json", "--project", name], capture_output=True, text=True, timeout=300)
     if p.returncode:
@@ -203,29 +228,122 @@ def ready(name):
         return None
     d = json.loads(p.stdout)
     READY_COUNT[name] = len(d.get("new") or []) + len(d.get("leftover") or [])
+    FINGERPRINT[name] = fingerprint(d)
     nxt = d.get("next") or {}
     if nxt.get("kind") not in ("LEFTOVER", "NEW"):
         return None
     row = next((r for k in ("leftover", "new") for r in d.get(k) or [] if r.get("task") == nxt.get("task")), {})
+    why = cooling(name, d, rows, code_repo)
+    if why:
+        print(f"{name}: {why}")
+        return None
     return (row.get("priority") or "P2", row.get("updated") or "", nxt["task"])
 
 
+def fingerprint(d):
+    """The tracker's rows as `next` shows them, task and status only: heartbeats and lease ends do not change it."""
+    rows = sorted({(r.get("task") or "", r.get("status") or "") for k in ("leftover", "held", "blocked", "new", "notready", "waiting")
+                   for r in d.get(k) or [] if isinstance(r, dict)})
+    return hashlib.sha1(json.dumps(rows).encode()).hexdigest()[:16]
+
+
+def stamp(s):
+    """Epoch of a tracker or ledger time ("2026-12-16T07:40Z", "...:05Z", "...+00:00"), or None."""
+    try:
+        t = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)).timestamp()
+
+
+def pr_green(pr, repo):
+    """The row's PR is open and every check passed (a green draft waiting for a merge). Unknown counts as not green."""
+    pr = str(pr or "").strip().lstrip("#")
+    if not (pr.isdigit() or pr.startswith("https://")) or (pr.isdigit() and not repo):
+        return False
+    try:
+        p = subprocess.run([GH, "pr", "view", pr, *(["-R", repo] if pr.isdigit() else []), "--json", "state,statusCheckRollup"],
+                           capture_output=True, text=True, timeout=60)
+        d = json.loads(p.stdout) if p.returncode == 0 else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError):   # allow-failopen: no answer = start the run as before
+        return False
+    checks = d.get("statusCheckRollup") or []
+    ok = lambda c: (c.get("conclusion") or c.get("state") or "").upper() in ("SUCCESS", "NEUTRAL", "SKIPPED")
+    return d.get("state") == "OPEN" and bool(checks) and all(ok(c) for c in checks)
+
+
+def cooling(name, d, rows, code_repo):
+    """Why the routine's next row (a LEFTOVER) waits, or "". 2026-12-16 audit: agent-setup re-claimed T-142 six times and
+    bh-client spent 179M ledger tokens in 16 runs on one Vercel blocker; T-161 and T-162 were green drafts re-reviewed."""
+    nxt = d.get("next") or {}
+    if nxt.get("kind") != "LEFTOVER":
+        return ""
+    task = nxt.get("task")
+    row = next((r for r in d.get("leftover") or [] if r.get("task") == task), {})
+    last = next((r for r in reversed(rows) if r.get("routine") == name and task in (r.get("tasks") or []) and r.get("result")), None)
+    since = stamp((last or {}).get("end")) or stamp(row.get("updated"))
+    if since is None or time.time() - since >= COOL_HOURS * 3600:
+        return ""
+    if last and (stamp(row.get("updated")) or 0) > since:
+        return ""   # the card changed after that run: someone answered or moved it
+    until = datetime.datetime.fromtimestamp(since + COOL_HOURS * 3600, datetime.timezone.utc).strftime("%H:%M UTC")
+    res = (last or {}).get("result") or ""
+    if res.startswith("blocked:") and res not in ACCOUNT_SIDE:
+        return f"{task} waits until {until} or a card change: its last run ended {res} ({(last.get('why') or '')[:80]})"
+    if row.get("pr") and pr_green(row.get("pr"), code_repo):
+        return f"{task} waits until {until} or a card change: its PR {row.get('pr')} is green and unmerged, it needs a merge, not a run"
+    return ""
+
+
+def github_refused(name, repo):
+    """gh-push-canary's word when GitHub refuses pushes (it ledgers blocked:github), else "" (also when it cannot run)."""
+    try:
+        p = subprocess.run([CANARY, "--routine", name, "--project", repo or name], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: no canary installed = start as before
+        return ""
+    return (p.stdout.strip() or "error") if p.returncode == 2 else ""
+
+
 READY_COUNT = {}
+FINGERPRINT = {}
 PLAN = "project-plan"   # conf in the overlay; its skill files at most 3 cards aimed at the project's outcome metric (T-94)
 PLAN_BELOW = 3
 
 
-def plan_cands(names):
-    """Projects with fewer than PLAN_BELOW ready rows get one plan run a day, after every task run (lowest rank).
-    claude-routine passes DISPATCH_ARG (the project) to the plan session."""
+def plan_cands(names, rows):
+    """Projects with fewer than PLAN_BELOW ready rows get a plan run, after every task run (lowest rank), at most once per
+    PLAN_DAYS and only when the tracker changed since the last plan run ended (2026-12-16 audit: 17 plan runs in 7 days
+    found 0 ready rows, 9 of them restated founder decisions with no new card). The last plan run is the newest ledger row
+    of the routine with arg = the project that really started (tokens, or still open): a dead start does not count.
+    claude-routine passes DISPATCH_ARG (the project) to the plan session and into the ledger row."""
     pc = CONF_DIR / f"{PLAN}.conf"
     if not pc.exists() or conf(pc).get("DISPATCH") != "arg" or conf(pc).get("PAUSED") == "1":
         return []
-    today = datetime.date.today().isoformat()
     out = []
     for name in names:
         n = READY_COUNT.get(name)
-        if n is None or n >= PLAN_BELOW or (STATE / f"dispatch-plan-{name}-{today}").exists():
+        if n is None or n >= PLAN_BELOW:
+            continue
+        last = next((r for r in reversed(rows) if r.get("routine") == PLAN and r.get("arg") == name
+                     and (r.get("tokens_in") or not r.get("result"))), None)
+        seen = STATE / f"dispatch-plan-{name}.json"
+        try:
+            mark = json.loads(seen.read_text())
+        except (OSError, ValueError):
+            mark = {}
+        if last and last.get("result") and mark.get("run") != last.get("run") and name in FINGERPRINT:
+            # the plan run has ended: what the tracker looks like now (its own cards included) is the "unchanged" state
+            mark = {"run": last.get("run"), "fp": FINGERPRINT[name]}
+            try:
+                STATE.mkdir(parents=True, exist_ok=True)
+                seen.write_text(json.dumps(mark))
+            except OSError as e:   # allow-failopen: unrecorded, the next tick records it; the 3-day cap still holds
+                print(f"{PLAN} {name}: could not record the tracker state ({e})")
+        if last and age(last.get("start")) < PLAN_DAYS * 86400:
+            print(f"{PLAN} {name}: last plan run {int(age(last.get('start')) // 3600)} h ago, next after {PLAN_DAYS} days")
+            continue
+        if last and mark.get("run") == last.get("run") and mark.get("fp") == FINGERPRINT.get(name):
+            print(f"{PLAN} {name}: tracker unchanged since the last plan run")
             continue
         out.append(("P9", True, "", PLAN, f"plan {name} ({n} ready)", list(ACCOUNTS), name))
     return out
@@ -238,9 +356,21 @@ def main():
         if why:
             print(why)
         return 1 if why else 0
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--cooling":
+        # routine-sweep: may its leftover start? stdin = `tracker next --json` of that routine
+        # exit 1 only for "cools"; any failure here is exit 2, so the sweep starts as before
+        try:
+            cf = Path(sys.argv[3]) if len(sys.argv) == 4 else CONF_DIR / f"{sys.argv[2]}.conf"
+            why = cooling(sys.argv[2], json.load(sys.stdin), ledger(), conf(cf).get("CODE_REPO") if cf.exists() else None)
+        except Exception as e:   # allow-failopen: a check that cannot answer must not hold the leftover back
+            print(f"cooling check failed: {e!r}")
+            return 2
+        if why:
+            print(why)
+        return 1 if why else 0
     dry = sys.argv[1:] == ["--dry-run"]
     if sys.argv[1:] and not dry:
-        print("usage: routine-dispatch [--dry-run | --account-out <main|alt|alt2>]", file=sys.stderr)
+        print("usage: routine-dispatch [--dry-run | --account-out <main|alt|alt2> | --cooling <name> [<conf>]]", file=sys.stderr)
         return 64
     # End the runs that finished since routine-sweep's last hourly close, so their slot and account count as free.
     try:
@@ -265,22 +395,23 @@ def main():
             print(f"{name}: a run is live")
             continue
         try:
-            r = ready(name)
+            r = ready(name, rows, v.get("CODE_REPO"))
         except (subprocess.TimeoutExpired, ValueError) as e:
             print(f"{name}: tracker next unreadable ({e})")
             continue
         if r:
             allowed = [a for a in (v.get("PROFILE") or ",".join(ACCOUNTS)).split(",") if a]
-            cands.append((r[0], name != "agent-setup", r[1], name, r[2], allowed, ""))
+            cands.append((r[0], name != "agent-setup", r[1], name, r[2], allowed, "", v.get("REPO")))
         else:
             print(f"{name}: no ready row")
     cands.sort()
+    plans = plan_cands(sorted(READY_COUNT), rows)   # every tick: it also records the tracker state after a plan run ends
     if PLAN not in busy_routines:
-        cands += plan_cands(sorted(READY_COUNT))[:1]   # one plan run at a time
+        cands += [(*c, conf(CONF_DIR / f"{PLAN}.conf").get("REPO")) for c in plans[:1]]   # one plan run at a time
     print(f"slots free {slots}, accounts free {accounts or 'none'}; "
           + "; ".join(f"{a}: {w}" for a, w in free.items() if w))
     all_out_notice(free, [f"{c[3]} {c[4]}" for c in cands if not c[6]])
-    for prio, _, _, name, task, allowed, arg in cands:
+    for prio, _, _, name, task, allowed, arg, repo in cands:
         if slots <= 0:
             print(f"{name}: {task} {prio} waits, no free slot")
             continue
@@ -291,14 +422,16 @@ def main():
         if dry:
             print(f"would start {name} on {acct} for {task} {prio}")
         else:
+            # 2026-12-16: GitHub refused every push for hours while runs did the work. The canary probes once per 10 min.
+            refused = conf(CONF_DIR / f"{name}.conf").get("PUSH_CHECK") != "0" and github_refused(name, repo)
+            if refused:
+                print(f"{name}: {task} {prio} waits, GitHub refuses pushes ({refused})")
+                continue
             print(f"start {name} on {acct} for {task} {prio}")
             rc = subprocess.run([START, name], env=dict(os.environ, DISPATCH_PROFILE=acct, DISPATCH_ARG=arg)).returncode
             if rc:
                 print(f"{name}: claude-routine exit {rc}")
                 continue
-            if arg:
-                STATE.mkdir(parents=True, exist_ok=True)
-                (STATE / f"dispatch-plan-{arg}-{datetime.date.today().isoformat()}").touch()
         accounts.remove(acct)
         slots -= 1
     return 0

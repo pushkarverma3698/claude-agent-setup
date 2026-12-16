@@ -1,0 +1,48 @@
+#!/bin/bash
+# gh-push-canary [--routine NAME --project REPO]   (claude-routine and routine-dispatch, before a run starts)
+# Can this host push to GitHub? Asked before a run spends tokens: 2026-12-16 an unverified account email made GitHub refuse
+# every push from 00:18 UTC, and six runs did their work (24M ledger tokens) and landed no PR.
+# Asks gh-push-probe (one word: ok | email_unverified | denied | no_token | error; exit 0 only for ok) and keeps the answer
+# 10 min per user, so routine-dispatch's 10-min tick probes at most once. Prints the word.
+# Exit 0: ok, or gh-push-probe is not installed (runs start as before). Exit 2: no run.
+# With --routine, a refusal writes one ledger row `blocked:github` (no tokens, why = the word) per routine per UTC hour.
+# No Telegram: claude-auth-check reports GitHub once a day.
+# Env (tests): GH_PUSH_PROBE, GH_PUSH_CACHE_DIR, GH_PUSH_TTL (seconds).
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+set -uo pipefail
+probe=${GH_PUSH_PROBE:-/usr/local/bin/gh-push-probe}
+dir=${GH_PUSH_CACHE_DIR:-$HOME/.cache/claude-routine}
+ttl=${GH_PUSH_TTL:-600}
+routine="" project=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --routine) routine=${2:-}; shift 2 ;;
+    --project) project=${2:-}; shift 2 ;;
+    *) echo "usage: gh-push-canary [--routine NAME --project REPO]" >&2; exit 64 ;;
+  esac
+done
+# allow-failopen: gh-push-probe is installed on its own; until it is, runs start as they did before this check
+[ -e "$probe" ] || { echo no-probe; exit 0; }
+mkdir -p "$dir"
+cache="$dir/gh-push-probe-$(id -un)"
+mt=$(stat -c %Y "$cache" 2>/dev/null || stat -f %m "$cache" 2>/dev/null || echo 0)
+if [ -s "$cache" ] && [ $(( $(date +%s) - mt )) -lt "$ttl" ]; then
+  word=$(head -n 1 "$cache")
+else
+  prc=0; word=$(timeout 30 "$probe" 2>/dev/null) || prc=$?
+  word=$(printf '%s\n' "$word" | head -n 1 | tr -cd 'a-z_')
+  { [ "$word" = ok ] && [ $prc != 0 ]; } && word=error   # the contract: ok only with exit 0
+  [ -n "$word" ] || word=error
+  printf '%s\n' "$word" >"$cache.$$" && mv "$cache.$$" "$cache"
+fi
+echo "$word"
+[ "$word" != ok ] || exit 0
+if [ -n "$routine" ]; then
+  m="$dir/$routine.github-$(date -u +%Y-%m-%dT%H)"
+  if [ ! -e "$m" ]; then
+    rm -f "$dir/$routine.github-"*; : >"$m"
+    runs add --routine "$routine" --project "${project:-unknown}" --result blocked:github --why "$word" >/dev/null 2>&1 \
+      || echo "gh-push-canary: ledger not written for $routine" >&2
+  fi
+fi
+exit 2

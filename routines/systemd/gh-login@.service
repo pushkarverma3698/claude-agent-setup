@@ -1,0 +1,23 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# One instance per connection to gh-login.socket: routines/bin/gh-login, stdin and stdout are the socket.
+[Unit]
+Description=GitHub CLI sign-in for claude-agent (one connection)
+# a failed instance must not stay listed: every connection is a new one
+CollectMode=inactive-or-failed
+
+[Service]
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/gh-login
+StandardInput=socket
+StandardOutput=socket
+# stderr is the journal: account, event and reason only, never the one-time code, a token or an email.
+StandardError=journal
+# The device flow has its own 15-minute limit (GitHub's code lives that long); this ends anything stuck past it
+# plus the checks after it.
+RuntimeMaxSec=990
+# SIGTERM to the script, which ends its gh child and removes its temp dir; SIGKILL for whatever is left in the cgroup.
+KillMode=mixed
+TimeoutStopSec=10
+NoNewPrivileges=yes
