@@ -137,7 +137,8 @@ exit_if_paused() {
   local why rc=0
   why=$("${ROUTINE_SWITCH:-routine-switch}" is-off "$1" 2>&1) || rc=$?
   [ "$rc" != 0 ] || { echo "claude-routine: $1 is switched off ($why)" >&2; exit 0; }
-  [ "$rc" = 1 ] || echo "claude-routine: switch not readable (exit $rc: ${why:0:200}); running as usual" >&2
+  # 127: no routine-switch installed (a server set up before it existed) runs quietly as before
+  [ "$rc" = 1 ] || [ "$rc" = 127 ] || echo "claude-routine: switch not readable (exit $rc: ${why:0:200}); running as usual" >&2
 }
 if [ $# -eq 1 ]; then
   [ -f "$D/$1.conf" ] || { echo "claude-routine: no routine $1 in $D" >&2; exit 64; }
