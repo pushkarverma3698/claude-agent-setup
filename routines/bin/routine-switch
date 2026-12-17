@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""routine-switch: switch scheduled routines off and on, or focus every slot on one routine, at runtime (T-190).
+
+  routine-switch [--json] list                       one row per /etc/claude-routines/<name>.conf
+  routine-switch off | on            [--by WHO]      every routine off / everything back on (also ends focus and pauses)
+  routine-switch pause | resume NAME [--by WHO]      one routine
+  routine-switch focus TARGET [--for 8h] [--by WHO]  TARGET: routine, repo (CODE_REPO or REPO) or a routine-name prefix
+  routine-switch unfocus             [--by WHO]
+  routine-switch is-off NAME         exit 0 and the reason when the switch holds NAME off, 1 when not (claude-routine,
+                                     routine-sweep); any other exit = unreadable, callers run as before
+  routine-switch paused              the names the switch holds off, one per line (routine-dispatch)
+  routine-switch expire              end a focus whose time ran out: audit line and one Telegram (routine-dispatch, each tick)
+  routine-switch serve               one JSON request on stdin, one JSON answer on stdout (routine-switch@.service,
+                                     /run/routine-switch.sock, the FounderOS bot's /routines and /focus)
+
+Why a runtime file: routine-autodeploy rewrites /etc/claude-routines from the scripts repo every 5 min, so PAUSED=1 in a
+conf can only change through a PR. The switch lives in $SWITCH_FILE (/var/lib/claude-routines/switch.json):
+  {"off": {by,at} | null, "paused": {name: {by,at}}, "focus": {target, routines, until, by, at} | null}
+A routine's state, first match wins: conf (PAUSED=1 in its conf) · off · focused (in the focus) · paused · kept (a health
+routine during a focus: FOCUS_KEEP in routines.env, default supervisor and verify-after-deploy) · focus-paused · on.
+A focus past its `until` counts as gone at once; `expire` only records it. Nothing here stops a run in progress: the
+switch is read when a run starts, so a live run finishes and nothing new starts.
+Every change appends {at, by, op, ...changed} to $SWITCH_AUDIT (switch-audit.jsonl) and one journal line.
+Test overrides: SWITCH_FILE, SWITCH_AUDIT, SWITCH_CONF_DIR, RUNS_FILE, SWITCH_TRACKER, SWITCH_SYSTEMCTL, SWITCH_NOTIFY.
+Written by setup-claude-routines on the founder's laptop; edit it there.
+"""
+import concurrent.futures, datetime, fcntl, json, os, re, subprocess, sys
+
+CONF_DIR = os.environ.get("SWITCH_CONF_DIR") or "/etc/claude-routines"
+STATE = os.environ.get("SWITCH_FILE") or "/var/lib/claude-routines/switch.json"
+AUDIT = os.environ.get("SWITCH_AUDIT") or os.path.join(os.path.dirname(STATE), "switch-audit.jsonl")
+LEDGER = os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl"
+TRACKER = os.environ.get("SWITCH_TRACKER") or "tracker"
+SYSTEMCTL = os.environ.get("SWITCH_SYSTEMCTL") or "systemctl"
+NOTIFY = os.environ.get("SWITCH_NOTIFY") or "claude-notify"
+KEEP_DEFAULT = ("supervisor", "verify-after-deploy")
+MAX_FOR = 7 * 86400
+DEFAULT_FOR = 8 * 3600
+LIVE_MAX = 6 * 3600          # routine-dispatch's live-run window
+MAXLINE = 8192
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+OFF_STATES = ("off", "paused", "focus-paused")
+
+
+class Refused(Exception):
+    """A request we answer with a reason, never a traceback."""
+    def __init__(self, reason, **extra):
+        super().__init__(reason)
+        self.reason, self.extra = reason, extra
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_ts(s):
+    try:
+        t = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def parse_for(s):
+    """'90m', '8h', '2d' -> seconds; refuses anything else or more than 7 days."""
+    m = re.fullmatch(r"\s*(\d{1,4})\s*([mhd])\s*", str(s or "").lower())
+    if not m or int(m.group(1)) == 0:
+        raise Refused("bad_duration")
+    sec = int(m.group(1)) * {"m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    if sec > MAX_FOR:
+        raise Refused("bad_duration")
+    return sec
+
+
+# ── state ────────────────────────────────────────────────────────────────────────────────────
+
+def empty():
+    return {"off": None, "paused": {}, "focus": None}
+
+
+def load():
+    """The switch file; missing = nothing switched. A broken file raises: callers decide (is-off fails open)."""
+    try:
+        with open(STATE) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return empty()
+    if not isinstance(d, dict):
+        raise ValueError("switch file is not an object")
+    out = empty()
+    out["off"] = d.get("off") if isinstance(d.get("off"), dict) else None
+    out["paused"] = {k: v for k, v in (d.get("paused") or {}).items() if NAME_RE.match(k) and isinstance(v, dict)}
+    f = d.get("focus")
+    out["focus"] = f if isinstance(f, dict) and isinstance(f.get("routines"), list) else None
+    return out
+
+
+def focus_live(st, at=None):
+    f = st.get("focus")
+    if not f:
+        return None
+    until = parse_ts(f.get("until")) if f.get("until") else None
+    return f if until is None or until > (at or now()) else None
+
+
+def save(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = "%s.new-%d" % (STATE, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.rename(tmp, STATE)
+
+
+class Locked:
+    """flock on <switch file>.lock for one read-modify-write."""
+    def __enter__(self):
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        self.fd = os.open(STATE + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_):
+        os.close(self.fd)
+
+
+# ── confs ────────────────────────────────────────────────────────────────────────────────────
+
+CONF_KEYS = ("REPO", "CODE_REPO", "TRACKER_REPO", "PAUSED", "DISPATCH", "PROFILE")
+
+
+def confs():
+    """{name: {key: value}} for every conf, read by bash so quoting and comments work as in claude-routine."""
+    out = {}
+    try:
+        names = sorted(f[:-5] for f in os.listdir(CONF_DIR) if f.endswith(".conf") and NAME_RE.match(f[:-5]))
+    except FileNotFoundError:
+        return out
+    for n in names:
+        p = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; for k in ' + " ".join(CONF_KEYS)
+                            + '; do printf "%s=%s\\n" "$k" "${!k:-}"; done', "_", os.path.join(CONF_DIR, n + ".conf")],
+                           capture_output=True, text=True)
+        out[n] = dict(line.split("=", 1) for line in p.stdout.splitlines() if "=" in line)
+    return out
+
+
+def keep_list():
+    """FOCUS_KEEP from routines.env (space or comma list), else the default health routines."""
+    p = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; printf "%s" "${FOCUS_KEEP-__unset__}"', "_",
+                        os.path.join(CONF_DIR, "routines.env")], capture_output=True, text=True)
+    v = p.stdout
+    if v == "__unset__" or p.returncode != 0:
+        return set(KEEP_DEFAULT)
+    return {x for x in re.split(r"[\s,]+", v) if x}
+
+
+def state_of(name, st, conf=None, keep=None, at=None):
+    """(state, why) for one routine; see the header for the order."""
+    if conf and conf.get("PAUSED") == "1":
+        return "conf", "PAUSED=1 in its conf"
+    if st.get("off"):
+        return "off", "all routines switched off by %s at %s" % (st["off"].get("by", "?"), st["off"].get("at", "?"))
+    f = focus_live(st, at)
+    if f and name in f.get("routines", []):
+        return "focused", "focus on %s" % f.get("target")
+    if name in st.get("paused", {}):
+        p = st["paused"][name]
+        return "paused", "paused by %s at %s" % (p.get("by", "?"), p.get("at", "?"))
+    if f:
+        if name in (keep if keep is not None else keep_list()):
+            return "kept", "health routine, runs during the focus on %s" % f.get("target")
+        return "focus-paused", "focus on %s until %s" % (f.get("target"), f.get("until") or "focus off")
+    return "on", ""
+
+
+def resolve(target, cs):
+    """Routine names TARGET means: a routine, a CODE_REPO (owner/repo or repo), a REPO of a tracker routine, a tracker
+    repo, or a routine-name prefix ('oplify' = oplify-*). First rule with a match wins. Case does not matter."""
+    t = target.strip().lower().rstrip("/")
+    if not t:
+        return []
+    if t in cs:
+        return [t]
+    tail = lambda s: (s or "").lower().rsplit("/", 1)[-1]
+    rules = (
+        lambda n, c: (c.get("CODE_REPO") or "").lower() == t or tail(c.get("CODE_REPO")) == t,
+        lambda n, c: bool(c.get("TRACKER_REPO")) and (c.get("REPO") or "").lower() == t,
+        lambda n, c: tail(c.get("TRACKER_REPO")) == t,
+        lambda n, c: n.startswith(t + "-"),
+    )
+    for rule in rules:
+        hit = sorted(n for n, c in cs.items() if rule(n, c))
+        if hit:
+            return hit
+    return []
+
+
+# ── list ─────────────────────────────────────────────────────────────────────────────────────
+
+def ledger_rows():
+    try:
+        with open(LEDGER, errors="replace") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    rows = []
+    for line in lines[-5000:]:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            rows.append(r)
+    return rows
+
+
+def next_run(name):
+    """ISO time of the routine's timer's next firing, or None (timer off or unknown)."""
+    try:
+        p = subprocess.run([SYSTEMCTL, "show", "claude-routine@%s.timer" % name, "-p", "NextElapseUSecRealtime",
+                            "-p", "ActiveState"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: the list shows "-" for the next run
+        return None
+    v = dict(line.split("=", 1) for line in p.stdout.splitlines() if "=" in line)
+    raw = (v.get("NextElapseUSecRealtime") or "").split()
+    if v.get("ActiveState") != "active" or len(raw) < 3 or raw[-1] != "UTC":
+        return None
+    try:
+        t = datetime.datetime.strptime(" ".join(raw[1:3]), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    return iso(t.replace(tzinfo=datetime.timezone.utc))
+
+
+def ready_rows(name):
+    """Ready tracker rows (new + leftover) by `tracker next --json`, or None when it cannot say."""
+    try:
+        p = subprocess.run([TRACKER, "next", "--json", "--project", name], capture_output=True, text=True, timeout=40)
+        d = json.loads(p.stdout) if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):   # allow-failopen: the list shows "?" for ready rows
+        return None
+    return len(d.get("new") or []) + len(d.get("leftover") or []) if isinstance(d, dict) else None
+
+
+def listing(st, cs, keep, with_ready=True):
+    rows = ledger_rows()
+    at = now()
+    live = {r.get("routine") for r in rows if not r.get("end") and not r.get("result")
+            and (at - (parse_ts(r.get("start")) or at)).total_seconds() < LIVE_MAX}
+    last = {}
+    for r in rows:
+        if r.get("result") and r.get("routine"):
+            last[r["routine"]] = r
+    ready = {}
+    if with_ready:
+        names = [n for n, c in cs.items() if c.get("TRACKER_REPO")]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            ready = dict(zip(names, ex.map(ready_rows, names)))
+    out = []
+    for n, c in cs.items():
+        state, why = state_of(n, st, c, keep, at)
+        lr = last.get(n) or {}
+        dispatch = c.get("DISPATCH") in ("1", "arg")
+        out.append({"name": n, "state": state, "why": why, "dispatch": dispatch,
+                    "next": None if dispatch else next_run(n), "running": n in live,
+                    "last": {"result": lr.get("result"), "end": lr.get("end"), "why": (lr.get("why") or "")[:160]} if lr else None,
+                    "ready": ready.get(n) if c.get("TRACKER_REPO") else None,
+                    "repo": c.get("CODE_REPO") or c.get("REPO") or ""})
+    return out
+
+
+def summary(st):
+    f = focus_live(st)
+    return {"off": st.get("off"), "focus": f, "paused": sorted(st.get("paused", {}))}
+
+
+# ── changes ──────────────────────────────────────────────────────────────────────────────────
+
+def audit(by, op, changed, **extra):
+    line = dict({"at": iso(now()), "by": by, "op": op, "changed": changed}, **extra)
+    try:
+        with open(AUDIT, "a") as f:
+            f.write(json.dumps(line) + "\n")
+    except OSError as e:   # allow-failopen: the journal line below still records the switch
+        sys.stderr.write("routine-switch: audit not written (%s)\n" % e)
+    subprocess.run(["logger", "-t", "routine-switch", json.dumps(line)[:900]], capture_output=True)
+
+
+def change(op, by, name=None, target=None, seconds=None):
+    """Apply one switch under the lock. Returns {op, changed: [[name, before, after]], focus?}."""
+    cs = confs()
+    keep = keep_list()
+    with Locked():
+        st = load()
+        before = {n: state_of(n, st, c, keep)[0] for n, c in cs.items()}
+        stamp = {"by": by, "at": iso(now())}
+        extra = {}
+        if op == "off":
+            st["off"] = stamp
+        elif op == "on":
+            st = empty()
+        elif op in ("pause", "resume"):
+            if name not in cs:
+                raise Refused("unknown_routine", name=name)
+            if op == "pause":
+                st["paused"][name] = stamp
+            elif st.get("off"):
+                raise Refused("all_off")
+            else:
+                st["paused"].pop(name, None)
+        elif op == "focus":
+            hit = resolve(target, cs)
+            if not hit:
+                raise Refused("unknown_target", target=target, routines=sorted(cs))
+            until = iso(now() + datetime.timedelta(seconds=seconds)) if seconds else None
+            st["focus"] = dict(stamp, target=target, routines=hit, until=until)
+            extra = {"target": target, "routines": hit, "until": until}
+        elif op == "unfocus":
+            st["focus"] = None
+        else:
+            raise Refused("bad_request")
+        if st.get("focus") and not focus_live(st):
+            st["focus"] = None
+        save(st)
+        after = {n: state_of(n, st, c, keep)[0] for n, c in cs.items()}
+    changed = [[n, before[n], after[n]] for n in cs if before[n] != after[n]]
+    audit(by, op, changed, **({"name": name} if name else {}), **extra)
+    return dict({"op": op, "changed": changed}, **extra)
+
+
+def expire():
+    """End a focus past its `until`: audit line and one Telegram. Silent when there is none."""
+    with Locked():
+        st = load()
+        f = st.get("focus")
+        if not f or focus_live(st):
+            return None
+        st["focus"] = None
+        save(st)
+    audit("timer", "expire", [], target=f.get("target"), routines=f.get("routines"), until=f.get("until"))
+    msg = ("Routines — nothing needed from you.\nFocus on %s ended (%s): every routine is back to how it was before it."
+           % (f.get("target"), f.get("until")))
+    try:
+        subprocess.run([NOTIFY, msg], capture_output=True, timeout=120, env=dict(os.environ, CLAUDE_NOTIFY_SRC="runner:routine-switch"))
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: the audit line and the journal record the end
+        pass
+    return f
+
+
+# ── socket ───────────────────────────────────────────────────────────────────────────────────
+
+WHO_RE = re.compile(r"^[A-Za-z0-9 _.:@-]{1,64}$")
+
+
+def handle(req):
+    """One request -> one answer. by: who asked (the bot passes 'telegram:<user id>')."""
+    if not isinstance(req, dict) or not isinstance(req.get("op"), str):
+        raise Refused("bad_request")
+    op, by = req["op"], req.get("by") or "socket"
+    if not isinstance(by, str) or not WHO_RE.match(by):
+        raise Refused("bad_request")
+    if op == "list":
+        cs = confs()
+        st = load()
+        return {"ok": True, "event": "list", "switch": summary(st), "routines": listing(st, cs, keep_list())}
+    if op in ("off", "on", "unfocus"):
+        r = change(op, by)
+    elif op in ("pause", "resume"):
+        name = req.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            raise Refused("bad_request")
+        r = change(op, by, name=name)
+    elif op == "focus":
+        target = req.get("target")
+        if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,100}", target):
+            raise Refused("bad_request")
+        r = change(op, by, target=target, seconds=parse_for(req.get("for") or "8h"))
+    else:
+        raise Refused("bad_request")
+    return dict({"ok": True, "event": "changed", "switch": summary(load())}, **r)
+
+
+def serve():
+    data = b""
+    while b"\n" not in data and len(data) <= MAXLINE:
+        chunk = os.read(0, 4096)
+        if not chunk:
+            break
+        data += chunk
+    try:
+        line = data.split(b"\n", 1)[0]
+        if len(line) > MAXLINE:
+            raise Refused("bad_request")
+        try:
+            req = json.loads(line.decode("utf-8"))
+        except ValueError:
+            raise Refused("bad_request")
+        ans = handle(req)
+    except Refused as e:
+        ans = dict({"ok": False, "event": "failed", "reason": e.reason}, **e.extra)
+    except Exception as e:  # never print a traceback to the socket
+        sys.stderr.write("routine-switch: serve error %r\n" % (e,))
+        ans = {"ok": False, "event": "failed", "reason": "unavailable"}
+    out = (json.dumps(ans) + "\n").encode()
+    while out:
+        out = out[os.write(1, out):]
+    return 0
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────────────────────
+
+def who_default():
+    return os.environ.get("SUDO_USER") or os.environ.get("USER") or "cli"
+
+
+def print_list(rows):
+    for r in rows:
+        nxt = "dispatch" if r["dispatch"] else (r["next"] or "-")
+        last = r["last"]["result"] if r["last"] else "-"
+        ready = "-" if r["ready"] is None else r["ready"]
+        print("%-22s %-13s next=%-22s last=%-18s %s ready=%s%s" % (r["name"], r["state"], nxt, last,
+              "RUNNING" if r["running"] else "idle", ready, ("  (" + r["why"] + ")") if r["why"] else ""))
+
+
+def main(argv):
+    as_json = "--json" in argv
+    argv = [a for a in argv if a != "--json"]
+    by = who_default()
+    if "--by" in argv:
+        i = argv.index("--by")
+        by = argv[i + 1] if i + 1 < len(argv) else by
+        del argv[i:i + 2]
+    seconds = DEFAULT_FOR
+    if "--for" in argv:
+        i = argv.index("--for")
+        try:
+            seconds = parse_for(argv[i + 1] if i + 1 < len(argv) else "")
+        except Refused:
+            print("routine-switch: --for takes 90m, 8h or 2d (at most 7d)", file=sys.stderr)
+            return 64
+        del argv[i:i + 2]
+    cmd, args = (argv[0], argv[1:]) if argv else ("list", [])
+    try:
+        if cmd == "serve":
+            return serve()
+        if cmd == "is-off":
+            if len(args) != 1:
+                return 64
+            try:
+                state, why = state_of(args[0], load())
+            except (OSError, ValueError) as e:
+                print("routine-switch: switch file unreadable (%s)" % e, file=sys.stderr)
+                return 2
+            if state in OFF_STATES:
+                print(why)
+                return 0
+            return 1
+        if cmd == "paused":
+            st = load()
+            for n in confs():
+                if state_of(n, st)[0] in OFF_STATES:
+                    print(n)
+            return 0
+        if cmd == "expire":
+            f = expire()
+            if f:
+                print("focus on %s ended (until %s)" % (f.get("target"), f.get("until")))
+            return 0
+        if cmd == "list":
+            cs, st = confs(), load()
+            rows = listing(st, cs, keep_list())
+            if as_json:
+                print(json.dumps({"switch": summary(st), "routines": rows}, indent=1))
+            else:
+                print_list(rows)
+            return 0
+        if cmd in ("off", "on", "unfocus") and not args:
+            r = change(cmd, by)
+        elif cmd in ("pause", "resume") and len(args) == 1:
+            r = change(cmd, by, name=args[0])
+        elif cmd == "focus" and len(args) == 1:
+            r = change(cmd, by, target=args[0], seconds=seconds)
+        else:
+            print(__doc__.split("\n\n")[0], file=sys.stderr)
+            return 64
+    except Refused as e:
+        print("routine-switch: %s %s" % (e.reason, json.dumps(e.extra) if e.extra else ""), file=sys.stderr)
+        return 3
+    if as_json:
+        print(json.dumps(r))
+    else:
+        for n, b, a in r["changed"]:
+            print("%s: %s -> %s" % (n, b, a))
+        if not r["changed"]:
+            print("nothing changed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

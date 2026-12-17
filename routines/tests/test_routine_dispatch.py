@@ -39,7 +39,9 @@ class Dispatch(unittest.TestCase):
                         DISPATCH_HOME=str(t / "home"), DISPATCH_TRACKER=str(t / "tracker"),
                         DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", DISPATCH_RUNS="true", DISPATCH_STATE=str(t / "state"), DISPATCH_NOTIFY=str(t / "notify"), FAKE_NEXT=str(t / "next"),
                         FAKE_STARTS=str(t / "starts"), FAKE_SENT=str(t / "sent"), DISPATCH_PROC=str(t / "proc"),
-                        DISPATCH_CANARY=str(t / "canary"), DISPATCH_GH=str(t / "gh"))
+                        DISPATCH_CANARY=str(t / "canary"), DISPATCH_GH=str(t / "gh"),
+                        DISPATCH_SWITCH=str(DISPATCH.parent / "routine-switch"), SWITCH_FILE=str(t / "switch.json"),
+                        SWITCH_CONF_DIR=str(t / "conf"), SWITCH_NOTIFY=str(t / "notify"))
 
     def routine(self, name, prio=None, updated="2026-12-01T00:00Z", dispatch=1, profile="main,alt,alt2"):
         (self.t / "conf" / f"{name}.conf").write_text(
@@ -112,6 +114,28 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("main: limit hit", r.stderr)
         self.assertIn("alt: failed:auth", r.stderr)
+
+    def test_switched_off_routine_is_not_started(self):
+        """T-190: a routine the runtime switch holds off (Pause, /routines off, /focus elsewhere) gets no run."""
+        self.routine("a", "P0")
+        self.routine("b", "P1")
+        (self.t / "switch.json").write_text(json.dumps({"paused": {"a": {"by": "t", "at": iso(1)}}}))
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["b main"], out)
+        self.assertIn("a: switched off (routine-switch)", out)
+        (self.t / "switch.json").write_text(json.dumps({"focus": {"target": "a", "routines": ["a"], "until": None}}))
+        (self.t / "starts").unlink()
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main"], out)
+
+    def test_expired_focus_ends_with_one_telegram(self):
+        self.routine("a", "P0")
+        self.routine("b", "P1")
+        (self.t / "switch.json").write_text(json.dumps({"focus": {"target": "a", "routines": ["a"], "until": iso(1)}}))
+        starts, out = self.run_dispatch()
+        self.assertEqual(sorted(starts), ["a main", "b alt"], out)
+        self.assertIn("Focus on a ended", (self.t / "sent").read_text())
+        self.assertIsNone(json.loads((self.t / "switch.json").read_text())["focus"])
 
     def test_no_ready_row_no_session(self):
         self.routine("a")

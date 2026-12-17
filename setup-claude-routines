@@ -79,6 +79,10 @@
 #     gh-login.socket                   /run/gh-login.sock (group users, 0660): the jobs bot's /github, same shape;
 #                                       gh-login@.service runs routines/bin/gh-login as claude-agent (GitHub device flow,
 #                                       push check through routines/bin/gh-push-probe)
+#     routine-switch.socket             /run/routine-switch.sock (group users, 0660): the jobs bot's /routines and /focus, same
+#                                       shape; routine-switch@.service runs routines/bin/routine-switch serve as claude-agent
+#                                       (runtime switch in /var/lib/claude-routines/switch.json, read by claude-routine,
+#                                       routine-dispatch and routine-sweep; T-190)
 #     agent-bot.service                 only with AGENT_BOT=1 in routines.env: routines/bin/agent-bot, the Telegram bot for /login,
 #                                       /status and decision cards on a server with no FounderOS jobs bot (T-159); with it
 #                                       decision-bridge.timer (every minute) feeds the cards. Off otherwise.
@@ -267,6 +271,7 @@ done
 # A changed socket unit only takes effect on a restart of the socket; remember that before the copy below overwrites it.
 sock_changed=0; cmp -s "$r/systemd/claude-login.socket" /etc/systemd/system/claude-login.socket || sock_changed=1
 ghsock_changed=0; cmp -s "$r/systemd/gh-login.socket" /etc/systemd/system/gh-login.socket || ghsock_changed=1
+rssock_changed=0; cmp -s "$r/systemd/routine-switch.socket" /etc/systemd/system/routine-switch.socket || rssock_changed=1
 for f in "$r"/systemd/*; do put 644 "/etc/systemd/system/$(basename "$f")" "$f"; done
 [ ! -d /etc/needrestart/conf.d ] || put 644 /etc/needrestart/conf.d/claude.conf "$r/needrestart/claude.conf"   # never restart claude-* units
 # Retired 2026-10-31: the nightly claude-bgd-update restart. The wrapper lets the daemon upgrade itself in
@@ -374,6 +379,13 @@ if [ "$ghsock_changed" = 1 ] && systemctl is-active -q gh-login.socket; then
   systemctl restart gh-login.socket; echo "  gh-login.socket restarted (unit changed)"
 else
   systemctl start gh-login.socket; echo "  gh-login.socket listening"
+fi
+# The routine switch socket for the jobs bot's /routines and /focus (routines/bin/routine-switch serve; T-190).
+systemctl enable routine-switch.socket >/dev/null 2>&1
+if [ "$rssock_changed" = 1 ] && systemctl is-active -q routine-switch.socket; then
+  systemctl restart routine-switch.socket; echo "  routine-switch.socket restarted (unit changed)"
+else
+  systemctl start routine-switch.socket; echo "  routine-switch.socket listening"
 fi
 # agent-bot (T-159): the Telegram half of /login and the decision cards for a server with no FounderOS jobs bot, plus
 # decision-bridge every minute to feed it. Only with AGENT_BOT=1 in routines.env: two programs polling one bot token take
