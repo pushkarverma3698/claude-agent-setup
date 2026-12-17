@@ -116,6 +116,18 @@ class Ledger(unittest.TestCase):
                 self.assertEqual(row["result"], want.strip())
                 self.assertIsNotNone(row["end"])
 
+    def test_expired_login_message_is_a_login_block_not_needs_you(self):
+        # T-142: the CLI says "Login reached its time limit"; it was read as needs-you, so the dispatcher never
+        # benched the account and started a dead run on it every 40 min (47 runs, 2026-12-12..14)
+        for i, (want, job) in enumerate({
+                "blocked:login": dict(state="blocked", needs="Login reached its time limit"),
+                "failed:auth": dict(state="failed", detail="Login reached its time limit"),
+                "blocked:needs-you": dict(state="blocked", needs="pick a time limit for the refund window"),
+                "blocked:approval": dict(state="blocked", needs="is login required for guest checkout? need your decision"),
+        }.items()):
+            with self.subTest(want):
+                self.assertEqual(self.result_of(f"t142-{i}", **job)["result"], want)
+
     def test_row_carries_tokens_model_tasks_and_prs(self):
         row = self.result_of("b1", state="done", prs=[1], cmds=["cd /w && tracker claim T-91 --project p", "tracker beat T-91"])
         self.assertEqual((row["tokens_in"], row["tokens_out"]), (200, 10))   # lead once + one subagent message
