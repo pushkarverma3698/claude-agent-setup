@@ -86,6 +86,16 @@ fresh a6; echo "$LEFT" >"$FAKE/next.json"; cool_row 60; sweep
 fresh a7; echo "$LEFT" >"$FAKE/next.json"; cool_row 780; sweep
 [ "$RC" = 0 ] && [ "$(lines started '^proj$')" = 1 ] && ok "blocked 13 h ago: restarted" || bad "cooled too long: rc=$RC out=$(cat "$FAKE/out")"
 
+# 1e. the runtime switch (T-190): a routine held off by routine-switch keeps its leftovers waiting; switched on again, it starts
+fresh a8; echo "$LEFT" >"$FAKE/next.json"; mkdir -p "$FAKE/sw"
+printf '{"paused":{"proj":{"by":"telegram:1","at":"2026-12-17T00:00:00Z"}}}' >"$FAKE/sw/switch.json"
+ROUTINE_SWITCH="$HERE/../bin/routine-switch" SWITCH_FILE="$FAKE/sw/switch.json" SWITCH_CONF_DIR="$FAKE/conf" sweep
+[ "$RC" = 0 ] && [ ! -e "$FAKE/started" ] && grep -q 'skip proj: switched off (paused by telegram:1' "$FAKE/out" \
+  && ok "switched off: leftovers wait, says why" || bad "switch: rc=$RC out=$(cat "$FAKE/out")"
+echo '{}' >"$FAKE/sw/switch.json"
+ROUTINE_SWITCH="$HERE/../bin/routine-switch" SWITCH_FILE="$FAKE/sw/switch.json" SWITCH_CONF_DIR="$FAKE/conf" sweep
+[ "$RC" = 0 ] && [ "$(lines started '^proj$')" = 1 ] && ok "switched on: leftovers start" || bad "switch on: rc=$RC out=$(cat "$FAKE/out")"
+
 # 2. nothing left over (new work is the routine's own schedule) -> no start
 fresh b; sweep
 [ "$RC" = 0 ] && [ ! -e "$FAKE/started" ] && grep -q 'skip proj: no leftovers' "$FAKE/out" && ok "no leftovers, no start, says why" || bad "none: rc=$RC out=$(cat "$FAKE/out")"

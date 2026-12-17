@@ -130,8 +130,15 @@ if [ "${1:-}" = --order ]; then
 fi
 MODE= BASE= GOAL= PRECHECK= PUSH_CHECK=
 # PAUSED=1 in the conf: the routine stays defined but does nothing, even on a manual `systemctl start`.
+# The runtime switch (routine-switch: /routines off, Pause, /focus from Telegram) holds it off the same way. Exit 1 = on;
+# any other answer (switch file unreadable, script missing) runs as before, so a broken switch never stops the routines.
 exit_if_paused() {
   [ "${PAUSED:-0}" != 1 ] || { echo "claude-routine: $1 is paused (PAUSED=1)" >&2; exit 0; }
+  local why rc=0
+  why=$("${ROUTINE_SWITCH:-routine-switch}" is-off "$1" 2>&1) || rc=$?
+  [ "$rc" != 0 ] || { echo "claude-routine: $1 is switched off ($why)" >&2; exit 0; }
+  # 127: no routine-switch installed (a server set up before it existed) runs quietly as before
+  [ "$rc" = 1 ] || [ "$rc" = 127 ] || echo "claude-routine: switch not readable (exit $rc: ${why:0:200}); running as usual" >&2
 }
 if [ $# -eq 1 ]; then
   [ -f "$D/$1.conf" ] || { echo "claude-routine: no routine $1 in $D" >&2; exit 64; }
