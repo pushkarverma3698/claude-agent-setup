@@ -48,7 +48,8 @@ REREAD, RECHECK_PR = 48 * 3600, 7 * 86400
 TASK = re.compile(r"\btracker\s+(?:claim|beat|done|block)\s+(?:--[\w-]+(?:=|\s+)\S+\s+)*(T-\d+)")
 CHANGE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+(?:commit|push)\b|"
                     r"\btracker\s+(?:add|note|claim|beat|done|block|unblock|release|park|cancel|reopen|set)\b")
-LOGIN_ENDED = r"login (?:has )?(?:reached|expired|ended)"   # "Login reached its time limit" ran 49 dead starts as needs-you (2026-12-14)
+LOGIN_ENDED = (r"login (?:has )?(?:reached|expired|ended)"   # "Login reached its time limit" ran 49 dead starts as needs-you (2026-12-14)
+               r"|disabled claude subscription access")   # org turned off subscription use: 26 runs read as access (T-116)
 BLOCKED = (("login", r"/login|sign.?in|oauth|" + LOGIN_ENDED), ("limit", r"usage limit|session limit|weekly limit|hit your"),
            ("access", r"sudo|permission|access|token|secret|credential|api key|\.env"),
            ("approval", r"approv|decid|decision|confirm|release ok|review"))
