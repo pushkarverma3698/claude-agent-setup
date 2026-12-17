@@ -1015,7 +1015,7 @@ class TaskContext(Sandbox):
         self.assertEqual(r.stdout.splitlines()[0], "added T-102: Idea (Blocked, not built until answered: no acceptance criteria)")
         got = self.rows()["T-102"]
         self.assertEqual(got["Status"], "Blocked")
-        self.assertTrue(got["Blocker"].startswith("needs founder: no acceptance criteria; answer with tracker unblock T-102"), got["Blocker"])
+        self.assertEqual(got["Blocker"], "needs founder: Before anyone builds \u201cIdea\u201d, what should done look like?")  # T-177: a phone card
         r = self.tracker("add", "--type", "chore", "Specd", "--notes", "GET /x returns 404 for an unknown id")
         self.assertEqual(r.stdout.splitlines()[0], "added T-103: Specd")
         self.assertEqual(self.rows()["T-103"]["Status"], "Not started")
@@ -1222,6 +1222,8 @@ class Asks(Sandbox):
         r = self.tracker("unblock", "T-101")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.rows()["T-101"]["Status"], "Building" if got["Branch"] else "Not started")  # a branch is resumed as a leftover
+        # routine-dispatch reads when it was answered: a leftover's Updated stays empty
+        self.assertRegex(self.rows()["T-101"]["Answered"], r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
 
     def test_81_reversible_is_refused_for_money_secrets_data_and_sending(self):
         for text, default in (("which refund amount?", "full"), ("pick one", "delete the old rows"), ("rotate the API key?", "yes"),
@@ -1245,6 +1247,18 @@ class Asks(Sandbox):
         self.assertRegex(got["T-101"]["Asked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
         self.assertEqual((got["T-102"]["Title"], got["T-102"]["Default"]), ("Other", ""))
         self.assertIn("if no answer in 72h: sort by date", self.log("notify.log"))
+
+    def test_82b_block_refuses_an_ask_his_phone_card_cannot_show(self):
+        """T-177, 2026-12-16: 11 of 12 founder asks never became a Telegram card (too long, a file name, no plain words)."""
+        for text in ("May I merge PR #215 now?", "Put the token in ~/.config/x/aws.env", "a " * 140):
+            self.put([row("T-101")])
+            r = self.block("--default", "keep it", "--why", "access", text=text)
+            self.assertEqual(r.returncode, 2, (text, r.stdout))
+            self.assertIn("Telegram card", r.stderr)
+            self.assertEqual(self.rows()["T-101"]["Status"], "Not started")
+        self.put([row("T-101")])
+        self.assertEqual(self.block("--default", "keep it", "--why", "access", text="Put the AWS key on the server").returncode, 0)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Blocked")
 
     def test_83_asking_again_keeps_the_clock_unless_the_default_changes(self):
         old = ago(30)
@@ -1317,7 +1331,10 @@ class Asks(Sandbox):
         r = subprocess.run([sys.executable, TRACKER, "needs", "--all", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.log("notify.log").count("---"), 1)
-        self.assertIn("proj-b T-102", self.log("notify.log"))
+        sent = self.log("notify.log")
+        self.assertIn("questions wait for you as cards in this chat", sent)   # T-177: points at the cards
+        self.assertIn("\u2022 proj-b, ", sent)
+        self.assertNotIn("Claude app", sent)
         self.put([row("T-103")])
         r = subprocess.run([sys.executable, TRACKER, "needs", "--all", "--send"], cwd=os.path.join(self.d, "cwd"), env={**self.env, **e}, capture_output=True, text=True)
         self.assertEqual((r.returncode, self.log("notify.log").count("---")), (0, 1))  # nothing waits: no message
@@ -1621,8 +1638,10 @@ class StaleBlocked(Sandbox):
             self.assertIn(f'tracker set T-101 --field "Depends on" --value "{ids}"', r.stderr)
             self.assertEqual(readf(os.path.join(self.fake, "tracker.csv"), "rb"), before)
         self.assertEqual(self.log("notify.log"), "")
-        self.put([row("T-101")], header=self.ASK)  # its own id is not a dependency
-        self.assertEqual(self.block("T-101 needs the DNS login").returncode, 0)
+        self.put([row("T-101")], header=self.ASK)  # its own id is not a dependency (T-177: but a phone card cannot show it)
+        r = self.block("T-101 needs the DNS login")
+        self.assertNotIn("Depends on", r.stderr)
+        self.assertIn("Telegram card", r.stderr)
 
     def test_108b_sync_releases_a_block_whose_tasks_are_all_done(self):
         self.other([row("T-9", status="Done")])

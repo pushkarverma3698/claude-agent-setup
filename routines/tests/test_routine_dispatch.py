@@ -307,11 +307,11 @@ class Dispatch(unittest.TestCase):
                      "routine": "account-check", "why": why})
         self.assertEqual(self.run_dispatch()[0], ["a main"])   # past 24 h: free again
 
-    def leftover(self, name, task="T-1", pr="", updated="2026-12-01T00:00Z"):
+    def leftover(self, name, task="T-1", pr="", updated="2026-12-01T00:00Z", answered=""):
         self.routine(name)
         (self.t / "next" / f"{name}.json").write_text(json.dumps(
             {"next": {"kind": "LEFTOVER", "task": task}, "new": [],
-             "leftover": [{"task": task, "priority": "P1", "updated": updated, "pr": pr, "status": "Building"}]}))
+             "leftover": [{"task": task, "priority": "P1", "updated": updated, "answered": answered, "pr": pr, "status": "Building"}]}))
 
     def test_leftover_whose_last_run_ended_blocked_cools_12_hours(self):
         """2026-12-16 audit: agent-setup re-claimed T-142 6 times; bh-client 16 runs, 179M ledger tokens on one blocker."""
@@ -335,6 +335,15 @@ class Dispatch(unittest.TestCase):
         self.leftover("a", updated=iso(30))
         self.ledger(row)
         self.assertEqual(self.run_dispatch()[0], ["a main"])
+        # a real leftover has an empty Updated; `tracker unblock` stamps Answered (2026-12-16, T-116 kept cooling after its unblock)
+        (self.t / "starts").unlink()
+        self.leftover("a", updated="", answered=iso(30))
+        self.ledger(row)
+        self.assertEqual(self.run_dispatch()[0], ["a main"])
+        (self.t / "starts").unlink(missing_ok=True)
+        self.leftover("a", updated="", answered=iso(180))   # answered before the blocked run: still cools
+        self.ledger(row)
+        self.assertEqual(self.run_dispatch()[0], [])
 
     def test_leftover_with_green_unmerged_pr_waits_for_a_merge(self):
         self.leftover("a", pr="7")
