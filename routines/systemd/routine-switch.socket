@@ -1,0 +1,15 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# The jobs bot (another user, group users) connects here for /routines and /focus: list the routines, switch them off
+# and on, focus them (routines/bin/routine-switch serve). One connection = one request.
+[Unit]
+Description=Routine switch socket (jobs bot /routines, /focus)
+
+[Socket]
+ListenStream=/run/routine-switch.sock
+SocketGroup=users
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,18 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# One instance per connection to routine-switch.socket: routines/bin/routine-switch serve, stdin and stdout are the socket.
+# Runs as claude-agent: it owns /var/lib/claude-routines (switch.json, switch-audit.jsonl) and the tracker's GitHub token.
+[Unit]
+Description=Routine switch request (one connection)
+CollectMode=inactive-or-failed
+
+[Service]
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/routine-switch serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# list reads every tracker (about 4 s each, in parallel); nothing else takes long
+RuntimeMaxSec=120
+NoNewPrivileges=yes
