@@ -119,6 +119,8 @@ class Ledger(unittest.TestCase):
     def test_row_carries_tokens_model_tasks_and_prs(self):
         row = self.result_of("b1", state="done", prs=[1], cmds=["cd /w && tracker claim T-91 --project p", "tracker beat T-91"])
         self.assertEqual((row["tokens_in"], row["tokens_out"]), (200, 10))   # lead once + one subagent message
+        self.assertEqual((row["tokens_uncached"], row["tokens_cache_write"], row["tokens_cache_read"], row["requests"]),
+                         (20, 40, 140, 2))   # tokens_in split by billing class; two model calls
         self.assertEqual(row["model"], "claude-opus-5-5")
         self.assertEqual(row["tasks"], ["T-91"])
         self.assertEqual(row["prs"], ["https://github.com/o/r/pull/1"])

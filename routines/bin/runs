@@ -15,6 +15,7 @@ Line fields (readers must ignore ones they do not know):
   arg        DISPATCH_ARG of a DISPATCH=arg routine (project-plan: the project it plans); absent otherwise
   tasks      tracker ids the run claimed, beat, finished or blocked
   tokens_in  input tokens, cache reads and writes included; tokens_out. Lead and subagents.
+  tokens_uncached, tokens_cache_write, tokens_cache_read  tokens_in split by billing class; requests  model calls
   result     null while open, else merged | pr-open | done | idle | blocked:<class> | failed:<class>
              done = no PR, but a commit, push or tracker change; idle = none of those
              blocked: login | limit | access | approval | needs-you
@@ -156,9 +157,10 @@ def transcript_facts(path):
                 continue
             u = m.get("usage")
             if isinstance(u, dict):   # one message spans several records: count it once, at its largest
-                tin = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-                old = usage.get(m.get("id"), (0, 0))
-                usage[m.get("id")] = (max(old[0], tin), max(old[1], u.get("output_tokens") or 0))
+                parts = [u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")]
+                old = usage.get(m.get("id"), (0, 0, 0, 0, 0))
+                usage[m.get("id")] = (max(old[0], sum(parts)), max(old[1], u.get("output_tokens") or 0),
+                                      *(max(o, n) for o, n in zip(old[2:], parts)))
                 if f == lead and str(m.get("model") or "").startswith("claude"):
                     model = m["model"]
             content = m.get("content")
@@ -170,6 +172,8 @@ def transcript_facts(path):
     if not usage:
         return {"last": newest}
     return {"tokens_in": sum(v[0] for v in usage.values()), "tokens_out": sum(v[1] for v in usage.values()),
+            "tokens_uncached": sum(v[2] for v in usage.values()), "tokens_cache_write": sum(v[3] for v in usage.values()),
+            "tokens_cache_read": sum(v[4] for v in usage.values()), "requests": len(usage),
             "model": model, "tasks": tasks, "changed": changed, "last": newest}
 
 
@@ -253,7 +257,7 @@ def evaluate(row, final):
 
     out = {"end": row["end"] if closed else (last or iso(now())), "result": result, "prs": prs,
            "why": " ".join(why.split())[:200] or None}
-    for k in ("tokens_in", "tokens_out", "model", "tasks"):
+    for k in ("tokens_in", "tokens_out", "tokens_uncached", "tokens_cache_write", "tokens_cache_read", "requests", "model", "tasks"):
         if facts.get(k):
             out[k] = facts[k]
     if unit:
