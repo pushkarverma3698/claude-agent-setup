@@ -119,10 +119,32 @@ class Ledger(unittest.TestCase):
     def test_row_carries_tokens_model_tasks_and_prs(self):
         row = self.result_of("b1", state="done", prs=[1], cmds=["cd /w && tracker claim T-91 --project p", "tracker beat T-91"])
         self.assertEqual((row["tokens_in"], row["tokens_out"]), (200, 10))   # lead once + one subagent message
+        self.assertEqual((row["tokens_uncached"], row["tokens_cache_write"], row["tokens_cache_read"], row["requests"]),
+                         (20, 40, 140, 2))   # tokens_in split by billing class; two model calls
         self.assertEqual(row["model"], "claude-opus-5-5")
         self.assertEqual(row["tasks"], ["T-91"])
         self.assertEqual(row["prs"], ["https://github.com/o/r/pull/1"])
         self.assertEqual(row["account"], "alt")
+
+    def test_capped_when_lead_calls_reach_the_goal_turn_cap(self):
+        def goal(jid, cap):
+            tr = self.t / f"{jid}.jsonl"
+            rec = {"type": "attachment", "attachment": {"type": "goal_status", "met": True,
+                   "condition": f"Build. Done when: the report was sent, or stop after {cap} turns",
+                   "reason": "the 'or stop after 1 turns' alternative is not needed"}}
+            tr.write_text(tr.read_text() + json.dumps(rec) + "\n")
+        sf = self.job("c1", state="done")
+        goal("c1", 1)    # one lead model call reaches a cap of 1
+        self.start("c1", sf)
+        self.runs("close")
+        row = [r for r in self.rows() if r["run"] == "c1"][0]
+        self.assertTrue(row["capped"])
+        self.assertEqual(row["result"], "idle")   # the result keeps its own class
+        sf = self.job("c2", state="done")
+        goal("c2", 30)   # the judge quotes the clause, the count is far below it: not capped
+        self.start("c2", sf)
+        self.runs("close")
+        self.assertNotIn("capped", [r for r in self.rows() if r["run"] == "c2"][0])
 
     def test_missing_state_is_failed_unknown(self):
         self.start("c1", str(self.t / "jobs" / "c1" / "state.json"))

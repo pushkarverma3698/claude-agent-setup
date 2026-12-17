@@ -112,6 +112,14 @@ def body_missing(repo, body):
     return missing
 
 
+def pr_rules(repo):
+    """What a PR to repo must carry, as one line for session-brief: the same rules check_pr_create enforces, read up
+    front. T-192 (harness-audit 2026-12-17): 14 guard refusals in 3 days were sessions learning the base or the body
+    sections from a denial, each refusal an extra model call at ~70K context."""
+    return (f"PRs target `{PR_BASES[repo][0]}`; the body needs: {'; '.join(body_missing(repo, ''))}."
+            + task_format(repo))
+
+
 def slug(url):
     """The guarded repo key (exact owner/repo, any case) a remote URL or `-R` value names; None if not guarded."""
     m = re.search(r"([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", (url or "").strip())
