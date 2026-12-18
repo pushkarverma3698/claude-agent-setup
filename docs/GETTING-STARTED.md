@@ -25,18 +25,21 @@ It installs the hooks, the skills and the `tracker` tools, and registers the hoo
 
 Check: `./agent-doctor --laptop` shows no FAIL.
 
-## 2. Server user
+## 2. Server
 
-As root on the server:
+From the laptop, with `AGENT_RULES_HOST` set (step 1) and passwordless `sudo` for your ssh user on the server:
 
 ```bash
-useradd -m -s /bin/bash claude-agent
-usermod -aG users,systemd-journal claude-agent
-install -m 0440 /dev/stdin /etc/sudoers.d/claude-agent-ops < claude-agent-ops.sudoers   # copy examples/claude-agent-ops.sudoers first
-visudo -c
-sudo -iu claude-agent bash -c 'curl -fsSL https://claude.ai/install.sh | bash'
+CLAUDE_PROFILES="main alt alt2" ./setup-vps --dry-run   # lists every write, changes nothing
+CLAUDE_PROFILES="main alt alt2" ./setup-vps
+```
+
+It builds, and on a second run leaves alone: the `claude-agent` user (groups `users`, `systemd-journal`), `/etc/sudoers.d/claude-agent-ops` (checked with `visudo` first), `claude.slice` (memory and CPU caps for every session), `/opt/agent-rules` (hooks, skills, git hooks and your rules as `CLAUDE.remote.md`), one Claude profile per name with its `settings.json`, the native `claude` and a git identity for `claude-agent`. Your rules come from `--rules <file>`, else `~/.agents/AGENTS.md`, else `examples/AGENTS.example.md`. It does not touch swap, sysctl or journald. On the server itself use `AGENT_RULES_HOST=local`.
+
+Then, once, on the server:
+
+```bash
 sudo -iu claude-agent gh auth login
-sudo -iu claude-agent git config --global user.name "Your agents" && sudo -iu claude-agent git config --global user.email "agents@example.com"
 ```
 
 Sign each Claude profile in once (`main` uses `~/.claude`; `alt` and `alt2` use `~/.claude-alt` and `~/.claude-alt2`):
@@ -48,7 +51,7 @@ sudo -iu claude-agent env CLAUDE_CONFIG_DIR=/home/claude-agent/.claude-alt claud
 
 Later sign-ins happen from Telegram (`/login`, step 4).
 
-Check: `./agent-doctor --server` passes "user claude-agent", "claude-agent in group users" and "claude for claude-agent".
+Check: `./agent-doctor --server` passes "user claude-agent", "claude-agent in group users", "claude for claude-agent", "claude.slice", "server hooks", "sudoers claude-agent-ops" and "profile <name> settings".
 
 ## 3. Your private overlay
 
@@ -109,7 +112,7 @@ Check: the routine runs at the set time, or now with `ssh <host> sudo -n systemc
 To drive the server from the Claude app, start a Remote Control server per profile and folder:
 
 ```bash
-ssh <host> sudo -n systemctl enable --now claude-remote@main:work
+./setup-vps --remote main:work      # or: ssh <host> sudo -n systemctl enable --now claude-remote@main:work
 ```
 
 Open the Claude app, Remote Control, and pick the server. Sessions run as `claude-agent` under the same guards as the routines.
