@@ -2,7 +2,8 @@
 # Runs routines/bin/routine-autodeploy against two local bare repos standing in for GitHub, with a stub
 # setup-claude-routines committed in one of them and a fake claude-notify. No network, no tokens, no root.
 # Covers: the HEAD-moved check, --dry-run, success records the shas, failure records nothing and notifies once,
-# and the overlay's routines/skills/ reaching the skills-routines folder (T-102).
+# the overlay's routines/skills/ and this repo's own reaching the skills-routines folder (T-102), and the T-161 merge rule:
+# public skills alone work, an overlay skill of the same name wins with one logged line, a skill removed from both goes.
 # Usage: bash routines/tests/test-routine-autodeploy.sh
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,8 +35,9 @@ echo "installer overlay=$AGENT_OVERLAY_DIR host=$AGENT_RULES_HOST" >>"$DEPLOY_LO
 mkremote setup; mkremote scripts
 push scripts ai-tools/agent-overlay/routines/skills/sup/SKILL.md v1
 push scripts ai-tools/agent-overlay/skills/ship/SKILL.md ship1
+push scripts ai-tools/agent-overlay/routines/skills/both/SKILL.md overlay-both
 for f in claude-remote-hooks/token-guard.py claude-remote-hooks/token_guard/merge.py claude-remote-hooks/verdict-stop.py \
-         claude-remote-hooks/wip-save.py claude-remote-hooks/guard-bash.sh session-brief skills/work-the-tracker/SKILL.md; do
+         claude-remote-hooks/wip-save.py claude-remote-hooks/guard-bash.sh session-brief skills/work-the-tracker/SKILL.md routines/skills/pub/SKILL.md routines/skills/both/SKILL.md skills/ship/SKILL.md; do
   mkdir -p "$(dirname "$T/setup.work/$f")"; echo "$f v1" >"$T/setup.work/$f"
 done
 git -C "$T/setup.work" add -A; git -C "$T/setup.work" commit -qm hooks
@@ -67,6 +69,13 @@ run
 #     but the VPS kept the old supervisor scan.py until a laptop sync-agent-rules).
 [ "$(cat "$T/skills-dest/sup/SKILL.md" 2>/dev/null)" = v1 ] && [ ! -e "$T/skills-dest/gone" ] \
   && ok "first run syncs routine skills" || { bad "skills sync"; ls -R "$T/skills-dest"; }
+
+# 2b'. T-161: this repo's routine skills land with the overlay's on top. `both` is in each: the overlay wins and one line says so
+#      (routine skills and global skills); `pub` is only public and is not reported.
+[ "$(cat "$T/skills-dest/pub/SKILL.md" 2>/dev/null)" = "routines/skills/pub/SKILL.md v1" ] && [ "$(cat "$T/skills-dest/both/SKILL.md" 2>/dev/null)" = overlay-both ] \
+  && grep -qx 'routine-autodeploy: overlay overrides public skill both' "$T/out" && grep -qx 'routine-autodeploy: overlay overrides public skill ship' "$T/out" \
+  && [ "$(grep -c 'overrides public skill' "$T/out")" = 2 ] \
+  && ok "public + overlay skills merge: overlay wins, one line per override" || { bad "skill override"; cat "$T/out"; ls -R "$T/skills-dest"; }
 
 # 2c. T-154: the hooks and the global skills land too; a module gone upstream goes, a skill from elsewhere stays.
 [ "$(cat "$T/hooks-dest/token-guard.py" 2>/dev/null)" = "claude-remote-hooks/token-guard.py v1" ] \
@@ -107,5 +116,20 @@ cp "$AD" "$T/ad-new"; echo "# new version" >>"$T/ad-new"; n0=$(installs)
 bash "$T/ad-new" >"$T/out" 2>&1; r1=$?; bash "$T/ad-new" >"$T/out2" 2>&1; r2=$?
 [ "$r1" = 0 ] && [ "$r2" = 0 ] && [ "$(installs)" = $((n0+1)) ] && grep -q '^deployed' "$T/out" && ! grep -q deployed "$T/out2" \
   && ok "a changed autodeploy script redeploys once" || { bad "self-update ($r1/$r2)"; cat "$T/out" "$T/out2"; }
+
+# 8. T-161: the overlay has no routines/skills at all: the public skills alone deploy, nothing is reported as overridden, a skill that
+#    is now in neither folder (sup, overlay-only) is deleted, and `both` falls back to the public copy.
+git -C "$T/scripts.work" rm -q -r ai-tools/agent-overlay/routines/skills; git -C "$T/scripts.work" commit -qm "no overlay skills"; git -C "$T/scripts.work" push -q origin HEAD:main
+run
+[ "$RC" = 0 ] && [ ! -e "$T/skills-dest/sup" ] && [ "$(cat "$T/skills-dest/both/SKILL.md")" = "routines/skills/both/SKILL.md v1" ] \
+  && [ "$(cat "$T/skills-dest/pub/SKILL.md")" = "routines/skills/pub/SKILL.md v1" ] && ! grep -q 'overrides public skill both' "$T/out" \
+  && ok "public skills alone: overlay-only skill deleted, public copy returns, no override line" || { bad "public only (rc=$RC)"; cat "$T/out"; ls -R "$T/skills-dest"; }
+
+# 9. T-161: a missing public routines/skills fails the deploy (the old install stays, one notify line).
+good=$(cat "$T/state/last"); n0=$(grep -c . "$T/notify")
+git -C "$T/setup.work" rm -q -r routines/skills; git -C "$T/setup.work" commit -qm "no public skills"; git -C "$T/setup.work" push -q origin HEAD:main
+run
+[ "$RC" = 1 ] && [ "$(cat "$T/state/last")" = "$good" ] && [ "$(grep -c . "$T/notify")" = $((n0+1)) ] && grep -q 'FAILED' "$T/notify" \
+  && ok "no public routines/skills: deploy fails, old shas kept, notified" || { bad "no public folder (rc=$RC)"; cat "$T/out" "$T/notify"; }
 
 [ "$fails" = 0 ] && echo "all routine-autodeploy tests passed" || { echo "$fails failed"; exit 1; }

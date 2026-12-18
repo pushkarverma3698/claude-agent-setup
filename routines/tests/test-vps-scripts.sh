@@ -39,7 +39,8 @@ EOS
 # GNU `install -D -m MODE [-o O -g G] SRC DEST` in bash (the laptop's BSD install has no -D); the requested owner is logged
 cat >"$T/bin/install" <<'EOS'
 #!/bin/bash
-m=755; while [ $# -gt 2 ]; do case "$1" in -m) m=$2; shift 2;; -o|-g) echo "owner $2" >>"$CALLS"; shift 2;; *) shift;; esac; done
+m=755; o=; while [ $# -gt 2 ]; do case "$1" in -m) m=$2; shift 2;; -o|-g) o=$2; shift 2;; *) shift;; esac; done
+[ -z "$o" ] || echo "owner $o $2" >>"$CALLS"
 mkdir -p "$(dirname "$2")" && cp "$1" "$2" && chmod "$m" "$2"
 EOS
 printf '#!/bin/bash\nexit 0\n' >"$T/bin/chown"   # not root; claude-agent does not exist here
@@ -82,8 +83,9 @@ for f in $units; do
 done
 d="$R/etc/needrestart/conf.d/claude.conf"
 cmp -s "$REPO/routines/needrestart/claude.conf" "$d" && [ "$(mode "$d")" = 644 ] && ok "needrestart claude.conf installed, 644" || bad "needrestart claude.conf missing or differs"
-# root:root on the VPS: put() must pass no owner for these
-! grep -q '^owner' "$T/calls.log" && ok "no owner requested (root:root, as on the VPS)" || bad "owner requested: $(grep '^owner' "$T/calls.log")"
+# root:root on the VPS: put() must pass no owner for these. Files under claude-agent's home (agent-jobs, work) are its own.
+! grep '^owner' "$T/calls.log" | grep -v '/home/claude-agent/' | grep -q . && ok "no owner requested outside claude-agent's home (root:root, as on the VPS)" \
+  || bad "owner requested: $(grep '^owner' "$T/calls.log" | grep -v '/home/claude-agent/')"
 grep -q '^systemctl daemon-reload' "$T/calls.log" && ok "daemon-reload runs" || bad "no daemon-reload"
 # the housekeeping timers that are enabled on the VPS are enabled by the installer; nothing else new
 for t in claude-agent-fetch claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep; do

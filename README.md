@@ -25,7 +25,7 @@ Hooks, routines and helper scripts for running Claude Code (and other coding age
 
 ## Start here
 
-New owner: `docs/GETTING-STARTED.md` goes from nothing to the first routine run, with a check after each step. What is not covered yet is in `docs/LEFTOVERS.md`.
+New owner: `docs/GETTING-STARTED.md` goes from nothing to the first routine run, with a check after each step. `docs/ROUTINES.md` shows how one repo's routine works end to end (conf keys, the lead and builder skills, tracker states, promotion, verify after deploy). What is not covered yet is in `docs/LEFTOVERS.md`.
 
 ## Laptop install: hooks and skills
 
