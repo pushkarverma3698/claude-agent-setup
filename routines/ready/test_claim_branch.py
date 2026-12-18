@@ -117,7 +117,10 @@ echo "$*" >> "$FAKE_LOG"
 case "$*" in
   "pr list"*) echo "$FAKE_PRS" ;;
   *"-X DELETE"*) ;;
+  *"-X PATCH"*) ;;
   *"git/ref/heads/"*) [ "$FAKE_NOBRANCH" = 1 ] && exit 1; echo 1111111111111111111111111111111111111111 ;;
+  *"git/commits/1111111111111111111111111111111111111111 --jq [(.parents"*) echo "$FAKE_TIP" ;;
+  *"git/commits/2222222222222222222222222222222222222222 "*) echo "$FAKE_PARENT_TREE" ;;
   *"git/commits/"*) echo "$FAKE_SUBJECT" ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
@@ -182,11 +185,15 @@ class Release(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def release(self, subject="chore(claim): reserve b for one session", prs="0", nobranch="0"):
+    def release(self, subject="chore(claim): reserve b for one session", prs="0", nobranch="0",
+                tip="1\t2222222222222222222222222222222222222222\tTREE", parent_tree="TREE", calls_out=None):
         env = dict(os.environ, PATH=os.path.join(self.tmp.name, "bin") + os.pathsep + os.environ["PATH"],
-                   FAKE_SUBJECT=subject, FAKE_PRS=prs, FAKE_NOBRANCH=nobranch, FAKE_LOG=self.log)
+                   FAKE_SUBJECT=subject, FAKE_PRS=prs, FAKE_NOBRANCH=nobranch, FAKE_LOG=self.log,
+                   FAKE_TIP=tip, FAKE_PARENT_TREE=parent_tree)
         r = subprocess.run([CLAIM, "--release", "owner/repo", "feat/t1-x"], env=env, capture_output=True, text=True)
         calls = open(self.log).read() if os.path.exists(self.log) else ""
+        if calls_out is not None:
+            calls_out.append(calls)
         return r, "-X DELETE" in calls
 
     def test_claim_only_branch_without_pr_is_deleted(self):
@@ -200,6 +207,33 @@ class Release(unittest.TestCase):
     def test_branch_with_a_pr_is_kept(self):
         r, deleted = self.release(prs="1")
         self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+
+    def test_kept_pr_branch_gives_back_its_empty_claim_commit(self):
+        # 2026-12-18: T-177 was claimed and released within a minute; its PR branch kept the claim commit as its tip,
+        # so `next` offered the leftover and `claim` refused it for the 6h lease, and the whole project queue stuck.
+        calls = []
+        r, deleted = self.release(prs="1", calls_out=calls)
+        self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+        self.assertIn("git/refs/heads/feat/t1-x -X PATCH -f sha=2222222222222222222222222222222222222222 -F force=true",
+                      calls[0])
+
+    def test_claim_commit_that_changed_files_is_not_rewound(self):
+        calls = []
+        r, _ = self.release(prs="1", parent_tree="OTHERTREE", calls_out=calls)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn("-X PATCH", calls[0])
+
+    def test_merge_commit_is_not_rewound(self):
+        calls = []
+        r, _ = self.release(prs="1", tip="2\t2222222222222222222222222222222222222222\tTREE", calls_out=calls)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn("-X PATCH", calls[0])
+
+    def test_work_tip_is_not_rewound(self):
+        calls = []
+        r, _ = self.release(subject="feat(x): work (T-1)", prs="1", calls_out=calls)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn("-X PATCH", calls[0])
 
     def test_missing_branch_is_fine(self):
         r, deleted = self.release(nobranch="1")

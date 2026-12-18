@@ -46,7 +46,18 @@ if [ $release = 1 ]; then
   subj=$(api "git/commits/$tip" --jq '.message|split("\n")[0]')
   [[ $subj == chore\(claim\):* ]] || { echo "claim-branch: $branch carries work beyond the claim, not released" >&2; exit 3; }
   prs=$(gh pr list -R "$repo" --head "$branch" --state all --json number --jq length) || { echo "claim-branch: cannot list PRs" >&2; exit 2; }
-  [ "$prs" = 0 ] || { echo "claim-branch: $branch has a PR, not released" >&2; exit 3; }
+  if [ "$prs" != 0 ]; then
+    # A resume put an empty claim commit on top of the PR's work. Left as the tip, it holds the branch for CLAIM_HOURS while
+    # the row is already a holderless leftover: `next` names it first and `claim` refuses it (2026-12-18: T-177, the
+    # project queue stuck). Give that one commit back: move the branch to its parent, only while the tip is still it.
+    IFS=$'\t' read -r np parent ctree < <(api "git/commits/$tip" --jq '[(.parents|length), .parents[0].sha, .tree.sha]|@tsv')
+    if [ "$np" = 1 ] && [ "$(api "git/commits/$parent" --jq .tree.sha)" = "$ctree" ] &&
+       [ "$(api "git/ref/heads/$branch" --jq .object.sha)" = "$tip" ]; then
+      api "git/refs/heads/$branch" -X PATCH -f "sha=$parent" -F force=true >/dev/null 2>&1 &&
+        echo "claim-branch: took back the claim commit on $branch" >&2
+    fi
+    echo "claim-branch: $branch has a PR, not released" >&2; exit 3
+  fi
   api "git/refs/heads/$branch" -X DELETE >/dev/null 2>&1 || { echo "claim-branch: delete failed" >&2; exit 2; }
   echo released; exit 0
 fi
