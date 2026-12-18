@@ -30,6 +30,8 @@ _env="${AGENT_SETUP_ENV:-$HOME/.config/claude-agent-setup/env}"
 BRIEF_BRAIN_FILE="${BRIEF_BRAIN_FILE:-}"; BRIEF_BRAIN_FILE="${BRIEF_BRAIN_FILE/#\~/$HOME}"
 PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
 
+self_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)   # before the cd below; holds token_guard on the VPS
+
 # portable timeout: GNU timeout / gtimeout, else perl alarm
 if command -v timeout >/dev/null 2>&1; then to() { timeout "$@"; }
 elif command -v gtimeout >/dev/null 2>&1; then to() { gtimeout "$@"; }
@@ -134,6 +136,19 @@ if [ -n "$model" ]; then
     *) echo "Model: $model" ;;
   esac
 fi
+# PR rules the guard enforces for this repo (T-192), from routine-policy.json next to the guard: VPS hooks dir, laptop
+# ~/.claude/hooks. Printed up front so a session does not learn them from a refusal.
+hookdir=$self_dir
+[ -d "$hookdir/token_guard" ] || hookdir=${CLAUDE_HOOKS_DIR:-$HOME/.claude/hooks}
+rules=$(to 3 python3 - "$hookdir" "$(git remote get-url origin 2>/dev/null)" 2>/dev/null <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from token_guard.policy import pr_rules, slug
+r = slug(sys.argv[2])
+print(f"{r}: {pr_rules(r)}" if r else "")
+PY
+) || rules=""
+[ -n "$rules" ] && echo "PR rules: $rules" | cut -c1-500
 [ "$frc" -ne 0 ] && echo "fetch: failed or timed out (rc=$frc); remote info below may be stale"
 
 # ---- pull, only when safe ----
