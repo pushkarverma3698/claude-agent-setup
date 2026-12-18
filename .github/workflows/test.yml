@@ -18,6 +18,7 @@ jobs:
           git config --global init.defaultBranch main
       - run: ./claude-remote-hooks/test-token-guard.sh
       - run: ./claude-remote-hooks/test-token-guard-golden.sh
+      - run: ./claude-remote-hooks/test-pr-rules.sh
       - run: ./claude-remote-hooks/test-verdict-stop.sh
       - run: ./claude-remote-hooks/test-wip-save.sh
       - run: ./claude-remote-hooks/test-guard-bash.sh
