@@ -119,7 +119,7 @@ case "$*" in
   *"-X DELETE"*) ;;
   *"-X PATCH"*) ;;
   *"git/ref/heads/"*) [ "$FAKE_NOBRANCH" = 1 ] && exit 1; echo 1111111111111111111111111111111111111111 ;;
-  *"git/commits/1111111111111111111111111111111111111111 --jq [(.parents"*) echo "$FAKE_TIP" ;;
+  *"git/commits/1111111111111111111111111111111111111111 --jq [(.parents"*) [ -z "$FAKE_TIP" ] && exit 1; echo "$FAKE_TIP" ;;
   *"git/commits/2222222222222222222222222222222222222222 "*) echo "$FAKE_PARENT_TREE" ;;
   *"git/commits/"*) echo "$FAKE_SUBJECT" ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
@@ -226,6 +226,13 @@ class Release(unittest.TestCase):
     def test_merge_commit_is_not_rewound(self):
         calls = []
         r, _ = self.release(prs="1", tip="2\t2222222222222222222222222222222222222222\tTREE", calls_out=calls)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn("-X PATCH", calls[0])
+
+    def test_failed_lookup_still_keeps_the_branch(self):
+        # review of #168: under set -e a failed lookup exited 1, which tracker release reads as an error, not "kept"
+        calls = []
+        r, _ = self.release(prs="1", tip="", calls_out=calls)
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertNotIn("-X PATCH", calls[0])
 
