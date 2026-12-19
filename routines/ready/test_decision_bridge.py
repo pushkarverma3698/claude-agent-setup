@@ -21,6 +21,8 @@ loader.exec_module(db)
 FAKE_TRACKER = """#!/usr/bin/env python3
 import json, os, sys
 d = os.environ["FAKE_DIR"]; a = sys.argv[1:]
+if a[0] == "projects":
+    print(open(d + "/projects.json").read() if os.path.exists(d + "/projects.json") else "[]"); sys.exit(0)
 rows = json.load(open(d + "/rows.json")); project = a[a.index("--project") + 1]
 open(d + "/calls.log", "a").write(json.dumps(a) + "\\n")
 if os.path.exists(d + "/fail-" + a[0]) or os.path.exists(d + "/fail-" + project): sys.exit(1)
@@ -48,6 +50,14 @@ def row(task="T-25", blocker="needs founder: May I rename it now?", default="Kee
 
 
 class Pure(unittest.TestCase):
+    def test_the_same_question_asked_again_is_a_new_card(self):
+        """T-177 review: the bot never re-sends a card he answered, and block sends no text, so a repeated ask needs its own id."""
+        first, again = row(asked="2026-12-21T09:00Z"), row(asked="2026-12-22T09:00Z")
+        self.assertNotEqual(db.card_id("p", first), db.card_id("p", again))
+        self.assertEqual(db.card_id("p", first), db.card_id("p", dict(first)))
+        # an ask from before the change keeps the id of the card already in his chat
+        self.assertEqual(db.card_id("p", row(asked="2026-12-01T09:00Z")), db.card_id("p", row()))
+
     def test_plain_question_passes_and_code_words_do_not(self):
         self.assertEqual(db.why_no_card("May I rename it now?", "Keep the old name"), "")
         for q in ("Is PR #12 fine?", "Shall T-39 go?", "Is app#27 ok?", "May I edit bh_ready?", "See ~/x/y ok?", "May I change jobs.csv?", "Is BR-PAY-05 right?"):
@@ -146,6 +156,16 @@ class Run(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.shared).st_mode), 0o2770)
         self.assertEqual(stat.S_IMODE(os.stat(self.shared + "/feed.json").st_mode), 0o640)
         self.assertEqual([b["key"] for b in self.feed()["cards"][0]["buttons"]], ["yes", "default"])
+
+    def test_a_project_missing_from_the_labels_still_gets_its_cards(self):
+        """T-177: tracker block sends no text for a founder ask, so a project the bridge does not read would reach him by no route."""
+        with open(self.d + "/projects.json", "w") as f:  # what `tracker projects --json` finds in every conf dir
+            json.dump([{"project": "founderos-jobs"}, {"project": "new-proj"}], f)
+        self.rows({"founderos-jobs": [row()], "new-proj": [row("T-7")]})
+        r = self.run_bridge()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = {(c["project"], c["label"]) for c in self.feed()["cards"]}
+        self.assertEqual(got, {("founderos-jobs", "Job hunt"), ("new-proj", "new-proj")})
 
     def test_yes_unblocks_once_with_the_question_in_the_note(self):
         cid = self.first()

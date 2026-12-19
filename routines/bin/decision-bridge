@@ -28,6 +28,7 @@ TRACKER = os.environ.get("TRACKER_BIN", "tracker")
 LABELS = {"founderos-app": "FounderOS product", "founderos-jobs": "Job hunt", "agent-setup": "Agent setup",
           "bh-morning": "BachelorHouse backend", "bh-client": "BachelorHouse website", "oplify-api": "Oplify server", "oplify-app": "Oplify app",
           "oplify-admin": "Oplify admin", "linkedin-growth": "LinkedIn growth", "founderos-ui": "FounderOS app screens"}
+ASKED_IN_ID = "2026-12-20"
 REFRESH = 600            # s between two reads of the trackers
 MAX_QUESTION = 260       # characters: what a phone shows without scrolling
 MAX_LABEL = 36           # characters of a button before Telegram cuts it
@@ -75,7 +76,12 @@ def question_of(row):
 
 
 def card_id(project, row):
-    raw = "\0".join((project, row["task"], clean(row.get("blocker")), clean(row.get("default")), clean(row.get("reversible")).lower()))
+    parts = [project, row["task"], clean(row.get("blocker")), clean(row.get("default")), clean(row.get("reversible")).lower()]
+    # the bot never sends an answered card again, so the same question asked again later needs its own id (T-177); an ask from
+    # before ASKED_IN_ID keeps its old id, or every card already in his chat would be closed and sent a second time
+    if (row.get("asked") or "") >= ASKED_IN_ID:
+        parts.append(row["asked"])
+    raw = "\0".join(parts)
     return hashlib.sha256(raw.encode()).hexdigest()[:10]
 
 
@@ -153,10 +159,23 @@ def write_json(path, value, mode):
     os.replace(tmp, path)
 
 
+def projects():
+    """LABELS first, then every other project `tracker projects` finds (its conf dirs and bash parsing, so an overlay conf or an
+    `export` line counts): tracker block sends no text for a founder ask (T-177), so a project read nowhere would reach him by no route."""
+    out = list(LABELS)
+    try:
+        r = tracker("projects", "--json")
+        found = json.loads(r.stdout) if r.returncode == 0 else []
+    except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+        found = []
+        log(f"tracker projects: {e}")
+    return out + [p["project"] for p in found if p.get("project") and p["project"] not in out]
+
+
 def collect():
     """(cards in the order to ask, actions by card id, projects read, [(project, task, why)] without a card)"""
     ready, actions, read, skipped = [], {}, [], []
-    for project in LABELS:
+    for project in projects():
         try:
             rows = rows_of(project)
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
@@ -332,7 +351,7 @@ def main():
         results = {k: {"ok": v["ok"], "text": v["text"]} for k, v in state["handled"].items() if now - v["at"] < KEEP_RESULT}
         write_json(os.path.join(SHARED, "feed.json"),
                    {"generatedAt": int(now * 1000), "readProjects": read, "cards": cards, "results": results}, 0o640)
-        log(f"fed {len(cards)} cards, {len(skipped)} without one, {len(read)}/{len(LABELS)} projects")
+        log(f"fed {len(cards)} cards, {len(skipped)} without one, {len(read)} projects read")
     return 0
 
 

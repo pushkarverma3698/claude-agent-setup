@@ -54,6 +54,8 @@ PRIORITY_COL = "Priority"  # P0 (drop everything) .. P3 (someday); `next` picks 
 PRIORITIES = ("P0", "P1", "P2", "P3")
 DEFAULT_PRIORITY = "P2"
 AGENT_COL = "Agent"  # who built it: <tool>[/<model>]@<host>, written by claim and kept after done/release so the history stays (2026-12-04)
+FEED_STALE = 1800  # s; decision-bridge rewrites its feed every 10 min
+CARD_SLOTS = 5  # MAX_OPEN in agent-bot: it sends no further card while this many are open
 ASK_COLS = ["Asked", "Default", "Reversible", "Class"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued
 STATUSES = ["Not started", "Claimed", "Building", "In review", "Waiting", "Blocked", "Parked", "Cancelled", "Done"]
 STOPPED = {"Parked", "Cancelled"}  # his call to stop a task: neither Blocked (no question waits) nor Done (deps on it stay unmet)
@@ -1325,6 +1327,24 @@ def run_notify(cfg, text):
 VERIFY_NEXT = "verify after deploy: "
 
 
+def card_comes(project, clock):
+    """decision-bridge is alive here and reads this project, so its Blocked row becomes a card. No feed (a laptop, a server without
+    the bot), an old one or one without the project: False, and the ask goes out as a text. So does an ask whose default is taken
+    after 72h (clock) while every card slot is taken: its card could come after the default. One without a clock waits for a slot."""
+    d = os.environ.get("DECISIONS_DIR", "/var/log/telegram/decisions")
+    try:
+        with open(os.path.join(d, "feed.json")) as fh:
+            feed = json.load(fh)
+        if time.time() - feed["generatedAt"] / 1000 >= FEED_STALE or project not in feed["readProjects"]:
+            return False
+        if not clock or not os.path.exists(os.path.join(d, "cards.json")):  # no file: the bot has not sent a card yet
+            return True
+        with open(os.path.join(d, "cards.json")) as fh:
+            return sum(c["status"] == "open" for c in json.load(fh).values()) < CARD_SLOTS
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def cmd_block(cfg, a):
     blocker = f"needs {a.needs}: {a.text}"
     default = " ".join((a.default or "").split())
@@ -1383,6 +1403,12 @@ def cmd_block(cfg, a):
     if dup == "routed":
         print(f"not blocked: {a.task}'s code merged in {s} and only a check is left, so it waits for verify-after-deploy "
               "(In review, Next step says the check). Run the check yourself if you can reach it")
+        return
+    # T-177: a founder ask reaches him as a Telegram card (decision-bridge reads the Blocked row); the 6-line text sent here repeated
+    # the card with ids and no reply route (56 in 7 days, 9 in one minute on 2026-12-16), so the card is the only message
+    # a check-only ask skipped card_problem; if its PR changed since, route() wrote it Blocked and the card drops it, so it keeps the text
+    if a.needs == "founder" and not card_problem(a.text, default) and card_comes(cfg["PROJECT"], a.reversible):
+        print(f"blocked {a.task}: his Telegram card is the message (decision-bridge), no text sent")
         return
     # a failed send leaves no marker in the claim file, so running the same command again sends it again
     if dup and not (claim and claim.get("notified") != blocker):
