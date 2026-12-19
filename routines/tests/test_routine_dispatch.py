@@ -79,6 +79,15 @@ class Dispatch(unittest.TestCase):
         starts, _ = self.run_dispatch()
         self.assertEqual(starts, ["a main"])   # main's limit is past the 5 h window, alt's is not
 
+    def test_dead_login_benches_the_account_a_question_does_not(self):
+        # T-142: the dead login used to be recorded needs-you, so main got a new run every 40 min
+        self.routine("a", "P1")
+        self.ledger({"run": "x", "start": iso(30), "end": iso(20), "account": "main", "result": "blocked:login"})
+        self.assertEqual(self.run_dispatch()[0], ["a alt"])
+        (self.t / "starts").unlink()
+        self.ledger({"run": "x", "start": iso(30), "end": iso(20), "account": "main", "result": "blocked:needs-you"})
+        self.assertEqual(self.run_dispatch()[0], ["a main"])
+
     def test_account_out_reads_the_ledger_only(self):
         self.ledger({"run": "y", "start": iso(100), "end": iso(90), "account": "main", "result": "failed:limit"})
         out = subprocess.run([str(DISPATCH), "--account-out", "main"], env=self.env, capture_output=True, text=True)
