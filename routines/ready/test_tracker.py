@@ -1935,5 +1935,131 @@ class FreeRun(Sandbox):
         self.assertEqual(self.tracker("free-run", "../x").returncode, 2)
 
 
+class NoEmptyWrites(Sandbox):
+    """T-207: `tracker next` must not write when nothing changed, and apply_sync picks only the newest Part-of PR per row."""
+
+    def puts(self):
+        return self.log("gh.log").count("-X PUT")
+
+    def two_part_of_prs(self, newer_first):
+        older = {"number": 10, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T10:00:00Z",
+                 "body": "Part of T-101\nLeft: old step\n"}
+        newer = {"number": 20, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T12:00:00Z",
+                 "body": "Part of T-101\nLeft: new step\n"}
+        return [newer, older] if newer_first else [older, newer]
+
+    def test_207a_two_merged_part_of_prs_next_twice_quiet_second_call(self):
+        for newer_first in (True, False):
+            with self.subTest(newer_first=newer_first):
+                prs = self.two_part_of_prs(newer_first)
+                writef(os.path.join(self.fake, "prs.json"), json.dumps(prs))
+                # Already on the newer PR: both next calls on a quiet tracker must make 0 writes and emit no Part of merged line.
+                self.put([row("T-101", status="Building", Branch="feat/t101-thing", PR="#20",
+                              Updated="2026-10-30T09:00Z", **{"Next step": "new step"})])
+                p0 = self.puts()
+                r1 = self.tracker("next")
+                r2 = self.tracker("next")
+                self.assertEqual((r1.returncode, r2.returncode), (0, 0), r1.stderr + r2.stderr)
+                self.assertEqual(self.puts(), p0, r1.stderr + r2.stderr)
+                self.assertNotIn("Part of merged", r1.stdout + r1.stderr)
+                self.assertNotIn("Part of merged", r2.stdout + r2.stderr)
+                got = self.rows()["T-101"]
+                self.assertEqual((got["PR"], got["Next step"]), ("#20", "new step"))
+
+                # Starting from no PR: first call writes only the newer PR, second call writes nothing.
+                self.put([row("T-101", status="Building", Branch="feat/t101-thing", Updated="2026-10-30T09:00Z")])
+                p1 = self.puts()
+                r1 = self.tracker("next")
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                self.assertEqual(self.puts(), p1 + 1)
+                self.assertIn("#20 Part of merged", r1.stderr)
+                self.assertNotIn("#10 Part of merged", r1.stderr)
+                r2 = self.tracker("next")
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                self.assertEqual(self.puts(), p1 + 1)
+                self.assertNotIn("Part of merged", r2.stdout + r2.stderr)
+                got = self.rows()["T-101"]
+                self.assertEqual((got["PR"], got["Next step"]), ("#20", "new step"))
+
+                # Direct apply_sync check: order of prs passed to apply_sync must not flip the row.
+                mod = load_module()
+                cfg = mod.load_conf(argparse.Namespace(conf=os.path.join(self.d, "conf", "proj-a.conf"), project=None))
+                t = mod.Table(readf(os.path.join(self.fake, "tracker.csv")), cfg)
+                self.assertEqual(mod.apply_sync(t, prs), [])
+                self.assertEqual((t.get(t.find("T-101"), "PR"), t.get(t.find("T-101"), "Next step")), ("#20", "new step"))
+
+    def test_207b_mutate_skips_put_when_bytes_unchanged(self):
+        self.put([row("T-101", status="Building", PR="#10")])
+        mod = load_module()
+        cfg = mod.load_conf(argparse.Namespace(conf=os.path.join(self.d, "conf", "proj-a.conf"), project=None))
+        old_path = os.environ.get("PATH", "")
+        old_fake = os.environ.get("FAKE_GH_DIR")
+        os.environ["PATH"] = self.env["PATH"]
+        os.environ["FAKE_GH_DIR"] = self.fake
+        try:
+            def flip_and_back(t):
+                rec = t.find("T-101")
+                t.set(rec, "PR", "#99")
+                t.set(rec, "PR", "#10")
+                return True, "payload"
+
+            p0 = self.puts()
+            payload, table = mod.mutate(cfg, "noop flip", flip_and_back)
+            self.assertEqual(self.puts(), p0)
+            self.assertEqual(payload, "payload")
+            self.assertEqual(table.get(table.find("T-101"), "PR"), "#10")
+        finally:
+            os.environ["PATH"] = old_path
+            if old_fake is None:
+                os.environ.pop("FAKE_GH_DIR", None)
+            else:
+                os.environ["FAKE_GH_DIR"] = old_fake
+
+    def test_207c_next_writes_merged_closes_pr(self):
+        self.put([row("T-101")])
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([
+            {"number": 31, "headRefName": "feat/t101-done", "mergedAt": "2026-10-30T10:15:42Z", "body": "Closes T-101\n"}
+        ]))
+        p0 = self.puts()
+        r = self.tracker("next")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.puts(), p0 + 1)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["PR"]), ("Done", "#31"))
+        self.assertEqual(self.tracker("next").returncode, 0)
+        self.assertEqual(self.puts(), p0 + 1)
+
+    def test_207d_next_writes_released_block(self):
+        hdr = HEADER + ["Asked", "Default", "Reversible", "Notes"]
+        self.put([row("T-101", status="Blocked", Blocker="needs founder: waits for T-110", Asked=ago(50),
+                      Default="d", Reversible="no", Notes="n"),
+                  row("T-110", status="Done")], header=hdr)
+        p0 = self.puts()
+        r = self.tracker("next")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.puts(), p0 + 1)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["Blocker"]), ("Not started", ""))
+        self.assertEqual(self.tracker("next").returncode, 0)
+        self.assertEqual(self.puts(), p0 + 1)
+
+    def test_207e_next_writes_newer_part_of_pr(self):
+        writef(os.path.join(self.fake, "prs.json"), json.dumps(self.two_part_of_prs(newer_first=False)))
+        self.put([row("T-101", status="Building", Branch="feat/t101-thing", PR="#10",
+                      Updated="2026-10-30T09:00Z", **{"Next step": "old step"})])
+        p0 = self.puts()
+        r1 = self.tracker("next")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(self.puts(), p0 + 1)
+        self.assertIn("#20 Part of merged", r1.stderr)
+        self.assertNotIn("#10 Part of merged", r1.stderr)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["PR"], got["Next step"]), ("#20", "new step"))
+        r2 = self.tracker("next")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.puts(), p0 + 1)
+        self.assertNotIn("Part of merged", r2.stdout + r2.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

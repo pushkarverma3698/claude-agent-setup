@@ -622,10 +622,14 @@ def mutate(cfg, msg, fn):
     scale = float(os.environ.get("TRACKER_RETRY_SCALE", "1"))
     for attempt in range(6):
         sha, table = fetch(cfg)
+        before = table.dump().encode("utf-8")
         changed, payload = fn(table)
         if not changed:
             return payload, table
-        body = json.dumps({"message": msg, "content": base64.b64encode(table.dump().encode("utf-8")).decode(), "sha": sha,
+        raw = table.dump().encode("utf-8")
+        if raw == before:
+            return payload, table
+        body = json.dumps({"message": msg, "content": base64.b64encode(raw).decode(), "sha": sha,
                            "branch": cfg["TRACKER_BRANCH"]})
         rc, out, err = gh("api", "-X", "PUT", f"repos/{cfg['TRACKER_REPO']}/contents/{urllib.parse.quote(cfg['TRACKER_PATH'])}", "--input", "-", stdin=body)
         if rc == 0:
@@ -762,8 +766,11 @@ def ids(cfg, text):
 def apply_sync(t, prs):
     """Merged PRs win: a `Closes T-1` line makes the row Done; a `Part of T-1` line (+ `Left: ...`) makes it a leftover."""
     changes = []
+    best_part = {}
+    epoch = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     for pr in prs:
-        n, at = pr["number"], parse_ts(pr.get("mergedAt") or "") or now()
+        n, raw_at = pr["number"], parse_ts(pr.get("mergedAt") or "")
+        at = raw_at or now()
         closes, part, left = pr_refs(t.cfg, pr.get("body"))
         for task in closes:
             rec = t.find(task)
@@ -773,12 +780,7 @@ def apply_sync(t, prs):
         for task in part:
             rec = t.find(task)
             st = t.status(rec) if rec is not None else ""
-            if st == "Not started":
-                changes.append(f"{task} Not started -> Building (#{n} Part of)")
-                t.setmany(rec, Status="Building", Holder="", PR=f"#{n}")
-                if left:
-                    t.set(rec, "Next step", left)
-            elif st in ACTIVE:
+            if st in ACTIVE:
                 # 2026-11-15: 36 of 123 BH PRs were Part-of on a claimed row and their PR and Left were dropped, so the next
                 # builder resumed with an empty Next step. A beat or claim stamped after the merge is newer and wins.
                 ts = parse_ts(t.get(rec, "Updated"))
@@ -788,11 +790,26 @@ def apply_sync(t, prs):
                 # the row's own branch does. Taking side fix #182 hid the task's open PR #181 from the next builder.
                 if t.get(rec, "Branch") and pr.get("headRefName") and pr["headRefName"] != t.get(rec, "Branch"):
                     continue
-                if t.get(rec, "PR") != f"#{n}" or (left and t.get(rec, "Next step") != left):
-                    changes.append(f"{task} {st}: #{n} Part of merged" + (f", left: {left}" if left else ""))
-                t.set(rec, "PR", f"#{n}")
-                if left:
-                    t.set(rec, "Next step", left)
+            elif st != "Not started":
+                continue
+            tid = t.get(rec, t.cfg["ID_COL"])
+            key = (raw_at or epoch, n)
+            if tid not in best_part or key > best_part[tid][0]:
+                best_part[tid] = (key, n, left)
+    for task, (_, n, left) in best_part.items():
+        rec = t.find(task)
+        st = t.status(rec) if rec is not None else ""
+        if st == "Not started":
+            changes.append(f"{task} Not started -> Building (#{n} Part of)")
+            t.setmany(rec, Status="Building", Holder="", PR=f"#{n}")
+            if left:
+                t.set(rec, "Next step", left)
+        elif st in ACTIVE:
+            if t.get(rec, "PR") != f"#{n}" or (left and t.get(rec, "Next step") != left):
+                changes.append(f"{task} {st}: #{n} Part of merged" + (f", left: {left}" if left else ""))
+            t.set(rec, "PR", f"#{n}")
+            if left:
+                t.set(rec, "Next step", left)
     return changes
 
 
