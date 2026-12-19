@@ -117,7 +117,8 @@ echo "$*" >> "$FAKE_LOG"
 case "$*" in
   "pr list"*) echo "$FAKE_PRS" ;;
   *"-X DELETE"*) ;;
-  *"-X PATCH"*) ;;
+  *"graphql"*) exit "${FAKE_CAS:-0}" ;;
+  "api repos/owner/repo --jq .node_id") echo REPOID ;;
   *"git/ref/heads/"*) [ "$FAKE_NOBRANCH" = 1 ] && exit 1; echo 1111111111111111111111111111111111111111 ;;
   *"git/commits/1111111111111111111111111111111111111111 --jq [(.parents"*) [ -z "$FAKE_TIP" ] && exit 1; echo "$FAKE_TIP" ;;
   *"git/commits/2222222222222222222222222222222222222222 "*) echo "$FAKE_PARENT_TREE" ;;
@@ -214,33 +215,45 @@ class Release(unittest.TestCase):
         calls = []
         r, deleted = self.release(prs="1", calls_out=calls)
         self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
-        self.assertIn("git/refs/heads/feat/t1-x -X PATCH -f sha=2222222222222222222222222222222222222222 -F force=true",
-                      calls[0])
+        # compare-and-swap: GitHub refuses it when the tip is no longer the claim commit (a push that landed in between)
+        self.assertIn("beforeOid:$before", calls[0])
+        self.assertIn("-f ref=refs/heads/feat/t1-x -f before=1111111111111111111111111111111111111111 "
+                      "-f after=2222222222222222222222222222222222222222", calls[0])
+        self.assertNotIn("-X PATCH", calls[0])
+        self.assertIn("took back", r.stderr)
+
+    def test_a_push_during_release_is_kept_and_reported(self):
+        os.environ["FAKE_CAS"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_CAS")
+        r, deleted = self.release(prs="1")
+        self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+        self.assertNotIn("took back", r.stderr)
+        self.assertIn("could not take back", r.stderr)
 
     def test_claim_commit_that_changed_files_is_not_rewound(self):
         calls = []
         r, _ = self.release(prs="1", parent_tree="OTHERTREE", calls_out=calls)
         self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertNotIn("-X PATCH", calls[0])
+        self.assertNotIn("graphql", calls[0])
 
     def test_merge_commit_is_not_rewound(self):
         calls = []
         r, _ = self.release(prs="1", tip="2\t2222222222222222222222222222222222222222\tTREE", calls_out=calls)
         self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertNotIn("-X PATCH", calls[0])
+        self.assertNotIn("graphql", calls[0])
 
     def test_failed_lookup_still_keeps_the_branch(self):
         # review of #168: under set -e a failed lookup exited 1, which tracker release reads as an error, not "kept"
         calls = []
         r, _ = self.release(prs="1", tip="", calls_out=calls)
         self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertNotIn("-X PATCH", calls[0])
+        self.assertNotIn("graphql", calls[0])
 
     def test_work_tip_is_not_rewound(self):
         calls = []
         r, _ = self.release(subject="feat(x): work (T-1)", prs="1", calls_out=calls)
         self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertNotIn("-X PATCH", calls[0])
+        self.assertNotIn("graphql", calls[0])
 
     def test_missing_branch_is_fine(self):
         r, deleted = self.release(nobranch="1")
