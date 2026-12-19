@@ -34,6 +34,9 @@ echo "tap=${AUTOMERGE_FOUNDER_TAP:-} $*" >>"$FAKE/automerge"
 EOS
 cat >"$T/bin/claude-notify" <<'EOS'
 #!/bin/bash
+k=none
+if [ "${1:-}" = --kind ]; then k=$2; shift 2; fi
+echo "$k" >>"$FAKE/kinds"
 printf '%s\n----\n' "$1" >>"$FAKE/notify"; echo sent
 EOS
 chmod +x "$T/bin/"*
@@ -110,6 +113,7 @@ clear; pr acme/api 7 production chore/promote-x $SHA "$green"; touch "$FAKE/list
 clear; pr acme/web 4 main chore/promote-x $SHA "$green"; tick
 [ "$(ncards)" = 0 ] && ok "auto repo: no card" || bad "auto repo card"
 [ "$(lines notify)" = 2 ] && grep -q "acme/web" "$FAKE/notify" && grep -q "merges itself" "$FAKE/notify" && ok "auto repo: one info Telegram" || bad "auto notify: $(cat "$FAKE/notify" 2>/dev/null)"
+[ "$(tail -1 "$FAKE/kinds" 2>/dev/null)" = log ] && ok "auto repo uses --kind log" || bad "auto kind: $(cat "$FAKE/kinds" 2>/dev/null)"
 tick; [ "$(grep -c '^----$' "$FAKE/notify")" = 1 ] && ok "auto repo: not repeated for the same head" || bad "auto info repeated"
 pr acme/web 4 main chore/promote-x $SHA2 "$green"; tick
 [ "$(grep -c '^----$' "$FAKE/notify")" = 2 ] && ok "auto repo: a new head gets a new info line" || bad "auto new head"
@@ -150,7 +154,14 @@ echo '[{"workflowName":"deploy","status":"in_progress","conclusion":"","event":"
 bash "$DW" tick >/dev/null 2>&1; [ "$(lines notify)" = 0 ] && ok "deploy still running: no message yet" || bad "early notify"
 echo '[{"workflowName":"deploy","status":"completed","conclusion":"success","event":"push","url":"https://github.com/x/actions/runs/9"}]' >"$FAKE/runs.json"
 bash "$DW" tick >/dev/null 2>&1; grep -q "live" "$FAKE/notify" && grep -q "acme/api" "$FAKE/notify" && ok "deploy finished later: one Telegram, live" || bad "live notify: $(cat "$FAKE/notify")"
+[ "$(tail -1 "$FAKE/kinds" 2>/dev/null)" = log ] && ok "live deploy uses --kind log" || bad "live kind: $(cat "$FAKE/kinds" 2>/dev/null)"
 : >"$FAKE/notify"; bash "$DW" tick >/dev/null 2>&1; [ "$(lines notify)" = 0 ] && ok "the deploy is reported once" || bad "deploy reported twice"
+# failed deploy discovered on tick -> --kind alert
+clear; pr acme/api 7 production chore/promote-x $SHA "$green"; tick; ID=$(idof "acme/api#7@$SHA")
+echo '[]' >"$FAKE/runs.json"; bash "$DW" tap t5f "$ID" go >/dev/null
+echo '[{"workflowName":"deploy","status":"completed","conclusion":"failure","event":"push","url":"https://github.com/x/actions/runs/9"}]' >"$FAKE/runs.json"
+: >"$FAKE/notify"; : >"$FAKE/kinds"; bash "$DW" tick >/dev/null 2>&1
+grep -q "Deploy failed" "$FAKE/notify" && [ "$(tail -1 "$FAKE/kinds" 2>/dev/null)" = alert ] && ok "failed deploy on tick uses --kind alert" || bad "failed deploy kind: $(cat "$FAKE/kinds" 2>/dev/null) / $(cat "$FAKE/notify" 2>/dev/null)"
 clear; pr acme/api 7 production chore/promote-x $SHA "$green"; tick; ID=$(idof "acme/api#7@$SHA")
 echo '[{"workflowName":"deploy","status":"completed","conclusion":"failure","event":"push","url":"https://github.com/x/actions/runs/9"}]' >"$FAKE/runs.json"
 R=$(bash "$DW" tap t6 "$ID" go)

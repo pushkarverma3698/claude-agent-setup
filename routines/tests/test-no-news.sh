@@ -9,6 +9,7 @@ for b in print_report notstarted; do
 done
 cat >"$T/notify" <<'EOS'
 #!/bin/bash
+echo "$*" >>"$FAKE/notify_args"
 cat >>"$FAKE/notified"; echo >>"$FAKE/notified"
 EOS
 chmod +x "$T/notify"
@@ -22,7 +23,7 @@ ok "marker only: ledgered idle" 'grep -q "^idle|" "$FAKE/ledger" && ! grep -q "^
 fresh nonews2; pr $'\n  [no-news]  \nextra line'
 ok "marker as first non-blank line (trailing text allowed): no Telegram" '[ ! -e "$FAKE/notified" ] && grep -q "^idle|" "$FAKE/ledger"'
 fresh news; pr $'✅ Built 2 cards\nNeeds you: 0'
-ok "a real report is sent and ledgered done" 'grep -q "Built 2 cards" "$FAKE/notified" && grep -q "^done|" "$FAKE/ledger"'
+ok "a real report is sent and ledgered done" 'grep -q "Built 2 cards" "$FAKE/notified" && grep -q "^done|" "$FAKE/ledger" && grep -qx -- "--kind log" "$FAKE/notify_args"'
 fresh mid; pr $'✅ Built it\n[no-news]'
 ok "marker not on the first line: still a report" '[ -e "$FAKE/notified" ]'
 

@@ -2,7 +2,7 @@
 """telegram-log: every Telegram message to and from the founder, as one readable digest.
 
   telegram-log [--since 24h|7d|90m|<ISO>] [--cursor NAME] [--src TEXT] [--routine NAME] [--who agent|bot|user]
-               [--grep REGEX] [--skip-routine NAME]... [--max-chars N] [--json]
+               [--kind alert|digest|log] [--grep REGEX] [--skip-routine NAME]... [--max-chars N] [--json]
   telegram-log --advance NAME --to <ISO>      move cursor NAME to <ISO> (the "until" a read printed)
 
 Reads $TELEGRAM_LOG_DIR (default /var/log/telegram), newest rotation last:
@@ -126,6 +126,7 @@ def read_records(d, warn):
                     recs.append({"ts": t, "who": "agent", "src": src, "routine": routine, "task": task, "repo": o.get("repo") or "",
                                  "branch": o.get("branch") or "", "chat": "founder", "text": strip_html(text) if o.get("html") else text,
                                  "sent": bool(o.get("sent")), "parts": o.get("parts"), "error": o.get("error") or "",
+                                 "kind": str(o.get("kind") or ""),
                                  "buttons": [b[0] for b in o.get("buttons") or [] if b]})
                     continue
                 chat, mid = str(o.get("chat") or ""), o.get("mid")
@@ -139,7 +140,7 @@ def read_records(d, warn):
                 who = "user" if src in ("user", "founder") else "bot"
                 rec = {"ts": t, "who": who, "src": src, "routine": "", "task": "", "repo": (str(o.get("repo") or "") or "FounderOS") if who == "bot" else "", "branch": "",
                        "chat": "group" if chat.startswith("-") else "dm", "text": o["text"] if who == "user" else strip_html(o["text"]),
-                       "sent": True, "error": ""}
+                       "sent": True, "error": "", "kind": ""}
                 if key in by_mid:  # an edit: the message now reads like this
                     old = by_mid[key]
                     old.update(text=rec["text"], edited=iso(t))
@@ -156,7 +157,7 @@ def collapse(recs):
     """Same sender, same routine, same text once times are masked: one entry with a count and the last time."""
     seen, out = {}, []
     for r in recs:
-        k = (r["who"], r["src"], r["routine"], TIMES.sub("#", r["text"]).strip())
+        k = (r["who"], r["src"], r["routine"], r.get("kind") or "", TIMES.sub("#", r["text"]).strip())
         if k in seen:
             first = seen[k]
             first["count"] += 1
@@ -178,9 +179,11 @@ def header_of(r, tz):
         bits.append(where)
     if r["who"] != "agent":
         bits.append(r["chat"])
+    if r.get("kind"):
+        bits.append(r["kind"])
     if r["count"] > 1:
         bits.append(f"×{r['count']}, last {r['last'].astimezone(tz).strftime('%a %H:%M')}")
-    if not r["sent"]:
+    if not r["sent"] and (r.get("kind") != "log" or r["error"]):
         bits.append("NOT DELIVERED" + (f": {r['error']}" if r["error"] else ""))
     if r.get("edited"):
         bits.append("edited")
@@ -241,6 +244,7 @@ def main(argv=None):
     p.add_argument("--src")
     p.add_argument("--routine")
     p.add_argument("--who", choices=["agent", "bot", "user"])
+    p.add_argument("--kind", choices=["alert", "digest", "log"])
     p.add_argument("--grep")
     p.add_argument("--skip-routine", action="append", default=[])
     p.add_argument("--max-chars", type=int, default=2500)
@@ -275,6 +279,7 @@ def main(argv=None):
     recs = [r for r in recs if (not a.src or a.src.lower() in r["src"].lower())
             and (not a.routine or r["routine"] == a.routine)
             and (not a.who or r["who"] == a.who)
+            and (not a.kind or r.get("kind") == a.kind)
             and r["routine"] not in a.skip_routine
             and (not rx or rx.search(r["text"]))]
     total = len(recs)

@@ -74,7 +74,7 @@ printf '#!/bin/bash\ncat >/dev/null; [ -e "%s/refuse" ] && echo "{\\"ok\\":false
 printf 'TELEGRAM_BOT_TOKEN=tok123\nTELEGRAM_CHAT_ID=42\n' >"$T/env"
 L="$T/log/notify-$(id -un).jsonl"
 lastf() { python3 -c 'import sys,json; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print(r.get(sys.argv[2]))' "$L" "$1"; }
-out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" CLAUDE_NOTIFY_SRC=routine:demo ./claude-notify 'hello <b>x</b>' 2>&1)
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" CLAUDE_NOTIFY_SRC=routine:demo ./claude-notify --kind digest 'hello <b>x</b>' 2>&1)
 eq "log: stdout still just sent" "$out" sent
 eq "log: one line" "$(wc -l <"$L" | tr -d ' ')" 1
 eq "log: text kept whole" "$(lastf text)" 'hello <b>x</b>'
@@ -83,33 +83,178 @@ eq "log: sent count" "$(lastf sent)/$(lastf parts)" 1/1
 eq "log: repo from cwd" "$(lastf repo)" "$(basename "$(git rev-parse --show-toplevel)")"
 eq "log: file is 0640" "$(python3 -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode&0o777))' "$L")" 0o640
 printf 'Open|https://x.test/1\n' >"$T/b4.txt"
-( unset CLAUDE_NOTIFY_SRC; PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" CLAUDECODE=1 ./claude-notify --html --buttons "$T/b4.txt" 'a<b>b</b>' >/dev/null 2>&1 )
+( unset CLAUDE_NOTIFY_SRC; PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" CLAUDECODE=1 ./claude-notify --kind digest --html --buttons "$T/b4.txt" 'a<b>b</b>' >/dev/null 2>&1 )
 eq "log: session src inside Claude" "$(lastf src)" session
 eq "log: html flag" "$(lastf html)" True
 eq "log: buttons kept" "$(lastf buttons)" "[['Open', 'https://x.test/1']]"
 printf '#!/bin/bash\ncat >"%s/cfg"; printf "%%s\\n" "$@" >"%s/args"; echo "{\\"ok\\":true}"\n' "$T" "$T" >"$T/bin/curl"
 echo pdf >"$T/a report.pdf"
-out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --file "$T/a report.pdf" 'the caption' 2>&1)
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest --file "$T/a report.pdf" 'the caption' 2>&1)
 eq "file: sent as one document" "$out/$(grep -c sendDocument "$T/cfg")" sent/1
 eq "file: caption and path" "$(grep -E '^(caption|document)=' "$T/args" | tr '\n' ' ')" "caption=the caption document=@\"$T/a report.pdf\" "
 eq "file: token not in the arguments" "$(grep -c tok123 "$T/args")" 0
-eq "file: unreadable file sends nothing" "$(PATH="$T/bin:$PATH" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --file "$T/nope.pdf" x 2>/dev/null)" ""
+eq "file: unreadable file sends nothing" "$(PATH="$T/bin:$PATH" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest --file "$T/nope.pdf" x 2>/dev/null)" ""
 printf '#!/bin/bash\ncat >/dev/null; [ -e "%s/refuse" ] && echo "{\\"ok\\":false,\\"description\\":\\"Bad Request\\"}" || echo "{\\"ok\\":true}"\n' "$T" >"$T/bin/curl"
 : >"$T/refuse"
-out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify 'refused one' 2>/dev/null)
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest 'refused one' 2>/dev/null)
 eq "log: refused send prints nothing" "$out" ""
 eq "log: refused send logged unsent" "$(lastf sent)/$(lastf parts)" 0/1
 case "$(lastf error)" in *"Bad Request"*) ok "log: refusal reason kept";; *) bad "log: refusal reason" "$(lastf error)";; esac
 case "$(cat "$L")" in *tok123*) bad "log: token leaked" "token in log";; *) ok "log: token never logged";; esac
 rm -f "$T/refuse"
-PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/missing" ./claude-notify 'no env' >/dev/null 2>&1
+PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/missing" ./claude-notify --kind digest 'no env' >/dev/null 2>&1
 eq "log: missing env still logged" "$(lastf text)|$(lastf sent)" "no env|0"
 long=$(python3 -c 'print("y"*5000)')
-PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify "$long" >/dev/null 2>&1
+PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest "$long" >/dev/null 2>&1
 eq "log: long message is one line, two parts" "$(lastf parts)/$(lastf sent)/$(lastf text | wc -c | tr -d ' ')" 2/2/5001
-TELEGRAM_LOG_MAX_BYTES=10 PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify 'after rotate' >/dev/null 2>&1
+TELEGRAM_LOG_MAX_BYTES=10 PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/log" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest 'after rotate' >/dev/null 2>&1
 eq "log: rotates past the cap" "$(wc -l <"$L" | tr -d ' ')|$( [ -s "$L.1" ] && echo kept)" "1|kept"
-out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/nope" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify 'no log dir' 2>&1)
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/nope" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest 'no log dir' 2>&1)
 eq "log: missing log folder changes nothing" "$out" sent
+
+# T-178: silent by default (--kind alert|digest|log, quiet hours, --urgent, --flush)
+help_txt=$(./claude-notify --help 2>&1)
+case "$help_txt" in *--kind*alert*digest*log*) ok "--help names the kinds";; *) bad "--help names the kinds" "$help_txt";; esac
+
+mkdir -p "$T/klog" "$T/q"
+LK="$T/klog/notify-$(id -un).jsonl"
+klast() { python3 -c 'import sys,json; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print(r.get(sys.argv[2]))' "$LK" "$1"; }
+ist_epoch() { python3 -c 'import datetime,sys; from zoneinfo import ZoneInfo; y,m,d,H,M=[int(x) for x in sys.argv[1:6]]; print(int(datetime.datetime(y,m,d,H,M,tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()))' "$@"; }
+t_0659=$(ist_epoch 2026 6 15 6 59)
+t_0700=$(ist_epoch 2026 6 15 7 0)
+t_2259=$(ist_epoch 2026 6 15 22 59)
+t_2300=$(ist_epoch 2026 6 15 23 0)
+
+# Fake curl that records every call (args + text) and supports refusal via $T/krefuse
+cat >"$T/bin/curl" <<EOS
+#!/bin/bash
+cat >/dev/null
+printf '%s\n' "\$*" >>"$T/curl.calls"
+[ -e "$T/krefuse" ] && echo '{"ok":false,"description":"Refused"}' || echo '{"ok":true}'
+EOS
+chmod +x "$T/bin/curl"
+run_n() { PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog" CLAUDE_NOTIFY_ENV="$T/env" CLAUDE_NOTIFY_QUEUE="$T/q" CLAUDE_NOTIFY_TZ=Asia/Kolkata ./claude-notify "$@"; }
+
+# No kind = log: not sent, prints logged, kind=log, sent=0, no error
+rm -f "$T/curl.calls"
+out=$(run_n 'silent default' 2>&1)
+eq "no kind: prints logged" "$out" logged
+eq "no kind: curl not called" "$([ -e "$T/curl.calls" ] && wc -l <"$T/curl.calls" | tr -d ' ' || echo 0)" 0
+eq "no kind: logged with kind=log, sent=0, no error" "$(klast kind)|$(klast sent)|$(klast error)" "log|0|None"
+
+# Explicit --kind log
+out=$(run_n --kind log 'explicit log' 2>&1)
+eq "kind log: prints logged" "$out" logged
+eq "kind log: curl not called" "$([ -e "$T/curl.calls" ] && wc -l <"$T/curl.calls" | tr -d ' ' || echo 0)" 0
+eq "kind log: logged with kind=log, sent=0, no error" "$(klast kind)|$(klast sent)|$(klast error)" "log|0|None"
+
+# --kind digest: sent at any hour (even 23:00 IST)
+out=$(CLAUDE_NOTIFY_NOW=$t_2300 run_n --kind digest 'daily digest' 2>&1)
+eq "kind digest at 23:00 IST: sent now" "$out" sent
+eq "kind digest: logged with kind=digest, sent=1" "$(klast kind)|$(klast sent)" "digest|1"
+
+# --kind alert at 22:59, 23:00, 06:59, 07:00 IST
+rm -f "$T/curl.calls" "$T/q"/*.json
+out=$(CLAUDE_NOTIFY_NOW=$t_2259 run_n --kind alert 'at 22:59' 2>&1)
+eq "alert at 22:59 IST: sent" "$out" sent
+eq "alert at 22:59 IST: logged kind=alert, sent=1" "$(klast kind)|$(klast sent)" "alert|1"
+
+out=$(CLAUDE_NOTIFY_NOW=$t_2300 run_n --kind alert 'at 23:00' 2>&1)
+eq "alert at 23:00 IST: queued" "$out" queued
+eq "alert at 23:00 IST: one file in queue" "$(ls "$T/q"/*.json 2>/dev/null | wc -l | tr -d ' ')" 1
+
+out=$(CLAUDE_NOTIFY_NOW=$t_0659 run_n --kind alert 'at 06:59' 2>&1)
+eq "alert at 06:59 IST: queued" "$out" queued
+eq "alert at 06:59 IST: two files in queue" "$(ls "$T/q"/*.json 2>/dev/null | wc -l | tr -d ' ')" 2
+
+out=$(CLAUDE_NOTIFY_NOW=$t_0700 run_n --kind alert 'at 07:00' 2>&1)
+eq "alert at 07:00 IST: sent" "$out" sent
+eq "alert at 07:00 IST: curl called twice (22:59 and 07:00 only)" "$(wc -l <"$T/curl.calls" | tr -d ' ')" 2
+
+# --urgent with alert sends at 23:00 IST
+out=$(CLAUDE_NOTIFY_NOW=$t_2300 run_n --kind alert --urgent 'wake up' 2>&1)
+eq "alert --urgent at 23:00 IST: sent" "$out" sent
+
+# Queue then flush: outside hours does nothing; inside hours sends oldest first, dedupes same text, keeps --html & --buttons
+rm -f "$T/curl.calls" "$T/q"/*.json
+printf 'View|https://x.test/view\n' >"$T/qbtn.txt"
+CLAUDE_NOTIFY_NOW=$((t_2300 + 10)) run_n --kind alert --html --buttons "$T/qbtn.txt" '<b>first</b>' >/dev/null 2>&1
+CLAUDE_NOTIFY_NOW=$((t_2300 + 20)) run_n --kind alert '<b>first</b>' >/dev/null 2>&1
+CLAUDE_NOTIFY_NOW=$((t_2300 + 30)) run_n --kind alert 'second' >/dev/null 2>&1
+eq "queue holds 3 files before flush" "$(ls "$T/q"/*.json 2>/dev/null | wc -l | tr -d ' ')" 3
+CLAUDE_NOTIFY_NOW=$t_0659 run_n --flush >/dev/null 2>&1
+eq "flush outside hours: sends nothing, keeps files" "$([ -e "$T/curl.calls" ] && wc -l <"$T/curl.calls" | tr -d ' ' || echo 0)|$(ls "$T/q"/*.json 2>/dev/null | wc -l | tr -d ' ')" "0|3"
+out=$(CLAUDE_NOTIFY_NOW=$t_0700 run_n --flush 2>&1)
+eq "flush inside hours: sends 2 unique alerts" "$(wc -l <"$T/curl.calls" | tr -d ' ')" 2
+eq "flush inside hours: queue emptied" "$(ls "$T/q"/*.json 2>/dev/null | wc -l | tr -d ' ')" 0
+eq "flush: oldest first" "$(head -1 "$T/curl.calls" | grep -c '<b>first</b>')/$(tail -1 "$T/curl.calls" | grep -c 'second')" "1/1"
+eq "flush: keeps --html and --buttons" "$(head -1 "$T/curl.calls" | grep -c 'parse_mode=HTML')/$(head -1 "$T/curl.calls" | grep -c 'inline_keyboard')" "1/1"
+
+# Flush twice: second flush sends nothing
+CLAUDE_NOTIFY_NOW=$t_0700 run_n --flush >/dev/null 2>&1
+eq "flush twice: no second send" "$(wc -l <"$T/curl.calls" | tr -d ' ')" 2
+
+# Two concurrent flushes must not send twice (flock / fcntl.flock)
+rm -f "$T/curl.calls" "$T/q"/*.json
+CLAUDE_NOTIFY_NOW=$t_2300 run_n --kind alert 'once only' >/dev/null 2>&1
+cat >"$T/bin/curl" <<EOS
+#!/bin/bash
+cat >/dev/null
+sleep 0.3
+printf '%s\n' "\$*" >>"$T/curl.calls"
+echo '{"ok":true}'
+EOS
+chmod +x "$T/bin/curl"
+CLAUDE_NOTIFY_NOW=$t_0700 run_n --flush >/dev/null 2>&1 &
+p1=$!
+CLAUDE_NOTIFY_NOW=$t_0700 run_n --flush >/dev/null 2>&1 &
+p2=$!
+wait "$p1" "$p2"
+eq "two concurrent flushes send once" "$(wc -l <"$T/curl.calls" | tr -d ' ')" 1
+cat >"$T/bin/curl" <<EOS
+#!/bin/bash
+cat >/dev/null
+printf '%s\n' "\$*" >>"$T/curl.calls"
+[ -e "$T/krefuse" ] && echo '{"ok":false,"description":"Refused"}' || echo '{"ok":true}'
+EOS
+chmod +x "$T/bin/curl"
+
+# Refused send keeps the queue file, succeeds on next flush
+rm -f "$T/curl.calls" "$T/q"/*.json
+CLAUDE_NOTIFY_NOW=$t_2300 run_n --kind alert 'retry me' >/dev/null 2>&1
+: >"$T/krefuse"
+CLAUDE_NOTIFY_NOW=$t_0700 run_n --flush >/dev/null 2>&1
+eq "refused flush: keeps queue file" "$(ls "$T/q"/*.json 2>/dev/null | wc -l | tr -d ' ')" 1
+rm -f "$T/krefuse"
+CLAUDE_NOTIFY_NOW=$t_0700 run_n --flush >/dev/null 2>&1
+eq "retry flush after recovery: sends and deletes file" "$(ls "$T/q"/*.json 2>/dev/null | wc -l | tr -d ' ')|$(klast sent)" "0|1"
+
+# Unknown kind: stderr warning, treated as alert
+rm -f "$T/curl.calls"
+out=$(CLAUDE_NOTIFY_NOW=$t_0700 run_n --kind bogus 'loud unknown' 2>"$T/unk.err")
+eq "unknown kind: stderr warning" "$(grep -c 'unknown kind' "$T/unk.err")" 1
+eq "unknown kind: treated as alert (sent in hours, kind=alert)" "$out|$(klast kind)" "sent|alert"
+
+# A queue this user cannot delete from: flush sends nothing, or the same alert would go out every hour
+if [ "$(id -u)" != 0 ]; then
+  mkdir -p "$T/lockq"; printf '{"ts":1,"kind":"alert","text":"locked","html":false,"buttons":"","file":"","src":"t"}\n' >"$T/lockq/1.json"; chmod 555 "$T/lockq"; rm -f "$T/curl.calls"
+  PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog" CLAUDE_NOTIFY_ENV="$T/env" CLAUDE_NOTIFY_QUEUE="$T/lockq" CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_0700 ./claude-notify --flush >/dev/null 2>&1; rc=$?
+  eq "flush of a queue it cannot delete from: nothing sent, exit 1" "$([ -e "$T/curl.calls" ] && echo sent || echo none)/$rc" "none/1"
+  chmod 755 "$T/lockq"
+fi
+
+# An alert queued by root (routine-autodeploy) must be readable and deletable by the user who flushes
+if [ "$(id -u)" != 0 ] && sudo -n true 2>/dev/null; then
+  mkdir -p "$T/rootq" "$T/klog-root"; rm -f "$T/curl.calls"
+  sudo -n env PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog-root" CLAUDE_NOTIFY_ENV="$T/env" CLAUDE_NOTIFY_QUEUE="$T/rootq/q" CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_2300 ./claude-notify --kind alert "deploy failed" >/dev/null 2>&1
+  PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog" CLAUDE_NOTIFY_ENV="$T/env" CLAUDE_NOTIFY_QUEUE="$T/rootq/q" CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_0700 ./claude-notify --flush >/dev/null 2>&1
+  eq "alert queued by root: flushed once by the user, queue empty" "$(grep -c 'deploy failed' "$T/curl.calls" 2>/dev/null)|$(ls "$T/rootq/q"/*.json 2>/dev/null | wc -l | tr -d ' ')" "1|0"
+else echo "SKIP: alert queued by root (needs passwordless sudo)"; fi
+
+# Unwritable queue: alert outside hours sends immediately instead of dropping
+mkdir -p "$T/roq"; chmod 555 "$T/roq"
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog" CLAUDE_NOTIFY_ENV="$T/env" CLAUDE_NOTIFY_QUEUE="$T/roq" CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_2300 ./claude-notify --kind alert 'no drop' 2>/dev/null)
+chmod 755 "$T/roq"
+eq "unwritable queue: alert sent now" "$out" sent
 
 exit $fail

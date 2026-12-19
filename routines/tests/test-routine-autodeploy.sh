@@ -16,6 +16,8 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t
 mkdir -p "$T/bin"
 cat >"$T/bin/claude-notify" <<'EOS'
 #!/bin/bash
+k=none; [ "${1:-}" = --kind ] && { k=$2; shift 2; }
+echo "$k" >>"$FAKE_NOTIFY.kinds"
 printf '%s\n' "$1" >>"$FAKE_NOTIFY"; echo sent
 EOS
 chmod +x "$T/bin/claude-notify"
@@ -95,7 +97,8 @@ good=$(cat "$T/state/last")
 push setup fail 1
 run; rc1=$RC; run; rc2=$RC
 [ "$rc1" = 1 ] && [ "$rc2" = 1 ] && [ "$(cat "$T/state/last")" = "$good" ] && [ "$(grep -c . "$T/notify")" = 1 ] && grep -q 'FAILED' "$T/notify" \
-  && ok "failed install: old shas kept, retried, one Telegram line" || { bad "failure path ($rc1/$rc2)"; cat "$T/out" "$T/notify"; }
+  && [ "$(cat "$T/notify.kinds" 2>/dev/null)" = alert ] \
+  && ok "failed install: old shas kept, retried, one alert Telegram line" || { bad "failure path ($rc1/$rc2)"; cat "$T/out" "$T/notify" "$T/notify.kinds" 2>/dev/null; }
 
 # 6. the fix merges -> next tick deploys it and clears the failure memory.
 git -C "$T/setup.work" rm -q fail; git -C "$T/setup.work" commit -qm fix; git -C "$T/setup.work" push -q origin HEAD:main

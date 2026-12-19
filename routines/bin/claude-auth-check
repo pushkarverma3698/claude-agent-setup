@@ -55,5 +55,5 @@ esac
 [ ${#problems[@]} -gt 0 ] || { echo "claude-auth-check: all accounts sign in and GitHub accepts pushes"; exit 0; }
 printf '%s\n' "${problems[@]}"
 msg="Accounts on the server — you need to: $(IFS=';'; echo "${problems[*]}" | sed 's/;/; /g')"
-CLAUDE_NOTIFY_SRC=runner:claude-auth-check "$NOTIFY" "$msg" >/dev/null 2>&1 || true
+CLAUDE_NOTIFY_SRC=runner:claude-auth-check "$NOTIFY" --kind alert "$msg" >/dev/null 2>&1 || true
 exit 0

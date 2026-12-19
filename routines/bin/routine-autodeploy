@@ -139,7 +139,7 @@ fi
 tail -n 5 "$log" >&2
 if [ "$(cat "$DIR/notified" 2>/dev/null || true)" != "$pair" ]; then
   reason=$(grep -v '^==' "$log" | tail -n 1 | cut -c1-200)
-  "$NOTIFY" "routine-autodeploy FAILED for ${new_a:0:8} ${new_b:0:8}: ${reason:-see journalctl -u routine-autodeploy}. The old install is still running." >/dev/null || true
+  "$NOTIFY" --kind alert "routine-autodeploy FAILED for ${new_a:0:8} ${new_b:0:8}: ${reason:-see journalctl -u routine-autodeploy}. The old install is still running." >/dev/null || true
   printf '%s\n' "$pair" >"$DIR/notified"
 fi
 echo "routine-autodeploy: deploy of ${new_a:0:8} ${new_b:0:8} failed" >&2

@@ -53,5 +53,5 @@ else
 fi
 msg=$(head -15 <<<"$msg")
 if [ $dry = 1 ]; then printf '%s\n' "$msg"; exit 0; fi
-[[ "$(claude-notify "$msg" 2>&1)" == *sent* ]] || { echo "routine-weekly: send failed" >&2; exit 1; }
+printf '%s\n' "$(claude-notify --kind digest "$msg" 2>&1)" | grep -Eq '^(sent|logged|queued)$' || { echo "routine-weekly: send failed" >&2; exit 1; }
 echo "routine-weekly: sent ($(wc -l <<<"$msg") lines)"

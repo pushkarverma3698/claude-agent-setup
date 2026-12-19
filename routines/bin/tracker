@@ -966,7 +966,7 @@ def cmd_next(cfg, a):
     if taken:
         why = run_notify(cfg, f"DEFAULT TAKEN {cfg['PROJECT']} (no reply in 72h, it can be undone)\n"
                          + "\n".join(f"{i} - {title}: {d}" for i, title, d in taken)
-                         + "\nWrong? Say so in the Claude app: the id and what you want instead.")
+                         + "\nWrong? Say so in the Claude app: the id and what you want instead.", kind="log")
         if why:
             log(f"not notified: {why}")
     old = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
@@ -1324,19 +1324,22 @@ def cmd_done(cfg, a):
 NOTIFY_SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "founderos-vps", "claude-notify"]
 
 
-def run_notify(cfg, text):
-    """Send `text`; return "" when sent, else the reason. Never raises: callers have already written their row.
+def run_notify(cfg, text, kind="log"):
+    """Send `text`; return "" when delivered (sent, logged or queued), else the reason. Never raises: callers have already written their row.
     A notify command that is not installed (the laptop has no claude-notify) goes through ssh to the VPS, text on
     stdin, so no bot token lives here."""
     cmd = shlex.split(cfg["NOTIFY_CMD"])
     if not shutil.which(cmd[0]):
-        cmd = NOTIFY_SSH
+        cmd = list(NOTIFY_SSH)
+    is_cn = os.path.basename(cmd[-1]) == "claude-notify"
+    if is_cn:
+        cmd = cmd + ["--kind", kind]
     try:
         r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
         return str(e)[:200]
-    # claude-notify always exits 0 and prints "sent" only when Telegram accepted the message
-    if r.returncode or (os.path.basename(cmd[-1]) == "claude-notify" and "sent" not in r.stdout):
+    # claude-notify always exits 0 and prints "sent", "logged" or "queued" when handled
+    if r.returncode or (is_cn and not (set(r.stdout.split()) & {"sent", "logged", "queued"})):
         return ((r.stderr or r.stdout).strip() or f"exit {r.returncode}")[:200]
     return ""
 
@@ -1433,7 +1436,8 @@ def cmd_block(cfg, a):
         return
     why = run_notify(cfg, f"BLOCKED {cfg['PROJECT']} {s['task']} - {s['title']}\nneeds {a.needs}\nenvironment: {s['environment'] or '-'}  "
                     f"run: {s['run'] or '-'}\nbranch: {s['branch'] or '-'}  PR: {s['pr'] or '-'}\naction: {a.text}\n"
-               + (f"if no answer in 72h: {default}" if a.reversible else f"until you answer: {default}" + (f" (waits for you: {a.why})" if a.why else "")))
+               + (f"if no answer in 72h: {default}" if a.reversible else f"until you answer: {default}" + (f" (waits for you: {a.why})" if a.why else "")),
+               kind="alert")
     if why:  # no marker, so the same command sends again; the row is already written, so this is not an error
         print(f"not notified: {why}", file=sys.stderr)
         print(f"blocked {a.task}, not notified")
@@ -1956,7 +1960,7 @@ def cmd_needs(a):
         n = len(phone) or len(out)
         head = f"{n} questions wait for you" if n != 1 else "1 question waits for you"
         why = run_notify(notify, f"{head} as cards in this chat. Tap a button on the card, or My own answer.\n\n"
-                         + "\n".join(x for _, x in phone or out))
+                         + "\n".join(x for _, x in phone or out), kind="log")
         if why:
             print(f"not notified: {why}", file=sys.stderr)
 
