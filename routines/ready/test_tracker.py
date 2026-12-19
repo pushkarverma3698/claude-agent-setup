@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -145,10 +146,18 @@ class Sandbox(unittest.TestCase):
         self.write_conf()
         self.env = {**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "HOME": d, "FAKE_GH_DIR": self.fake,
                     "FAKE_ORIGIN": self.origin, "TRACKER_CLAIM_BRANCH": os.path.join(self.bin, "claim-branch"),
-                    "TRACKER_RETRY_SCALE": "0", "TRACKER_CONF_DIR": os.path.join(d, "conf")}
+                    "TRACKER_RETRY_SCALE": "0", "TRACKER_CONF_DIR": os.path.join(d, "conf"), "DECISIONS_DIR": os.path.join(d, "decisions")}
+        self.feed_path = os.path.join(d, "decisions", "feed.json")
+        self.feed()
         for k in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "AGENT_OVERLAY_DIR", "TRACKER_PROJECT", "AGENT_SETUP_ENV"):
             self.env.pop(k, None)
         self.put([])
+
+    def feed(self, age=0, projects=("proj-a",), raw=None):
+        """decision-bridge's feed: what tells `block` that a card will come."""
+        os.makedirs(os.path.dirname(self.feed_path), exist_ok=True)
+        with open(self.feed_path, "w") as fh:
+            fh.write(raw if raw is not None else json.dumps({"generatedAt": int((time.time() - age) * 1000), "readProjects": list(projects), "cards": []}))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -465,6 +474,18 @@ class Behaviour(Sandbox):
         again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access", cwd=wt)
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(self.log("notify.log"), "")
+
+    def test_10b_founder_block_sends_the_text_when_no_card_would_come(self):
+        """T-177 review: no bridge on this machine, a stopped one, or one that does not read this project makes no card, so the text goes out."""
+        args = ("need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access")
+        for i, feed in enumerate((None, {"age": 7200}, {"projects": ["other"]}, {"raw": "{"}, {"raw": "[]"}), 1):
+            with self.subTest(feed=feed):
+                self.put([row("T-101", "Alpha")])
+                self.feed(**feed) if feed else os.path.exists(self.feed_path) and os.remove(self.feed_path)
+                r = self.tracker("block", "T-101", *args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("blocked T-101, notified", r.stdout)
+                self.assertEqual(self.log("notify.log").count("BLOCKED proj-a T-101"), i)
 
     def test_10a_stakeholder_block_notifies_once_and_failed_notify_is_loud(self):
         self.put([row("T-101", "Alpha"), row("T-102", "Beta")])

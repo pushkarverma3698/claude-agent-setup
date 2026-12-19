@@ -28,6 +28,7 @@ TRACKER = os.environ.get("TRACKER_BIN", "tracker")
 LABELS = {"founderos-app": "FounderOS product", "founderos-jobs": "Job hunt", "agent-setup": "Agent setup",
           "bh-morning": "BachelorHouse backend", "bh-client": "BachelorHouse website", "oplify-api": "Oplify server", "oplify-app": "Oplify app",
           "oplify-admin": "Oplify admin", "linkedin-growth": "LinkedIn growth", "founderos-ui": "FounderOS app screens"}
+ASKED_IN_ID = "2026-12-20"
 REFRESH = 600            # s between two reads of the trackers
 MAX_QUESTION = 260       # characters: what a phone shows without scrolling
 MAX_LABEL = 36           # characters of a button before Telegram cuts it
@@ -75,7 +76,12 @@ def question_of(row):
 
 
 def card_id(project, row):
-    raw = "\0".join((project, row["task"], clean(row.get("blocker")), clean(row.get("default")), clean(row.get("reversible")).lower()))
+    parts = [project, row["task"], clean(row.get("blocker")), clean(row.get("default")), clean(row.get("reversible")).lower()]
+    # the bot never sends an answered card again, so the same question asked again later needs its own id (T-177); an ask from
+    # before ASKED_IN_ID keeps its old id, or every card already in his chat would be closed and sent a second time
+    if (row.get("asked") or "") >= ASKED_IN_ID:
+        parts.append(row["asked"])
+    raw = "\0".join(parts)
     return hashlib.sha256(raw.encode()).hexdigest()[:10]
 
 

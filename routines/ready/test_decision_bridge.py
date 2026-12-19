@@ -50,6 +50,14 @@ def row(task="T-25", blocker="needs founder: May I rename it now?", default="Kee
 
 
 class Pure(unittest.TestCase):
+    def test_the_same_question_asked_again_is_a_new_card(self):
+        """T-177 review: the bot never re-sends a card he answered, and block sends no text, so a repeated ask needs its own id."""
+        first, again = row(asked="2026-12-21T09:00Z"), row(asked="2026-12-22T09:00Z")
+        self.assertNotEqual(db.card_id("p", first), db.card_id("p", again))
+        self.assertEqual(db.card_id("p", first), db.card_id("p", dict(first)))
+        # an ask from before the change keeps the id of the card already in his chat
+        self.assertEqual(db.card_id("p", row(asked="2026-12-01T09:00Z")), db.card_id("p", row()))
+
     def test_plain_question_passes_and_code_words_do_not(self):
         self.assertEqual(db.why_no_card("May I rename it now?", "Keep the old name"), "")
         for q in ("Is PR #12 fine?", "Shall T-39 go?", "Is app#27 ok?", "May I edit bh_ready?", "See ~/x/y ok?", "May I change jobs.csv?", "Is BR-PAY-05 right?"):
