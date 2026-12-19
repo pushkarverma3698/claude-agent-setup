@@ -33,9 +33,17 @@ class TelegramLog(unittest.TestCase):
         self.tmp.cleanup()
 
     def write(self, name, recs):
-        with open(os.path.join(self.dir, name), "a", encoding="utf-8") as fh:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
             for r in recs:
                 fh.write((r if isinstance(r, str) else json.dumps(r)) + "\n")
+
+    def write_cards(self, cards):
+        path = os.path.join(self.dir, "decisions", "cards.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(cards if isinstance(cards, str) else json.dumps(cards))
 
     def run_tool(self, *args):
         r = subprocess.run([sys.executable, TOOL, *args], env=self.env, capture_output=True, text=True)
@@ -163,6 +171,136 @@ class TelegramLog(unittest.TestCase):
         self.assertEqual([r["text"] for r in self.records("--kind", "alert")], ["wake alert", "failed alert"])
         self.assertEqual([r["text"] for r in self.records("--kind", "digest")], ["daily summary"])
         self.assertEqual([r["text"] for r in self.records("--kind", "log")], ["quiet entry"])
+
+    def _card(self, cid="265f", project="acme-api", label="Server", question="Which disk?",
+              buttons=None, at=None, sent_at=None):
+        entry = {
+            "mid": 16353,
+            "status": "closed",
+            "at": at if at is not None else int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000) - 60000,
+            "card": {
+                "id": cid,
+                "project": project,
+                "label": label,
+                "question": question,
+                "ifNothing": "Wait",
+                "buttons": buttons if buttons is not None else [{"key": "default", "label": "Use the default"}],
+            },
+        }
+        if sent_at is not None:
+            entry["sentAt"] = sent_at
+        return entry
+
+    def test_12_tap_with_card_missing_card_missing_button_and_note(self):
+        self.write_cards({
+            "265f": self._card("265f"),
+            "3333": self._card("3333", project="", label="Queue", question="Retry?", buttons=[{"key": "yes", "label": "Yes"}]),
+        })
+        self.write("decisions/taps.jsonl", [
+            {"tapId": "t1", "cardId": "265f", "key": "default", "note": None, "ts": ago(30)},
+            {"tapId": "t2", "cardId": "9999", "key": "skip", "note": None, "ts": ago(25)},
+            {"tapId": "t3", "cardId": "3333", "key": "custom", "note": None, "ts": ago(20)},
+            {"tapId": "t4", "cardId": "265f", "key": "default", "note": "check tomorrow", "ts": ago(15)},
+        ])
+        recs = self.records()
+        got = [(r["who"], r["src"], r["chat"], r["sent"], r["repo"], r["text"], "waited_s" in r) for r in recs]
+        self.assertEqual(got, [
+            ("user", "tap", "dm", True, "acme-api", "Use the default on Server: Which disk?", False),
+            ("user", "tap", "dm", True, "", "skip on card 9999", False),
+            ("user", "tap", "dm", True, "", "custom on Queue: Retry?", False),
+            ("user", "tap", "dm", True, "acme-api", "Use the default on Server: Which disk? · note: check tomorrow", False),
+        ])
+        out = self.run_tool().stdout
+        self.assertIn("FOUNDER  tap | acme-api | dm\n    Use the default on Server: Which disk?", out)
+        self.assertNotIn("waited ", out)
+
+    def test_13_no_decisions_folder_and_broken_files_warn_and_keep_going(self):
+        # No decisions folder: normal run still prints other records cleanly.
+        self.write("notify-claude-agent.jsonl", [notify(10, "still here")])
+        r = self.run_tool()
+        self.assertEqual([x["text"] for x in json.loads(self.run_tool("--json").stdout)["records"]], ["still here"])
+        self.assertEqual(r.stderr, "")
+
+        # Broken last line in taps.jsonl: valid tap still printed.
+        self.write_cards({"265f": self._card("265f")})
+        self.write("decisions/taps.jsonl", [
+            {"tapId": "t1", "cardId": "265f", "key": "default", "note": None, "ts": ago(5)},
+            '{"tapId":"t2","cardId":"26',
+        ])
+        self.assertEqual([x["text"] for x in self.records("--src", "tap")], ["Use the default on Server: Which disk?"])
+
+        # Broken cards.json: warns on stderr and still prints everything else.
+        self.write_cards('{"265f": {"mid": 1')
+        r = self.run_tool()
+        self.assertIn("cannot read", r.stderr)
+        self.assertIn("still here", r.stdout)
+        self.assertIn("default on card 265f", r.stdout)
+
+    def test_14_sent_at_sets_waited_s_and_header_and_ignores_at(self):
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        ts = lambda mins: (now - dt.timedelta(minutes=mins)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ms = lambda dt_obj: int(dt_obj.timestamp() * 1000)
+
+        t_short = now - dt.timedelta(minutes=40)
+        t_mid = now - dt.timedelta(minutes=30)
+        t_long = now - dt.timedelta(minutes=20)
+        t_future = now - dt.timedelta(minutes=10)
+        t_no_sent = now - dt.timedelta(minutes=5)
+
+        self.write_cards({
+            "c1": self._card("c1", label="Short", sent_at=ms(t_short - dt.timedelta(minutes=12))),
+            "c2": self._card("c2", label="Mid", sent_at=ms(t_mid - dt.timedelta(hours=2, minutes=5))),
+            "c3": self._card("c3", label="Long", sent_at=ms(t_long - dt.timedelta(days=1, hours=3, minutes=20))),
+            "c4": self._card("c4", label="Future", sent_at=ms(t_future + dt.timedelta(minutes=5))),
+            "c5": self._card("c5", label="OnlyAt", at=ms(t_no_sent - dt.timedelta(hours=4))),
+        })
+        self.write("decisions/taps.jsonl", [
+            {"tapId": "w1", "cardId": "c1", "key": "default", "note": None, "ts": ts(40)},
+            {"tapId": "w2", "cardId": "c2", "key": "default", "note": None, "ts": ts(30)},
+            {"tapId": "w3", "cardId": "c3", "key": "default", "note": None, "ts": ts(20)},
+            {"tapId": "w4", "cardId": "c4", "key": "default", "note": None, "ts": ts(10)},
+            {"tapId": "w5", "cardId": "c5", "key": "default", "note": None, "ts": ts(5)},
+        ])
+        recs = self.records("--src", "tap")
+        self.assertEqual([r.get("waited_s") for r in recs], [12 * 60, (2 * 60 + 5) * 60, (27 * 60 + 20) * 60, None, None])
+        self.assertNotIn("waited_s", recs[3])
+        self.assertNotIn("waited_s", recs[4])
+        out = self.run_tool().stdout
+        self.assertIn("| waited 12 min\n", out)
+        self.assertIn("| waited 2 h 5 min\n", out)
+        self.assertIn("| waited 1 d 3 h\n", out)
+        lines = out.splitlines()
+        for i, line in enumerate(lines):
+            if "Future" in line or "OnlyAt" in line:
+                self.assertNotIn("waited ", lines[i - 1])
+
+    def test_15_duplicate_tap_id_deduped_and_distinct_taps_not_collapsed(self):
+        self.write_cards({"265f": self._card("265f")})
+        self.write("decisions/taps.jsonl", [
+            {"tapId": "dup1", "cardId": "265f", "key": "default", "note": None, "ts": ago(30)},
+            {"tapId": "dup1", "cardId": "265f", "key": "default", "note": None, "ts": ago(29)},
+            {"tapId": "uniq2", "cardId": "265f", "key": "default", "note": None, "ts": ago(20)},
+        ])
+        recs = self.records()
+        self.assertEqual(len(recs), 2)
+        self.assertEqual([r["count"] for r in recs], [1, 1])
+        self.assertEqual(json.loads(self.run_tool("--json").stdout)["total"], 2)
+
+    def test_16_who_user_since_grep_and_cursor_include_taps(self):
+        self.write_cards({"265f": self._card("265f")})
+        self.write("notify-claude-agent.jsonl", [notify(15, "agent note")])
+        self.write("founderos.jsonl", [{"ts": ago(12), "chat": "42", "src": "user", "text": "typed reply", "mid": 5}])
+        self.write("decisions/taps.jsonl", [
+            {"tapId": "old", "cardId": "265f", "key": "default", "note": None, "ts": ago(60 * 30)},
+            {"tapId": "new", "cardId": "265f", "key": "default", "note": None, "ts": ago(10)},
+        ])
+        self.assertEqual([r["text"] for r in self.records("--who", "user")],
+                         ["typed reply", "Use the default on Server: Which disk?"])
+        self.assertEqual([r["src"] for r in self.records("--who", "user", "--since", "24h")], ["user", "tap"])
+        self.assertEqual([r["src"] for r in self.records("--who", "user", "--since", "7d")], ["tap", "user", "tap"])
+        self.assertEqual([r["src"] for r in self.records("--grep", "which disk")], ["tap"])
+        self.run_tool("--advance", "triage", "--to", ago(11))
+        self.assertEqual([r["src"] for r in self.records("--cursor", "triage")], ["tap"])
 
 
 if __name__ == "__main__":
