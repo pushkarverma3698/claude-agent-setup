@@ -118,6 +118,7 @@ case "$*" in
   "pr list"*"--state open"*) echo "${FAKE_OPEN_BASE-main}" ;;
   "pr list"*) echo "$FAKE_PRS" ;;
   *"-X DELETE"*) ;;
+  *"git/commits -f"*) echo AGEDSHA ;;
   *"graphql"*) [ "$(grep -c graphql "$FAKE_LOG")" -gt "${FAKE_CAS_FAILS:-0}" ] || exit 1 ;;
   *"compare/"*) echo "${FAKE_PARENT_AHEAD:-1}" ;;
   "api repos/owner/repo --jq .node_id") echo REPOID ;;
@@ -236,13 +237,16 @@ class Release(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertIn("took back", r.stderr)
 
-    def test_pr_that_holds_only_the_claim_is_not_rewound(self):
-        # its parent is the base commit: GitHub closes a PR whose head is moved there (no commits left)
+    def test_pr_that_holds_only_the_claim_gets_an_aged_claim(self):
+        # its parent is the base commit: GitHub closes a PR moved there. A fresh claim tip would block the next claim for the
+        # lease, so the tip becomes the same empty commit with an old date
         self.setenv("FAKE_PARENT_AHEAD", "0")
         calls = []
         r, deleted = self.release(prs="1", calls_out=calls)
         self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
-        self.assertNotIn("graphql", calls[0])
+        self.assertIn("committer[date]=2000-01-01T00:00:00Z", calls[0])
+        self.assertIn("parents[]=2222222222222222222222222222222222222222", calls[0])
+        self.assertIn("-f before=1111111111111111111111111111111111111111 -f after=AGEDSHA", calls[0])
         self.assertIn("only the claim", r.stderr)
 
     def test_claim_on_a_merged_prs_branch_is_rewound(self):

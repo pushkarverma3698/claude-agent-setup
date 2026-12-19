@@ -1441,10 +1441,14 @@ def free_kept_branch(cfg, branch):
     if ls.returncode:
         raise Fail(2, f"cannot read {wip}, {again} ({ls.stderr.strip()})")
     sha = (ls.stdout.split() or [""])[0]
-    if sha and git(rd, "fetch", "-q", "--no-tags", "origin", wip).returncode == 0 and adds_nothing(sha):
+    if sha and git(rd, "fetch", "-q", "--no-tags", "origin", sha).returncode:
+        raise Fail(2, f"cannot fetch {wip}, {again}")
+    if sha and adds_nothing(sha):
         # the lease: a snapshot another session pushed since we read it is not deleted
         r = git(rd, "push", "-q", "--no-verify", f"--force-with-lease={wip}:{sha}", "origin", f":{wip}")
-        log(f"deleted the empty snapshot {wip}" if r.returncode == 0 else f"delete of {wip} failed: {r.stderr.strip()}")
+        if r.returncode and git(rd, "ls-remote", "origin", wip).stdout.split()[:1] in ([], [sha]):
+            raise Fail(2, f"delete of {wip} failed, {again} ({r.stderr.strip()})")
+        log(f"deleted the empty snapshot {wip}" if r.returncode == 0 else f"{wip} was pushed again meanwhile, kept")
 
 
 def cmd_release(cfg, a):

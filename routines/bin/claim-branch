@@ -58,14 +58,20 @@ if [ $release = 1 ]; then
            prbase=$(gh pr list -R "$repo" --head "$branch" --state open --json baseRefName --jq '.[0].baseRefName // ""') &&
            ahead=$([ -z "$prbase" ] && echo 1 || api "compare/$prbase...$parent" --jq .ahead_by) && rid=$(gh api "repos/$repo" --jq .node_id); }; then
       echo "claim-branch: could not look up the claim commit on $branch, run release again" >&2; exit 2
-    elif [ "$ahead" = 0 ]; then   # GitHub closes an open PR whose head is moved back onto its base
-      echo "claim-branch: the open PR of $branch holds only the claim commit, it stays the tip" >&2
     elif [ "$np" = 1 ] && [ "$ptree" = "$ctree" ]; then
-      took=0
+      took=0 to=$parent
+      if [ "$ahead" = 0 ]; then
+        # GitHub closes an open PR whose head is moved back onto its base: keep one empty commit, dated so old that
+        # --resume does not read it as a fresh claim.
+        to=$(api git/commits -f "message=$msg" -f "tree=$ctree" -f "parents[]=$parent" -f "committer[name]=claim-branch" \
+               -f "committer[email]=claim-branch@example.invalid" -f "committer[date]=2000-01-01T00:00:00Z" --jq .sha) ||
+          { echo "claim-branch: could not age the claim commit on $branch, run release again" >&2; exit 2; }
+        echo "claim-branch: the open PR of $branch holds only the claim commit, replacing it with one dated 2000-01-01" >&2
+      fi
       for try in 1 2 3; do   # safe to repeat: beforeOid refuses once the tip has moved
         gh api graphql -f 'query=mutation($repo:ID!,$ref:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){
            updateRefs(input:{repositoryId:$repo,refUpdates:[{name:$ref,beforeOid:$before,afterOid:$after,force:true}]}){clientMutationId}}' \
-           -f "repo=$rid" -f "ref=refs/heads/$branch" -f "before=$tip" -f "after=$parent" >/dev/null && { took=1; break; }
+           -f "repo=$rid" -f "ref=refs/heads/$branch" -f "before=$tip" -f "after=$to" >/dev/null && { took=1; break; }
         [ $try = 3 ] || sleep 1
       done
       if [ $took = 1 ]; then echo "claim-branch: took back the claim commit on $branch" >&2

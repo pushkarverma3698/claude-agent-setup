@@ -637,6 +637,17 @@ exec {real} "$@"
         self.assertEqual((r.returncode, self.rows()["T-101"]["Holder"]), (0, ""), r.stderr)
         self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
 
+    def test_201h_a_failed_snapshot_delete_keeps_the_row_held(self):
+        hook = os.path.join(self.origin, "hooks", "pre-receive")
+        os.makedirs(os.path.dirname(hook), exist_ok=True)
+        writef(hook, '#!/bin/sh\nread old new ref; case "$new" in *[!0]*) exit 0 ;; esac; exit 1\n')
+        os.chmod(hook, 0o755)
+        wt, _ = self.kept_release(rc=2)
+        self.assertNotEqual(self.rows()["T-101"]["Holder"], "")
+        os.remove(hook)
+        r = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual((r.returncode, self.rows()["T-101"]["Holder"], self.wip_ref()), (0, "", ""), r.stderr)
+
     def test_201e_release_passes_on_what_claim_branch_could_not_do(self):
         self.kept_release()
         self.assertIn("could not take back X", self.released.stderr)
