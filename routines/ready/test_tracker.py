@@ -563,6 +563,53 @@ class Behaviour(Sandbox):
         r = subprocess.run([sys.executable, TRACKER, "next"], cwd=self.clones["a"], env=e, capture_output=True, text=True)
         self.assertEqual(r.stdout.splitlines()[0], "NEXT NEW T-101", r.stderr)
 
+    def kept_release(self, subject="chore(claim): reserve", change=False, wip_change=False):
+        """Release a PR leftover whose worktree sits one commit past origin (claim-branch took the claim commit back there)
+        and whose branch has a fresh WIP snapshot. Returns (worktree, origin tip)."""
+        self.branch_on_remote("feat/t101-thing", 9)
+        self.put([row("T-101", status="Building", Holder="x:y:z", Branch="feat/t101-thing", Updated=ago(9))])
+        r = self.tracker("claim", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wt = re.search(r"worktree=(\S+)", r.stdout).group(1)
+        tip = sh("git", "rev-parse", "HEAD", cwd=wt)
+        if change:
+            writef(os.path.join(wt, "work.txt"), "real")
+            sh("git", "add", "work.txt", cwd=wt)
+        sh("git", "commit", "-q", "--allow-empty", "-m", subject, cwd=wt)
+        tree = sh("git", "rev-parse", "HEAD^{tree}", cwd=wt)
+        if wip_change:
+            blob = sh("git", "hash-object", "-w", os.path.join(wt, ".git"), cwd=wt)
+            tree = subprocess.run(["git", "mktree"], input=f"100644 blob {blob}\tunsaved.txt\n", cwd=wt, capture_output=True,
+                                  text=True, check=True).stdout.strip()
+        snap = sh("git", "commit-tree", tree, "-p", "HEAD", "-m", "wip: x", cwd=wt)
+        sh("git", "push", "-q", "origin", f"{snap}:refs/wip/feat/t101-thing", cwd=wt)
+        writef(os.path.join(self.fake, "keep"), "")
+        r = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return wt, tip
+
+    def wip_ref(self):
+        return sh("git", "for-each-ref", "--format=%(refname)", "refs/wip", cwd=self.origin)
+
+    def test_201_kept_release_frees_the_worktree_and_the_wip_snapshot(self):
+        # 2026-12-18 T-177: after the claim commit was taken back on GitHub, the worktree still had it: worktree-holds read
+        # "unpushed work" (72h) and the snapshot read "still working" (2h), so the released row could not be claimed
+        wt, tip = self.kept_release()
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
+        self.assertEqual(self.wip_ref(), "")
+        self.assertIn("NEXT LEFTOVER T-101", self.tracker("next").stdout)
+
+    def test_201b_kept_release_keeps_unpushed_work(self):
+        wt, tip = self.kept_release(subject="feat: work", change=True)
+        self.assertNotEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
+        self.assertEqual(readf(os.path.join(wt, "work.txt")), "real")
+        self.assertEqual(self.wip_ref(), "refs/wip/feat/t101-thing")
+
+    def test_201c_kept_release_keeps_a_snapshot_with_unsaved_files(self):
+        wt, tip = self.kept_release(wip_change=True)
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
+        self.assertEqual(self.wip_ref(), "refs/wip/feat/t101-thing")
+
     def test_15_release_gives_row_back_or_keeps_leftover(self):
         self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
         self.tracker("claim", "T-101")
