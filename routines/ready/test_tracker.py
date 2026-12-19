@@ -1412,7 +1412,8 @@ class Asks(Sandbox):
         got = self.rows()["T-102"]
         self.assertEqual(got["Status"], "Blocked")
         self.assertLessEqual(abs((dt.datetime.strptime(got["Asked"], "%Y-%m-%dT%H:%MZ") - dt.datetime.utcnow()).total_seconds()), 120)
-        self.assertIn("| 0m |", self.needs_line("T-102").replace("just now", "0m"))
+        # Asked is kept to the minute, so a run that crosses a minute mark already reads 1m (red CI on #163, 2026-12-19)
+        self.assertRegex(self.needs_line("T-102"), r"\| (just now|[12]m) \|")
         self.tracker("add", "--type", "chore", "Specd", "--notes", "GET /x returns 404 for an unknown id")
         self.assertEqual(self.rows()["T-103"]["Asked"], "")  # a ready task was not asked anything
 
