@@ -666,6 +666,10 @@ exec {real} "$@"
         self.assertEqual(self.rows()["T-101"]["Holder"], "")
         self.assertTrue(sh("git", "ls-files", "-u", cwd=wt))
 
+    def test_201k_release_names_its_own_claim_commit(self):
+        self.kept_release()
+        self.assertIn("--release acme/app feat/t101-thing " + "2" * 40, self.log("cb.log"))
+
     def test_201e_release_passes_on_what_claim_branch_could_not_do(self):
         self.kept_release()
         self.assertIn("could not take back X", self.released.stderr)

@@ -192,11 +192,11 @@ class Release(unittest.TestCase):
         self.tmp.cleanup()
 
     def release(self, subject="chore(claim): reserve b for one session", prs="0", nobranch="0",
-                tip="1\t2222222222222222222222222222222222222222\tTREE", parent_tree="TREE", calls_out=None):
+                tip="1\t2222222222222222222222222222222222222222\tTREE", parent_tree="TREE", calls_out=None, own=()):
         env = dict(os.environ, PATH=os.path.join(self.tmp.name, "bin") + os.pathsep + os.environ["PATH"],
                    FAKE_SUBJECT=subject, FAKE_PRS=prs, FAKE_NOBRANCH=nobranch, FAKE_LOG=self.log,
                    FAKE_TIP=tip, FAKE_PARENT_TREE=parent_tree)
-        r = subprocess.run([CLAIM, "--release", "owner/repo", "feat/t1-x"], env=env, capture_output=True, text=True)
+        r = subprocess.run([CLAIM, "--release", "owner/repo", "feat/t1-x", *own], env=env, capture_output=True, text=True)
         calls = open(self.log).read() if os.path.exists(self.log) else ""
         if calls_out is not None:
             calls_out.append(calls)
@@ -248,6 +248,20 @@ class Release(unittest.TestCase):
         self.assertIn("parents[]=2222222222222222222222222222222222222222", calls[0])
         self.assertIn("-f before=1111111111111111111111111111111111111111 -f after=AGEDSHA", calls[0])
         self.assertIn("only the claim", r.stderr)
+
+    def test_another_sessions_claim_is_left_alone(self):
+        # its --resume pushed a new claim while our row still named us: neither rewound nor deleted
+        for prs in ("1", "0"):
+            calls = []
+            r, deleted = self.release(prs=prs, own=["4" * 40], calls_out=calls)
+            self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+            self.assertNotIn("graphql", calls[0])
+            self.assertIn("another session", r.stderr)
+
+    def test_own_claim_is_taken_back(self):
+        r, _ = self.release(prs="1", own=["1" * 40])
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("took back", r.stderr)
 
     def test_claim_on_a_merged_prs_branch_is_rewound(self):
         # merged with a merge commit: the parent is in the base too, but no open PR can be closed by the move
