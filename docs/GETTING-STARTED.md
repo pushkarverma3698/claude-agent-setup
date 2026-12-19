@@ -61,6 +61,8 @@ echo 'AGENT_OVERLAY_DIR=~/agent-overlay' >> ~/.config/claude-agent-setup/env
 
 Edit `~/agent-overlay/claude-routines/routines.env`: set `NOTIFY_TZ` to your time zone and uncomment `AGENT_BOT=1`.
 
+Set `CLAUDE_PROFILES` in `routines.env` to name the accounts on your server (default `"main alt alt2"`). With one Claude subscription, set `CLAUDE_PROFILES="main"` so `setup-claude-routines` enables only `claude-bgd@main` and stops unused idle daemons. Each entry is `<name>` or `<name>:<harness>` (`claude` by default, or `agy`; names match `[a-z0-9-]+`, e.g. `CLAUDE_PROFILES="main alt alt2 g1:agy"`). `main` keeps `~/.claude` and every other profile uses `~/.claude-<name>`; `agy` entries are listed by `agent-accounts` only and no daemon is started for them yet.
+
 ## 4. Telegram
 
 Put the bot token and your user id in a file on the server that only root reads, for example `/root/telegram.env`:

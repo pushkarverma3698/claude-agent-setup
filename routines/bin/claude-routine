@@ -147,7 +147,7 @@ if [ $# -eq 1 ]; then
   exit_if_paused "$1"
   set -- "$PROFILE" "$REPO" "$1" "$D/$1.md" -- "${ARGS[@]}"
 fi
-[ $# -ge 4 ] || { echo "usage: claude-routine <main|alt|alt2>[,…] <repo> <name> <prompt-file> [-- claude flags]" >&2; exit 64; }
+[ $# -ge 4 ] || { echo "usage: claude-routine <profile>[,…] <repo> <name> <prompt-file> [-- claude flags]" >&2; exit 64; }
 profiles=$1 repo=$2 name=$3 prompt=$4; shift 4; [ "${1:-}" = -- ] && shift
 [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "claude-routine: bad name $name" >&2; exit 64; }
 dir=/home/claude-agent/work/$repo

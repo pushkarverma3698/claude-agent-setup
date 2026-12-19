@@ -1,0 +1,89 @@
+#!/bin/bash
+# agent-accounts [--harness claude|agy]
+# Lists configured agent accounts from CLAUDE_PROFILES (default: "main alt alt2").
+# Reads $CLAUDE_PROFILES if set, else /etc/claude-routines/routines.env (AGENT_ACCOUNTS_ENV overrides), else the default.
+# Each entry is <name> or <name>:<harness>, where <name> matches [a-z0-9-]+ (starting with a-z0-9) and <harness> is
+# claude (default) or agy. Example: CLAUDE_PROFILES="main alt alt2 g1:agy".
+# Without --harness: prints "<name><TAB><harness>", one per line. With --harness: prints matching "<name>", one per line.
+# Bad entry or bad flag: error on stderr, exit 2, nothing on stdout.
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+set -euo pipefail
+
+filter=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --harness)
+      [ $# -ge 2 ] || { echo "agent-accounts: --harness requires claude or agy" >&2; exit 2; }
+      filter="$2"; shift 2 ;;
+    --harness=*)
+      filter="${1#--harness=}"; shift ;;
+    *)
+      echo "agent-accounts: unknown argument '$1' (usage: agent-accounts [--harness claude|agy])" >&2
+      exit 2 ;;
+  esac
+done
+if [ -n "$filter" ] && [ "$filter" != claude ] && [ "$filter" != agy ]; then
+  echo "agent-accounts: invalid harness '$filter' (expected claude or agy)" >&2
+  exit 2
+fi
+
+env_file="${AGENT_ACCOUNTS_ENV:-/etc/claude-routines/routines.env}"
+if [ -n "${CLAUDE_PROFILES:-}" ]; then
+  raw="$CLAUDE_PROFILES"
+elif [ -f "$env_file" ]; then
+  if [ ! -r "$env_file" ]; then
+    echo "agent-accounts: cannot read $env_file" >&2
+    exit 2
+  fi
+  if ! raw=$(set +u; unset CLAUDE_PROFILES; source "$env_file" >/dev/null 2>&1 && printf '%s' "${CLAUDE_PROFILES:-}"); then
+    echo "agent-accounts: failed to source $env_file" >&2
+    exit 2
+  fi
+else
+  raw=""
+fi
+[ -n "$raw" ] || raw="main alt alt2"
+
+set -f
+out=()
+seen=" "
+count=0
+for entry in $raw; do
+  count=$((count + 1))
+  if [[ "$entry" == *:* ]]; then
+    name="${entry%%:*}"
+    harness="${entry#*:}"
+  else
+    name="$entry"
+    harness="claude"
+  fi
+  if ! [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    echo "agent-accounts: bad profile name '$name' in entry '$entry'" >&2
+    exit 2
+  fi
+  if [ "$harness" != claude ] && [ "$harness" != agy ]; then
+    echo "agent-accounts: bad harness '$harness' in entry '$entry' (expected claude or agy)" >&2
+    exit 2
+  fi
+  case "$seen" in
+    *" $name "*)
+      echo "agent-accounts: duplicate profile '$name'" >&2
+      exit 2 ;;
+  esac
+  seen="$seen$name "
+  if [ -z "$filter" ]; then
+    out+=("${name}"$'\t'"${harness}")
+  elif [ "$harness" = "$filter" ]; then
+    out+=("$name")
+  fi
+done
+set +f
+
+if [ "$count" -eq 0 ]; then
+  echo "agent-accounts: CLAUDE_PROFILES has no entries" >&2
+  exit 2
+fi
+
+if [ ${#out[@]} -gt 0 ]; then
+  printf '%s\n' "${out[@]}"
+fi

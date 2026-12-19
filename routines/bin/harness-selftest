@@ -6,9 +6,9 @@
 #   2 remote     every skill in sync-agent-rules' REMOTE_SKILLS is a directory with SKILL.md (a removed skill broke sync)
 #   3 symlinks   every ~/.claude/skills/* symlink resolves
 #   4 guard      token_guard still lets a chore/promote-* merge into main through, as the ship skill says Claude does
-#   5 remote     (--remote only) ssh founderos-vps: every claude-agent account home (.claude, .claude-alt, .claude-alt2)
-#                has a valid settings.json that defaults to bypass and disables auto mode (T-61: the app switched
-#                phone sessions to auto over the server's launch flag)
+#   5 remote     (--remote only) ssh founderos-vps: every claude-agent account home (CLAUDE_PROFILES via agent-accounts,
+#                default .claude, .claude-alt, .claude-alt2) has a valid settings.json that defaults to bypass and
+#                disables auto mode (T-61: the app switched phone sessions to auto over the server's launch flag)
 #   6 sessions   (--remote only) no claude-agent session transcript whose last recorded mode is auto, recorded after
 #                those settings were written (a session process started before the sync keeps running in auto until it restarts)
 #   7 hooks-drift (--remote only) $HOST:$HS_HOOKS_DIR (/opt/agent-rules/hooks) token-guard.py + token_guard/*.py match this repo's
@@ -129,7 +129,18 @@ GH
   fi
 fi
 
-ACCOUNTS='.claude .claude-alt .claude-alt2'
+if want 5 || want 6; then
+  _aenv="${AGENT_ACCOUNTS_ENV:-}"
+  if [ -z "$_aenv" ] && [ -n "$CONF_DIR" ] && [ -f "$CONF_DIR/routines.env" ]; then _aenv="$CONF_DIR/routines.env"; fi
+  _plist=$(AGENT_ACCOUNTS_ENV="$_aenv" "${AGENT_ACCOUNTS_BIN:-$here/agent-accounts}" --harness claude) || {   # allow-failopen: no account list = the three it always had
+    echo "harness-selftest: agent-accounts failed; using main alt alt2" >&2; _plist="main alt alt2"; }
+  ACCOUNTS=""
+  for _p in $_plist; do
+    if [ "$_p" = main ]; then ACCOUNTS="$ACCOUNTS .claude"
+    else ACCOUNTS="$ACCOUNTS .claude-$_p"; fi
+  done
+  ACCOUNTS=${ACCOUNTS# }
+fi
 if want 5; then
   # sent on stdin so no quoting crosses ssh; .claude is required, alt homes are checked when they exist
   sh5='for a in '"$ACCOUNTS"'; do

@@ -27,6 +27,7 @@ case "$cmd" in
         -e "s#/var/lib/systemd#$ROOT/var/lib/systemd#g" -e "s#/etc/needrestart#$ROOT/etc/needrestart#g" \
         -e "s#/var/log/telegram#$ROOT/var/log/telegram#g" \
         -e "s#/var/lib/claude-routines#$ROOT/var/lib/claude-routines#g" \
+        -e "s#/proc/#$ROOT/proc/#g" \
         -e 's#"${rearm\[@\]}"#${rearm[@]+"${rearm[@]}"}#' |   # bash 3.2 (macOS) trips on an empty array under set -u; the VPS has bash 5
      eval "${cmd#sudo -n }" ;;
   *) cat >/dev/null ;;
@@ -34,7 +35,12 @@ esac
 EOS
 cat >"$T/bin/systemctl" <<'EOS'
 #!/bin/bash
-echo "systemctl $*" >>"$CALLS"; case "$1" in is-active) exit 1;; show) echo soon;; esac; exit 0
+echo "systemctl $*" >>"$CALLS"
+case "$1" in
+  is-active) [ -n "${ACTIVE_UNIT:-}" ] && [ "${!#}" = "$ACTIVE_UNIT" ] && exit 0; exit 1 ;;
+  show) echo soon ;;
+esac
+exit 0
 EOS
 # GNU `install -D -m MODE [-o O -g G] SRC DEST` in bash (the laptop's BSD install has no -D); the requested owner is logged
 cat >"$T/bin/install" <<'EOS'
@@ -208,4 +214,46 @@ cmp -s "$REPO/routines/systemd/agent-bot.service" "$R/etc/systemd/system/agent-b
   && ok "agent-bot script and unit installed byte-identical" || bad "agent-bot not installed"
 ! grep -niE 'oplify|founderos-vps|bachelor|pushkar' "$REPO/routines/bin/agent-bot" "$REPO/routines/systemd/agent-bot.service" "$REPO/routines/systemd/decision-bridge."* >/dev/null \
   && ok "no private names in agent-bot" || bad "private name in agent-bot files"
+# T-163: agent-accounts installed; CLAUDE_PROFILES controls which claude-bgd@ units are enabled and disables unlisted idle ones
+cmp -s "$REPO/routines/bin/agent-accounts" "$R/usr/local/bin/agent-accounts" && [ "$(mode "$R/usr/local/bin/agent-accounts")" = 755 ] \
+  && ok "agent-accounts installed, 755, same bytes" || bad "agent-accounts missing, differs or wrong mode"
+grep -q '^systemctl enable claude-bgd@main.service$' "$T/calls-first.log" \
+  && grep -q '^systemctl enable claude-bgd@alt.service$' "$T/calls-first.log" \
+  && grep -q '^systemctl enable claude-bgd@alt2.service$' "$T/calls-first.log" \
+  && ok "default CLAUDE_PROFILES enables main, alt, alt2 daemons" \
+  || bad "default daemons: $(grep claude-bgd "$T/calls-first.log")"
+# One account (CLAUDE_PROFILES=main): only claude-bgd@main enabled, no alt/alt2; previously enabled idle alt unit disabled
+mkdir -p "$T/defs-one" "$R/etc/systemd/system/multi-user.target.wants"
+printf 'PROFILE=main\nREPO=acme\nSCHEDULE="03:04"\n' >"$T/defs-one/demo.conf"; echo demo >"$T/defs-one/demo.md"
+printf 'CLAUDE_PROFILES="main"\n' >"$T/defs-one/routines.env"
+cp "$T/defs-one/routines.env" "$R/etc/claude-routines/routines.env"
+ln -sf /etc/systemd/system/claude-bgd@.service "$R/etc/systemd/system/multi-user.target.wants/claude-bgd@alt.service"
+: >"$T/calls.log"
+HOME="$T/home" PATH="$T/bin:$PATH" ROOT="$R" ROUTINES_ALLOW_UNMERGED=1 CALLS="$T/calls.log" AGENT_SETUP_ENV="$T/env" ROUTINE_CONF_DIR="$T/defs-one" \
+  bash "$REPO/setup-claude-routines" >"$T/out-one" 2>&1; rc1=$?
+[ "$rc1" = 0 ] && grep -q '^systemctl enable claude-bgd@main.service$' "$T/calls.log" \
+  && ! grep -q '^systemctl enable claude-bgd@alt' "$T/calls.log" \
+  && grep -q '^systemctl disable --now claude-bgd@alt.service$' "$T/calls.log" \
+  && ok "CLAUDE_PROFILES=main enables only claude-bgd@main and disables unlisted idle alt" \
+  || bad "CLAUDE_PROFILES=main (rc=$rc1): $(grep claude-bgd "$T/calls.log") $(tail -5 "$T/out-one")"
+# An enabled unlisted daemon with a live session is DEFERRED, not disabled or stopped
+mkdir -p "$R/proc/777" "$T/bin-defer"
+printf 'CLAUDE_CONFIG_DIR=%s/home/claude-agent/.claude-alt\0' "$R" >"$R/proc/777/environ"
+printf '#!/bin/bash\ncase "$*" in *"--origin transient"*) exit 1;; *"claude daemon run"*) echo 777; exit 0;; *"-P 777"*) echo 778; exit 0;; esac; exit 1\n' >"$T/bin-defer/pgrep"
+chmod +x "$T/bin-defer/pgrep"
+: >"$T/calls.log"
+HOME="$T/home" PATH="$T/bin-defer:$T/bin:$PATH" ROOT="$R" ACTIVE_UNIT="claude-bgd@alt.service" ROUTINES_ALLOW_UNMERGED=1 CALLS="$T/calls.log" AGENT_SETUP_ENV="$T/env" ROUTINE_CONF_DIR="$T/defs-one" \
+  bash "$REPO/setup-claude-routines" >"$T/out-defer" 2>&1; rcdef=$?
+[ "$rcdef" = 0 ] && grep -q 'DEFERRED claude-bgd@alt.service' "$T/out-defer" \
+  && ! grep -q 'disable --now claude-bgd@alt.service' "$T/calls.log" \
+  && ok "unlisted active daemon with sessions is DEFERRED, not stopped" \
+  || bad "deferred daemon (rc=$rcdef): $(grep -E 'DEFERRED|claude-bgd' "$T/out-defer" "$T/calls.log")"
+# Refuses a conf naming an unlisted profile
+printf 'PROFILE=alt\nREPO=acme\nSCHEDULE="03:04"\n' >"$T/defs-one/demo.conf"
+: >"$T/calls-badp.log"
+HOME="$T/home" PATH="$T/bin:$PATH" ROOT="$R" ROUTINES_ALLOW_UNMERGED=1 CALLS="$T/calls-badp.log" AGENT_SETUP_ENV="$T/env" ROUTINE_CONF_DIR="$T/defs-one" \
+  bash "$REPO/setup-claude-routines" >"$T/out-badp" 2>&1; rcbp=$?
+[ "$rcbp" != 0 ] && ! grep -q 'systemctl' "$T/calls-badp.log" \
+  && ok "setup refuses PROFILE=alt when CLAUDE_PROFILES=main" \
+  || bad "setup did not refuse unlisted PROFILE (rc=$rcbp): $(tail -3 "$T/out-badp")"
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }

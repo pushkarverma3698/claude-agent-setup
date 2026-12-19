@@ -8,26 +8,36 @@
 # every idle session at ~21:35Z, so no clock on it ever ran out and sessions lived for days). A
 # session with no transcript counts from startedAt. The status field is not trusted either way.
 # Stops and kills go to the journal only (2026-11-07: they were 55% of the founder's Telegram and none needed him).
+# Profiles come from REAPER_PROFILES if set, else CLAUDE_PROFILES (via agent-accounts --harness claude, default: main alt alt2).
 # Written by setup-claude-routines on the founder's laptop; edit it there.
 set -uo pipefail
 hours="${IDLE_HOURS:-6}"; now=$(( $(date +%s) * 1000 )); cut=$((now - hours * 3600000)); n=0
+if [ -n "${REAPER_PROFILES:-}" ]; then
+  reaper_profiles="$REAPER_PROFILES"
+else
+  reaper_profiles=$("${AGENT_ACCOUNTS_BIN:-$(dirname "${BASH_SOURCE[0]}")/agent-accounts}" --harness claude) || {   # allow-failopen: no account list = the three it always had
+    echo "claude-session-reaper: agent-accounts failed; using main alt alt2" >&2; reaper_profiles="main alt alt2"; }
+fi
 last_active() { # last_active <config dir> <sessionId> <startedAt ms> -> ms
   local t; t=$(find "$1"/projects/*/"$2"* -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1)
   if [ -n "$t" ]; then echo $(( ${t%.*} * 1000 )); else echo "$3"; fi
 }
-for f in /home/claude-agent/.claude{,-alt,-alt2}/sessions/*.json; do
-  [ -e "$f" ] || continue
-  pid=$(basename "$f" .json); [[ "$pid" =~ ^[0-9]+$ ]] && [ -d "/proc/$pid" ] || continue
-  tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q -- '--sdk-url' || continue
-  grep -q '/claude.slice/' "/proc/$pid/cgroup" 2>/dev/null || continue
-  read -r sid st0 ps < <(jq -r '"\(.sessionId) \(.startedAt // 0) \(.procStart // "")"' "$f" 2>/dev/null) || continue
-  [ "$ps" = "$(awk '{print $22}' "/proc/$pid/stat")" ] || continue   # pid reused: not this session
-  at=$(last_active "$(dirname "$(dirname "$f")")" "$sid" "$st0")
-  [ "$at" -lt "$cut" ] || continue
-  age=$(( (now - at) / 3600000 )); unit=$(sed -n 's#.*/claude.slice/##p' "/proc/$pid/cgroup")
-  if [ "${DRY_RUN:-0}" = 1 ]; then echo "would stop $pid ($unit, no activity ${age}h)"; continue; fi
-  pkill -TERM -P "$pid"
-  if kill -TERM "$pid"; then n=$((n + 1)); echo "stopped $pid ($unit, no activity ${age}h)"; fi
+for p in $reaper_profiles; do
+  cfg=/home/claude-agent/.claude; [ "$p" = main ] || cfg="/home/claude-agent/.claude-$p"
+  for f in "$cfg"/sessions/*.json; do
+    [ -e "$f" ] || continue
+    pid=$(basename "$f" .json); [[ "$pid" =~ ^[0-9]+$ ]] && [ -d "/proc/$pid" ] || continue
+    tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q -- '--sdk-url' || continue
+    grep -q '/claude.slice/' "/proc/$pid/cgroup" 2>/dev/null || continue
+    read -r sid st0 ps < <(jq -r '"\(.sessionId) \(.startedAt // 0) \(.procStart // "")"' "$f" 2>/dev/null) || continue
+    [ "$ps" = "$(awk '{print $22}' "/proc/$pid/stat")" ] || continue   # pid reused: not this session
+    at=$(last_active "$(dirname "$(dirname "$f")")" "$sid" "$st0")
+    [ "$at" -lt "$cut" ] || continue
+    age=$(( (now - at) / 3600000 )); unit=$(sed -n 's#.*/claude.slice/##p' "/proc/$pid/cgroup")
+    if [ "${DRY_RUN:-0}" = 1 ]; then echo "would stop $pid ($unit, no activity ${age}h)"; continue; fi
+    pkill -TERM -P "$pid"
+    if kill -TERM "$pid"; then n=$((n + 1)); echo "stopped $pid ($unit, no activity ${age}h)"; fi
+  done
 done
 echo "reaper: $n stopped (no activity > ${hours}h)"
 
@@ -59,7 +69,7 @@ last_entry() { # last_entry <config dir> <sessionId> <startedAt ms> -> ms
 rmin="${ROUTINE_IDLE_MIN:-30}"; penv="${REAPER_PROFILE_ENV:-/usr/local/bin/claude-profile-env}"; r=0
 sweep="${SWEEP_STATE_DIR:-/home/claude-agent/.cache/routine-sweep}"
 as_agent() { if [ -n "${REAPER_AS_SELF:-}" ]; then "$@"; else runuser -u claude-agent -- env HOME=/home/claude-agent "$@"; fi; }
-for p in ${REAPER_PROFILES:-main alt alt2}; do
+for p in $reaper_profiles; do
   # first line: the profile's config dir; then `claude agents --json --all`
   out=$(as_agent timeout 60 bash -c 'source "$0" "$1" >/dev/null && bgd_ready "$1" 2>/dev/null && cd "$HOME" &&
     echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" && "$claude" agents --json --all 2>/dev/null' "$penv" "$p") || continue

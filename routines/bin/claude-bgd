@@ -1,5 +1,5 @@
 #!/bin/bash
-# claude-bgd <main|alt|alt2>: the background-session daemon for one profile, kept alive by a wrapper loop.
+# claude-bgd <profile>: the background-session daemon for one profile (from CLAUDE_PROFILES), kept alive by a wrapper loop.
 # Why a loop: when the launcher binary changes, `claude daemon run` starts a successor and exits; if that
 # supervisor is the unit's MainPID, systemd then kills the whole cgroup, adopted bg workers included.
 # Here the wrapper is the MainPID and only starts `daemon run` when no foreground daemon answers.

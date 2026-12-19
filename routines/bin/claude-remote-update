@@ -2,6 +2,7 @@
 # Nightly: update the native claude, then restart a Remote Control server only when it runs an
 # older binary, or started before its account was last signed in (claude-login), and has no session under it. Then restart a claude-bgd daemon that started before its account's token was
 # installed, when it has no run: it works on the login until that ends, and then every run dies (2026-12-14, main, 2 days).
+# Profiles come from CLAUDE_PROFILES in /etc/claude-routines/routines.env (via agent-accounts --harness claude, default: main alt alt2).
 set -uo pipefail
 sudo -u claude-agent -H /home/claude-agent/.local/bin/claude update || echo "claude update failed; restarting nothing new"
 cur=$(readlink -f /home/claude-agent/.local/bin/claude)
@@ -16,7 +17,9 @@ for u in $(systemctl list-units 'claude-remote@*' --state=active --no-legend --p
   if pgrep -P "$srv" >/dev/null; then echo "$u: outdated but busy, next night"; continue; fi
   echo "$u: restarting onto $cur"; systemctl restart "$u"
 done
-for p in main alt alt2; do
+profiles=$("${AGENT_ACCOUNTS_BIN:-$(dirname "${BASH_SOURCE[0]}")/agent-accounts}" --harness claude) || {   # allow-failopen: no account list = the three it always had
+  echo "claude-remote-update: agent-accounts failed; using main alt alt2" >&2; profiles="main alt alt2"; }
+for p in $profiles; do
   u=claude-bgd@$p
   [ -s "${CLAUDE_TOKEN_DIR:-/etc/claude-tokens}/$p" ] && systemctl is-active -q "$u" || continue
   # the pid comes from the daemon itself: after a self-update it is a successor, no longer the wrapper's child

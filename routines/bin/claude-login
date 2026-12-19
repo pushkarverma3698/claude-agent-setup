@@ -5,15 +5,39 @@ Runs as claude-agent, stdin and stdout are the socket, notes go to stderr (journ
 8 KB. Requests: {"op":"status"} and {"op":"login","profile":"main"}; then {"op":"code","code":"..."} after the link event.
 The login runs in a private temp config dir and is merged into the live profile only after `claude auth status` there shows
 the expected email. stderr never carries the code, the URL, a token or an email: only profile, event and reason.
+Profiles come from CLAUDE_PROFILES in /etc/claude-routines/routines.env (via agent-accounts --harness claude, default main alt alt2).
 Test overrides: CLAUDE_LOGIN_CLAUDE, CLAUDE_LOGIN_HOME, CLAUDE_LOGIN_SYSTEMCTL, CLAUDE_LOGIN_LOCKDIR, CLAUDE_LOGIN_TIMEOUT,
-CLAUDE_LOGIN_PROC, CLAUDE_LOGIN_STATE.
+CLAUDE_LOGIN_PROC, CLAUDE_LOGIN_STATE, AGENT_ACCOUNTS_BIN, AGENT_ACCOUNTS_ENV, CLAUDE_PROFILES.
 """
 import fcntl, json, os, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time, unicodedata
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
 MAXLINE = 8192
-PROFILES = ("main", "alt", "alt2")
+
+
+def load_profiles():
+    bins = [os.environ.get("AGENT_ACCOUNTS_BIN") or "",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-accounts"),
+            shutil.which("agent-accounts") or "",
+            "/usr/local/bin/agent-accounts"]
+    cmd = next((b for b in bins if b and os.path.isfile(b)), None)
+    if cmd:
+        argv = [cmd, "--harness", "claude"] if os.access(cmd, os.X_OK) else ["bash", cmd, "--harness", "claude"]
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                return tuple(p for p in r.stdout.splitlines() if p)
+            sys.stderr.write("claude-login: agent-accounts exited %d; falling back to main alt alt2\n" % r.returncode)
+        except (OSError, subprocess.SubprocessError) as e:  # allow-failopen: keep /login usable with the historical list if agent-accounts fails
+            sys.stderr.write("claude-login: agent-accounts failed (%s); falling back to main alt alt2\n" % e)
+    else:
+        sys.stderr.write("claude-login: agent-accounts missing; falling back to main alt alt2\n")
+    sys.stderr.flush()
+    return ("main", "alt", "alt2")  # allow-failopen: agent-accounts missing or failed, fall back to main alt alt2
+
+
+PROFILES = load_profiles()
 HOSTS = ("claude.ai", "claude.com", "console.anthropic.com")
 HOME = os.environ.get("CLAUDE_LOGIN_HOME", "/home/claude-agent")
 CLAUDE = os.environ.get("CLAUDE_LOGIN_CLAUDE", os.path.join(HOME, ".local/bin/claude"))
