@@ -7,7 +7,7 @@ Prints one line with the reason and exits 2 when no new task may start, else pri
   a. MERGE_PATH_MAX (default 5) or more open PRs whose head branch is a tracker task branch (^[a-z]+/t[0-9]+-, drafts count).
   b. The routine's newest real ledger run (ignores blocked:merge-path, blocked:github, idle, and open rows) ended
      blocked:* with a merge-path cause in `why` (billing, spending limit, "blocks merge", "can't merge", "cannot merge",
-     required check that cannot pass). Clears after a PR merged in the repo since that run ended, or after 24 h.
+     "PRs stuck", "payment failed", required check that cannot pass). Clears after a PR merged in the repo since that run ended, or after 24 h.
   c. CI_HOURS is set (e.g. "Mon-Fri 09:00-18:00 Asia/Kolkata"), now is outside it, and at least 1 task-branch PR is open.
      A malformed CI_HOURS is reported on stderr and ignored.
 On exit 2 (unless --dry-run), writes one ledger row `blocked:merge-path` (no tokens) per routine per UTC hour via `runs add`.
@@ -28,7 +28,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 TASK_BRANCH = re.compile(r"^[a-z]+/t[0-9]+-")
 IGNORE_RESULTS = {"blocked:merge-path", "blocked:github", "idle"}
 MERGE_CAUSE = re.compile(
-    r"billing|spending limit|blocks merge|can['\u2019]?t merge|cannot merge|required check\b.*\bcannot pass",
+    r"billing|spending limit|blocks merge|can['\u2019]?t merge|cannot merge|required check\b.*\bcannot pass"
+    r"|payment failed|\bPRs?\b[^.;]{0,60}\bstuck\b",
     re.I,
 )
 DAY_NUM = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}

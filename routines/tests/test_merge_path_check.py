@@ -150,6 +150,10 @@ class MergePathCheck(unittest.TestCase):
             "PR can't merge until checks pass",
             "branch protection cannot merge",
             "required check ci-build cannot pass",
+            # real ledger lines, 2026-12-10..19
+            "4 PRs stuck on Vercel check; need seat or T-96 landed",
+            "30 client PRs + #194 stuck on Vercel check; no merges",
+            "nothing shipped; GitHub payment failed, 3 PRs stuck on checks",
         ):
             with self.subTest(why=why):
                 self.set_ledger({
@@ -161,6 +165,12 @@ class MergePathCheck(unittest.TestCase):
                 })
                 p = self.run_check("--dry-run")
                 self.assertEqual(p.returncode, 2, f"{why}: {p.stdout} {p.stderr}")
+
+    def test_other_blocks_do_not_hold(self):
+        for why in ("#117 ready to merge; 3 question cards await answers", "T-652 stuck: which refund text?"):
+            with self.subTest(why=why):
+                self.set_ledger({"run": "r1", "routine": "bh-client", "end": "2026-12-16T09:00:00Z", "result": "blocked:needs-you", "why": why})
+                self.assertEqual(self.run_check("--dry-run").returncode, 0)
 
     def test_cleared_by_later_merge(self):
         self.set_ledger({
