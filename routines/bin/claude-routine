@@ -129,6 +129,7 @@ if [ "${1:-}" = --order ]; then
   exit 0
 fi
 MODE= BASE= GOAL= PRECHECK= PUSH_CHECK=
+MERGE_CHECK= CI_HOURS=
 # PAUSED=1 in the conf: the routine stays defined but does nothing, even on a manual `systemctl start`.
 # The runtime switch (routine-switch: /routines off, Pause, /focus from Telegram) holds it off the same way. Exit 1 = on;
 # any other answer (switch file unreadable, script missing) runs as before, so a broken switch never stops the routines.
@@ -234,8 +235,26 @@ gate_github() {
   echo "claude-routine: $name skipped, GitHub refuses pushes (${w:-error}); no Telegram, claude-auth-check reports it"
   return 1
 }
+# A project whose finished PRs cannot merge gets no NEW builder (merge-path-check; it ledgers blocked:merge-path itself).
+# Only when TRACKER_REPO is set and `tracker next --json` says next.kind is NEW. LEFTOVER fixers always start.
+# Skipped when MERGE_CHECK=0 in the conf or when routine-dispatch already checked (DISPATCH_PROFILE is set).
+gate_merge_path() {
+  [ -z "${DISPATCH_PROFILE:-}" ] || return 0
+  [ "${MERGE_CHECK:-1}" != 0 ] || return 0
+  [ -n "${TRACKER_REPO:-}" ] || return 0
+  command -v merge-path-check >/dev/null 2>&1 || return 0
+  local mp_repo=${CODE_REPO:-$repo} kind w mrc=0
+  kind=$(tracker next --json --project "$name" 2>/dev/null | jq -r '.next.kind // empty' 2>/dev/null) || kind=""
+  [ "$kind" = NEW ] || return 0
+  w=$(CI_HOURS="${CI_HOURS:-}" merge-path-check --routine "$name" --repo "$mp_repo" --project "$repo" 2>/dev/null) || mrc=$?
+  # allow-failopen: only merge-path-check's own "no" (exit 2) stops a run; a missing or broken check starts it as before
+  [ $mrc = 2 ] || return 0
+  echo "claude-routine: $name skipped, merge path blocked (${w:-blocked})"
+  return 1
+}
 gate_precheck || exit 0
 gate_github || exit 0
+gate_merge_path || exit 0
 # <<< gates
 # `claude rm` deletes state.json, so the ledger reads the previous runs' end state first.
 ledger close --routine "$name" --final

@@ -72,4 +72,35 @@ mv "$T/canary.off" "$T/bin/gh-push-canary"
 ok "gates run before ledger close and the account loop" \
   '[ "$(grep -n "^gate_github || exit 0" "$BIN/claude-routine" | cut -d: -f1)" -lt "$(grep -n "^ledger close --routine" "$BIN/claude-routine" | cut -d: -f1)" ]'
 ok "PRECHECK and PUSH_CHECK reset before the conf is read" 'grep -q "^MODE= BASE= GOAL= PRECHECK= PUSH_CHECK=$" "$BIN/claude-routine"'
+
+# --- merge-path gate in claude-routine
+cat >"$T/bin/tracker" <<'EOS'
+#!/bin/bash
+echo "$*" >>"$FAKE/tracker.calls"; printf '{"next":{"kind":"%s"}}\n' "${FAKE_KIND:-NEW}"
+EOS
+cat >"$T/bin/merge-path-check" <<'EOS'
+#!/bin/bash
+echo "CI_HOURS=${CI_HOURS:-} $*" >>"$FAKE/mp.calls"; echo "${FAKE_MP_MSG:-5 open PRs wait to merge}"; exit "${FAKE_MP_RC:-2}"
+EOS
+chmod +x "$T/bin/tracker" "$T/bin/merge-path-check"
+mgates() {
+  ( set -euo pipefail; name=r repo=p dir="$FAKE"; PRECHECK= PUSH_CHECK= MERGE_CHECK= CI_HOURS= TRACKER_REPO= CODE_REPO=
+    for l in "$@"; do eval "$l"; done
+    ledger_add() { echo "$1|${2:-}" >>"$FAKE/ledger"; }
+    PATH="$T/bin:$PATH"; . "$T/gates.sh"; echo REACHED ) >"$FAKE/out" 2>&1; GRC=$?; }
+fresh m1; mgates 'TRACKER_REPO=o/t' 'CODE_REPO=o/code' 'CI_HOURS="Mon-Fri 09:00-18:00 Asia/Kolkata"'
+ok "merge-path blocks NEW on timer start (passes CI_HOURS, no \"not started\")" \
+  '[ $GRC = 0 ] && ! grep -q REACHED "$FAKE/out" && grep -q "skipped, merge path blocked (5 open PRs wait to merge)" "$FAKE/out" && ! grep -q "not started" "$FAKE/out" && grep -q "CI_HOURS=Mon-Fri 09:00-18:00 Asia/Kolkata --routine r --repo o/code" "$FAKE/mp.calls"'
+fresh m2; FAKE_KIND=LEFTOVER mgates 'TRACKER_REPO=o/t' 'CODE_REPO=o/code'
+ok "merge-path skips LEFTOVER" '[ $GRC = 0 ] && grep -q REACHED "$FAKE/out" && [ ! -e "$FAKE/mp.calls" ]'
+fresh m3; mgates 'TRACKER_REPO=o/t' 'CODE_REPO=o/code' 'MERGE_CHECK=0'
+ok "MERGE_CHECK=0 skips merge-path" '[ $GRC = 0 ] && grep -q REACHED "$FAKE/out" && [ ! -e "$FAKE/mp.calls" ]'
+fresh m4; DISPATCH_PROFILE=alt mgates 'TRACKER_REPO=o/t' 'CODE_REPO=o/code'
+ok "DISPATCH_PROFILE set: claude-routine does not ask merge-path twice" '[ $GRC = 0 ] && grep -q REACHED "$FAKE/out" && [ ! -e "$FAKE/mp.calls" ]'
+fresh m5; mgates
+ok "no TRACKER_REPO: merge-path not asked" '[ $GRC = 0 ] && grep -q REACHED "$FAKE/out" && [ ! -e "$FAKE/mp.calls" ]'
+fresh m6; mv "$T/bin/merge-path-check" "$T/mp.off"; mgates 'TRACKER_REPO=o/t' 'CODE_REPO=o/code'
+ok "merge-path-check not installed: the run goes on" '[ $GRC = 0 ] && grep -q REACHED "$FAKE/out"'
+mv "$T/mp.off" "$T/bin/merge-path-check"
+ok "MERGE_CHECK and CI_HOURS reset before the conf is read" 'grep -q "^MERGE_CHECK= CI_HOURS=" "$BIN/claude-routine"'
 exit $fail

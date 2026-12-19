@@ -428,6 +428,51 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(starts, [])
         self.assertIn("would start a on main for T-a P0", out)
 
+    def test_merge_path_blocks_new_but_allows_leftover_and_other_projects(self):
+        """T-186: a project whose PRs cannot merge gets no NEW builder; LEFTOVER fixers and other projects still start."""
+        mp = self.t / "merge-path"
+        mp.write_text(
+            '#!/bin/bash\n'
+            'echo "$*" >>"$FAKE_NEXT/mp.log"\n'
+            'if echo "$*" | grep -q -- "--routine a "; then\n'
+            '  echo "5 open PRs wait to merge"\n'
+            '  exit 2\n'
+            'fi\n'
+            'echo ok\n'
+        )
+        mp.chmod(0o755)
+        self.env["DISPATCH_MERGE_PATH"] = str(mp)
+        self.routine("a", "P0")
+        (self.t / "conf" / "a.conf").write_text((self.t / "conf" / "a.conf").read_text() + "CODE_REPO=o/a\n")
+        self.routine("b", "P1")
+        (self.t / "conf" / "b.conf").write_text((self.t / "conf" / "b.conf").read_text() + "CODE_REPO=o/b\n")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["b main"], out)
+        self.assertIn("a: T-a P0 waits, merge path blocked (5 open PRs wait to merge)", out)
+        self.assertIn("--routine a --repo o/a", (self.t / "next" / "mp.log").read_text())
+        # --dry-run passes --dry-run to merge-path-check
+        (self.t / "starts").unlink()
+        (self.t / "next" / "mp.log").unlink()
+        starts, out = self.run_dispatch("--dry-run")
+        self.assertEqual(starts, [])
+        self.assertIn("a: T-a P0 waits, merge path blocked (5 open PRs wait to merge)", out)
+        self.assertIn("would start b on main for T-b P1", out)
+        self.assertIn("--dry-run", (self.t / "next" / "mp.log").read_text())
+        # LEFTOVER on the same blocked project still starts and never calls merge-path-check
+        (self.t / "next" / "mp.log").unlink()
+        self.leftover("a", task="T-9")
+        (self.t / "conf" / "a.conf").write_text((self.t / "conf" / "a.conf").read_text() + "CODE_REPO=o/a\n")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main", "b alt"], out)   # same priority: name order
+        mp_log = (self.t / "next" / "mp.log").read_text()
+        self.assertNotIn("--routine a ", mp_log)
+        # MERGE_CHECK=0 skips the check for NEW too
+        (self.t / "starts").unlink()
+        self.routine("a", "P0")
+        (self.t / "conf" / "a.conf").write_text((self.t / "conf" / "a.conf").read_text() + "CODE_REPO=o/a\nMERGE_CHECK=0\n")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main", "b alt"], out)
+
 
 if __name__ == "__main__":
     unittest.main()

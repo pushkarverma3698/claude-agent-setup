@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""merge-path-check --routine NAME --repo OWNER/REPO [--project PROJ] [--dry-run]
+
+Stops NEW-task builders on a project whose finished PRs cannot merge (T-186): 2026-12-16 bh-client burned 236M tokens
+building more PRs while none could merge (GitHub Actions billing, a required Vercel check).
+Prints one line with the reason and exits 2 when no new task may start, else prints ok and exits 0:
+  a. MERGE_PATH_MAX (default 5) or more open PRs whose head branch is a tracker task branch (^[a-z]+/t[0-9]+-, drafts count).
+  b. The routine's newest real ledger run (ignores blocked:merge-path, blocked:github, idle, and open rows) ended
+     blocked:* with a merge-path cause in `why` (billing, spending limit, "blocks merge", "can't merge", "cannot merge",
+     "PRs stuck", "payment failed", required check that cannot pass). Clears after a PR merged in the repo since that run ended, or after 24 h.
+  c. CI_HOURS is set (e.g. "Mon-Fri 09:00-18:00 Asia/Kolkata"), now is outside it, and at least 1 task-branch PR is open.
+     A malformed CI_HOURS is reported on stderr and ignored.
+On exit 2 (unless --dry-run), writes one ledger row `blocked:merge-path` (no tokens) per routine per UTC hour via `runs add`.
+If gh or the ledger cannot be read, exits 0 (prints ok) with a stderr line so runs start as before.
+Env (tests): MERGE_PATH_MAX, RUNS_FILE, MERGE_PATH_GH, MERGE_PATH_CACHE_DIR, MERGE_PATH_NOW (ISO UTC), CI_HOURS.
+Written by setup-claude-routines on the founder's laptop; edit it there.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+TASK_BRANCH = re.compile(r"^[a-z]+/t[0-9]+-")
+IGNORE_RESULTS = {"blocked:merge-path", "blocked:github", "idle"}
+MERGE_CAUSE = re.compile(
+    r"billing|spending limit|blocks merge|can['\u2019]?t merge|cannot merge|required check\b.*\bcannot pass"
+    r"|payment failed|\bPRs?\b[^.;]{0,60}\bstuck\b",
+    re.I,
+)
+DAY_NUM = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+CI_HOURS_RE = re.compile(
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:-(Mon|Tue|Wed|Thu|Fri|Sat|Sun))?\s+(\d{2}):(\d{2})-(\d{2}):(\d{2})\s+(\S+)$",
+    re.I,
+)
+
+
+def parse_iso(stamp):
+    try:
+        t = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def now_utc():
+    raw = os.environ.get("MERGE_PATH_NOW")
+    if raw:
+        t = parse_iso(raw)
+        if t is not None:
+            return t.astimezone(datetime.timezone.utc)
+        print(f"merge-path-check: bad MERGE_PATH_NOW={raw!r}; using current time", file=sys.stderr)
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def gh_json(gh, args):
+    try:
+        p = subprocess.run([gh, *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"gh failed: {e}") from e
+    if p.returncode != 0:
+        raise RuntimeError(f"gh exited {p.returncode}: {(p.stderr or p.stdout).strip()[:160]}")
+    try:
+        data = json.loads(p.stdout)
+    except ValueError as e:
+        raise RuntimeError(f"gh returned bad JSON: {e}") from e
+    if not isinstance(data, list):
+        raise RuntimeError("gh returned unexpected JSON shape")
+    return data
+
+
+def max_open_prs():
+    raw = os.environ.get("MERGE_PATH_MAX", "5")
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"merge-path-check: bad MERGE_PATH_MAX={raw!r}; using 5", file=sys.stderr)
+        return 5
+
+
+def newest_real_run(runs_file, routine):
+    try:
+        text = runs_file.read_text(errors="replace")
+    except FileNotFoundError:
+        return None
+    best = None
+    best_t = None
+    for line in text.splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict) or r.get("routine") != routine:
+            continue
+        end = r.get("end")
+        res = r.get("result") or ""
+        if not end or not res or res in IGNORE_RESULTS:
+            continue
+        t = parse_iso(end)
+        if t is None:
+            continue
+        if best_t is None or t >= best_t:
+            best = r
+            best_t = t
+    return (best, best_t) if best is not None else None
+
+
+def parse_ci_hours(spec):
+    m = CI_HOURS_RE.fullmatch(spec.strip())
+    if not m:
+        raise ValueError("expected format like 'Mon-Fri 09:00-18:00 Asia/Kolkata'")
+    d1 = DAY_NUM[m.group(1).lower()]
+    d2 = DAY_NUM[m.group(2).lower()] if m.group(2) else d1
+    h1, m1, h2, m2 = (int(m.group(i)) for i in (3, 4, 5, 6))
+    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 24 and 0 <= m2 <= 59):
+        raise ValueError("hour or minute out of range")
+    if h2 == 24 and m2 != 0:
+        raise ValueError("end time cannot exceed 24:00")
+    start_min = h1 * 60 + m1
+    end_min = h2 * 60 + m2
+    if start_min >= end_min:
+        raise ValueError("start time must precede end time")
+    try:
+        tz = ZoneInfo(m.group(7))
+    except ZoneInfoNotFoundError as e:
+        raise ValueError(f"unknown timezone {m.group(7)!r}") from e
+    if d1 <= d2:
+        days = set(range(d1, d2 + 1))
+    else:
+        days = set(range(d1, 7)) | set(range(0, d2 + 1))
+    return days, start_min, end_min, tz
+
+
+def record_ledger(routine, project, reason, cache_dir, now):
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    stamp = now.strftime("%Y-%m-%dT%H")
+    marker = cache_dir / f"{routine}.merge-path-{stamp}"
+    if marker.exists():
+        return
+    for old in cache_dir.glob(f"{routine}.merge-path-*"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    try:
+        marker.touch()
+    except OSError as e:
+        print(f"merge-path-check: could not write marker {marker}: {e}", file=sys.stderr)
+    try:
+        p = subprocess.run(
+            ["runs", "add", "--routine", routine, "--project", project, "--result", "blocked:merge-path", "--why", reason],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if p.returncode != 0:
+            print(f"merge-path-check: ledger not written for {routine}", file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired):
+        print(f"merge-path-check: ledger not written for {routine}", file=sys.stderr)
+
+
+def block(reason, args, cache_dir, now):
+    print(reason)
+    if not args.dry_run:
+        record_ledger(args.routine, args.project or args.routine, reason, cache_dir, now)
+    return 2
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--routine", required=True)
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--project")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    now = now_utc()
+    gh = os.environ.get("MERGE_PATH_GH") or "gh"
+    runs_file = Path(os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl")
+    cache_dir = Path(os.environ.get("MERGE_PATH_CACHE_DIR") or (Path.home() / ".cache" / "claude-routine"))
+    limit = max_open_prs()
+
+    # allow-failopen: unreadable gh output must not stop runs; start as before
+    try:
+        open_prs = gh_json(gh, ["pr", "list", "--repo", args.repo, "--state", "open", "--limit", "100", "--json", "number,headRefName"])
+    except RuntimeError as e:
+        print(f"merge-path-check: {e}", file=sys.stderr)
+        print("ok")
+        return 0
+
+    task_prs = [pr for pr in open_prs if isinstance(pr, dict) and TASK_BRANCH.match(str(pr.get("headRefName") or ""))]
+    n_open = len(task_prs)
+    if n_open >= limit:
+        word = "PR waits" if n_open == 1 else "PRs wait"
+        return block(f"{n_open} open {word} to merge", args, cache_dir, now)
+
+    # allow-failopen: unreadable ledger must not stop runs; start as before
+    try:
+        last = newest_real_run(runs_file, args.routine)
+    except OSError as e:
+        print(f"merge-path-check: cannot read ledger {runs_file}: {e}", file=sys.stderr)
+        print("ok")
+        return 0
+
+    if last is not None:
+        row, ended = last
+        res = str(row.get("result") or "")
+        why = " ".join(str(row.get("why") or "").split())
+        if res.startswith("blocked:") and MERGE_CAUSE.search(why) and (now - ended).total_seconds() < 86400:
+            # allow-failopen: unreadable gh merged list must not hold back runs
+            try:
+                merged = gh_json(gh, ["pr", "list", "--repo", args.repo, "--state", "merged", "--limit", "10", "--json", "mergedAt"])
+            except RuntimeError as e:
+                print(f"merge-path-check: {e}", file=sys.stderr)
+                print("ok")
+                return 0
+            cleared = any(
+                (t := parse_iso(pr.get("mergedAt"))) is not None and t > ended
+                for pr in merged
+                if isinstance(pr, dict)
+            )
+            if not cleared:
+                return block(f"last run ended blocked on merge path: {why[:160]}", args, cache_dir, now)
+
+    ci_hours = (os.environ.get("CI_HOURS") or "").strip()
+    if ci_hours:
+        try:
+            days, start_min, end_min, tz = parse_ci_hours(ci_hours)
+        except ValueError as e:
+            print(f"merge-path-check: ignoring malformed CI_HOURS={ci_hours!r}: {e}", file=sys.stderr)
+        else:
+            if n_open >= 1:
+                local = now.astimezone(tz)
+                cur_min = local.hour * 60 + local.minute
+                if local.weekday() not in days or not (start_min <= cur_min < end_min):
+                    word = "1 PR waits" if n_open == 1 else f"{n_open} PRs wait"
+                    return block(f"checks run {ci_hours} and {word}", args, cache_dir, now)
+
+    print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
