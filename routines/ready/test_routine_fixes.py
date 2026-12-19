@@ -367,7 +367,7 @@ class VerdictThreeFacts(unittest.TestCase):
         write(f"{self.defs}/routines.env", "AUTHOR=bot\nPROJ_demo=Demo\n")
         iso = lambda m: (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.iso = iso
-        write(f"{self.fake}/gh", "#!/bin/sh\ncase \"$1 $2\" in\n 'pr list') cat \"$FAKE/prs.json\" ;;\n 'issue list') echo 0 ;;\n *) exit 1 ;;\nesac\n", 0o755)
+        write(f"{self.fake}/gh", "#!/bin/sh\ncase \"$1 $2\" in\n 'pr list') cat \"$FAKE/prs.json\" ;;\n 'issue list') echo 0 ;;\n api\\ repos/*/issues/*) f=\"$FAKE/issue-$(echo \"$2\" | tr / _).json\"; [ -f \"$f\" ] || exit 1; jq -r \"$4\" \"$f\" ;;\n *) exit 1 ;;\nesac\n", 0o755)
         write(f"{self.fake}/systemctl", "#!/bin/sh\ncase \"$*\" in\n *claude-routine@demo.service*) cat \"$FAKE/service.txt\" ;;\nesac\n", 0o755)
         write(f"{self.fake}/notify", "#!/bin/sh\n[ \"$1\" = --kind ] && { echo \"$2\" >> \"$FAKE/kinds.txt\"; shift 2; }\nprintf '%s\\n----\\n' \"$1\" >> \"$FAKE/sent.txt\"\necho logged\n", 0o755)
         write(f"{self.fake}/tracker", "#!/bin/sh\necho \"$*\" >> \"$FAKE/tracker.log\"\n[ -f \"$FAKE/tracker.fail\" ] && exit 2\ncat \"$FAKE/tracker.json\"\n", 0o755)
@@ -654,6 +654,30 @@ class VerdictThreeFacts(unittest.TestCase):
         self.assertIn("1) Open ask (5d)", sent)
         self.assertNotIn("Old ask", sent)
         self.assertNotIn("Capital X", sent)
+
+    def set_issue(self, repo, n, **fields):
+        write(f"{self.fake}/issue-repos_{repo.replace('/', '_')}_issues_{n}.json", json.dumps(fields))
+
+    def test_ledger_item_whose_issue_is_closed_is_not_listed(self):
+        """T-203: a closed issue ends the ask; a merged PR, an open issue and a GitHub that does not answer keep it."""
+        self.conf("CODE_REPO=acme/app\n")
+        self.set_issue("acme/app", 39, state="closed")
+        self.set_issue("acme/app", 40, state="closed")
+        self.set_issue("acme/web", 41, state="closed")
+        self.set_issue("acme/app", 48, state="open")
+        self.set_issue("acme/app", 95, state="closed", pull_request={"merged_at": "2026-11-02T08:47:03Z"})
+        self.ledger((50, "Demo", "app#39", "Decide on the test app"), (49, "Demo", "#40", "Bare number"),
+                    (48, "Demo", "https://github.com/acme/web/issues/41", "By URL"), (47, "Demo", "app#48", "Turn on backups"),
+                    (46, "Demo", "app#95", "When do we switch it on"), (45, "Demo", "app#77", "GitHub is silent"),
+                    (44, "Demo", "other#39", "Unknown tag"), (43, "Demo", "AWS console", "Not a GitHub ref"))
+        r, sent = self.run_verdict("demo")
+        needs = self.needs(sent)
+        for gone in ("Decide on the test app", "Bare number", "By URL"):
+            self.assertNotIn(gone, needs)
+        for kept in ("Turn on backups", "When do we switch it on", "GitHub is silent", "Unknown tag", "Not a GitHub ref"):
+            self.assertIn(kept, needs)
+        self.assertTrue(needs.startswith(": 5"), needs)
+        self.assertIn("app#39", r.stderr)
 
     def test_missing_or_unreadable_ledger_is_no_items_and_no_error(self):
         self.conf()
