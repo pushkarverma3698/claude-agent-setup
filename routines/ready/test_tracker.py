@@ -487,6 +487,18 @@ class Behaviour(Sandbox):
                 self.assertIn("blocked T-101, notified", r.stdout)
                 self.assertEqual(self.log("notify.log").count("BLOCKED proj-a T-101"), i)
 
+    def test_10c_an_ask_with_a_clock_is_texted_while_every_card_slot_is_taken(self):
+        """T-177 review, 2026-12-19: 5 cards open and 21 in the feed, so a new card waits unseen while its 72h default runs out."""
+        args = ("May we sort the list by date?", "--needs", "founder", "--class", "personal", "--default", "keep the old order")
+        for n, clock, texted in ((5, True, True), (4, True, False), (5, False, False)):
+            with self.subTest(open=n, clock=clock):
+                self.put([row("T-101", "Alpha")])
+                with open(os.path.join(os.path.dirname(self.feed_path), "cards.json"), "w") as fh:
+                    json.dump({str(i): {"status": "open" if i < n else "closed"} for i in range(9)}, fh)
+                r = self.tracker("block", "T-101", *args, *(("--reversible",) if clock else ("--why", "personal")))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("blocked T-101, notified" if texted else "no text sent", r.stdout)
+
     def test_10a_stakeholder_block_notifies_once_and_failed_notify_is_loud(self):
         self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
         self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
