@@ -30,8 +30,14 @@ EOS
 cat >"$T/bin/claude-notify" <<'EOS'
 #!/bin/bash
 cat >"$FAKE/note"; echo "$*" >"$FAKE/note_args"
-if [ "$1" = --file ]; then cp "$2" "$FAKE/sent.pdf"; [ ! -e "$FAKE/pdf_refused" ] || { echo no; exit 0; }; fi
-[ -e "$FAKE/tg_down" ] && echo "no route" || echo sent
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --kind) echo "$2" >"$FAKE/note_kind"; shift 2 ;;
+    --file) cp "$2" "$FAKE/sent.pdf"; [ ! -e "$FAKE/pdf_refused" ] || { echo no; exit 0; }; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -e "$FAKE/tg_down" ] && echo "no route" || echo "${FAKE_NOTIFY_ANS:-sent}"
 EOS
 cat >"$T/bin/model" <<'EOS'
 #!/bin/bash
@@ -69,7 +75,7 @@ ok "--since with an unknown project is refused" '[ $rc != 0 ] && grep -q "takes"
 
 echo '{"web#1":{"text":"Shoppers <b>keep</b> their cart.","kind":"Behind the scenes"},"web#99":{"text":"Invented feature.","kind":"New"}}' >"$T/words"
 echo 'Here: {"Big Shop":{"done":[{"text":"Carts are kept.","ids":["web#1"]},{"text":"Made up.","ids":["web#99"]},{"text":"Search is faster.","ids":["web#6"]}],"doing":"x"}}' >"$T/answer"; run ""
-ok "one PDF is sent, with the counts as its caption" '[ $rc = 0 ] && grep -q -- "--file .*Daily-report-2026-12-14.pdf" "$T/note_args" && grep -q "Big Shop: 2 changes finished" "$T/note" && [ "$(head -c5 "$T/sent.pdf")" = "%PDF-" ]'
+ok "one PDF is sent, with the counts as its caption" '[ $rc = 0 ] && grep -q -- "--file .*Daily-report-2026-12-14.pdf" "$T/note_args" && [ "$(cat "$T/note_kind" 2>/dev/null)" = digest ] && grep -q "Big Shop: 2 changes finished" "$T/note" && [ "$(head -c5 "$T/sent.pdf")" = "%PDF-" ]'
 ok "complete: the change the model skipped is there by title" 'grep -q "Faster search" "$T/page.html" && grep -q "https://x.test/6" "$T/page.html"'
 ok "the summary marks what is not live" 'grep -q "<li>Carts are kept.</li>" "$T/page.html" && grep -q "Search is faster. (not live yet)" "$T/page.html"'
 ok "model wording is escaped, invented ids are dropped" 'grep -q "Shoppers &lt;b&gt;keep&lt;/b&gt; their cart" "$T/page.html" && ! grep -qE "Invented|Made up" "$T/page.html"'
@@ -82,6 +88,8 @@ rm "$T/no_pdf"; touch "$T/pdf_refused"; run "--since 2026-12-14T00:00:00Z"
 ok "Telegram refuses the PDF: the list goes out as text" '[ $rc = 0 ] && ! grep -q -- --file "$T/note_args" && grep -q "Faster search" "$T/note"'
 echo 2026-12-15T15:20:00Z >"$T/st/last"; touch "$T/tg_down"; NOW=2026-12-16T15:30:00Z run ""
 ok "Telegram down: exit 1, window stays open" '[ $rc = 1 ] && [ "$(cat "$T/st/last")" = 2026-12-15T15:20:00Z ]'
+rm -f "$T/tg_down" "$T/pdf_refused"; NOW=2026-12-16T15:30:00Z run "" FAKE_NOTIFY_ANS=logged
+ok "logged/queued accepted as delivered" '[ $rc = 0 ] && [ "$(cat "$T/st/last")" = 2026-12-16T15:20:00Z ]'
 touch "$T/gh_down"; run --dry-run
 ok "GitHub down is said, never shown as nothing done" 'grep -q "could not read" <<<"$out" && ! grep -q "nothing new" <<<"$out"'
 sed -i.bak '/DAILY_PROJECTS/d' "$T/conf/routines.env"; run ""

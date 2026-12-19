@@ -17,5 +17,5 @@ touch "$mark"
 where=$(basename "$(jq -r '.cwd // "unknown"' <<<"$input")")
 msg=$(jq -r '.message // "waiting"' <<<"$input" | tr '\n' ' ' | cut -c1-200)
 link=$(jq -r '.session_url // .remote_url // empty' <<<"$input")
-claude-notify "⚠️ Session stuck in $where: $msg ($type)${link:+ $link}" >/dev/null 2>&1 || true
+claude-notify --kind alert "⚠️ Session stuck in $where: $msg ($type)${link:+ $link}" >/dev/null 2>&1 || true
 exit 0

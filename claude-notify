@@ -1,7 +1,15 @@
 #!/bin/bash
 # claude-notify [--html] [--buttons <file>] [--file <path>] "<text>"   (or the text on stdin)
-# Sends a Telegram message to the founder from the VPS. Used by claude-routine (started /
-# not-started) and by routine sessions (what they picked, final report).
+# Sends a Telegram message to the founder from the VPS (silent by default). Used by routines and sessions.
+#   --kind <k>        alert | digest | log (default: log). An unknown kind warns on stderr and is treated as alert.
+#                       log:    not sent; written to notify-<user>.jsonl with "kind":"log","sent":0, prints "logged".
+#                       digest: sent now, prints "sent".
+#                       alert:  sent now inside $CLAUDE_NOTIFY_HOURS (default "07:00-23:00" in $CLAUDE_NOTIFY_TZ,
+#                               else $NOTIFY_TZ, else /etc/claude-routines/routines.env NOTIFY_TZ, else Asia/Kolkata);
+#                               outside hours queued in $CLAUDE_NOTIFY_QUEUE (default /var/lib/claude-routines/notify-queue),
+#                               prints "queued" (if the queue cannot be written, sent now).
+#   --urgent          with --kind alert, send at any hour.
+#   --flush           send queued alerts when inside $CLAUDE_NOTIFY_HOURS (oldest first, same text once) and exit.
 #   (default)         plain text, exactly as before.
 #   --html            parse_mode HTML: <b> <i> <u> <s> <code> <pre> <a href> <blockquote>. Escape dynamic text
 #                     with `claude-notify --escape "<text>"` (& < > only) or notify_escape when sourced.
@@ -13,9 +21,9 @@
 # mode tags still open at a split are closed and reopened in the next part.
 # Installed to /usr/local/bin by setup-claude-routines; keys come from /etc/claude-notify.env
 # (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID; mode 0640 root:claude-agent). Never fails the caller: exit 0
-# always, "sent" on stdout when Telegram answered ok, the reason on stderr otherwise.
+# always, "sent"/"logged"/"queued" on stdout when handled, the reason on stderr otherwise.
 # Every message is also appended as one JSON line to $TELEGRAM_LOG_DIR/notify-<user>.jsonl (default /var/log/telegram;
-# skipped when that folder is missing): sender, where it ran, full text, sent or not. `telegram-log` reads it.
+# skipped when that folder is missing): sender, kind, where it ran, full text, sent or not. `telegram-log` reads it.
 # CLAUDE_NOTIFY_SRC names the sender (claude-routine sets routine:<name>); else "session" inside Claude, else the caller.
 
 # & first so the entities it adds are not re-escaped. bash 5.2 reads an & in a ${s//x/&y} replacement as the matched
@@ -82,7 +90,7 @@ if row: rows.append(row)
 if rows: print(json.dumps({"inline_keyboard": rows}, separators=(",", ":"), ensure_ascii=False), end="")
 ' "$1"
 }
-# notify_log <text file> <html 0|1> <buttons file> <parts> <sent> <error> <src>: one JSON line per message; best effort,
+# notify_log <text file> <html 0|1> <buttons file> <parts> <sent> <error> <src> [kind]: one JSON line per message; best effort,
 # prints nothing. 2026-11-30: no message text was kept anywhere, so problems reported on Telegram never reached a tracker.
 notify_log() {
   local d="${TELEGRAM_LOG_DIR:-/var/log/telegram}"
@@ -90,6 +98,7 @@ notify_log() {
   python3 -c '
 import sys, os, json, subprocess, datetime
 f, tf, html, bf, parts, sent, err, src = sys.argv[1:9]
+kind = sys.argv[9] if len(sys.argv) > 9 and sys.argv[9] else "log"
 def git(*a):
     try: return subprocess.run(["git", *a], capture_output=True, text=True, timeout=5).stdout.strip()
     except Exception: return ""
@@ -99,7 +108,7 @@ if bf and os.path.isfile(bf):
         if "|" in ln:
             label, url = ln.rsplit("|", 1); buttons.append([label.strip(), url.strip()])
 top = git("rev-parse", "--show-toplevel")
-rec = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "src": src,
+rec = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "src": src, "kind": kind,
        "user": os.environ.get("USER", ""), "session": os.environ.get("CLAUDE_CODE_SESSION_ID", ""), "cwd": os.getcwd(),
        "repo": os.path.basename(top), "branch": git("branch", "--show-current") if top else "", "html": html == "1",
        "buttons": buttons, "text": open(tf, encoding="utf-8", errors="replace").read(), "parts": int(parts), "sent": int(sent)}
@@ -112,82 +121,272 @@ try: os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
 finally: os.close(fd)
 ' "$d/notify-$(id -un).jsonl" "$@" >/dev/null 2>&1 || true
 }
+
+# notify_in_hours: exit 0 when CLAUDE_NOTIFY_NOW (or now) is inside CLAUDE_NOTIFY_HOURS (default 07:00-23:00)
+# in CLAUDE_NOTIFY_TZ (default $NOTIFY_TZ, else /etc/claude-routines/routines.env NOTIFY_TZ, else Asia/Kolkata).
+notify_in_hours() {
+  python3 - "${CLAUDE_NOTIFY_HOURS:-07:00-23:00}" "${CLAUDE_NOTIFY_TZ:-${NOTIFY_TZ:-}}" "${CLAUDE_NOTIFY_NOW:-}" <<'PY'
+import datetime, re, sys, time
+from zoneinfo import ZoneInfo
+
+hours, tz_name, now_s = sys.argv[1], sys.argv[2], sys.argv[3]
+if not tz_name:
+    try:
+        for ln in open("/etc/claude-routines/routines.env", encoding="utf-8", errors="replace"):
+            m_tz = re.match(r"^\s*(?:export\s+)?NOTIFY_TZ\s*=\s*([^\s#]+)", ln)
+            if m_tz:
+                tz_name = m_tz.group(1).strip("\"'")
+    except OSError:
+        pass
+try:
+    tz = ZoneInfo(tz_name or "Asia/Kolkata")
+except Exception:
+    tz = ZoneInfo("Asia/Kolkata")
+m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*", hours)
+h1, m1, h2, m2 = (int(m.group(i)) for i in (1, 2, 3, 4)) if m else (7, 0, 23, 0)
+start, end = h1 * 60 + m1, h2 * 60 + m2
+ts = float(now_s) if now_s else time.time()
+local = datetime.datetime.fromtimestamp(ts, tz)
+cur = local.hour * 60 + local.minute
+ok = (start <= cur < end) if start <= end else (cur >= start or cur < end)
+sys.exit(0 if ok else 1)
+PY
+}
+
+# notify_queue_write <queue_dir> <text_file> <html 0|1> <buttons_file> <file> <src>: atomic JSON file; exit 1 if unwritable.
+notify_queue_write() {
+  python3 - "$@" "${CLAUDE_NOTIFY_NOW:-}" <<'PY'
+import json, os, sys, time
+qdir, tf, html, bf, fpath, src, now_s = sys.argv[1:8]
+try:
+    # root queues too (routine-autodeploy), but --flush runs as the user who owns the parent folder: give that user
+    # the folder and the file, or the alert is unreadable and never sent.
+    owner = None
+    if os.geteuid() == 0:
+        st = os.stat(os.path.dirname(os.path.abspath(qdir)))
+        owner = (st.st_uid, st.st_gid)
+    if not os.path.isdir(qdir):
+        os.makedirs(qdir, exist_ok=True)
+        if owner:
+            os.chown(qdir, *owner, follow_symlinks=False)
+    text = open(tf, encoding="utf-8", errors="replace").read()
+    buttons = open(bf, encoding="utf-8", errors="replace").read() if bf and os.path.isfile(bf) else ""
+    ts = int(float(now_s)) if now_s else int(time.time())
+    rec = {"ts": ts, "kind": "alert", "text": text, "html": html == "1",
+           "buttons": buttons, "file": fpath, "src": src}
+    name = f"{ts:012d}-{time.time_ns():019d}-{os.getpid()}.json"
+    tmp = os.path.join(qdir, f".tmp.{os.getpid()}.{time.time_ns()}")
+    dst = os.path.join(qdir, name)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+        if owner:
+            os.fchown(fd, *owner)
+    finally:
+        os.close(fd)
+    os.replace(tmp, dst)
+except OSError:
+    sys.exit(1)
+PY
+}
 [ -n "${CLAUDE_NOTIFY_LIB:-}" ] && return 0 2>/dev/null
 
-html=0; buttons_file=""; file=""
+html=0; buttons_file=""; file=""; kind=""; kind_set=0; urgent=0; flush=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --kind) kind=${2:-}; kind_set=1; shift 2 2>/dev/null || shift ;;
+    --kind=*) kind=${1#--kind=}; kind_set=1; shift ;;
+    --urgent) urgent=1; shift ;;
+    --flush) flush=1; shift ;;
     --html) html=1; shift ;;
     --buttons) buttons_file=${2:-}; shift 2 2>/dev/null || shift ;;
     --file) file=${2:-}; [ -r "$file" ] || { echo "claude-notify: cannot read file '$file' (nothing sent)" >&2; exit 0; }; shift 2 ;;
     --escape) shift; notify_escape "${*:-$(cat)}"; exit 0 ;;
     --) shift; break ;;
     # A session probing usage sent "--help" to the founder's Telegram (2026-11-27): print the header, send nothing.
-    -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) awk 'NR>1{if(/^#/){sub(/^# ?/,"");print}else exit}' "$0"; exit 0 ;;
     --*) echo "claude-notify: unknown option $1 (nothing sent; see claude-notify --help)" >&2; exit 0 ;;
     *) break ;;
   esac
 done
 
 ENV_FILE="${CLAUDE_NOTIFY_ENV:-/etc/claude-notify.env}"
+QUEUE_DIR="${CLAUDE_NOTIFY_QUEUE:-/var/lib/claude-routines/notify-queue}"
 export LC_ALL=C.UTF-8 2>/dev/null || true
+
+log_record() { # log_record <parts> <sent> <err>
+  local tf; tf=$(mktemp 2>/dev/null) && printf '%s' "$text" >"$tf" \
+    && notify_log "$tf" "$html" "$buttons_file" "$1" "$2" "$3" "${src:-shell}" "$kind"
+  rm -f "${tf:-}"
+}
+
+key() { grep -m1 "^$1=" "$ENV_FILE" | cut -d= -f2- | tr -d "\"'\r"; }
+
+# deliver_message: sends $text (using $html, $buttons_file, $file, $src, $kind), logs it; return 0 iff all parts accepted.
+deliver_message() {
+  local parts=0 sent=0 err="" token="" chat="" markup="" out="" dir="" last="" f="" rest=""
+  if [ ! -r "$ENV_FILE" ]; then
+    err="cannot read $ENV_FILE"; echo "claude-notify: $err" >&2; log_record 0 0 "$err"; return 1
+  fi
+  token=$(key TELEGRAM_BOT_TOKEN); chat=$(key TELEGRAM_CHAT_ID)
+  if [ -z "$token" ] || [ -z "$chat" ]; then
+    err="token or chat id missing in $ENV_FILE"; echo "claude-notify: $err" >&2; log_record 0 0 "$err"; return 1
+  fi
+  # Telegram caps a message at 4096 characters. Plain mode keeps the old behaviour (3900-character parts);
+  # HTML mode splits at line breaks, never inside a tag, and puts the buttons on the last part.
+  [ -n "$buttons_file" ] && { [ -r "$buttons_file" ] && markup=$(notify_buttons_json "$buttons_file") || echo "claude-notify: cannot read buttons file $buttons_file" >&2; }
+  send() { # send <text> [reply_markup]
+    local sout; local -a args=(--data-urlencode "chat_id=$chat" --data-urlencode "text=$1" --data "disable_web_page_preview=true")
+    [ "$html" = 1 ] && args+=(--data "parse_mode=HTML")
+    [ -n "$2" ] && args+=(--data-urlencode "reply_markup=$2")
+    # The token goes to curl through a config on stdin, so it never shows in a process list.
+    sout=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" | curl -sS --max-time 20 -K - "${args[@]}" 2>&1) || true
+    # Bad HTML from a caller must not lose the message: resend it once as plain text.
+    if [ "$html" = 1 ] && [[ "$sout" == *"can't parse entities"* ]]; then
+      echo "claude-notify: HTML refused, sent as plain text" >&2
+      args=("${args[@]/parse_mode=HTML/parse_mode=}")
+      sout=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" | curl -sS --max-time 20 -K - "${args[@]}" 2>&1) || true
+    fi
+    parts=$((parts+1))
+    if [[ "$sout" == *'"ok":true'* ]]; then sent=$((sent+1)); echo sent; [ -n "${CLAUDE_NOTIFY_VERBOSE:-}" ] && echo "$sout"
+    else
+      [ -n "$err" ] || err=$(printf '%s' "${sout//$token/***}" | tr '\n' ' ' | cut -c1-300)
+      echo "claude-notify: Telegram refused or unreachable: ${sout//$token/***}" | cut -c1-300 >&2
+    fi
+  }
+  if [ -n "$file" ]; then
+    parts=1
+    out=$(printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$token" | curl -sS --max-time 90 -K - --form-string "chat_id=$chat" --form-string "caption=${text:0:1024}" -F "document=@\"$file\"" 2>&1) || true
+    if [[ "$out" == *'"ok":true'* ]]; then sent=1; echo sent
+    else err=$(printf '%s' "${out//$token/***}" | tr '\n' ' ' | cut -c1-300); echo "claude-notify: Telegram refused the file or is unreachable: $err" >&2; fi
+  elif [ "$html" = 1 ]; then
+    dir=$(mktemp -d)
+    printf '%s' "$text" | notify_split "$dir" 4000
+    last=$(ls "$dir" | tail -1)
+    for f in "$dir"/part.*; do
+      if [ "$(basename "$f")" = "$last" ]; then send "$(cat "$f")" "$markup"; else send "$(cat "$f")" ""; fi
+    done
+    rm -rf "$dir"
+  else
+    rest=$text   # $text stays whole for the log
+    while [ ${#rest} -gt 3900 ]; do send "${rest:0:3900}" ""; rest=${rest:3900}; done
+    send "$rest" "$markup"
+  fi
+  log_record "$parts" "$sent" "$err"
+  [ "$parts" -gt 0 ] && [ "$sent" -eq "$parts" ]
+}
+
+if [ "$flush" = 1 ]; then
+  notify_in_hours || exit 0
+  [ -d "$QUEUE_DIR" ] || exit 0
+  # An alert that cannot be deleted after sending would go out again every hour.
+  [ -w "$QUEUE_DIR" ] || { echo "claude-notify: cannot write queue $QUEUE_DIR, nothing flushed" >&2; exit 1; }
+  if [ -z "${CLAUDE_NOTIFY_FLUSH_LOCKED:-}" ]; then
+    if command -v flock >/dev/null 2>&1; then
+      if exec 9>"$QUEUE_DIR/.flush.lock" 2>/dev/null; then
+        flock -n 9 || exit 0
+      fi
+    else
+      python3 - "$QUEUE_DIR/.flush.lock" "$0" <<'PY'
+import fcntl, os, subprocess, sys
+lock_path, script = sys.argv[1], sys.argv[2]
+try:
+    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o640)
+except OSError:
+    sys.exit(2)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+subprocess.run(["/bin/bash", script, "--flush"], env=dict(os.environ, CLAUDE_NOTIFY_FLUSH_LOCKED="1"))
+sys.exit(0)
+PY
+      [ $? = 0 ] && exit 0
+    fi
+  fi
+  flush_dir=$(mktemp -d 2>/dev/null) || exit 0
+  shopt -s nullglob
+  for qf in "$QUEUE_DIR"/*.json; do
+    [ -f "$qf" ] || continue
+    rm -f "$flush_dir/text" "$flush_dir/buttons" "$flush_dir/meta"
+    if ! python3 - "$qf" "$flush_dir" <<'PY'
+import hashlib, json, os, sys
+qf, fd = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(qf, encoding="utf-8"))
+    if not isinstance(d, dict) or not isinstance(d.get("text"), str) or not d["text"]:
+        sys.exit(1)
+except Exception:
+    sys.exit(1)
+text = d["text"]
+open(os.path.join(fd, "text"), "w", encoding="utf-8").write(text)
+btns = d.get("buttons") or ""
+if btns:
+    open(os.path.join(fd, "buttons"), "w", encoding="utf-8").write(btns)
+h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+open(os.path.join(fd, "meta"), "w", encoding="utf-8").write(
+    f"{1 if d.get('html') else 0}\n{1 if btns else 0}\n{d.get('file') or ''}\n{d.get('src') or 'queue'}\n{h}\n")
+PY
+    then
+      echo "claude-notify: skipping invalid queue file $qf" >&2
+      continue
+    fi
+    { IFS= read -r html; IFS= read -r has_btns; IFS= read -r file; IFS= read -r src; IFS= read -r thash; } <"$flush_dir/meta"
+    if [ -e "$flush_dir/ok.$thash" ]; then
+      rm -f "$qf"; continue
+    fi
+    [ ! -e "$flush_dir/fail.$thash" ] || continue
+    buttons_file=""; [ "$has_btns" = 1 ] && buttons_file="$flush_dir/buttons"
+    [ -n "$file" ] && [ -r "$file" ] || file=""
+    kind=alert
+    text=$(cat "$flush_dir/text")
+    if deliver_message; then
+      : >"$flush_dir/ok.$thash"
+      rm -f "$qf"
+    else
+      : >"$flush_dir/fail.$thash"
+    fi
+  done
+  rm -rf "$flush_dir"
+  exit 0
+fi
+
+if [ "$kind_set" = 0 ]; then
+  kind=log
+else
+  case "$kind" in
+    alert|digest|log) ;;
+    *) echo "claude-notify: unknown kind '$kind' (treating as alert)" >&2; kind=alert ;;
+  esac
+fi
 
 if [ $# -gt 0 ]; then text="$*"; else text=$(cat); fi
 # A literal \n is a line break: dontAsk sessions are refused multi-line commands, so they send one line.
 text=${text//\\n/$'\n'}
 [ -n "$text" ] || { echo "claude-notify: empty message" >&2; exit 0; }
-parts=0 sent=0 err=""
 src=${CLAUDE_NOTIFY_SRC:-}
 [ -n "$src" ] || { [ -n "${CLAUDECODE:-}" ] && src=session; }
 [ -n "$src" ] || src=$(ps -o comm= -p "$PPID" 2>/dev/null | tr -d ' ') || true
-logged() { # log the message, then exit 0: every path past this point ends here
-  local tf; tf=$(mktemp 2>/dev/null) && printf '%s' "$text" >"$tf" && notify_log "$tf" "$html" "$buttons_file" "$parts" "$sent" "$err" "${src:-shell}"
-  rm -f "${tf:-}"; exit 0
-}
-[ -r "$ENV_FILE" ] || { err="cannot read $ENV_FILE"; echo "claude-notify: $err" >&2; logged; }
 
-key() { grep -m1 "^$1=" "$ENV_FILE" | cut -d= -f2- | tr -d "\"'\r"; }
-token=$(key TELEGRAM_BOT_TOKEN); chat=$(key TELEGRAM_CHAT_ID)
-[ -n "$token" ] && [ -n "$chat" ] || { err="token or chat id missing in $ENV_FILE"; echo "claude-notify: $err" >&2; logged; }
-
-# Telegram caps a message at 4096 characters. Plain mode keeps the old behaviour (3900-character parts);
-# HTML mode splits at line breaks, never inside a tag, and puts the buttons on the last part.
-markup=""
-[ -n "$buttons_file" ] && { [ -r "$buttons_file" ] && markup=$(notify_buttons_json "$buttons_file") || echo "claude-notify: cannot read buttons file $buttons_file" >&2; }
-send() { # send <text> [reply_markup]
-  local out; local -a args=(--data-urlencode "chat_id=$chat" --data-urlencode "text=$1" --data "disable_web_page_preview=true")
-  [ "$html" = 1 ] && args+=(--data "parse_mode=HTML")
-  [ -n "$2" ] && args+=(--data-urlencode "reply_markup=$2")
-  # The token goes to curl through a config on stdin, so it never shows in a process list.
-  out=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" | curl -sS --max-time 20 -K - "${args[@]}" 2>&1) || true
-  # Bad HTML from a caller must not lose the message: resend it once as plain text.
-  if [ "$html" = 1 ] && [[ "$out" == *"can't parse entities"* ]]; then
-    echo "claude-notify: HTML refused, sent as plain text" >&2
-    args=("${args[@]/parse_mode=HTML/parse_mode=}")
-    out=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" | curl -sS --max-time 20 -K - "${args[@]}" 2>&1) || true
-  fi
-  parts=$((parts+1))
-  if [[ "$out" == *'"ok":true'* ]]; then sent=$((sent+1)); echo sent; [ -n "${CLAUDE_NOTIFY_VERBOSE:-}" ] && echo "$out"
-  else
-    [ -n "$err" ] || err=$(printf '%s' "${out//$token/***}" | tr '\n' ' ' | cut -c1-300)
-    echo "claude-notify: Telegram refused or unreachable: ${out//$token/***}" | cut -c1-300 >&2
-  fi
-}
-if [ -n "$file" ]; then
-  parts=1
-  out=$(printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$token" | curl -sS --max-time 90 -K - --form-string "chat_id=$chat" --form-string "caption=${text:0:1024}" -F "document=@\"$file\"" 2>&1) || true
-  if [[ "$out" == *'"ok":true'* ]]; then sent=1; echo sent
-  else err=$(printf '%s' "${out//$token/***}" | tr '\n' ' ' | cut -c1-300); echo "claude-notify: Telegram refused the file or is unreachable: $err" >&2; fi
-elif [ "$html" = 1 ]; then
-  dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
-  printf '%s' "$text" | notify_split "$dir" 4000
-  last=$(ls "$dir" | tail -1)
-  for f in "$dir"/part.*; do
-    if [ "$(basename "$f")" = "$last" ]; then send "$(cat "$f")" "$markup"; else send "$(cat "$f")" ""; fi
-  done
-else
-  rest=$text   # $text stays whole for the log
-  while [ ${#rest} -gt 3900 ]; do send "${rest:0:3900}" ""; rest=${rest:3900}; done
-  send "$rest" "$markup"
+if [ "$kind" = log ]; then
+  log_record 0 0 ""
+  echo logged
+  exit 0
 fi
-logged
+
+if [ "$kind" = alert ] && [ "$urgent" = 0 ] && ! notify_in_hours; then
+  tf=$(mktemp 2>/dev/null)
+  if [ -n "$tf" ]; then
+    printf '%s' "$text" >"$tf"
+    if notify_queue_write "$QUEUE_DIR" "$tf" "$html" "$buttons_file" "$file" "${src:-shell}"; then
+      rm -f "$tf"
+      echo queued
+      exit 0
+    fi
+    rm -f "$tf"
+  fi
+  echo "claude-notify: cannot write queue $QUEUE_DIR, sending now" >&2
+fi
+
+deliver_message || true
+exit 0

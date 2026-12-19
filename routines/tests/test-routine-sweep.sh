@@ -21,8 +21,11 @@ echo "$*" >>"$FAKE/started"; [ ! -f "$FAKE/routine_out" ] || cat "$FAKE/routine_
 EOS
 cat >"$T/bin/claude-notify" <<'EOS'
 #!/bin/bash
+if [ "${1:-}" = --flush ]; then echo flush >>"$FAKE/flush"; exit 0; fi
+k=none; [ "${1:-}" = --kind ] && { k=$2; shift 2; }
+echo "$k" >>"$FAKE/kinds"
 if [ $# -gt 0 ]; then printf '%s\n----\n' "$1" >>"$FAKE/notify"; else cat >>"$FAKE/notify"; echo ----  >>"$FAKE/notify"; fi
-echo sent
+echo "${FAKE_NOTIFY_ANS:-sent}"
 EOS
 cat >"$T/bin/runs" <<'EOS'
 #!/bin/bash
@@ -114,9 +117,11 @@ fresh e; echo "$LEFT" >"$FAKE/next.json"; echo 2 >"$FAKE/tracker_rc"; sweep
 
 # 5. dead run: one notify naming the run and the task back in the queue; the second sweep says nothing
 fresh f; echo "$LEFT" >"$FAKE/next.json"; dead_agent >"$FAKE/agents.json"; mkdir -p "$FAKE/cfg/jobs/e1dfd548"; echo '{}' >"$FAKE/cfg/jobs/e1dfd548/state.json"
-sweep; sweep
+FAKE_NOTIFY_ANS=logged sweep; FAKE_NOTIFY_ANS=logged sweep
 n=$(lines notify '^proj e1dfd548 died ')
-[ "$n" = 1 ] && grep -q 'T-207 back in queue' "$FAKE/notify" && ok "dead run: one notify, second sweep silent" || bad "dead: n=$n notify=$(cat "$FAKE/notify" 2>/dev/null)"
+[ "$RC" = 0 ] && [ "$n" = 1 ] && grep -q 'T-207 back in queue' "$FAKE/notify" && [ "$(cat "$FAKE/kinds" 2>/dev/null)" = log ] \
+  && ok "dead run: one notify (--kind log, logged accepted), second sweep silent" || bad "dead: rc=$RC n=$n kinds=$(cat "$FAKE/kinds" 2>/dev/null) notify=$(cat "$FAKE/notify" 2>/dev/null)"
+[ "$(lines flush '^flush$')" = 2 ] && ok "sweep calls claude-notify --flush once per sweep" || bad "flush count: $(lines flush '^flush$')"
 # a run that is still working, or done, or died days ago, is not reported
 fresh g; echo "$LEFT" >"$FAKE/next.json"
 echo '[{"id":"11111111","kind":"background","name":"routine: proj x","state":"working","startedAt":'"$(now_ms)"'},{"id":"22222222","kind":"background","name":"routine: proj y","state":"done","startedAt":'"$(now_ms)"'},{"id":"33333333","kind":"background","name":"routine: proj z","state":"failed","startedAt":'"$(now_ms 259200)"'},{"id":"44444444","kind":"background","name":"routine: other x","state":"failed","startedAt":'"$(now_ms)"'}]' >"$FAKE/agents.json"
@@ -129,7 +134,7 @@ fresh h; blocked_json "2026-01-01T00:00Z" >"$FAKE/next.json"; sweep
 
 # 7. --dry-run: prints the decisions, starts nothing, sends nothing, writes no marker
 fresh j; echo "$LEFT" >"$FAKE/next.json"; dead_agent >"$FAKE/agents.json"; sweep --dry-run
-[ "$RC" = 0 ] && [ ! -e "$FAKE/started" ] && [ ! -e "$FAKE/notify" ] && [ ! -e "$FAKE/state" ] && grep -q 'would start proj' "$FAKE/out" && grep -q 'would notify' "$FAKE/out" \
-  && ok "--dry-run: decisions printed, no side effects" || bad "dry-run: rc=$RC out=$(cat "$FAKE/out")"
+[ "$RC" = 0 ] && [ ! -e "$FAKE/started" ] && [ ! -e "$FAKE/notify" ] && [ ! -e "$FAKE/flush" ] && [ ! -e "$FAKE/state" ] && grep -q 'would start proj' "$FAKE/out" && grep -q 'would notify' "$FAKE/out" \
+  && ok "--dry-run: decisions printed, no side effects (no --flush)" || bad "dry-run: rc=$RC flush=$(cat "$FAKE/flush" 2>/dev/null) out=$(cat "$FAKE/out")"
 
 [ "$fails" = 0 ] && { echo "all passed"; exit 0; } || { echo "$fails failed"; exit 1; }

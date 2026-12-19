@@ -20,7 +20,12 @@ cat >"$T/bin/gh" <<'EOS'
 #!/bin/bash
 case "$*" in *"merged:>="*) echo 4 ;; *) echo 7 ;; esac
 EOS
-printf '#!/bin/bash\nprintf "%%s" "$1" >"$FAKE_NOTE"; echo sent\n' >"$T/bin/claude-notify"
+cat >"$T/bin/claude-notify" <<'EOS'
+#!/bin/bash
+k=none; [ "${1:-}" = --kind ] && { k=$2; shift 2; }
+printf '%s' "$k" >"$FAKE_NOTE.kind"
+printf '%s' "$1" >"$FAKE_NOTE"; echo "${FAKE_NOTIFY_ANS:-sent}"
+EOS
 chmod +x "$T/bin/"*
 run() { out=$(PATH="$T/bin:$PATH" FAKE_NOTE="$T/note" WEEKLY_NO_SUDO=1 ROUTINE_CONF_DIR="$T/conf" WEEKLY_NOW=$(date -u -d 2026-12-08T01:30:00Z +%s) bash "$HERE/../bin/routine-weekly" "$@" 2>&1); rc=$?; }
 run --dry-run
@@ -30,5 +35,7 @@ ok "paused and tracker-less confs skipped" '! grep -qE "^(paused|notracker):" <<
 ok "oldest ask first, one question" '[ "$(grep -c "^Question:" <<<"$out")" = 1 ] && grep -q "^- alpha T-4: Pick the S3 bucket (7d)" <<<"$out" && grep -q "Question: alpha T-4: Pick the S3 bucket?" <<<"$out"'
 ok "at most 15 lines" '[ "$(wc -l <<<"$out")" -le 15 ]'
 run
-ok "send: one Telegram" '[ $rc = 0 ] && grep -q "^Weekly review" "$T/note"'
+ok "send: one Telegram (--kind digest)" '[ $rc = 0 ] && grep -q "^Weekly review" "$T/note" && [ "$(cat "$T/note.kind")" = digest ]'
+FAKE_NOTIFY_ANS=logged run
+ok "logged accepted as delivered" '[ $rc = 0 ]'
 exit $fail

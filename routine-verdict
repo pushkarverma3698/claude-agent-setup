@@ -342,10 +342,10 @@ founder_items() { # group; sets ITEMS (array of lines)
     | jq -R -s -r --argjson blk "$BLOCKED" --arg want "$want" --arg repo "${CODE_OF[$1]:-}" "$JQ_FOUNDER" 2>/dev/null)
 }
 
-send() { # send <text>; sets rc=1 unless claude-notify answers sent
+send() { # send <text>; sets rc=1 unless claude-notify answers sent, logged or queued
   if [ "${DRY_RUN:-0}" = 1 ]; then printf '%s\n----\n' "$1"; return; fi
-  local out; out=$("$NOTIFY" "$1" 2>&1); printf '%s\n' "$out"
-  grep -qx sent <<<"$out" || { echo "routine-verdict: Telegram did not answer sent" >&2; rc=1; }
+  local out; out=$("$NOTIFY" --kind log "$1" 2>&1); printf '%s\n' "$out"
+  grep -Eq '^(sent|logged|queued)$' <<<"$out" || { echo "routine-verdict: Telegram did not answer sent" >&2; rc=1; }
 }
 
 # ---- one repo: sets LINES (one per PR), S_READY, S_TOTAL, S_ERR -------------------------------------
