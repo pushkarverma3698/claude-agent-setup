@@ -563,7 +563,7 @@ class Behaviour(Sandbox):
         r = subprocess.run([sys.executable, TRACKER, "next"], cwd=self.clones["a"], env=e, capture_output=True, text=True)
         self.assertEqual(r.stdout.splitlines()[0], "NEXT NEW T-101", r.stderr)
 
-    def kept_release(self, subject="chore(claim): reserve", change=False, wip_change=False, lock=False, merging=False, rc=0):
+    def kept_release(self, subject="chore(claim): reserve", change=False, wip_change=False, lock=False, merging=False, conflict=False, rc=0):
         """Release a PR leftover whose worktree sits one commit past origin (claim-branch took the claim commit back there)
         and whose branch has a fresh WIP snapshot. Returns (worktree, origin tip)."""
         self.branch_on_remote("feat/t101-thing", 9)
@@ -587,6 +587,10 @@ class Behaviour(Sandbox):
         if merging:   # stopped in the middle of a merge, as a conflict leaves it
             other = sh("git", "commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-m", "other", cwd=wt)
             sh("git", "merge", "-q", "--no-commit", "--no-ff", other, cwd=wt)
+        if conflict:   # unmerged files with no MERGE_HEAD, as wip-save's cherry-pick --no-commit or a stash pop leaves them
+            blob = sh("git", "rev-parse", "HEAD:f.txt", cwd=wt)
+            info = f"0 {'0' * 40}\tf.txt\n" + "".join(f"100644 {blob} {n}\tf.txt\n" for n in (1, 2, 3))
+            subprocess.run(["git", "update-index", "--index-info"], input=info, cwd=wt, text=True, check=True)
         if lock:
             writef(os.path.join(sh("git", "rev-parse", "--absolute-git-dir", cwd=wt), "index.lock"), "")
         r = self.released = self.tracker("release", "T-101", cwd=wt)
@@ -656,6 +660,11 @@ exec {real} "$@"
         wt, _ = self.kept_release(merging=True)
         self.assertEqual(self.rows()["T-101"]["Holder"], "")
         self.assertTrue(sh("git", "rev-parse", "--verify", "MERGE_HEAD", cwd=wt))
+
+    def test_201j_a_release_with_unresolved_conflicts_goes_through(self):
+        wt, _ = self.kept_release(conflict=True)
+        self.assertEqual(self.rows()["T-101"]["Holder"], "")
+        self.assertTrue(sh("git", "ls-files", "-u", cwd=wt))
 
     def test_201e_release_passes_on_what_claim_branch_could_not_do(self):
         self.kept_release()

@@ -1432,8 +1432,8 @@ def free_kept_branch(cfg, branch):
         return r.returncode == 0 and all(git(rd, "diff", "--quiet", c + "^", c).returncode == 0 for c in r.stdout.split())
 
     wt = worktree_of(rd, branch)
-    if wt and git(wt, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
-        log(f"{wt} is in the middle of a merge, left as it is")  # git refuses the reset then, however often release runs
+    if wt and (git(wt, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0 or git(wt, "ls-files", "-u").stdout):
+        log(f"{wt} has an unfinished merge or conflict, left as it is")  # git refuses the reset then, however often release runs
     elif wt and git(rd, "rev-list", "-n1", branch, "--not", remote).stdout.strip() and adds_nothing(branch):
         r = git(wt, "reset", "-q", "--keep", remote)  # --keep: uncommitted files stay
         if r.returncode:
