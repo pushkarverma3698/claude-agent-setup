@@ -9,7 +9,7 @@
 # --resume also refuses while another local worktree of the repo on <branch> has uncommitted files or unpushed commits
 # (worktree-holds, the same check the ready scripts use): a session stopped on the usage limit with its work unpushed,
 # and while refs/wip/<branch> (wip-save) is under LIVE_HOURS old: a session on another machine is still working.
-# claim-branch --release <owner/repo> <branch>      give a claim back: delete the branch, only while its tip is still a claim
+# claim-branch --release <owner/repo> <branch> [<own claim sha>]   (with a sha: only while that claim is the tip) give a claim back: delete the branch, only while its tip is still a claim
 #   commit and no PR (any state) has it as head. 2026-10-30: the T-138 and T-144 builders found their work depends on unbuilt
 #   tasks, pushed nothing, and their claim-only branches kept the ready script SKIPping both for 12 h instead of listing them BLOCKED.
 # Exit 0 = claimed (prints the claim sha), then `git fetch` and work on origin/<branch>; or released (prints "released").
@@ -22,7 +22,7 @@ held() { echo "claim-branch: $*, someone holds the task: pick other work" >&2; e
 resume=0 release=0
 [ "${1:-}" = --resume ] && { resume=1; shift; }
 [ "${1:-}" = --release ] && { release=1; shift; }
-if [ $release = 1 ]; then [ $# -eq 2 ] || { echo "usage: claim-branch --release <owner/repo> <branch>" >&2; exit 2; }
+if [ $release = 1 ]; then [ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: claim-branch --release <owner/repo> <branch> [<own claim sha>]" >&2; exit 2; }
 elif [ $resume = 1 ]; then [ $# -eq 2 ] || { echo "usage: claim-branch --resume <owner/repo> <branch>" >&2; exit 2; }
 else [ $# -eq 3 ] || { echo "usage: claim-branch <owner/repo> <branch> <base>" >&2; exit 2; }; fi
 repo=$1 branch=$2 base=${3:-}
@@ -45,8 +45,44 @@ if [ $release = 1 ]; then
   tip=$(api "git/ref/heads/$branch" --jq .object.sha 2>/dev/null) || { echo "claim-branch: no branch $branch (nothing to release)"; exit 0; }
   subj=$(api "git/commits/$tip" --jq '.message|split("\n")[0]')
   [[ $subj == chore\(claim\):* ]] || { echo "claim-branch: $branch carries work beyond the claim, not released" >&2; exit 3; }
+  # a --resume of another session pushes its claim before it writes the row: that claim is not ours to take back
+  [ -z "${3:-}" ] || [ "$3" = "$tip" ] || { echo "claim-branch: $branch carries the claim of another session, not released" >&2; exit 3; }
   prs=$(gh pr list -R "$repo" --head "$branch" --state all --json number --jq length) || { echo "claim-branch: cannot list PRs" >&2; exit 2; }
-  [ "$prs" = 0 ] || { echo "claim-branch: $branch has a PR, not released" >&2; exit 3; }
+  if [ "$prs" != 0 ]; then
+    # A resume put an empty claim commit on top of the PR's work. Left as the tip, it holds the branch for CLAIM_HOURS while
+    # the row is already a holderless leftover: `next` names it first and `claim` refuses it (2026-12-18: T-177, the
+    # project queue stuck). Give that one commit back: move the branch to its parent, only while the tip is still it:
+    # beforeOid makes GitHub refuse when a push landed after we read the tip (the REST ref update has no such check).
+    # Every lookup is inside an `if`: a failed one says so and exits 2, so tracker release
+    # keeps the row held and can run again; exit 3 would free the row with the claim commit still the tip.
+    if ! { IFS=$'\t' read -r np parent ctree < <(api "git/commits/$tip" --jq '[(.parents|length), .parents[0].sha, .tree.sha]|@tsv') &&
+           ptree=$(api "git/commits/$parent" --jq .tree.sha) &&
+           prbase=$(gh pr list -R "$repo" --head "$branch" --state open --json baseRefName --jq '.[0].baseRefName // ""') &&
+           ahead=$([ -z "$prbase" ] && echo 1 || api "compare/$prbase...$parent" --jq .ahead_by) && rid=$(gh api "repos/$repo" --jq .node_id); }; then
+      echo "claim-branch: could not look up the claim commit on $branch, run release again" >&2; exit 2
+    elif [ "$np" = 1 ] && [ "$ptree" = "$ctree" ]; then
+      took=0 to=$parent
+      if [ "$ahead" = 0 ]; then
+        # GitHub closes an open PR whose head is moved back onto its base: keep one empty commit, dated so old that
+        # --resume does not read it as a fresh claim.
+        to=$(api git/commits -f "message=$msg" -f "tree=$ctree" -f "parents[]=$parent" -f "committer[name]=claim-branch" \
+               -f "committer[email]=claim-branch@example.invalid" -f "committer[date]=2000-01-01T00:00:00Z" --jq .sha) ||
+          { echo "claim-branch: could not age the claim commit on $branch, run release again" >&2; exit 2; }
+        echo "claim-branch: the open PR of $branch holds only the claim commit, replacing it with one dated 2000-01-01" >&2
+      fi
+      for try in 1 2 3; do   # safe to repeat: beforeOid refuses once the tip has moved
+        gh api graphql -f 'query=mutation($repo:ID!,$ref:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){
+           updateRefs(input:{repositoryId:$repo,refUpdates:[{name:$ref,beforeOid:$before,afterOid:$after,force:true}]}){clientMutationId}}' \
+           -f "repo=$rid" -f "ref=refs/heads/$branch" -f "before=$tip" -f "after=$to" >/dev/null && { took=1; break; }
+        [ $try = 3 ] || sleep 1
+      done
+      if [ $took = 1 ]; then echo "claim-branch: took back the claim commit on $branch" >&2
+      elif now=$(api "git/ref/heads/$branch" --jq .object.sha) && [ "$now" != "$tip" ]; then
+        echo "claim-branch: $branch moved meanwhile, left as it is" >&2
+      else echo "claim-branch: could not take back the claim commit on $branch, run release again" >&2; exit 2; fi
+    fi
+    echo "claim-branch: $branch has a PR, not released" >&2; exit 3
+  fi
   api "git/refs/heads/$branch" -X DELETE >/dev/null 2>&1 || { echo "claim-branch: delete failed" >&2; exit 2; }
   echo released; exit 0
 fi

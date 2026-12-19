@@ -115,9 +115,18 @@ esac
 RELEASE_GH = """#!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG"
 case "$*" in
+  "pr list"*"--state open"*) echo "${FAKE_OPEN_BASE-main}" ;;
   "pr list"*) echo "$FAKE_PRS" ;;
   *"-X DELETE"*) ;;
-  *"git/ref/heads/"*) [ "$FAKE_NOBRANCH" = 1 ] && exit 1; echo 1111111111111111111111111111111111111111 ;;
+  *"git/commits -f"*) echo AGEDSHA ;;
+  *"graphql"*) [ "$(grep -c graphql "$FAKE_LOG")" -gt "${FAKE_CAS_FAILS:-0}" ] || exit 1 ;;
+  *"compare/"*) echo "${FAKE_PARENT_AHEAD:-1}" ;;
+  "api repos/owner/repo --jq .node_id") echo REPOID ;;
+  *"git/ref/heads/"*) [ "$FAKE_NOBRANCH" = 1 ] && exit 1
+    [ -n "$FAKE_MOVED" ] && grep -q graphql "$FAKE_LOG" && { echo 3333333333333333333333333333333333333333; exit 0; }
+    echo 1111111111111111111111111111111111111111 ;;
+  *"git/commits/1111111111111111111111111111111111111111 --jq [(.parents"*) [ -z "$FAKE_TIP" ] && exit 1; echo "$FAKE_TIP" ;;
+  *"git/commits/2222222222222222222222222222222222222222 "*) echo "$FAKE_PARENT_TREE" ;;
   *"git/commits/"*) echo "$FAKE_SUBJECT" ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
@@ -182,11 +191,15 @@ class Release(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def release(self, subject="chore(claim): reserve b for one session", prs="0", nobranch="0"):
+    def release(self, subject="chore(claim): reserve b for one session", prs="0", nobranch="0",
+                tip="1\t2222222222222222222222222222222222222222\tTREE", parent_tree="TREE", calls_out=None, own=()):
         env = dict(os.environ, PATH=os.path.join(self.tmp.name, "bin") + os.pathsep + os.environ["PATH"],
-                   FAKE_SUBJECT=subject, FAKE_PRS=prs, FAKE_NOBRANCH=nobranch, FAKE_LOG=self.log)
-        r = subprocess.run([CLAIM, "--release", "owner/repo", "feat/t1-x"], env=env, capture_output=True, text=True)
+                   FAKE_SUBJECT=subject, FAKE_PRS=prs, FAKE_NOBRANCH=nobranch, FAKE_LOG=self.log,
+                   FAKE_TIP=tip, FAKE_PARENT_TREE=parent_tree)
+        r = subprocess.run([CLAIM, "--release", "owner/repo", "feat/t1-x", *own], env=env, capture_output=True, text=True)
         calls = open(self.log).read() if os.path.exists(self.log) else ""
+        if calls_out is not None:
+            calls_out.append(calls)
         return r, "-X DELETE" in calls
 
     def test_claim_only_branch_without_pr_is_deleted(self):
@@ -200,6 +213,103 @@ class Release(unittest.TestCase):
     def test_branch_with_a_pr_is_kept(self):
         r, deleted = self.release(prs="1")
         self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+
+    def test_kept_pr_branch_gives_back_its_empty_claim_commit(self):
+        # 2026-12-18: T-177 was claimed and released within a minute; its PR branch kept the claim commit as its tip,
+        # so `next` offered the leftover and `claim` refused it for the 6h lease, and the whole project queue stuck.
+        calls = []
+        r, deleted = self.release(prs="1", calls_out=calls)
+        self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+        # compare-and-swap: GitHub refuses it when the tip is no longer the claim commit (a push that landed in between)
+        self.assertIn("beforeOid:$before", calls[0])
+        self.assertIn("-f ref=refs/heads/feat/t1-x -f before=1111111111111111111111111111111111111111 "
+                      "-f after=2222222222222222222222222222222222222222", calls[0])
+        self.assertNotIn("-X PATCH", calls[0])
+        self.assertIn("took back", r.stderr)
+
+    def setenv(self, k, v):
+        os.environ[k] = v
+        self.addCleanup(os.environ.pop, k)
+
+    def test_one_failed_update_is_retried(self):
+        self.setenv("FAKE_CAS_FAILS", "1")
+        r, _ = self.release(prs="1")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("took back", r.stderr)
+
+    def test_pr_that_holds_only_the_claim_gets_an_aged_claim(self):
+        # its parent is the base commit: GitHub closes a PR moved there. A fresh claim tip would block the next claim for the
+        # lease, so the tip becomes the same empty commit with an old date
+        self.setenv("FAKE_PARENT_AHEAD", "0")
+        calls = []
+        r, deleted = self.release(prs="1", calls_out=calls)
+        self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+        self.assertIn("committer[date]=2000-01-01T00:00:00Z", calls[0])
+        self.assertIn("parents[]=2222222222222222222222222222222222222222", calls[0])
+        self.assertIn("-f before=1111111111111111111111111111111111111111 -f after=AGEDSHA", calls[0])
+        self.assertIn("only the claim", r.stderr)
+
+    def test_another_sessions_claim_is_left_alone(self):
+        # its --resume pushed a new claim while our row still named us: neither rewound nor deleted
+        for prs in ("1", "0"):
+            calls = []
+            r, deleted = self.release(prs=prs, own=["4" * 40], calls_out=calls)
+            self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+            self.assertNotIn("graphql", calls[0])
+            self.assertIn("another session", r.stderr)
+
+    def test_own_claim_is_taken_back(self):
+        r, _ = self.release(prs="1", own=["1" * 40])
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("took back", r.stderr)
+
+    def test_claim_on_a_merged_prs_branch_is_rewound(self):
+        # merged with a merge commit: the parent is in the base too, but no open PR can be closed by the move
+        self.setenv("FAKE_PARENT_AHEAD", "0")
+        self.setenv("FAKE_OPEN_BASE", "")
+        r, _ = self.release(prs="1")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("took back", r.stderr)
+
+    def test_a_push_during_release_is_kept_and_reported(self):
+        self.setenv("FAKE_CAS_FAILS", "9")
+        self.setenv("FAKE_MOVED", "1")
+        r, deleted = self.release(prs="1")
+        self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+        self.assertNotIn("took back", r.stderr)
+        self.assertIn("moved", r.stderr)
+
+    def test_failed_update_is_an_error_not_kept(self):
+        self.setenv("FAKE_CAS_FAILS", "9")
+        r, deleted = self.release(prs="1")
+        self.assertEqual((r.returncode, deleted), (2, False), r.stderr)
+        self.assertIn("could not take back", r.stderr)
+
+    def test_claim_commit_that_changed_files_is_not_rewound(self):
+        calls = []
+        r, _ = self.release(prs="1", parent_tree="OTHERTREE", calls_out=calls)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn("graphql", calls[0])
+
+    def test_merge_commit_is_not_rewound(self):
+        calls = []
+        r, _ = self.release(prs="1", tip="2\t2222222222222222222222222222222222222222\tTREE", calls_out=calls)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn("graphql", calls[0])
+
+    def test_failed_lookup_is_an_error_not_kept(self):
+        # review of #168: exit 3 frees the row with the claim commit still the tip, and release cannot run again without a holder
+        calls = []
+        r, _ = self.release(prs="1", tip="", calls_out=calls)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("could not look up", r.stderr)
+        self.assertNotIn("graphql", calls[0])
+
+    def test_work_tip_is_not_rewound(self):
+        calls = []
+        r, _ = self.release(subject="feat(x): work (T-1)", prs="1", calls_out=calls)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn("graphql", calls[0])
 
     def test_missing_branch_is_fine(self):
         r, deleted = self.release(nobranch="1")
