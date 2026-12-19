@@ -102,7 +102,7 @@ It creates the integration branch, a private tracker repo, the guard rules and t
 tracker add --project <name> --type feature "What to build" --notes "Done when: ..."
 ```
 
-Check: the routine runs at the set time, or now with `ssh <host> sudo -n systemctl start claude-routine@<name>`. Its report arrives on Telegram.
+Check: the routine runs at the set time, or now with `ssh <host> sudo -n systemctl start claude-routine@<name>`. Its report arrives on Telegram. `docs/ROUTINES.md` explains what the run does, step by step, and the conf keys you can change.
 
 ## 7. Phone sessions
 

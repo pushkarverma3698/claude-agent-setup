@@ -38,6 +38,8 @@ jobs:
       - run: bash routines/tests/test-claude-bgd.sh
       - run: bash routines/tests/test-claude-probe.sh
       - run: python3 routines/ready/test_routine_config.py
+      - run: python3 routines/ready/test_routine_skills_public.py
+      - run: python3 -m unittest discover -s routines/skills/supervisor -p 'test_scan.py'
       - run: bash routines/tests/test-routine-sweep.sh
       - run: python3 routines/tests/test_runs.py
       - run: python3 routines/tests/test_routine_dispatch.py

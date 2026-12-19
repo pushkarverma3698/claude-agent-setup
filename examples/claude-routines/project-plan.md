@@ -1,0 +1,1 @@
+Project planning. Load the `project-plan` skill (Skill tool) and follow it for the project named on the last line: read its brief, outcome number and trend, recent failures, open rows and the brain, file at most 3 full cards aimed at moving the number, and send one report of at most 5 lines with `claude-notify`. Work autonomously; nobody is watching. Build nothing.

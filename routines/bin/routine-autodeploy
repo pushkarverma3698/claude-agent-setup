@@ -9,12 +9,14 @@
 #   failure  records nothing (the next tick retries), sends ONE claude-notify line per failing sha pair, exits 1.
 #            The old install stays: setup-claude-routines validates every definition before it touches the VPS and
 #            writes each file with a rename, so a failed run never leaves a half-written claude-routine.
-#   skills   after the installer, copies <overlay>/routines/skills/ to /opt/agent-rules/skills-routines/ (what
-#            sync-agent-rules does from the Mac), so a skill-only merge lands too (T-102: scripts#109 installed its timer
-#            but the supervisor kept the old scan.py). A failed copy is a failed deploy.
+#   skills   after the installer, copies this repo's routines/skills/ with <overlay>/routines/skills/ on top to
+#            /opt/agent-rules/skills-routines/ (what sync-agent-rules does from the Mac), so a skill-only merge lands too
+#            (T-102: an overlay merge installed its timer but the supervisor kept the old scan.py). A name in both: the
+#            overlay wins and one `overlay overrides public skill <name>` line is logged (T-161). No overlay folder is
+#            fine (public skills alone); no public folder, or a failed copy, is a failed deploy.
 #   hooks    then copies the session hooks (claude-remote-hooks/{token-guard.py,token_guard/,verdict-stop.py,wip-save.py,
 #            guard-bash.sh} and session-brief) to /opt/agent-rules/hooks/, and each skill folder of this repo's skills/
-#            and the overlay's skills/ to /opt/agent-rules/skills/<name>/ (other skills there are left alone). T-154:
+#            with the overlay's skills/ on top (same override rule) to /opt/agent-rules/skills/<name>/ (other skills there are left alone). T-154:
 #            hooks only reached the VPS from a laptop sync-agent-rules, so a merged guard rule waited for the laptop.
 #   --dry-run  fetches, prints what it would do, installs nothing and records nothing.
 # Env (tests set these): AUTODEPLOY_DIR (state + checkouts), AUTODEPLOY_SETUP_URL, AUTODEPLOY_SCRIPTS_URL,
@@ -91,13 +93,30 @@ for n in claude-agent-setup scripts; do
 done
 log=$(mktemp); trap 'rm -f "$log"' EXIT
 OVERLAY="$DIR/scripts${OVERLAY_SUB:+/$OVERLAY_SUB}"
-# Same flags as sync-agent-rules: --delete drops a skill removed upstream; a missing source folder fails loudly.
+# T-161: a folder of skills = this repo's folder, then the overlay's on top. A name in both: the overlay wins and one line
+# says so (an owner's own project-run replaces the public one). A missing overlay folder is fine (the public skills alone);
+# a missing public folder fails the deploy. Staged in a temp dir so the destination only ever sees the merged result.
+stage_skills() { # stage_skills <public dir> <overlay dir> <stage dir>
+  local d n
+  [ -d "$1" ] || { echo "routine-autodeploy: no $1"; return 1; }
+  mkdir -p "$3"
+  for d in "$1"/*/; do [ -d "$d" ] || continue; cp -R "$d" "$3/$(basename "$d")"; done
+  for d in "$2"/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    if [ -d "$3/$n" ]; then echo "routine-autodeploy: overlay overrides public skill $n"; rm -r -- "$3/$n"; fi
+    cp -R "$d" "$3/$n"
+  done
+}
+# Same flags as sync-agent-rules: --delete drops a skill removed upstream.
 sync_skills() {
   echo "== routine skills -> $SKILLS_DEST"
-  [ -d "$OVERLAY/routines/skills" ] || { echo "routine-autodeploy: no $OVERLAY/routines/skills"; return 1; }
+  local stage; stage=$(mktemp -d)
+  stage_skills "$DIR/claude-agent-setup/routines/skills" "$OVERLAY/routines/skills" "$stage" || { rm -r -- "$stage"; return 1; }
   mkdir -p "$SKILLS_DEST"
   # --checksum: a same-size edit pulled in the same second as the last copy has a matching size+mtime and would be skipped.
-  rsync -a --checksum --delete --exclude .DS_Store --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$OVERLAY/routines/skills/" "$SKILLS_DEST/" || return 1
+  rsync -a --checksum --delete --exclude .DS_Store --exclude __pycache__ --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r "$stage/" "$SKILLS_DEST/" || { rm -r -- "$stage"; return 1; }
+  rm -r -- "$stage"
   [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$SKILLS_DEST"
 }
 # T-154: the hooks and the global skills, as sync-agent-rules copies them from the Mac. A missing source fails the deploy.
@@ -116,13 +135,16 @@ sync_hooks() {
 }
 sync_global_skills() {
   echo "== skills -> $GLOBAL_SKILLS_DEST"
-  local d
+  local stage d n; stage=$(mktemp -d)
+  stage_skills "$DIR/claude-agent-setup/skills" "$OVERLAY/skills" "$stage" || { rm -r -- "$stage"; return 1; }
   mkdir -p "$GLOBAL_SKILLS_DEST"
-  for d in "$DIR/claude-agent-setup/skills"/*/ "$OVERLAY/skills"/*/; do
+  for d in "$stage"/*/; do
     [ -f "$d/SKILL.md" ] || continue
-    "${RS[@]}" --delete "$d" "$GLOBAL_SKILLS_DEST/$(basename "$d")/" || return 1
-    [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$GLOBAL_SKILLS_DEST/$(basename "$d")"
+    n=$(basename "$d")
+    "${RS[@]}" --delete "$d" "$GLOBAL_SKILLS_DEST/$n/" || { rm -r -- "$stage"; return 1; }
+    [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$GLOBAL_SKILLS_DEST/$n"
   done
+  rm -r -- "$stage"
 }
 # local = run the installer on this machine (no ssh hop). NOTIFY_ENV_SRC is unset on purpose: /etc/claude-notify.env
 # stays as it is, and this script never reads /opt/founderos/.env.
@@ -132,6 +154,7 @@ if AGENT_RULES_HOST=local AGENT_OVERLAY_DIR="$OVERLAY" NOTIFY_ENV_SRC= AGENT_SET
   printf '%s\n' "$pair" >"$DIR/last.new" && mv "$DIR/last.new" "$DIR/last"
   printf '%s\n' "$self" >"$DIR/last-script"
   rm -f "$DIR/notified"
+  grep '^routine-autodeploy: overlay overrides' "$log" || true
   echo "deployed ${new_a:0:8} ${new_b:0:8}"
   exit 0
 fi
