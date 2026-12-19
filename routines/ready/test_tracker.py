@@ -613,6 +613,20 @@ exec {real} "$@"
         self.assertNotEqual(at["Holder"], "")
         self.assertEqual(self.rows()["T-101"]["Holder"], "")
 
+    def test_201f_a_failed_fetch_keeps_the_row_held_so_release_can_run_again(self):
+        # review of #168: freed with the claim commit still in the worktree, the row read as unpushed work for 72h
+        self.put([row("T-101", "Alpha")])
+        self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
+        wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
+        writef(os.path.join(self.fake, "keep"), "")
+        os.rename(self.origin, self.origin + ".off")
+        r = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotEqual(self.rows()["T-101"]["Holder"], "")
+        os.rename(self.origin + ".off", self.origin)
+        r = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual((r.returncode, self.rows()["T-101"]["Holder"]), (0, ""), r.stderr)
+
     def test_201e_release_passes_on_what_claim_branch_could_not_do(self):
         self.kept_release()
         self.assertIn("could not take back X", self.released.stderr)

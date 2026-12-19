@@ -1411,9 +1411,17 @@ def free_kept_branch(cfg, branch):
         return
     git = lambda d, *x: subprocess.run(["git", "-C", d, *x], capture_output=True, text=True, timeout=60)
     remote, wip = f"refs/remotes/origin/{branch}", f"refs/wip/{branch}"
-    f = git(rd, "fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:{remote}")
-    if f.returncode:
-        return log(f"fetch of {branch} failed, its worktree was not checked: {f.stderr.strip()}")
+    for n in range(3):
+        try:
+            f = git(rd, "fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:{remote}")
+            err = (f.stderr.strip() or f"exit {f.returncode}") if f.returncode else ""
+        except subprocess.TimeoutExpired:
+            err = "timed out"
+        if not err:
+            break
+        time.sleep(n * float(os.environ.get("TRACKER_RETRY_SCALE", "1")))
+    else:  # freed now, the row would read as unpushed work for 72 h, and release refuses a row with no holder
+        raise Fail(2, f"fetch of {branch} failed, the row is still yours: run release again ({err})")
 
     def adds_nothing(rev):
         """rev's tree is origin's, and every commit it has past origin is a merge or changes no file."""

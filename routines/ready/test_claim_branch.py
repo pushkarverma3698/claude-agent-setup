@@ -115,6 +115,7 @@ esac
 RELEASE_GH = """#!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG"
 case "$*" in
+  "pr list"*"--state open"*) echo "${FAKE_OPEN_BASE-main}" ;;
   "pr list"*) echo "$FAKE_PRS" ;;
   *"-X DELETE"*) ;;
   *"graphql"*) [ "$(grep -c graphql "$FAKE_LOG")" -gt "${FAKE_CAS_FAILS:-0}" ] || exit 1 ;;
@@ -241,6 +242,14 @@ class Release(unittest.TestCase):
         self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
         self.assertNotIn("graphql", calls[0])
         self.assertIn("only the claim", r.stderr)
+
+    def test_claim_on_a_merged_prs_branch_is_rewound(self):
+        # merged with a merge commit: the parent is in the base too, but no open PR can be closed by the move
+        self.setenv("FAKE_PARENT_AHEAD", "0")
+        self.setenv("FAKE_OPEN_BASE", "")
+        r, _ = self.release(prs="1")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("took back", r.stderr)
 
     def test_a_push_during_release_is_kept_and_reported(self):
         self.setenv("FAKE_CAS_FAILS", "9")
