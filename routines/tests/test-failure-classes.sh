@@ -20,7 +20,26 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "ci-red:promotion-gate|CI red: Promotion gate on beta" \
          "auth-expired|2026-12-01T01:00:00 bh failed:auth: signed out" \
          "ignored|2026-12-01T01:00:00 bh failed:limit: usage limit" \
+         "auth-expired|2026-12-12T09:03:29 agent-setup blocked:needs-you: Login reached its time limit" \
+         "auth-expired|2026-12-12T19:43:29 agent-setup blocked:login: login required — run /login · Login reached its time limit" \
+         "ignored|2026-12-11T09:26:59 bh-client blocked:needs-you: 14 PRs stuck on Vercel check; refund text needed" \
+         "ignored|2026-12-12T17:16:38 pr-review blocked:approval: PR #166 UNSTABLE; waiting on your decision" \
+         "run-git|2026-12-12T02:45:13 supervisor failed:git: routine-worktree: mirror fetch failed: error: fetching ref" \
+         "run-stalled|2026-12-13T17:04:08 agent-setup failed:stalled: Showing related cards T-122 and T-116" \
+         "access|2026-12-15T01:07:04 account-check failed:unknown: Your organization has disabled Claude subscription access for Claude Code" \
+         "access|2026-12-15T02:43:35 founderos-jobs blocked:login: org disabled OAuth — use API key or ask admin · Your organization has disabled Claude subscription access for Claude Code" \
+         "run-start|2026-12-09T00:13:22 agent-setup failed:start: " \
+         "ignored|2026-12-14T01:00:00 bh blocked:needs-you: is login required on checkout?" \
+         "ignored|2026-12-14T01:00:00 bh blocked:needs-you: main promotion PR blocked by guard; PR #1401 needs your review" \
+         "ignored|2026-12-14T01:00:00 bh blocked:limit: hit the weekly limit" \
+         "run-oom|2026-12-09T13:13:42 bh-morning failed:oom: PR #238 review findings sent" \
          "ignored|2026-12-16T01:00:00 agent-setup blocked:github: email_unverified" \
+         "ignored|2026-12-16T01:00:00 bh blocked:needs-you: should /login redirect to the dashboard after signup?" \
+         "ignored|2026-12-16T01:00:00 bh blocked:approval: user login expired page copy needs your sign-off" \
+         "run-error|2026-12-16T01:00:00 bh-morning failed:error: e2e GET /login returned 500" \
+         "run-error|2026-12-16T01:00:00 bh-morning failed:error: tests hit the limit of 3 retries" \
+         "ignored|2026-12-16T01:00:00 bh blocked:limit: hit your session limit" \
+         "access|2026-12-16T09:25:41+00:00 host claude-routine[1]: skip alt2: login expired or invalid, run /login for this account (Your organization has disabled Claude subscription access for Claude Code)" \
          "unclassified|something odd happened"; do
   want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"
 done
