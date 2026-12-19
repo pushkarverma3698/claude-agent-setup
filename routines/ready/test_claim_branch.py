@@ -121,7 +121,9 @@ case "$*" in
   *"graphql"*) [ "$(grep -c graphql "$FAKE_LOG")" -gt "${FAKE_CAS_FAILS:-0}" ] || exit 1 ;;
   *"compare/"*) echo "${FAKE_PARENT_AHEAD:-1}" ;;
   "api repos/owner/repo --jq .node_id") echo REPOID ;;
-  *"git/ref/heads/"*) [ "$FAKE_NOBRANCH" = 1 ] && exit 1; echo 1111111111111111111111111111111111111111 ;;
+  *"git/ref/heads/"*) [ "$FAKE_NOBRANCH" = 1 ] && exit 1
+    [ -n "$FAKE_MOVED" ] && grep -q graphql "$FAKE_LOG" && { echo 3333333333333333333333333333333333333333; exit 0; }
+    echo 1111111111111111111111111111111111111111 ;;
   *"git/commits/1111111111111111111111111111111111111111 --jq [(.parents"*) [ -z "$FAKE_TIP" ] && exit 1; echo "$FAKE_TIP" ;;
   *"git/commits/2222222222222222222222222222222222222222 "*) echo "$FAKE_PARENT_TREE" ;;
   *"git/commits/"*) echo "$FAKE_SUBJECT" ;;
@@ -253,9 +255,16 @@ class Release(unittest.TestCase):
 
     def test_a_push_during_release_is_kept_and_reported(self):
         self.setenv("FAKE_CAS_FAILS", "9")
+        self.setenv("FAKE_MOVED", "1")
         r, deleted = self.release(prs="1")
         self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
         self.assertNotIn("took back", r.stderr)
+        self.assertIn("moved", r.stderr)
+
+    def test_failed_update_is_an_error_not_kept(self):
+        self.setenv("FAKE_CAS_FAILS", "9")
+        r, deleted = self.release(prs="1")
+        self.assertEqual((r.returncode, deleted), (2, False), r.stderr)
         self.assertIn("could not take back", r.stderr)
 
     def test_claim_commit_that_changed_files_is_not_rewound(self):
@@ -270,11 +279,11 @@ class Release(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertNotIn("graphql", calls[0])
 
-    def test_failed_lookup_still_keeps_the_branch(self):
-        # review of #168: under set -e a failed lookup exited 1, which tracker release reads as an error, not "kept"
+    def test_failed_lookup_is_an_error_not_kept(self):
+        # review of #168: exit 3 frees the row with the claim commit still the tip, and release cannot run again without a holder
         calls = []
         r, _ = self.release(prs="1", tip="", calls_out=calls)
-        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("could not look up", r.stderr)
         self.assertNotIn("graphql", calls[0])
 

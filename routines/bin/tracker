@@ -1411,6 +1411,7 @@ def free_kept_branch(cfg, branch):
         return
     git = lambda d, *x: subprocess.run(["git", "-C", d, *x], capture_output=True, text=True, timeout=60)
     remote, wip = f"refs/remotes/origin/{branch}", f"refs/wip/{branch}"
+    again = "the row is still yours: run release again"
     for n in range(3):
         try:
             f = git(rd, "fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:{remote}")
@@ -1421,7 +1422,7 @@ def free_kept_branch(cfg, branch):
             break
         time.sleep(n * float(os.environ.get("TRACKER_RETRY_SCALE", "1")))
     else:  # freed now, the row would read as unpushed work for 72 h, and release refuses a row with no holder
-        raise Fail(2, f"fetch of {branch} failed, the row is still yours: run release again ({err})")
+        raise Fail(2, f"fetch of {branch} failed, {again} ({err})")
 
     def adds_nothing(rev):
         """rev's tree is origin's, and every commit it has past origin is a merge or changes no file."""
@@ -1433,8 +1434,13 @@ def free_kept_branch(cfg, branch):
     wt = worktree_of(rd, branch)
     if wt and git(rd, "rev-list", "-n1", branch, "--not", remote).stdout.strip() and adds_nothing(branch):
         r = git(wt, "reset", "-q", "--keep", remote)  # --keep: uncommitted files stay
-        log(f"dropped the empty claim commits in {wt}" if r.returncode == 0 else f"reset of {wt} failed: {r.stderr.strip()}")
-    sha = (git(rd, "ls-remote", "origin", wip).stdout.split() or [""])[0]
+        if r.returncode:
+            raise Fail(2, f"reset of {wt} failed, {again} ({r.stderr.strip()})")
+        log(f"dropped the empty claim commits in {wt}")
+    ls = git(rd, "ls-remote", "origin", wip)
+    if ls.returncode:
+        raise Fail(2, f"cannot read {wip}, {again} ({ls.stderr.strip()})")
+    sha = (ls.stdout.split() or [""])[0]
     if sha and git(rd, "fetch", "-q", "--no-tags", "origin", wip).returncode == 0 and adds_nothing(sha):
         # the lease: a snapshot another session pushed since we read it is not deleted
         r = git(rd, "push", "-q", "--no-verify", f"--force-with-lease={wip}:{sha}", "origin", f":{wip}")
@@ -1454,8 +1460,8 @@ def cmd_release(cfg, a):
     if kept:  # while the row is still ours: once it is free, the next holder may adopt this worktree
         try:
             free_kept_branch(cfg, t0.get(rec0, "Branch") or claim["branch"])
-        except (OSError, subprocess.TimeoutExpired) as e:  # allow-failopen: cleanup must not stop the release
-            log(f"worktree and snapshot not cleaned up: {e}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Fail(2, f"cleanup failed, the row is still yours: run release again ({e})")
 
     def edit(t, rec):
         if kept:

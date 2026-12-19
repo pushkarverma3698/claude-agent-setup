@@ -563,7 +563,7 @@ class Behaviour(Sandbox):
         r = subprocess.run([sys.executable, TRACKER, "next"], cwd=self.clones["a"], env=e, capture_output=True, text=True)
         self.assertEqual(r.stdout.splitlines()[0], "NEXT NEW T-101", r.stderr)
 
-    def kept_release(self, subject="chore(claim): reserve", change=False, wip_change=False):
+    def kept_release(self, subject="chore(claim): reserve", change=False, wip_change=False, lock=False, rc=0):
         """Release a PR leftover whose worktree sits one commit past origin (claim-branch took the claim commit back there)
         and whose branch has a fresh WIP snapshot. Returns (worktree, origin tip)."""
         self.branch_on_remote("feat/t101-thing", 9)
@@ -584,8 +584,10 @@ class Behaviour(Sandbox):
         snap = sh("git", "commit-tree", tree, "-p", "HEAD", "-m", "wip: x", cwd=wt)
         sh("git", "push", "-q", "origin", f"{snap}:refs/wip/feat/t101-thing", cwd=wt)
         writef(os.path.join(self.fake, "keep"), "")
+        if lock:
+            writef(os.path.join(sh("git", "rev-parse", "--absolute-git-dir", cwd=wt), "index.lock"), "")
         r = self.released = self.tracker("release", "T-101", cwd=wt)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, rc, r.stderr)
         return wt, tip
 
     def wip_ref(self):
@@ -626,6 +628,14 @@ exec {real} "$@"
         os.rename(self.origin + ".off", self.origin)
         r = self.tracker("release", "T-101", cwd=wt)
         self.assertEqual((r.returncode, self.rows()["T-101"]["Holder"]), (0, ""), r.stderr)
+
+    def test_201g_a_failed_reset_keeps_the_row_held_so_release_can_run_again(self):
+        wt, tip = self.kept_release(lock=True, rc=2)
+        self.assertNotEqual(self.rows()["T-101"]["Holder"], "")
+        os.remove(os.path.join(sh("git", "rev-parse", "--absolute-git-dir", cwd=wt), "index.lock"))
+        r = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual((r.returncode, self.rows()["T-101"]["Holder"]), (0, ""), r.stderr)
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
 
     def test_201e_release_passes_on_what_claim_branch_could_not_do(self):
         self.kept_release()
