@@ -18,7 +18,7 @@ cat >"$T/bin/gh" <<'EOS'
 case "$1 $2" in
   "pr view") f="$FAKE/pr-$3.json"; [ -f "$f" ] || exit 1
     if [[ "$*" == *--jq* ]]; then jq -r .headRefOid "$f"; else cat "$f"; fi ;;
-  "run rerun") echo "$3 $*" >>"$FAKE/reruns" ;;
+  "run rerun") [ ! -f "$FAKE/rerun-fail" ] || exit 1; echo "$3 $*" >>"$FAKE/reruns" ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
 esac
 EOS
@@ -131,5 +131,116 @@ else echo "skip flock test (no flock here)"; fi
 
 # --- rm
 bash "$PW" rm 3 -R acme/app >/dev/null 2>&1; bash "$PW" has 3 -R acme/app && bad "rm left the entry" || ok "rm removes an entry"
+
+# --- CI_HOURS: weekend survival, never-started CANCELLED, on-seconds TTL, malformed value (T-205)
+mkdir -p "$T/confs"
+printf 'CI_HOURS="Mon-Fri 09:00-18:00 Asia/Kolkata"\n' >"$T/confs/01-orphan.conf"
+printf 'CODE_REPO=nohours/repo\n' >"$T/confs/02-nohours.conf"
+printf 'CODE_REPO=acme/app\nCI_HOURS="Mon-Fri 09:00-18:00 Asia/Kolkata"\n' >"$T/confs/03-app.conf"
+printf 'CODE_REPO=bad/repo\nCI_HOURS="Funday 99:00-100:00 Mars/Base"\n' >"$T/confs/04-bad.conf"
+export PR_WATCH_CONF_DIR="$T/confs"
+setpr_repo() { # setpr_repo <repo_slug> <n> <state> <sha> <rollup>
+  jq -nc --arg s "$3" --arg h "$4" --argjson r "$5" '{state:$s, headRefOid:$h, statusCheckRollup:$r}' >"$FAKE/pr-$2.json"; }
+st_r() { jq -r .state "$T/state/${1//\//_}-$2.json"; }
+queued='[{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"QUEUED","conclusion":"","startedAt":"2026-12-18T13:00:00Z","completedAt":null,"detailsUrl":"https://github.com/acme/app/actions/runs/202/job/1"}]'
+ns_multi='[
+  {"__typename":"CheckRun","name":"lint","workflowName":"lint","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-18T13:00:00Z","completedAt":"2026-12-18T13:02:00Z","detailsUrl":"https://github.com/acme/app/actions/runs/200/job/1"},
+  {"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-18T12:00:00Z","completedAt":"2026-12-18T12:05:00Z","detailsUrl":"https://github.com/acme/app/actions/runs/201/job/1"},
+  {"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-18T21:24:09Z","completedAt":"2026-12-19T21:24:10Z","detailsUrl":"https://github.com/acme/app/actions/runs/202/job/1"},
+  {"__typename":"CheckRun","name":"build","workflowName":"build","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-18T21:24:09Z","completedAt":"2026-12-19T21:24:10Z","detailsUrl":"https://github.com/acme/app/actions/runs/203/job/1"}
+]'
+FRI_1830=1797598800; SAT_0300=1797629400; SUN_0300=1797715800; SUN_1500=1797759000
+MON_0855=1797823500; MON_0905=1797824100; MON_0910=1797824400; MON_1000=1797827400
+TUE_0905=1797910500; NEXT_MON_1159=1798439340; NEXT_MON_1201=1798439460
+WALL_48H1M=$((FRI_1830 + 172860))
+
+# PR 20: register Fri 18:30 IST, cancelled Sat, ticks through weekend do nothing, Mon 09:05 reruns each newest never-started run once (no --failed), green -> merged
+rm -f "$FAKE/notify" "$FAKE/reruns" "$FAKE/automerge" "$T/state/"*.json
+setpr_repo acme/app 20 OPEN $SHA "$queued"
+PR_WATCH_NOW=$FRI_1830 bash "$PW" add 20 -R acme/app --then merge >/dev/null 2>&1
+PR_WATCH_NOW=$SAT_0300 tick
+setpr_repo acme/app 20 OPEN $SHA "$ns_multi"
+PR_WATCH_NOW=$SUN_0300 tick; PR_WATCH_NOW=$SUN_1500 tick; PR_WATCH_NOW=$MON_0855 tick
+[ "$(st_r acme/app 20)" = pending ] && [ "$(lines reruns)" = 0 ] && [ "$(lines notify)" = 0 ] \
+  && ok "weekend off-hours: 24h cancelled waits, no rerun, no ping" || bad "weekend off-hours: state=$(st_r acme/app 20) reruns=$(lines reruns) notify=$(lines notify) out=$(cat "$T/out")"
+PR_WATCH_NOW=$MON_0905 tick
+[ "$(lines reruns)" = 2 ] && grep -qx "202 run rerun 202 -R acme/app" "$FAKE/reruns" && grep -qx "203 run rerun 203 -R acme/app" "$FAKE/reruns" \
+  && ! grep -q -- "200\|201\|--failed" "$FAKE/reruns" && [ "$(jq -r .reruns "$T/state/acme_app-20.json")" = 0 ] && [ "$(lines notify)" = 0 ] \
+  && ok "Mon 09:05: reruns newest never-started runs 202 & 203 without --failed, ignores green 200 & superseded 201, keeps reruns=0" \
+  || bad "Mon 09:05: reruns=$(cat "$FAKE/reruns" 2>&1) count=$(jq -r .reruns "$T/state/acme_app-20.json") notify=$(lines notify) out=$(cat "$T/out")"
+PR_WATCH_NOW=$MON_0910 tick
+[ "$(lines reruns)" = 2 ] && [ "$(lines notify)" = 0 ] && ok "second tick in same on-period: does not rerun again" || bad "same period rerun: $(cat "$FAKE/reruns" 2>&1)"
+setpr_repo acme/app 20 OPEN $SHA "$green"; PR_WATCH_NOW=$MON_1000 tick
+[ "$(st_r acme/app 20)" = merged ] && [ "$(lines automerge)" = 1 ] && ok "green after weekend rerun: merged" || bad "green after rerun: $(st_r acme/app 20) out=$(cat "$T/out")"
+
+# PR 21: never-started rerun does not spend real rerun; real FAILURE on same repo still stops after one rerun
+rm -f "$FAKE/notify" "$FAKE/reruns" "$T/state/"*.json
+ns_one='[{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-18T21:24:09Z","completedAt":"2026-12-19T21:24:10Z","detailsUrl":"https://github.com/acme/app/actions/runs/211/job/1"}]'
+fail_one='[{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-21T03:36:00Z","completedAt":"2026-12-21T03:38:00Z","detailsUrl":"https://github.com/acme/app/actions/runs/212/job/1"}]'
+setpr_repo acme/app 21 OPEN $SHA "$ns_one"
+PR_WATCH_NOW=$FRI_1830 bash "$PW" add 21 -R acme/app --then merge >/dev/null 2>&1
+PR_WATCH_NOW=$MON_0905 tick
+setpr_repo acme/app 21 OPEN $SHA "$fail_one"
+PR_WATCH_NOW=$MON_0910 tick
+[ "$(jq -r .reruns "$T/state/acme_app-21.json")" = 1 ] && grep -qx "212 run rerun 212 -R acme/app --failed" "$FAKE/reruns" && [ "$(lines notify)" = 0 ] \
+  && ok "real red after never-started rerun: still gets its one --failed rerun" || bad "real red after ns: $(cat "$FAKE/reruns" 2>&1) out=$(cat "$T/out")"
+PR_WATCH_NOW=$MON_0910 tick
+[ "$(st_r acme/app 21)" = noted ] && [ "$(lines notify)" = 1 ] && [ "$(lines reruns)" = 2 ] \
+  && ok "real red on CI_HOURS repo: stops after one rerun" || bad "real red stop: state=$(st_r acme/app 21) notify=$(lines notify) reruns=$(lines reruns)"
+
+# PR 22: non-24h CANCELLED newest check is red and failed_runs() includes CANCELLED
+rm -f "$FAKE/notify" "$FAKE/reruns" "$T/state/"*.json
+short_cancel='[{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-21T03:00:00Z","completedAt":"2026-12-21T03:05:00Z","detailsUrl":"https://github.com/acme/app/actions/runs/221/job/1"}]'
+setpr_repo acme/app 22 OPEN $SHA "$short_cancel"
+PR_WATCH_NOW=$MON_0905 bash "$PW" add 22 -R acme/app --then merge >/dev/null 2>&1
+PR_WATCH_NOW=$MON_0905 tick
+grep -qx "221 run rerun 221 -R acme/app --failed" "$FAKE/reruns" && [ "$(jq -r .reruns "$T/state/acme_app-22.json")" = 1 ] \
+  && ok "short CANCELLED newest check: failed_runs includes it, rerun is real (--failed)" || bad "short cancel: $(cat "$FAKE/reruns" 2>&1) out=$(cat "$T/out")"
+PR_WATCH_NOW=$MON_0910 tick
+[ "$(st_r acme/app 22)" = noted ] && [ "$(lines notify)" = 1 ] && ok "short CANCELLED second tick: noted" || bad "short cancel noted: $(st_r acme/app 22)"
+
+# PR 23: 48 h TTL counts only on-seconds for repo with CI_HOURS
+rm -f "$FAKE/notify" "$FAKE/reruns" "$T/state/"*.json
+setpr_repo acme/app 23 OPEN $SHA "$queued"
+PR_WATCH_NOW=$FRI_1830 bash "$PW" add 23 -R acme/app --then merge >/dev/null 2>&1
+PR_WATCH_NOW=$NEXT_MON_1159 tick
+[ "$(st_r acme/app 23)" = pending ] && [ "$(lines notify)" = 0 ] && ok "CI_HOURS TTL: 47h59m on-time still pending" || bad "CI_HOURS TTL before: $(st_r acme/app 23) notify=$(lines notify)"
+PR_WATCH_NOW=$NEXT_MON_1201 tick
+[ "$(st_r acme/app 23)" = expired ] && [ "$(lines notify)" = 1 ] && ok "CI_HOURS TTL: 48h01m on-time expires" || bad "CI_HOURS TTL after: $(st_r acme/app 23) notify=$(lines notify)"
+
+# PR 24: repo without CI_HOURS (even after another conf set CI_HOURS) still expires after 48 h wall time
+rm -f "$FAKE/notify" "$FAKE/reruns" "$T/state/"*.json
+setpr_repo nohours/repo 24 OPEN $SHA "$queued"
+PR_WATCH_NOW=$FRI_1830 bash "$PW" add 24 -R nohours/repo --then merge >/dev/null 2>&1
+PR_WATCH_NOW=$WALL_48H1M tick
+[ "$(st_r nohours/repo 24)" = expired ] && [ "$(lines notify)" = 1 ] && ok "no CI_HOURS (env emptied between confs): expires after 48 h wall time" || bad "no CI_HOURS TTL: $(st_r nohours/repo 24) notify=$(lines notify)"
+
+# PR 25: malformed CI_HOURS prints one stderr line and behaves as today (48 h wall time)
+rm -f "$FAKE/notify" "$FAKE/reruns" "$T/state/"*.json
+setpr_repo bad/repo 25 OPEN $SHA "$queued"
+PR_WATCH_NOW=$FRI_1830 bash "$PW" add 25 -R bad/repo --then merge >/dev/null 2>&1
+PR_WATCH_NOW=$WALL_48H1M bash "$PW" tick >"$T/bad.out" 2>"$T/bad.err"
+[ "$(st_r bad/repo 25)" = expired ] && [ "$(lines notify)" = 1 ] && [ "$(grep -c 'CI_HOURS' "$T/bad.err")" = 1 ] \
+  && ok "malformed CI_HOURS: one stderr line, expires after 48 h wall time" || bad "malformed: state=$(st_r bad/repo 25) err=$(cat "$T/bad.err")"
+
+# PR 26: new on-period (Tuesday) reruns never-started once again without consuming real rerun
+rm -f "$FAKE/notify" "$FAKE/reruns" "$T/state/"*.json
+setpr_repo acme/app 26 OPEN $SHA "$ns_one"
+PR_WATCH_NOW=$MON_0905 bash "$PW" add 26 -R acme/app --then merge >/dev/null 2>&1
+PR_WATCH_NOW=$MON_0905 tick
+PR_WATCH_NOW=$MON_0910 tick
+PR_WATCH_NOW=$TUE_0905 tick
+[ "$(lines reruns)" = 2 ] && [ "$(jq -r .reruns "$T/state/acme_app-26.json")" = 0 ] \
+  && ok "new on-period (Tue): reruns never-started once again, reruns still 0" || bad "next period: $(cat "$FAKE/reruns" 2>&1) count=$(jq -r .reruns "$T/state/acme_app-26.json")"
+
+# PR 27: GitHub refuses the rerun once: the next tick of the same period tries again
+rm -f "$FAKE/notify" "$FAKE/reruns" "$T/state/"*.json
+setpr_repo acme/app 27 OPEN $SHA "$ns_one"
+PR_WATCH_NOW=$MON_0905 bash "$PW" add 27 -R acme/app --then merge >/dev/null 2>&1
+: >"$FAKE/rerun-fail"; PR_WATCH_NOW=$MON_0905 tick; rm -f "$FAKE/rerun-fail"
+PR_WATCH_NOW=$MON_0910 tick
+[ "$(lines reruns)" = 1 ] && [ "$(st_r acme/app 27)" = pending ] && ok "a refused rerun is tried again on the next tick" || bad "refused rerun: $(cat "$T/out")"
+
+unset PR_WATCH_CONF_DIR PR_WATCH_NOW
 
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }
