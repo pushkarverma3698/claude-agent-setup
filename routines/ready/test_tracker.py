@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -145,10 +146,18 @@ class Sandbox(unittest.TestCase):
         self.write_conf()
         self.env = {**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "HOME": d, "FAKE_GH_DIR": self.fake,
                     "FAKE_ORIGIN": self.origin, "TRACKER_CLAIM_BRANCH": os.path.join(self.bin, "claim-branch"),
-                    "TRACKER_RETRY_SCALE": "0", "TRACKER_CONF_DIR": os.path.join(d, "conf")}
+                    "TRACKER_RETRY_SCALE": "0", "TRACKER_CONF_DIR": os.path.join(d, "conf"), "DECISIONS_DIR": os.path.join(d, "decisions")}
+        self.feed_path = os.path.join(d, "decisions", "feed.json")
+        self.feed()
         for k in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "AGENT_OVERLAY_DIR", "TRACKER_PROJECT", "AGENT_SETUP_ENV"):
             self.env.pop(k, None)
         self.put([])
+
+    def feed(self, age=0, projects=("proj-a",), raw=None):
+        """decision-bridge's feed: what tells `block` that a card will come."""
+        os.makedirs(os.path.dirname(self.feed_path), exist_ok=True)
+        with open(self.feed_path, "w") as fh:
+            fh.write(raw if raw is not None else json.dumps({"generatedAt": int((time.time() - age) * 1000), "readProjects": list(projects), "cards": []}))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -452,18 +461,57 @@ class Behaviour(Sandbox):
         self.assertIn("NEXT LEFTOVER T-102", out)
         self.assertIn("LEFTOVER T-102 | Thing |  | #13 | wire up the webhook |", out)
 
-    def test_10_block_notifies_once_and_failed_notify_is_loud(self):
-        self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
+    def test_10_founder_block_sends_no_text_his_card_is_the_message(self):
+        """T-177, messaging standard item 4: decision-bridge turns a founder ask into a card; the 6-line BLOCKED text repeated it."""
+        self.put([row("T-101", "Alpha")])
         self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
         wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
         r = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access", cwd=wt)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log("notify.log"), "")
+        self.assertIn("blocked T-101: his Telegram card is the message", r.stdout)
+        self.assertEqual((self.rows()["T-101"]["Status"], self.rows()["T-101"]["Blocker"]), ("Blocked", "needs founder: need the DNS login; add it to the vault"))
+        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access", cwd=wt)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.log("notify.log"), "")
+
+    def test_10b_founder_block_sends_the_text_when_no_card_would_come(self):
+        """T-177 review: no bridge on this machine, a stopped one, or one that does not read this project makes no card, so the text goes out."""
+        args = ("need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access")
+        for i, feed in enumerate((None, {"age": 7200}, {"projects": ["other"]}, {"raw": "{"}, {"raw": "[]"}), 1):
+            with self.subTest(feed=feed):
+                self.put([row("T-101", "Alpha")])
+                self.feed(**feed) if feed else os.path.exists(self.feed_path) and os.remove(self.feed_path)
+                r = self.tracker("block", "T-101", *args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("blocked T-101, notified", r.stdout)
+                self.assertEqual(self.log("notify.log").count("BLOCKED proj-a T-101"), i)
+
+    def test_10c_an_ask_with_a_clock_is_texted_while_every_card_slot_is_taken(self):
+        """T-177 review, 2026-12-19: 5 cards open and 21 in the feed, so a new card waits unseen while its 72h default runs out."""
+        args = ("May we sort the list by date?", "--needs", "founder", "--class", "personal", "--default", "keep the old order")
+        for n, clock, texted in ((5, True, True), (4, True, False), (5, False, False)):
+            with self.subTest(open=n, clock=clock):
+                self.put([row("T-101", "Alpha")])
+                with open(os.path.join(os.path.dirname(self.feed_path), "cards.json"), "w") as fh:
+                    json.dump({str(i): {"status": "open" if i < n else "closed"} for i in range(9)}, fh)
+                r = self.tracker("block", "T-101", *args, *(("--reversible",) if clock else ("--why", "personal")))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("blocked T-101, notified" if texted else "no text sent", r.stdout)
+
+    def test_10a_stakeholder_block_notifies_once_and_failed_notify_is_loud(self):
+        self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
+        self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
+        wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
+        args = ("--needs", "stakeholder", "--default", "keep the old record")
+        r = self.tracker("block", "T-101", "need the DNS login; add it to the vault", *args, cwd=wt)
         self.assertEqual(r.returncode, 0, r.stderr)
         msg = self.log("notify.log")
         for needle in ("proj-a", "T-101", "Alpha", "laptop", "runA", "feat/t101-alpha", "need the DNS login; add it to the vault"):
             self.assertIn(needle, msg)
         self.assertEqual(msg.count("need the DNS login; add it to the vault"), 1)  # the text is printed once, not as blocker and action
-        self.assertEqual(self.rows()["T-101"]["Blocker"], "needs founder: need the DNS login; add it to the vault")
-        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", "--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access", cwd=wt)
+        self.assertEqual(self.rows()["T-101"]["Blocker"], "needs stakeholder: need the DNS login; add it to the vault")
+        again = self.tracker("block", "T-101", "need the DNS login; add it to the vault", *args, cwd=wt)
         self.assertEqual(again.returncode, 0)
         self.assertIn("already sent", again.stdout)
         self.assertEqual(self.log("notify.log").count("---"), 1)
@@ -486,7 +534,7 @@ class Behaviour(Sandbox):
         writef(os.path.join(self.bin, "ssh"), fake_ssh)
         os.chmod(os.path.join(self.bin, "ssh"), 0o755)
         self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
-        args = ("--needs", "founder", "--class", "access", "--default", "keep the old record", "--why", "access")
+        args = ("--needs", "stakeholder", "--default", "keep the old record")
         self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
         wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
         r = self.tracker("block", "T-101", "need the DNS login", *args, cwd=wt)
@@ -1246,7 +1294,9 @@ class Asks(Sandbox):
         self.assertEqual((got["T-101"]["Default"], got["T-101"]["Reversible"]), ("sort by date", "yes"))
         self.assertRegex(got["T-101"]["Asked"], r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
         self.assertEqual((got["T-102"]["Title"], got["T-102"]["Default"]), ("Other", ""))
-        self.assertIn("if no answer in 72h: sort by date", self.log("notify.log"))
+        self.assertEqual(self.log("notify.log"), "")  # T-177: a founder ask is a card, never a text
+        self.assertEqual(self.block("--default", "use the old colour", needs="stakeholder", task="T-102").returncode, 0)
+        self.assertIn("until you answer: use the old colour", self.log("notify.log"))
 
     def test_82b_block_refuses_an_ask_his_phone_card_cannot_show(self):
         """T-177, 2026-12-16: 11 of 12 founder asks never became a Telegram card (too long, a file name, no plain words)."""
@@ -1395,7 +1445,8 @@ class Asks(Sandbox):
         got = self.rows()["T-102"]
         self.assertEqual(got["Status"], "Blocked")
         self.assertLessEqual(abs((dt.datetime.strptime(got["Asked"], "%Y-%m-%dT%H:%MZ") - dt.datetime.utcnow()).total_seconds()), 120)
-        self.assertIn("| 0m |", self.needs_line("T-102").replace("just now", "0m"))
+        # Asked is kept to the minute, so a run that crosses a minute mark already reads 1m (red CI on #163, 2026-12-19)
+        self.assertRegex(self.needs_line("T-102"), r"\| (just now|[12]m) \|")
         self.tracker("add", "--type", "chore", "Specd", "--notes", "GET /x returns 404 for an unknown id")
         self.assertEqual(self.rows()["T-103"]["Asked"], "")  # a ready task was not asked anything
 
