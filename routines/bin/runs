@@ -24,6 +24,7 @@ Line fields (readers must ignore ones they do not know):
              failed:  oom | auth | limit | error | stalled | unknown | no-account | start | lock | daemon |
                       dirty-clone | worktree | print
              blocked:github = not started, GitHub refuses pushes (gh-push-canary); idle also = PRECHECK found no work
+             blocked:merge-path = not started, project PRs cannot merge (merge-path-check)
   prs        PR urls        why  the run's own short reason        unit  only with failed:oom
   state_file, oom_kills     internal, for `close`
 

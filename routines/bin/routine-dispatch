@@ -17,7 +17,8 @@ Each tick:
   4. order: P0 first, then agent-setup (it fixes the automation, so it keeps the first slot while it has ready
      P0/P1 rows), then the oldest row. One start per free slot and free account, each on its own account:
      `claude-routine <name>` with DISPATCH_PROFILE=<account>, which then skips its own probe. Before a start,
-     gh-push-canary must say GitHub takes pushes (cached 10 min); if not, nothing starts this tick.
+     gh-push-canary must say GitHub takes pushes (cached 10 min); if not, nothing starts this tick. Before a NEW-task
+     start (not a LEFTOVER fixer), merge-path-check must say finished PRs can merge (T-186).
   5. every account out of usage with work waiting: one Telegram line per UTC day with the earliest reset; the first
      tick after it starts the work (T-98). A run that ends on a limit marks its account out for 5 h, so its leftover
      row goes to the next account once the row's lease ends.
@@ -27,7 +28,7 @@ Routines without DISPATCH=1 keep their timer; supervisor, telegram-triage and ag
      row (arg = the project) has tokens or is still open.
   routine-dispatch --cooling <name> [<conf>] < `tracker next --json`: prints why the next leftover waits, exit 1; else 0.
 Env (tests): DISPATCH_RUNS, DISPATCH_NOTIFY, DISPATCH_STATE, DISPATCH_CONF_DIR, RUNS_FILE, DISPATCH_HOME, DISPATCH_TRACKER,
-DISPATCH_START, DISPATCH_SLOTS, DISPATCH_GH, DISPATCH_CANARY, DISPATCH_SWITCH.
+DISPATCH_START, DISPATCH_SLOTS, DISPATCH_GH, DISPATCH_CANARY, DISPATCH_MERGE_PATH, DISPATCH_SWITCH.
 A routine the runtime switch holds off (routine-switch paused: /routines off, Pause, /focus) is skipped like PAUSED=1.
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
@@ -49,6 +50,7 @@ RUNS = os.environ.get("DISPATCH_RUNS") or "runs"
 NOTIFY = os.environ.get("DISPATCH_NOTIFY") or "claude-notify"
 GH = os.environ.get("DISPATCH_GH") or "gh"
 CANARY = os.environ.get("DISPATCH_CANARY") or "gh-push-canary"
+MERGE_PATH = os.environ.get("DISPATCH_MERGE_PATH") or "merge-path-check"
 SWITCH = os.environ.get("DISPATCH_SWITCH") or "routine-switch"
 PROC = Path(os.environ.get("DISPATCH_PROC") or "/proc")
 STATE = Path(os.environ.get("DISPATCH_STATE") or "/home/claude-agent/.cache/claude-routine")
@@ -61,7 +63,7 @@ INTERACTIVE_MIN = 30 * 60
 DEAD_HOURS = 24      # an unusable account (organization turned subscription access off) does not come back within the hour
 ORG_OFF = "organization has disabled"
 COOL_HOURS = 12      # a leftover whose last run ended blocked waits this long, or until its card changes
-ACCOUNT_SIDE = ("blocked:login", "blocked:limit", "blocked:github")   # blocked on the account or GitHub, not on the task
+ACCOUNT_SIDE = ("blocked:login", "blocked:limit", "blocked:github", "blocked:merge-path")   # blocked on the account, GitHub or merge path, not on the task
 PLAN_DAYS = 3
 
 
@@ -75,7 +77,7 @@ def age(stamp):
 
 def conf(path):
     """The conf's plain variables, read by bash so quoting and comments work as in claude-routine."""
-    keys = ("PROFILE", "REPO", "TRACKER_REPO", "PAUSED", "DISPATCH", "CODE_REPO", "PUSH_CHECK")
+    keys = ("PROFILE", "REPO", "TRACKER_REPO", "PAUSED", "DISPATCH", "CODE_REPO", "PUSH_CHECK", "MERGE_CHECK", "CI_HOURS")
     out = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; for k in ' + " ".join(keys)
                           + '; do printf "%s=%s\\n" "$k" "${!k:-}"; done', "_", str(path)],
                          capture_output=True, text=True).stdout
@@ -232,6 +234,7 @@ def ready(name, rows, code_repo):
     READY_COUNT[name] = len(d.get("new") or []) + len(d.get("leftover") or [])
     FINGERPRINT[name] = fingerprint(d)
     nxt = d.get("next") or {}
+    NEXT_KIND[name] = nxt.get("kind")
     if nxt.get("kind") not in ("LEFTOVER", "NEW"):
         return None
     row = next((r for k in ("leftover", "new") for r in d.get(k) or [] if r.get("task") == nxt.get("task")), {})
@@ -306,6 +309,24 @@ def github_refused(name, repo):
     return (p.stdout.strip() or "error") if p.returncode == 2 else ""
 
 
+def merge_path_blocked(name, code_repo, repo, ci_hours, dry):
+    """merge-path-check's reason when a project's PRs cannot merge (it ledgers blocked:merge-path unless --dry-run),
+    else "" (also when it cannot run)."""
+    if not code_repo:
+        return ""
+    cmd = [MERGE_PATH, "--routine", name, "--repo", code_repo, "--project", repo or name]
+    if dry:
+        cmd.append("--dry-run")
+    env = dict(os.environ)
+    if ci_hours:
+        env["CI_HOURS"] = ci_hours
+    try:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: no merge-path-check installed = start as before
+        return ""
+    return (p.stdout.strip() or "blocked") if p.returncode == 2 else ""
+
+
 def switched_off(dry):
     """Routines the runtime switch holds off (/routines off, Pause, /focus; T-190). Ends a focus whose time ran out first
     (one audit line and one Telegram). Unreadable switch: nothing held off, as before the switch existed."""
@@ -324,6 +345,7 @@ def switched_off(dry):
 
 READY_COUNT = {}
 FINGERPRINT = {}
+NEXT_KIND = {}
 PLAN = "project-plan"   # conf in the overlay; its skill files at most 3 cards aimed at the project's outcome metric (T-94)
 PLAN_BELOW = 3
 
@@ -441,11 +463,17 @@ def main():
         if not acct:
             print(f"{name}: {task} {prio} waits, no free account in {','.join(allowed)}")
             continue
+        cv = conf(CONF_DIR / f"{name}.conf") if (CONF_DIR / f"{name}.conf").exists() else {}
+        if not arg and NEXT_KIND.get(name) == "NEW" and cv.get("MERGE_CHECK") != "0":
+            mp = merge_path_blocked(name, cv.get("CODE_REPO"), repo, cv.get("CI_HOURS"), dry)
+            if mp:
+                print(f"{name}: {task} {prio} waits, merge path blocked ({mp})")
+                continue
         if dry:
             print(f"would start {name} on {acct} for {task} {prio}")
         else:
             # 2026-12-16: GitHub refused every push for hours while runs did the work. The canary probes once per 10 min.
-            refused = conf(CONF_DIR / f"{name}.conf").get("PUSH_CHECK") != "0" and github_refused(name, repo)
+            refused = cv.get("PUSH_CHECK") != "0" and github_refused(name, repo)
             if refused:
                 print(f"{name}: {task} {prio} waits, GitHub refuses pushes ({refused})")
                 continue

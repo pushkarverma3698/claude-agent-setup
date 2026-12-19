@@ -34,6 +34,10 @@
 #                   is ledgered idle with no tokens, no session and no Telegram; exit 0, other exits or no key = runs.
 #                   PUSH_CHECK=0 (optional): skip the GitHub push check (gh-push-canary) that every run passes first;
 #                   for a routine that never pushes code.
+#                   MERGE_CHECK=0 (optional): skip the merge-path check (merge-path-check) before NEW-task builders;
+#                   for pr-review and other fixers.
+#                   CI_HOURS="Mon-Fri 09:00-18:00 Asia/Kolkata" (optional): hold NEW-task builders outside these hours
+#                   when at least 1 task-branch PR is open.
 #                   GOAL="<what done looks like>, or stop after N turns" (optional): the session starts as
 #                   `/goal <prompt> Done when: <GOAL>`, so a small model, not the lead, decides when the run is done.
 #                   VERDICT=<group>, VERDICT_AT=HH:MM:SS (UTC), VERDICT_REPOS=("tag|owner/repo|bases" …),
