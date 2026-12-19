@@ -75,7 +75,7 @@ fi
 notify_once() { # notify_once <marker> <text>
   [ ! -e "$S/$1" ] || return 0
   if [ $dry = 1 ]; then say "would notify ($1): $2"; return 0; fi
-  if [[ "$(claude-notify "$2" 2>&1)" == *sent* ]]; then : >"$S/$1"; else say "notify failed ($1); next run" >&2; fi
+  if printf '%s\n' "$(claude-notify --kind log "$2" 2>&1)" | grep -Eq '^(sent|logged|queued)$'; then : >"$S/$1"; else say "notify failed ($1); next run" >&2; fi
 }
 
 # checks_green <rollup json> <required status context or ''> [optional names json]: exit 0 when every check is done and
@@ -174,6 +174,6 @@ done
 # PR_AUTOMERGE_NOTIFY=1 restores it. Held-PR notices (a fix he must make) still go out.
 if [ ${#merged[@]} -gt 0 ] && [ "${PR_AUTOMERGE_NOTIFY:-0}" = 1 ]; then
   msg="Auto-merged ${#merged[@]} PR(s) on green CI:"; for m in "${merged[@]}"; do msg+=$'\n'"- $m"; done
-  claude-notify "$msg" >/dev/null 2>&1 || true
+  claude-notify --kind log "$msg" >/dev/null 2>&1 || true
 fi
 exit $rc

@@ -28,4 +28,5 @@ run '{"notification_type":"permission_prompt"}'; run 'not json'; run '{}'
 [ "$(lines)" = 1 ] && ok "missing session or message fields do not crash (one line for the partial payload)" || bad "missing fields ($(lines))"
 : >"$tmp/sent"; tr='{"session_id":"s-link","cwd":"/x/y","notification_type":"permission_prompt","message":"m","session_url":"https://claude.ai/code/session_abc"}'
 run "$tr"; grep -q "https://claude.ai/code/session_abc" "$tmp/sent" && ok "carries the session link when the payload has one" || bad "link"
+grep -q -- "^--kind alert " "$tmp/sent" && ok "claude-stuck passes --kind alert" || bad "kind: $(cat "$tmp/sent")"
 exit $fail

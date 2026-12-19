@@ -63,7 +63,7 @@ setf() { # setf <file> <jq filter> [jq args...]: update an entry in place
   write "$f" "$(jq -c "$@" "$filter" "$f")"
 }
 
-notify() { claude-notify "$1" >/dev/null 2>&1 || say "notify failed: $1" >&2; }
+notify() { claude-notify --kind log "$1" >/dev/null 2>&1 || say "notify failed: $1" >&2; }
 
 # ci_hours_for <owner/repo>: prints CI_HOURS of the conf in $CONF_DIR whose CODE_REPO matches, or empty.
 ci_hours_for() {

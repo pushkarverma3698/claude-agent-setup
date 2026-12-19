@@ -132,6 +132,38 @@ class TelegramLog(unittest.TestCase):
         got = [(r["who"], r["repo"], r["text"]) for r in self.records()]
         self.assertEqual(got, [("bot", "agent-bot", "Shop card"), ("user", "", "/status")])
 
+    def test_11_kind_shown_filtered_and_log_not_listed_as_failed(self):
+        self.write("notify-claude-agent.jsonl", [
+            notify(12, "quiet entry", kind="log", sent=0, parts=0),
+            notify(11, "wake alert", kind="alert", sent=1),
+            notify(10, "daily summary", kind="digest", sent=1),
+            notify(9, "failed alert", kind="alert", sent=0, error="Bad Request"),
+            notify(8, "legacy no kind", sent=1),
+        ])
+        out = self.run_tool().stdout
+        self.assertIn("| log\n    quiet entry", out)
+        self.assertNotIn("NOT DELIVERED\n    quiet entry", out)
+        # quiet entry header must not say NOT DELIVERED, while failed alert still does
+        for line in out.splitlines():
+            if "quiet entry" in line:
+                self.assertNotIn("NOT DELIVERED", line)
+        quiet_hdr = [l for l in out.splitlines() if l.endswith("| log")]
+        self.assertEqual(len(quiet_hdr), 1)
+        self.assertNotIn("NOT DELIVERED", quiet_hdr[0])
+        self.assertIn("| alert | NOT DELIVERED: Bad Request", out)
+        self.assertIn("| digest", out)
+        self.assertIn("legacy no kind", out)
+        # JSON: log counts as sent=False, kind preserved
+        recs = self.records()
+        by_text = {r["text"]: r for r in recs}
+        self.assertFalse(by_text["quiet entry"]["sent"])
+        self.assertEqual(by_text["quiet entry"]["kind"], "log")
+        self.assertEqual(by_text["legacy no kind"]["kind"], "")
+        # --kind filter
+        self.assertEqual([r["text"] for r in self.records("--kind", "alert")], ["wake alert", "failed alert"])
+        self.assertEqual([r["text"] for r in self.records("--kind", "digest")], ["daily summary"])
+        self.assertEqual([r["text"] for r in self.records("--kind", "log")], ["quiet entry"])
+
 
 if __name__ == "__main__":
     unittest.main()

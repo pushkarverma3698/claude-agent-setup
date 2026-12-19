@@ -44,7 +44,7 @@ class Switch(unittest.TestCase):
         (t / "systemctl").write_text('#!/bin/bash\ncase "$2" in claude-routine@oplify-api.timer) '
                                      'printf "ActiveState=active\\nNextElapseUSecRealtime=Thu 2026-12-17 09:30:00 UTC\\n";; '
                                      '*) printf "ActiveState=inactive\\nNextElapseUSecRealtime=\\n";; esac\n')
-        (t / "notify").write_text('#!/bin/bash\necho "$1" >>"$FAKE/sent"\n')
+        (t / "notify").write_text('#!/bin/bash\nk=none; [ "${1:-}" = --kind ] && { k=$2; shift 2; }\necho "$k" >>"$FAKE/sent.kinds"\necho "$1" >>"$FAKE/sent"\n')
         for f in ("tracker", "systemctl", "notify"):
             (t / f).chmod(0o755)
         self.env = dict(os.environ, SWITCH_FILE=str(t / "state" / "switch.json"), SWITCH_CONF_DIR=str(t / "conf"),
@@ -134,6 +134,7 @@ class Switch(unittest.TestCase):
         self.assertEqual(self.audit()[-1]["op"], "expire")
         self.assertEqual(self.sw("expire"), "")   # once
         self.assertEqual(len((self.t / "sent").read_text().splitlines()), 2)   # one message (two lines)
+        self.assertEqual((self.t / "sent.kinds").read_text().strip(), "log")
 
     def test_broken_switch_file_fails_open_for_is_off(self):
         st = self.t / "state"

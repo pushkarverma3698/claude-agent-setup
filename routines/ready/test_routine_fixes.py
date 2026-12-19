@@ -369,7 +369,7 @@ class VerdictThreeFacts(unittest.TestCase):
         self.iso = iso
         write(f"{self.fake}/gh", "#!/bin/sh\ncase \"$1 $2\" in\n 'pr list') cat \"$FAKE/prs.json\" ;;\n 'issue list') echo 0 ;;\n *) exit 1 ;;\nesac\n", 0o755)
         write(f"{self.fake}/systemctl", "#!/bin/sh\ncase \"$*\" in\n *claude-routine@demo.service*) cat \"$FAKE/service.txt\" ;;\nesac\n", 0o755)
-        write(f"{self.fake}/notify", "#!/bin/sh\nprintf '%s\\n----\\n' \"$1\" >> \"$FAKE/sent.txt\"\necho sent\n", 0o755)
+        write(f"{self.fake}/notify", "#!/bin/sh\n[ \"$1\" = --kind ] && { echo \"$2\" >> \"$FAKE/kinds.txt\"; shift 2; }\nprintf '%s\\n----\\n' \"$1\" >> \"$FAKE/sent.txt\"\necho logged\n", 0o755)
         write(f"{self.fake}/tracker", "#!/bin/sh\necho \"$*\" >> \"$FAKE/tracker.log\"\n[ -f \"$FAKE/tracker.fail\" ] && exit 2\ncat \"$FAKE/tracker.json\"\n", 0o755)
         write(f"{self.fake}/claude", "#!/bin/sh\ncat \"$FAKE/agents.json\"\n", 0o755)
         write(f"{self.fake}/profile-env", f"claude={self.fake}/claude\nCLAUDE_CONFIG_DIR={self.fake}/cfg\n")

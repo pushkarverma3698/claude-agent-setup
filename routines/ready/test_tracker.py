@@ -540,7 +540,7 @@ class Behaviour(Sandbox):
         r = self.tracker("block", "T-101", "need the DNS login", *args, cwd=wt)
         self.assertEqual(r.returncode, 0, r.stderr)
         sent = self.log("ssh.log")
-        self.assertRegex(sent.splitlines()[0], r"^ARGS: .*founderos-vps claude-notify$")
+        self.assertRegex(sent.splitlines()[0], r"^ARGS: .*founderos-vps claude-notify --kind alert$")
         self.assertIn("need the DNS login", sent)  # the message travels on stdin, never in the command line
         self.assertNotIn("need the DNS login", sent.splitlines()[0])
         # ssh dead too: row written, reason on stderr, exit 0, and the same command sends again once ssh works
@@ -2059,6 +2059,43 @@ class NoEmptyWrites(Sandbox):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(self.puts(), p0 + 1)
         self.assertNotIn("Part of merged", r2.stdout + r2.stderr)
+
+    def test_208_notify_kinds_and_logged_queued_accepted(self):
+        cn = os.path.join(self.bin, "claude-notify")
+        writef(cn, '#!/usr/bin/env bash\n'
+                   'echo "ARGS: $*" >> "$FAKE_GH_DIR/cn.log"\n'
+                   'cat >> "$FAKE_GH_DIR/cn.log"\n'
+                   'echo "---" >> "$FAKE_GH_DIR/cn.log"\n'
+                   'if [[ "$*" == *"--kind alert"* ]]; then echo queued; else echo logged; fi\n')
+        os.chmod(cn, 0o755)
+        self.conf_extra = f"NOTIFY_CMD={cn}\n"
+        self.write_conf()
+        hdr = HEADER + ["Asked", "Default", "Reversible", "Class", "Notes"]
+        # 1. cmd_block -> --kind alert, accepts queued
+        self.put([row("T-101", "Alpha"),
+                  row("T-102", "Beta", status="Blocked", Blocker="needs founder: pick colour",
+                      Asked=ago(80), Default="blue", Reversible="yes"),
+                  row("T-103", "Gamma", status="Blocked", Blocker="needs founder: approve budget",
+                      Asked=ago(2), Default="wait", Reversible="no")], header=hdr)
+        self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
+        wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
+        r = self.tracker("block", "T-101", "need login", "--needs", "stakeholder", "--default", "skip it", cwd=wt)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("not notified", r.stderr)
+        self.assertIn("notified", r.stdout)
+        # 2. DEFAULT TAKEN -> --kind log, accepts logged
+        r2 = self.tracker("next")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertNotIn("not notified", r2.stderr)
+        # 3. needs --send -> --kind log, accepts logged
+        r3 = self.tracker("needs", "--all", "--send")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertNotIn("not notified", r3.stderr)
+        log = self.log("cn.log")
+        self.assertIn("ARGS: --kind alert\nBLOCKED ", log)
+        self.assertIn("ARGS: --kind log\nDEFAULT TAKEN ", log)
+        self.assertIn("ARGS: --kind log\n", log)
+        self.assertIn("questions wait for you", log)
 
 
 if __name__ == "__main__":

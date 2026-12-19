@@ -34,6 +34,8 @@ echo "$*" >>"$FAKE/tracker"
 EOS
 cat >"$T/bin/claude-notify" <<'EOS'
 #!/bin/bash
+k=none; [ "${1:-}" = --kind ] && { k=$2; shift 2; }
+echo "$k" >>"$FAKE/kinds"
 printf '%s\n' "$1" >>"$FAKE/notify"; echo sent
 EOS
 chmod +x "$T/bin/"*
@@ -85,7 +87,7 @@ setpr 4 OPEN $SHA "$pend"; tick; [ "$(lines reruns)" = 1 ] && ok "rerun in progr
 setpr 4 OPEN $SHA "$red"; tick
 [ "$(st 4)" = noted ] && ok "second red: state noted" || bad "second red: $(cat "$T/out")"
 grep -q "^note --project agent-setup T-112 --label Evidence" "$FAKE/tracker" && ok "second red: tracker row noted as Evidence" || bad "tracker: $(cat "$FAKE/tracker" 2>&1)"
-[ "$(lines notify)" = 1 ] && ok "second red: one ping" || bad "pings: $(lines notify)"
+[ "$(lines notify)" = 1 ] && [ "$(tail -1 "$FAKE/kinds" 2>/dev/null)" = log ] && ok "second red: one ping (--kind log)" || bad "pings: $(lines notify) kind=$(cat "$FAKE/kinds" 2>/dev/null)"
 tick; tick; [ "$(lines notify)" = 1 ] && [ "$(lines reruns)" = 1 ] && ok "noted entry: no more pings or reruns" || bad "noted entry acted again"
 
 # --- red without a task: ping only

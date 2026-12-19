@@ -247,7 +247,7 @@ def all_out_notice(free, waiting):
     who = "All 1 Claude account is" if n == 1 else f"All {n} Claude accounts are"
     msg = (f"Routines — nothing needed from you.\n{who} out of usage; {len(waiting)} ready task(s) "
            f"wait ({', '.join(waiting[:3])}). They start by themselves after the earliest reset, ~{first}.")
-    subprocess.run([NOTIFY, msg], capture_output=True, timeout=120)
+    subprocess.run([NOTIFY, "--kind", "log", msg], capture_output=True, timeout=120)
     print(f"all accounts out; notified, earliest reset ~{first}")
 
 

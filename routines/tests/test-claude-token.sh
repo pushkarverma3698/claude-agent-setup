@@ -34,7 +34,7 @@ out=$(run alt 'profile_token_check' 2>&1; bash -c "source '$T/penv' alt; profile
 # claude-auth-check
 chk() { AUTH_CHECK_PROFILE_ENV="$T/penv" AUTH_CHECK_PROFILES="$1" AUTH_CHECK_NOTIFY="$T/notify" AUTH_CHECK_GH_PROBE="$T/ghprobe" bash "$HERE/../bin/claude-auth-check" >/dev/null; }
 printf '#!/bin/bash\necho "${FAKE_GH_PROBE:-ok}"; [ "${FAKE_GH_PROBE:-ok}" = ok ] || exit 2\n' >"$T/ghprobe"; chmod +x "$T/ghprobe"
-printf '#!/bin/bash\necho "$1" >>%s/sent\n' "$T" >"$T/notify"; chmod +x "$T/notify"
+printf '#!/bin/bash\n[ "$1" = --kind ] && { echo "$2" >>%s/kinds; shift 2; }\necho "$1" >>%s/sent\n' "$T" "$T" >"$T/notify"; chmod +x "$T/notify"
 touch "$T/login_ok"; echo good >"$T/tokens/alt"; rm -f "$T/sent"
 chk "alt alt2"; [ ! -e "$T/sent" ] && ok "healthy: silent" || bad "healthy sent: $(cat "$T/sent")"
 rm -f "$T/login_ok"; chk alt; grep -q "alt: its login ended, so phone sessions" "$T/sent" 2>/dev/null && grep -q "send /login alt to the bot" "$T/sent" && ! grep -q "auth login" "$T/sent" && ! grep -q "cannot sign in" "$T/sent" && ok "dead login behind a good token is reported, with the bot command" || bad "dead login hidden: $(cat "$T/sent" 2>/dev/null)"
@@ -48,8 +48,9 @@ for w in email_unverified:"account email is not verified" denied:"pushes are ref
   rm -f "$T/sent"; FAKE_GH_PROBE=${w%%:*} chk alt
   [ "$(wc -l <"$T/sent" 2>/dev/null)" -eq 1 ] && grep -q "GitHub: .*${w#*:}.*\. Send /github here\.$" "$T/sent" && ok "push probe ${w%%:*}: one GitHub line" || bad "push probe ${w%%:*}: $(cat "$T/sent" 2>/dev/null)"
 done
-rm -f "$T/sent"; AUTH_CHECK_PROFILE_ENV="$T/penv" AUTH_CHECK_PROFILES=alt AUTH_CHECK_NOTIFY="$T/notify" AUTH_CHECK_GH_PROBE="$T/missing" bash "$HERE/../bin/claude-auth-check" >/dev/null
+rm -f "$T/sent" "$T/kinds"; AUTH_CHECK_PROFILE_ENV="$T/penv" AUTH_CHECK_PROFILES=alt AUTH_CHECK_NOTIFY="$T/notify" AUTH_CHECK_GH_PROBE="$T/missing" bash "$HERE/../bin/claude-auth-check" >/dev/null
 grep -q "GitHub: the push check could not get an answer" "$T/sent" 2>/dev/null && ok "missing probe is reported, not silent" || bad "missing probe: $(cat "$T/sent" 2>/dev/null)"
+[ "$(cat "$T/kinds" 2>/dev/null)" = alert ] && ok "claude-auth-check sends --kind alert" || bad "auth-check kind: $(cat "$T/kinds" 2>/dev/null)"
 rm -f "$T/sent" "$T/tokens/alt"
 # 2026-12-07: setup-claude-routines replaces /etc/claude-routines wholesale, which deleted tokens kept inside it.
 sync_dir=$(grep -o 'rm -rf /etc/[a-z-]*;' "$HERE/../../setup-claude-routines" | sed 's/rm -rf //; s/;//' | sort -u)

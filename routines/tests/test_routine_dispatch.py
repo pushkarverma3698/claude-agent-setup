@@ -28,7 +28,7 @@ class Dispatch(unittest.TestCase):
             '[ "$1" = free-run ] && { echo "$*" >>"$FAKE_NEXT/freed.log"; cp "$FAKE_NEXT/${@: -1}.after" "$FAKE_NEXT/${@: -1}.json"; '
             'echo "freed T-1 (run $2)"; exit 0; }\ncat "$FAKE_NEXT/${@: -1}.json" 2>/dev/null || echo \'{"next":{"kind":"NONE"}}\'\n')
         (t / "start").write_text('#!/bin/bash\necho "$1 $DISPATCH_PROFILE${DISPATCH_ARG:+ $DISPATCH_ARG}" >>"$FAKE_STARTS"\n')
-        (t / "notify").write_text('#!/bin/bash\necho "$1" >>"$FAKE_SENT"\n')
+        (t / "notify").write_text('#!/bin/bash\nk=none; [ "${1:-}" = --kind ] && { k=$2; shift 2; }\necho "$k" >>"$FAKE_SENT.kinds"\necho "$1" >>"$FAKE_SENT"\n')
         # gh-push-canary: the word in $FAKE_NEXT/canary (default ok); exit 2 unless ok. gh: `pr view` answers $FAKE_NEXT/pr.json
         (t / "canary").write_text('#!/bin/bash\necho "$*" >>"$FAKE_NEXT/canary.log"; w=$(cat "$FAKE_NEXT/canary" 2>/dev/null || echo ok)\n'
                                   'echo "$w"; [ "$w" = ok ]  || exit 2\n')
@@ -488,6 +488,7 @@ class Dispatch(unittest.TestCase):
         sent = (self.t / "sent").read_text()
         self.assertIn("All 1 Claude account is out of usage", sent)
         self.assertNotIn("All 3", sent)
+        self.assertEqual((self.t / "sent.kinds").read_text().strip(), "log")
 
 
 if __name__ == "__main__":

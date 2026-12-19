@@ -24,7 +24,9 @@ esac
 EOS
 cat >"$T/bin/claude-notify" <<'EOS'
 #!/bin/bash
-printf '%s\n----\n' "$1" >>"$FAKE/notify"; echo sent
+k=none; [ "${1:-}" = --kind ] && { k=$2; shift 2; }
+echo "$k" >>"$FAKE/kinds"
+printf '%s\n----\n' "$1" >>"$FAKE/notify"; echo "${FAKE_NOTIFY_ANS:-sent}"
 EOS
 # The guard's body check: refuses a body without "What changed".
 cat >"$T/guard.py" <<'EOS'
@@ -103,9 +105,10 @@ run acme/app
 [ "$(cat "$FAKE/merged")" = "21 -R acme/app --merge --match-head-commit $SHA" ] && ok "main -> beta sync merges with --merge, no body check" || bad "sync: $(cat "$FAKE/merged" 2>/dev/null) | $(cat "$FAKE/out")"
 
 fresh body; pr 22 '.body = "no sections"'
-run acme/app; run acme/app
+FAKE_NOTIFY_ANS=logged run acme/app; FAKE_NOTIFY_ANS=logged run acme/app
 [ ! -f "$FAKE/merged" ] && ok "body the guard refuses: not merged" || bad "body merged"
-[ "$(grep -c 'Auto-merge held acme/app#22' "$FAKE/notify" 2>/dev/null)" = 1 ] && ok "held body sent once per head sha" || bad "body notify: $(cat "$FAKE/notify" 2>/dev/null)"
+[ "$(grep -c 'Auto-merge held acme/app#22' "$FAKE/notify" 2>/dev/null)" = 1 ] && [ "$(cat "$FAKE/kinds" 2>/dev/null)" = log ] \
+  && ok "held body logged once per head sha (--kind log, logged accepted)" || bad "body notify: $(cat "$FAKE/notify" 2>/dev/null) kinds=$(cat "$FAKE/kinds" 2>/dev/null)"
 
 fresh status; pr 23 '.baseRefName = "dev"'
 run acme/ci

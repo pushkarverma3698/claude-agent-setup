@@ -27,12 +27,12 @@ export HOME=${SWEEP_HOME:-${HOME:-/home/claude-agent}}
 rc=0
 
 say() { echo "routine-sweep: $*"; }
-# notify <marker> <text>: one Telegram, unless the marker exists. claude-notify prints "sent" only when Telegram accepted it,
+# notify <marker> <text>: one Telegram, unless the marker exists. claude-notify prints sent/logged/queued when handled,
 # so a failed send leaves no marker and the next sweep tries again.
 notify() {
   [ ! -e "$S/$1" ] || return 0
   if [ $dry = 1 ]; then say "would notify ($1): $(tr '\n' '|' <<<"$2")"; return 0; fi
-  if [[ "$(claude-notify "$2" 2>&1)" == *sent* ]]; then : >"$S/$1"; say "notified ($1)"; else say "notify failed ($1); next hour" >&2; rc=1; fi
+  if printf '%s\n' "$(claude-notify --kind log "$2" 2>&1)" | grep -Eq '^(sent|logged|queued)$'; then : >"$S/$1"; say "notified ($1)"; else say "notify failed ($1); next hour" >&2; rc=1; fi
 }
 hhmm() { # hhmm <epoch>: HH:MM in NOTIFY_TZ (GNU or BSD date)
   TZ=${NOTIFY_TZ:-UTC} date -d "@$1" '+%H:%M' 2>/dev/null || TZ=${NOTIFY_TZ:-UTC} date -r "$1" '+%H:%M'; }
@@ -77,6 +77,8 @@ sweep_one() { # sweep_one <conf>
 }
 
 shopt -s nullglob
+# Queued night alerts (T-178): flush once per sweep when inside awake hours, never in --dry-run.
+[ $dry = 1 ] || claude-notify --flush >/dev/null 2>&1 || true
 # Run ledger (T-91): fill in the runs that ended since the last sweep, before any start below removes their job files.
 [ $dry = 1 ] || timeout 600 runs close || { say "runs close failed (exit $?)" >&2; rc=1; }
 # Repeated failures (T-93): the last 2 h of failed or blocked ledger rows and claude-routine journal failures go to

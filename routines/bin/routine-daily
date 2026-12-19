@@ -392,9 +392,9 @@ def make_pdf(page, path):
 
 
 def send(text, pdf=None):
-    cmd = [NOTIFY] + (["--file", str(pdf)] if pdf else [])
+    cmd = [NOTIFY, "--kind", "digest"] + (["--file", str(pdf)] if pdf else [])
     p = subprocess.run(cmd, input=text, capture_output=True, text=True, env=dict(os.environ, CLAUDE_NOTIFY_SRC="routine-daily"))
-    if "sent" in p.stdout.split():
+    if set(p.stdout.split()) & {"sent", "logged", "queued"}:
         return True
     print(f"routine-daily: Telegram did not take the {'PDF' if pdf else 'text'}: {(p.stderr or p.stdout).strip()[:200]}", file=sys.stderr)
     return False
