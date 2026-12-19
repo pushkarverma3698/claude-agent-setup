@@ -10,10 +10,11 @@
 #
 #   routines        $AGENT_OVERLAY_DIR/claude-routines/<name>.{conf,md} (ROUTINE_CONF_DIR overrides; examples/
 #                   shows the format) -> /etc/claude-routines/ (a deleted definition loses its timer). An optional
-#                   `routines.env` there gives Telegram plain names (LABEL_<profile>=…, TITLE_<routine>=…,
-#                   PROJ_<routine>=…, REPO_NAME_<verdict tag>=…; `-` in a name written as `_`) and AUTHOR=<github login>
-#                   (routine-verdict: whose PRs count).
-#     <name>.conf   bash fragment: PROFILE (main|alt|alt2, or a comma list such as alt,alt2,main: the
+#                   `routines.env` there sets CLAUDE_PROFILES (accounts on this server, default "main alt alt2",
+#                   each entry name or name:harness with claude|agy; read by routines/bin/agent-accounts), Telegram
+#                   plain names (LABEL_<profile>=…, TITLE_<routine>=…, PROJ_<routine>=…, REPO_NAME_<verdict tag>=…;
+#                   `-` in a name written as `_`) and AUTHOR=<github login> (routine-verdict: whose PRs count).
+#     <name>.conf   bash fragment: PROFILE (an account from CLAUDE_PROFILES, or a comma list such as alt,alt2,main: the
 #                   accounts tried round-robin, the first with usage left runs it), REPO (~/work/<REPO>), SCHEDULE
 #                   (space-separated HH:MM times, daily in SCHEDULE_TZ (default UTC): SCHEDULE="03:04 15:00" is one timer
 #                   with two OnCalendar lines; a string with a * or - is one systemd OnCalendar line, as before;
@@ -57,7 +58,7 @@
 #                   fresh worktree routine-<name>-<stamp> off origin, session and Remote Control
 #                   name "routine: <name> <date>"; stops and removes the previous run of the same
 #                   routine first, so one run per routine stays open in the app
-#   /usr/local/bin/claude-handover <session-id> <main|alt|alt2>
+#   /usr/local/bin/claude-handover <session-id> <profile>[,<next>...]
 #                   continues a session under the other account (transcripts are shared on disk):
 #                   `claude --bg --resume` in the session's own directory, named "handover: …".
 #                   The id can be the local UUID (or a prefix), session_… from the app URL, or cse_…
@@ -157,6 +158,9 @@ check_prod_keys() {
 }
 
 echo "== routines: check definitions in ${DEFS/#$HOME/~}"
+claude_accounts_list=$(AGENT_ACCOUNTS_ENV="${AGENT_ACCOUNTS_ENV:-$DEFS/routines.env}" "$HERE/routines/bin/agent-accounts" --harness claude) \
+  || { echo "setup-claude-routines: bad CLAUDE_PROFILES in $DEFS/routines.env" >&2; exit 2; }
+claude_accounts_list=$(echo $claude_accounts_list)
 shopt -s nullglob
 vgroups=$(mktemp)
 for c in "$DEFS"/*.conf; do
@@ -164,7 +168,14 @@ for c in "$DEFS"/*.conf; do
   [[ "$n" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "bad routine name: $n (a-z, 0-9, -)" >&2; exit 1; }
   [[ -f "$DEFS/$n.md" ]] || { echo "routine $n: missing $n.md" >&2; exit 1; }
   ( set +u; PROFILE=; REPO=; SCHEDULE=; SCHEDULE_TZ=; MODE=; PAUSED=; DISPATCH=; GOAL=; BASE=; PROD_BRANCH=; PROMOTE=; ARGS=(); VERDICT=; VERDICT_AT=; VERDICT_REPOS=(); VERDICT_CHECKS=(); source "$c"
-    [[ "$PROFILE" =~ ^(main|alt|alt2)(,(main|alt|alt2))*$ ]] || { echo "routine $n: PROFILE must be main, alt, alt2 or a comma list of them" >&2; exit 1; }
+    [[ -n "$PROFILE" && "$PROFILE" != ,* && "$PROFILE" != *, && "$PROFILE" != *,,* ]] || { echo "routine $n: PROFILE must be a comma list of accounts in CLAUDE_PROFILES ($claude_accounts_list)" >&2; exit 1; }
+    IFS=, read -ra _ps <<<"$PROFILE"
+    for _p in "${_ps[@]}"; do
+      case " $claude_accounts_list " in
+        *" $_p "*) ;;
+        *) echo "routine $n: PROFILE '$_p' is not in CLAUDE_PROFILES ($claude_accounts_list)" >&2; exit 1 ;;
+      esac
+    done
     [[ -z "${MODE:-}" || "$MODE" == print ]] || { echo "routine $n: MODE must be empty or print" >&2; exit 1; }
     [[ -z "${PAUSED:-}" || "$PAUSED" =~ ^[01]$ ]] || { echo "routine $n: PAUSED must be empty, 0 or 1" >&2; exit 1; }
     [[ -z "${DISPATCH:-}" || "$DISPATCH" =~ ^([01]|arg)$ ]] || { echo "routine $n: DISPATCH must be empty, 0, 1 or arg" >&2; exit 1; }
@@ -344,20 +355,51 @@ for t in "${rearm[@]}"; do
   case " $paused_units " in *" $t "*) continue;; esac
   arm "$t"; echo "  $t: schedule changed, re-armed without a catch-up run"; done
 
-# Daemons: a transient daemon (from an ad-hoc `claude --bg`) holds the profile's socket; the service
-# starts only when none runs, and never kills a transient one that still has sessions.
-for p in main alt alt2; do
+# Daemons: enable and start claude-bgd@<name> only for the listed Claude accounts (CLAUDE_PROFILES via agent-accounts).
+# A transient daemon (from an ad-hoc `claude --bg`) holds the profile's socket; the service starts only when none runs,
+# and never kills a transient one that still has sessions. An enabled claude-bgd@<name> that is no longer listed is
+# disabled and stopped only when it has no session, else printed as DEFERRED.
+bgd_profiles=$(AGENT_ACCOUNTS_ENV=/etc/claude-routines/routines.env /usr/local/bin/agent-accounts --harness claude) || {
+  # allow-failopen: never disable a live account because the list could not be read
+  echo "  WARN: agent-accounts failed; using main alt alt2, disabling none" >&2; bgd_profiles="main alt alt2"; bgd_unread=1; }
+bgd_want=$(echo $bgd_profiles)
+for p in $bgd_want; do
   u="claude-bgd@$p.service"
   systemctl enable "$u" >/dev/null 2>&1
   systemctl is-active -q "$u" && { echo "  $u running"; continue; }
-  cfg=/home/claude-agent/.claude; [ $p = main ] || cfg=/home/claude-agent/.claude-$p
-  t=$(pgrep -u claude-agent -f 'claude daemon run --origin transient' | while read -r pid; do
+  cfg=/home/claude-agent/.claude; [ "$p" = main ] || cfg="/home/claude-agent/.claude-$p"
+  t=$(pgrep -u claude-agent -f 'claude daemon run --origin transient' 2>/dev/null | while read -r pid; do
         e=$(tr '\0' '\n' </proc/$pid/environ 2>/dev/null | sed -n 's/^CLAUDE_CONFIG_DIR=//p'); [ "${e:-/home/claude-agent/.claude}" = "$cfg" ] && echo "$pid"; done || true)
   if [ -n "$t" ]; then
     if pgrep -P "$t" -f -- '--bg-pty-host .*/pty/' >/dev/null; then echo "  DEFERRED $u: transient daemon $t has sessions; re-run when idle"; continue; fi
     kill "$t"; sleep 2
   fi
   systemctl start "$u" && echo "  $u started"
+done
+bgd_enabled=$({
+  systemctl list-unit-files 'claude-bgd@*.service' --state=enabled --no-legend --plain 2>/dev/null | awk '{print $1}' || true
+  for f in /etc/systemd/system/*.wants/claude-bgd@*.service; do if [ -e "$f" ] || [ -L "$f" ]; then basename "$f"; fi; done
+} | sort -u)
+for u in $bgd_enabled; do
+  [ -z "${bgd_unread:-}" ] || break
+  p=${u#claude-bgd@}; p=${p%.service}
+  [ -n "$p" ] || continue
+  case " $bgd_want " in *" $p "*) continue ;; esac
+  if systemctl is-active -q "$u"; then
+    cfg=/home/claude-agent/.claude; [ "$p" = main ] || cfg="/home/claude-agent/.claude-$p"
+    d=$(pgrep -u claude-agent -f 'claude daemon run' 2>/dev/null | while read -r pid; do
+          e=$(tr '\0' '\n' </proc/$pid/environ 2>/dev/null | sed -n 's/^CLAUDE_CONFIG_DIR=//p'); [ "${e:-/home/claude-agent/.claude}" = "$cfg" ] && echo "$pid"; done || true)
+    busy=0
+    for pid in $d; do
+      if pgrep -P "$pid" -f -- '--bg-pty-host .*/pty/' >/dev/null; then busy=1; break; fi
+    done
+    if [ "$busy" = 1 ]; then
+      echo "  DEFERRED $u: daemon has sessions; re-run when idle"
+      continue
+    fi
+  fi
+  systemctl disable --now "$u" >/dev/null 2>&1 || true
+  echo "  disabled $u (not in CLAUDE_PROFILES)"
 done
 for g in $vwant; do
   arm "routine-verdict@$g.timer"

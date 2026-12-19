@@ -427,6 +427,18 @@ class T(unittest.TestCase):
         self.assertEqual(c.recv(), {"event": "failed", "reason": "unavailable"})
         c.finish()
 
+    def test_unlisted_profile_refused_and_status_follows_claude_profiles(self):
+        self.profile("main")
+        self.profile("alt")
+        c = self.conn({"op": "status"}, CLAUDE_PROFILES="main g1:agy")
+        ev = c.recv()
+        self.assertEqual([a["profile"] for a in ev["accounts"]], ["main"])
+        self.assert_clean(c.finish())
+        for rejected in ("alt", "alt2", "g1"):
+            c = self.conn({"op": "login", "profile": rejected}, CLAUDE_PROFILES="main g1:agy")
+            self.assertEqual(c.recv(), {"event": "failed", "reason": "bad_request"}, rejected)
+            self.assert_clean(c.finish())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

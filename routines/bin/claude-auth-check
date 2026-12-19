@@ -1,5 +1,6 @@
 #!/bin/bash
-# claude-auth-check: daily (claude-auth-check.timer). For each profile (main alt alt2): one haiku call with the
+# claude-auth-check: daily (claude-auth-check.timer). For each Claude profile (CLAUDE_PROFILES via agent-accounts,
+# default main alt alt2; AUTH_CHECK_PROFILES overrides): one haiku call with the
 # profile's env (token file if any, else the login). One Telegram line via claude-notify only when an account fails
 # to authenticate, its token was rejected, or its token is within 30 days of its 1-year life (from the file's mtime,
 # which `install` sets when the founder installs it), or the login behind a good token ended or is about to. Then one
@@ -13,7 +14,13 @@ NOTIFY=${AUTH_CHECK_NOTIFY:-/usr/local/bin/claude-notify}
 GHPROBE=${AUTH_CHECK_GH_PROBE:-/usr/local/bin/gh-push-probe}
 life=${TOKEN_LIFE_DAYS:-365} warn=30
 problems=()
-for p in ${AUTH_CHECK_PROFILES:-main alt alt2}; do
+if [ -n "${AUTH_CHECK_PROFILES:-}" ]; then
+  profiles="$AUTH_CHECK_PROFILES"
+else
+  profiles=$("${AGENT_ACCOUNTS_BIN:-$(dirname "${BASH_SOURCE[0]}")/agent-accounts}" --harness claude) || {   # allow-failopen: no account list = the three it always had
+    echo "claude-auth-check: agent-accounts failed; using main alt alt2" >&2; profiles="main alt alt2"; }
+fi
+for p in $profiles; do
   (
     unset CLAUDE_PROFILE_NO_TOKEN
     source "$PENV" "$p"

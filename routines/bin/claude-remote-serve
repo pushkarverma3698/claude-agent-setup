@@ -1,17 +1,23 @@
 #!/bin/bash
-# claude-remote-serve <main|alt|alt2>:<work|repo> — one Remote Control server for claude-agent.
+# claude-remote-serve <profile>:<work|repo> — one Remote Control server for claude-agent.
+# Profiles come from CLAUDE_PROFILES in /etc/claude-routines/routines.env (via agent-accounts --harness claude, default: main alt alt2).
 # Written by setup-claude-remote on the founder's laptop; edit it there.
 set -euo pipefail
-[ -r /etc/claude-routines/routines.env ] && . /etc/claude-routines/routines.env   # optional: HOST_LABEL, REVIEW_KEEP, TESTDB_CONTAINER (2026-11-02, was hard-coded)
+[ -r /etc/claude-routines/routines.env ] && . /etc/claude-routines/routines.env   # optional: HOST_LABEL, REVIEW_KEEP, TESTDB_CONTAINER, CLAUDE_PROFILES
 label="${HOST_LABEL:-$(hostname -s)}"
 inst="${1:-}"
-[[ "$inst" == *:* ]] || { echo "usage: claude-remote-serve <main|alt|alt2>:<work|repo>" >&2; exit 64; }
+[[ "$inst" == *:* ]] || { echo "usage: claude-remote-serve <profile>:<work|repo>" >&2; exit 64; }
 profile="${inst%%:*}"; target="${inst#*:}"
-case "$profile" in
-  main) unset CLAUDE_CONFIG_DIR ;;
-  alt|alt2) export CLAUDE_CONFIG_DIR=/home/claude-agent/.claude-$profile ;;
-  *)    echo "claude-remote-serve: unknown profile $profile" >&2; exit 64 ;;
-esac
+plist=$("${AGENT_ACCOUNTS_BIN:-$(dirname "${BASH_SOURCE[0]}")/agent-accounts}" --harness claude) || {   # allow-failopen: no account list = the three it always had
+  echo "claude-remote-serve: agent-accounts failed; using main alt alt2" >&2; plist="main alt alt2"; }
+found=0
+for p in $plist; do [ "$profile" = "$p" ] && { found=1; break; }; done
+[ "$found" = 1 ] || { echo "claude-remote-serve: unknown profile $profile" >&2; exit 64; }
+if [ "$profile" = main ]; then
+  unset CLAUDE_CONFIG_DIR
+else
+  export CLAUDE_CONFIG_DIR="/home/claude-agent/.claude-$profile"
+fi
 claude=/home/claude-agent/.local/bin/claude
 [ -x "$claude" ] || claude=/usr/bin/claude
 if [ "$target" = work ]; then

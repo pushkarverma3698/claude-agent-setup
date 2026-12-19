@@ -8,7 +8,7 @@ Each tick:
      A LEFTOVER row cools for 12 h (cooling()): its newest run in the ledger ended blocked:* on the task (not on the
      account: login, limit, github), or its PR is open with every check green (a draft waiting for a merge). A change
      to the card ends the cool-down early. routine-sweep asks the same (--cooling).
-  2. accounts: main, alt, alt2, minus any with a live routine run (ledger line with no end, under 6 h old), a limit
+  2. accounts: CLAUDE_PROFILES (via agent-accounts --harness claude, default main, alt, alt2), minus any with a live routine run (ledger line with no end, under 6 h old), a limit
      result in the last DISPATCH_LIMIT_HOURS (5, the usage window), an auth or billing failure in the last hour, an
      unusable account in the last 24 h (an "organization has disabled" answer, or an account-check failed:auth or
      failed:billing; a later passing run or account-check clears it), or an interactive (phone, Mac) transcript
@@ -36,6 +36,7 @@ import datetime
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -56,7 +57,31 @@ PROC = Path(os.environ.get("DISPATCH_PROC") or "/proc")
 STATE = Path(os.environ.get("DISPATCH_STATE") or "/home/claude-agent/.cache/claude-routine")
 SLOTS = int(os.environ.get("DISPATCH_SLOTS") or 3)
 LIMIT_HOURS = float(os.environ.get("DISPATCH_LIMIT_HOURS") or 5)
-ACCOUNTS = ("main", "alt", "alt2")
+
+
+def load_accounts():
+    bins = [os.environ.get("AGENT_ACCOUNTS_BIN") or "",
+            str(Path(__file__).resolve().parent / "agent-accounts"),
+            shutil.which("agent-accounts") or "",
+            "/usr/local/bin/agent-accounts"]
+    cmd = next((b for b in bins if b and os.path.isfile(b)), None)
+    if cmd:
+        argv = [cmd, "--harness", "claude"] if os.access(cmd, os.X_OK) else ["bash", cmd, "--harness", "claude"]
+        env = dict(os.environ)
+        env.setdefault("AGENT_ACCOUNTS_ENV", str(CONF_DIR / "routines.env"))
+        try:
+            p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+            if p.returncode == 0:
+                return tuple(a for a in p.stdout.splitlines() if a)
+            print(f"routine-dispatch: agent-accounts exited {p.returncode}; falling back to main alt alt2", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError) as e:   # allow-failopen: keep dispatching on the historical list if agent-accounts fails
+            print(f"routine-dispatch: agent-accounts failed ({e}); falling back to main alt alt2", file=sys.stderr)
+    else:
+        print("routine-dispatch: agent-accounts missing; falling back to main alt alt2", file=sys.stderr)
+    return ("main", "alt", "alt2")   # allow-failopen: agent-accounts missing or failed, fall back to main alt alt2
+
+
+ACCOUNTS = load_accounts()
 NEVER = {"supervisor", "telegram-triage", "agent-audit"}
 LIVE_MAX = 6 * 3600
 INTERACTIVE_MIN = 30 * 60
@@ -209,7 +234,7 @@ def reset_at(when):
 def all_out_notice(free, waiting):
     """Every account is out of usage and work is waiting: one Telegram line per UTC day with the earliest reset.
     Nothing has to be scheduled: the first tick after the reset starts the work (T-98)."""
-    if not waiting or not all("limit hit" in (free.get(a) or "") for a in ACCOUNTS):
+    if not ACCOUNTS or not waiting or not all("limit hit" in (free.get(a) or "") for a in ACCOUNTS):
         return
     marker = STATE / f"dispatch-all-out-{datetime.date.today().isoformat()}"
     if marker.exists():
@@ -218,7 +243,9 @@ def all_out_notice(free, waiting):
     marker.touch()
     # the oldest hit resets first; comparing minutes, not clock strings, keeps this right across midnight
     first = max((int(free[a].split("limit hit ")[1].split()[0]), free[a].rsplit("~", 1)[1]) for a in ACCOUNTS)[1]
-    msg = (f"Routines — nothing needed from you.\nAll 3 Claude accounts are out of usage; {len(waiting)} ready task(s) "
+    n = len(ACCOUNTS)
+    who = "All 1 Claude account is" if n == 1 else f"All {n} Claude accounts are"
+    msg = (f"Routines — nothing needed from you.\n{who} out of usage; {len(waiting)} ready task(s) "
            f"wait ({', '.join(waiting[:3])}). They start by themselves after the earliest reset, ~{first}.")
     subprocess.run([NOTIFY, msg], capture_output=True, timeout=120)
     print(f"all accounts out; notified, earliest reset ~{first}")
@@ -410,7 +437,7 @@ def main():
         return 1 if why else 0
     dry = sys.argv[1:] == ["--dry-run"]
     if sys.argv[1:] and not dry:
-        print("usage: routine-dispatch [--dry-run | --account-out <main|alt|alt2> | --cooling <name> [<conf>]]", file=sys.stderr)
+        print("usage: routine-dispatch [--dry-run | --account-out <profile> | --cooling <name> [<conf>]]", file=sys.stderr)
         return 64
     # End the runs that finished since routine-sweep's last hourly close, so their slot and account count as free.
     try:

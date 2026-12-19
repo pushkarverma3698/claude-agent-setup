@@ -14,7 +14,8 @@
 #   --tracker-repo <o/r>  repo holding the tracker CSV (default: <owner/repo>-tracker; created PRIVATE when missing)
 #   --tracker-path <p>  the CSV inside it (default: backlog.csv; seeded with a header and one example row when missing)
 #   --tz <zone>        zone of the HH:MM times, written as SCHEDULE_TZ (default: $NOTIFY_TZ, else UTC)
-#   --profile <list>    accounts, tried round-robin across runs; the first with usage left runs it (default: alt,alt2,main)
+#   --profile <list>    accounts, tried round-robin across runs; the first with usage left runs it
+#                       (default: CLAUDE_PROFILES from routines.env via agent-accounts, non-main first, e.g. alt,alt2,main)
 #   --model <model>     lead model (default: opus; builders are Sonnet, set in the job file)
 #   --verdict-at <T>    verdict time, HH:MM:SS UTC (default: 6 h after the last HH:MM time; required otherwise)
 #   --boot-check <name> the CI check that boots the app: the verdict and branch protection require it
@@ -116,7 +117,16 @@ fi
 # ---- arguments --------------------------------------------------------------------------------------
 [ $# -ge 3 ] || usage
 repo=$1 base=$2 sched=$3; shift 3
-name="" profile=alt,alt2,main model=opus vat="" boot="" deploy=1 trepo="" tpath=backlog.csv tz="" unprot=0 paused=0 pbranch="" promote=""
+valid_profiles=$(AGENT_ACCOUNTS_ENV="${AGENT_ACCOUNTS_ENV:-$DEFS/routines.env}" "${AGENT_ACCOUNTS_BIN:-$HERE/routines/bin/agent-accounts}" --harness claude) \
+  || { echo "routine-new: bad CLAUDE_PROFILES in $DEFS/routines.env" >&2; exit 2; }
+valid_profiles=$(echo $valid_profiles)
+default_profile=""
+has_main=0
+for _p in $valid_profiles; do
+  if [ "$_p" = main ]; then has_main=1; else default_profile="${default_profile:+$default_profile,}$_p"; fi
+done
+if [ "$has_main" = 1 ]; then default_profile="${default_profile:+$default_profile,}main"; fi
+name="" profile="$default_profile" model=opus vat="" boot="" deploy=1 trepo="" tpath=backlog.csv tz="" unprot=0 paused=0 pbranch="" promote=""
 while [ $# -gt 0 ]; do
   case $1 in
     --name) name=${2:?}; shift 2 ;;
@@ -149,7 +159,14 @@ slug=$(printf %s "$dir" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '-' | sed 's/--*/-/g; 
 [[ "$trepo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "--tracker-repo must be owner/repo, got '$trepo'"
 [ "$trepo" != "$repo" ] || die "the tracker repo must be a different repo from the code repo (a protected branch refuses the tool's writes)"
 [[ "$tpath" =~ ^[A-Za-z0-9_./-]+$ && "$tpath" != /* ]] || die "bad --tracker-path '$tpath'"
-[[ "$profile" =~ ^(main|alt|alt2)(,(main|alt|alt2))*$ ]] || die "--profile must be main, alt, alt2 or a comma list"
+[[ -n "$profile" && "$profile" != ,* && "$profile" != *, && "$profile" != *,,* ]] || die "--profile must be a comma list of accounts from CLAUDE_PROFILES ($valid_profiles)"
+IFS=, read -ra _profs <<<"$profile"
+for _p in "${_profs[@]}"; do
+  case " $valid_profiles " in
+    *" $_p "*) ;;
+    *) die "--profile: unknown account '$_p' (CLAUDE_PROFILES has: $valid_profiles)" ;;
+  esac
+done
 [[ "$model" =~ ^[a-z0-9.-]+$ ]] || die "bad --model"
 [ -f "$SCHEDULER" ] || die "missing $SCHEDULER"
 [ -x "$TRACKER" ] || die "missing $TRACKER (routines/bin/tracker; merge the tracker branch first)"

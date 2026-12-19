@@ -473,6 +473,22 @@ class Dispatch(unittest.TestCase):
         starts, out = self.run_dispatch()
         self.assertEqual(starts, ["a main", "b alt"], out)
 
+    def test_one_account_from_claude_profiles(self):
+        """T-163: CLAUDE_PROFILES with one claude account (plus an agy one) dispatches only on that claude account."""
+        self.env["CLAUDE_PROFILES"] = "main g1:agy"
+        self.routine("a", "P0", profile="main")
+        self.routine("b", "P1", profile="main,alt")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main"], out)
+        self.assertIn("b: T-b P1 waits, no free account", out)
+        (self.t / "starts").unlink()
+        self.ledger({"run": "x", "start": iso(30), "end": iso(20), "account": "main", "result": "failed:limit"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        sent = (self.t / "sent").read_text()
+        self.assertIn("All 1 Claude account is out of usage", sent)
+        self.assertNotIn("All 3", sent)
+
 
 if __name__ == "__main__":
     unittest.main()

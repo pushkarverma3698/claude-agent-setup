@@ -16,7 +16,7 @@ top. It answers with ids; unknown ids are dropped, and a change it left out appe
 always complete. A repo or tracker that could not be read is named in the report, never shown as "nothing done".
 No Chromium, or Telegram refuses the PDF: the same content goes out as text.
 
-Config: routines.env DAILY_PROJECTS="Name One,Name Two" (the PROJ_<routine> names); per conf CODE_REPO, BASE, PROD_BRANCH, TRACKER_*.
+Config: routines.env DAILY_PROJECTS="Name One,Name Two" (the PROJ_<routine> names), CLAUDE_PROFILES (via agent-accounts --harness claude, default main alt alt2); per conf CODE_REPO, BASE, PROD_BRANCH, TRACKER_*.
 --dry-run prints the text; --out writes the PDF; neither sends anything nor moves the window.
 Env for tests: ROUTINE_CONF_DIR, DAILY_STATE, DAILY_GH, DAILY_TRACKER, DAILY_NOTIFY, DAILY_MODEL_CMD, DAILY_CHROME, DAILY_NOW.
 Exit 1 when Telegram did not answer "sent"; the window then stays open and the next run covers it.
@@ -26,6 +26,7 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -195,7 +196,29 @@ not in it, and never say it is live, released or tested.
 <changes>
 %s
 </changes>"""
-accounts = ["alt2", "alt", "main"]
+def load_accounts():
+    bins = [os.environ.get("AGENT_ACCOUNTS_BIN") or "",
+            str(Path(__file__).resolve().parent / "agent-accounts"),
+            shutil.which("agent-accounts") or "",
+            "/usr/local/bin/agent-accounts"]
+    cmd = next((b for b in bins if b and os.path.isfile(b)), None)
+    if cmd:
+        argv = [cmd, "--harness", "claude"] if os.access(cmd, os.X_OK) else ["bash", cmd, "--harness", "claude"]
+        env = dict(os.environ)
+        env.setdefault("AGENT_ACCOUNTS_ENV", str(CONF_DIR / "routines.env"))
+        try:
+            p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+            if p.returncode == 0:
+                return [a for a in p.stdout.splitlines() if a]
+            print(f"routine-daily: agent-accounts exited {p.returncode}; falling back to main alt alt2", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError) as e:  # allow-failopen: keep daily summary working on the historical list if agent-accounts fails
+            print(f"routine-daily: agent-accounts failed ({e}); falling back to main alt alt2", file=sys.stderr)
+    else:
+        print("routine-daily: agent-accounts missing; falling back to main alt alt2", file=sys.stderr)
+    return ["main", "alt", "alt2"]  # allow-failopen: agent-accounts missing or failed, fall back to main alt alt2
+
+
+accounts = list(reversed(load_accounts()))
 
 
 def ask_json(prompt):

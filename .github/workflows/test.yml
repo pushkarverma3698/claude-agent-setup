@@ -35,6 +35,7 @@ jobs:
       - run: python3 routines/ready/test_tracker_holds.py
       - run: python3 routines/ready/test_telegram_log.py
       - run: python3 routines/ready/test_decision_bridge.py
+      - run: bash routines/tests/test-agent-accounts.sh
       - run: bash routines/tests/test-claude-bgd.sh
       - run: bash routines/tests/test-claude-probe.sh
       - run: python3 routines/ready/test_routine_config.py

@@ -1,5 +1,5 @@
 #!/bin/bash
-# claude-handover <session-id> <main|alt|alt2>[,<next>...]: continue a Claude session under the other account, so it
+# claude-handover <session-id> <profile>[,<next>...]: continue a Claude session under another account (from CLAUDE_PROFILES), so it
 # shows up (and answers) in that account's Claude app. Transcripts are shared on disk through the
 # linked projects/ dir; this resumes one in the background, in its own directory, with Remote Control.
 # <session-id>: the local UUID or a prefix of it, session_… from the app URL, or cse_…
@@ -8,7 +8,7 @@
 # Written by setup-claude-routines on the founder's laptop; edit it there.
 set -euo pipefail
 [ "$(id -un)" = claude-agent ] || exec sudo -n -u claude-agent -H "$0" "$@"
-[ $# -eq 2 ] || { echo "usage: claude-handover <session-id> <main|alt|alt2>[,<next>...]" >&2; exit 64; }
+[ $# -eq 2 ] || { echo "usage: claude-handover <session-id> <profile>[,<next>...]" >&2; exit 64; }
 want=$1 to=$2
 P=/home/claude-agent/.claude/projects
 shopt -s nullglob
