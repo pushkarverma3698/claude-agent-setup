@@ -8,6 +8,8 @@
 Reads $TELEGRAM_LOG_DIR (default /var/log/telegram), newest rotation last:
   notify-<user>.jsonl   claude-notify: routine reports, verdicts, sweeps, session messages (who=agent)
   founderos.jsonl       the FounderOS bot: what it sent (who=bot) and what the founder typed to it (src user, who=user)
+  decisions/taps.jsonl  decision card button taps from the founder (src tap, who=user)
+  decisions/cards.json  decision card metadata (labels, question, project, sentAt) keyed by cardId
 A later FounderOS line with the same chat and message id is an edit of that message; `del` removes it.
 
 The digest groups messages by day in $NOTIFY_TZ (default the machine's zone) with the sender, the routine,
@@ -16,7 +18,7 @@ sender, times masked, is printed once with its count. --cursor NAME reads from w
 (else --since, default 24h), so a daily job sees each message once. 2026-11-30: problems the founder only read
 on Telegram never reached a tracker.
 """
-import argparse, datetime as dt, glob, html, json, os, re, sys
+import argparse, datetime as dt, glob, html, json, math, os, re, sys
 
 TAGS = re.compile(r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a|blockquote|tg-spoiler|span|tg-emoji)(?:\s[^>]*)?>", re.I)
 TIMES = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?\b|\b\d{1,2}:\d{2}(?::\d{2})?\b")
@@ -149,14 +151,103 @@ def read_records(d, warn):
                     by_mid[key] = rec
                 recs.append(rec)
     recs = [r for r in recs if not r.get("deleted")]
+    recs += read_taps(d, warn)
     recs.sort(key=lambda r: r["ts"])
     return recs
+
+
+def read_taps(d, warn):
+    ddir = os.path.join(d, "decisions")
+    taps_path = os.path.join(ddir, "taps.jsonl")
+    cards_path = os.path.join(ddir, "cards.json")
+    try:
+        fh = open(taps_path, encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        warn(f"cannot read {taps_path}: {e.strerror}")
+        return []
+    cards = {}
+    try:
+        with open(cards_path, encoding="utf-8", errors="replace") as cf:
+            data = json.load(cf)
+        if isinstance(data, dict):
+            cards = data
+        else:
+            warn(f"cannot read {cards_path}: expected a JSON object")
+    except OSError as e:
+        warn(f"cannot read {cards_path}: {e.strerror}")
+    except ValueError as e:
+        warn(f"cannot read {cards_path}: {e}")
+    recs, seen_taps = [], set()
+    with fh:
+        for raw in fh:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(o, dict):
+                continue
+            t = parse_ts(o.get("ts"))
+            if not t:
+                continue
+            tap_id = str(o["tapId"]) if o.get("tapId") is not None else ""
+            if tap_id:
+                if tap_id in seen_taps:
+                    continue
+                seen_taps.add(tap_id)
+            card_id = str(o.get("cardId") or "")
+            key = str(o.get("key") or "")
+            entry = cards.get(card_id)
+            entry = entry if isinstance(entry, dict) else None
+            card = entry.get("card") if entry else None
+            card = card if isinstance(card, dict) else None
+            btn_label = key
+            buttons = card.get("buttons") if card else None
+            if isinstance(buttons, list):
+                for b in buttons:
+                    if isinstance(b, dict) and b.get("key") == key and b.get("label"):
+                        btn_label = str(b["label"])
+                        break
+            card_label = str(card["label"]) if card and card.get("label") else f"card {card_id}"
+            question = str(card.get("question") or "") if card else ""
+            text = f"{btn_label} on {card_label}" + (f": {question}" if question else "")
+            note = o.get("note")
+            if isinstance(note, str) and note.strip():
+                text += f" · note: {note.strip()}"
+            rec = {"ts": t, "who": "user", "src": "tap", "routine": "", "task": "",
+                   "repo": str(card.get("project") or "") if card else "", "branch": "",
+                   "chat": "dm", "text": text, "sent": True, "error": "", "kind": ""}
+            sent_at = entry.get("sentAt") if entry else None
+            if isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool) and math.isfinite(sent_at):
+                waited = t.timestamp() - sent_at / 1000.0
+                if waited >= 0:
+                    rec["waited_s"] = int(waited)
+            recs.append(rec)
+    return recs
+
+
+def fmt_wait(s):
+    m = s // 60
+    if m < 60:
+        return f"waited {m} min"
+    h, m = divmod(m, 60)
+    if h < 24:
+        return f"waited {h} h {m} min" if m else f"waited {h} h"
+    d, h = divmod(h, 24)
+    return f"waited {d} d {h} h" if h else f"waited {d} d"
 
 
 def collapse(recs):
     """Same sender, same routine, same text once times are masked: one entry with a count and the last time."""
     seen, out = {}, []
     for r in recs:
+        if r["who"] == "user" and r["src"] == "tap":
+            out.append(dict(r, count=1, last=r["ts"]))
+            continue
         k = (r["who"], r["src"], r["routine"], r.get("kind") or "", TIMES.sub("#", r["text"]).strip())
         if k in seen:
             first = seen[k]
@@ -181,6 +272,8 @@ def header_of(r, tz):
         bits.append(r["chat"])
     if r.get("kind"):
         bits.append(r["kind"])
+    if "waited_s" in r:
+        bits.append(fmt_wait(r["waited_s"]))
     if r["count"] > 1:
         bits.append(f"×{r['count']}, last {r['last'].astimezone(tz).strftime('%a %H:%M')}")
     if not r["sent"] and (r.get("kind") != "log" or r["error"]):
