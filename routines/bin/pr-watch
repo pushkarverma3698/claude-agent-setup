@@ -4,17 +4,22 @@
 # pr-watch list | rm <n> -R <owner/repo> | tick   (tick: every 5 min, pr-watch.timer, T-112)
 # 2026-12-09: 31 of 52 founder re-prompts came right after a session ended `Verdict: NO` while CI, staging or the deploy was
 # still pending. A session now hands the wait to this timer and ends `Verdict: YES (handed to pr-watch #<n>)`.
-# Each tick, per entry (state in $PR_WATCH_DIR, one JSON per PR: repo n then sha added_at reruns rerun_at state task project):
+# Each tick, per entry (state in $PR_WATCH_DIR, one JSON per PR: repo n then sha added_at reruns rerun_at ns_period state task project):
 #   checks pending                 nothing
 #   all green                      pr-automerge <n> -R <repo> --sha <head>: the ONLY merge path (never gh pr merge from here)
-#   red, first time                `gh run rerun --failed` for each failed run, reruns=1
+#   never-started CANCELLED (CI_HOURS repo, completedAt - startedAt >= 86000 s)
+#                                  off hours: wait. on hours: `gh run rerun <id> -R <repo>` (no --failed) once per on-period;
+#                                  does not spend the one real rerun
+#   red, first time                `gh run rerun --failed` for each live failed/CANCELLED run, reruns=1
 #   red again after the rerun      note the tracker row (when the entry has --task/--project), one Telegram, state=noted
-#   head sha moved                 the new commit gets a fresh look: reruns reset, state back to pending
+#   head sha moved                 the new commit gets a fresh look: reruns and ns_period reset, state back to pending
 #   --then promote, repo lacks :promote   one Telegram "not promotable", state=noted
-#   older than 48 h                one Telegram, state=expired. Merged and closed PRs are marked and pruned after 24 h.
+#   older than 48 h                one Telegram, state=expired (counts only CI on-seconds for repos with CI_HOURS in $PR_WATCH_CONF_DIR/*.conf).
+#                                  Merged and closed PRs are marked and pruned after 24 h.
 # The state lives on the VPS. Run anywhere else, the command forwards over ssh to the claude-agent user there.
 # PR_WATCH_DIR, PR_WATCH_AUTOMERGE, PR_WATCH_RERUN_GRACE (s, default 180: how long a rerun may still show the old red),
-# PR_WATCH_TTL (s, default 172800) are overrides for the tests. Written by setup-claude-routines; edit it in the repo.
+# PR_WATCH_TTL (s, default 172800), PR_WATCH_CONF_DIR (default /etc/claude-routines), PR_WATCH_NOW (epoch) are overrides
+# for the tests. Written by setup-claude-routines; edit it in the repo.
 set -uo pipefail
 if [ -z "${PR_WATCH_DIR:-}" ] && [ "$(id -un)" != claude-agent ]; then
   if id -u claude-agent >/dev/null 2>&1; then exec sudo -n -u claude-agent -H "$0" "$@"; fi
@@ -27,10 +32,11 @@ S=${PR_WATCH_DIR:-/home/claude-agent/.cache/pr-watch}
 AM=${PR_WATCH_AUTOMERGE:-pr-automerge}
 GRACE=${PR_WATCH_RERUN_GRACE:-180}
 TTL=${PR_WATCH_TTL:-172800}
+CONF_DIR=${PR_WATCH_CONF_DIR:-/etc/claude-routines}
 mkdir -p "$S"
 say() { echo "pr-watch: $*"; }
 die() { say "$*" >&2; exit 64; }
-now() { date +%s; }
+now() { [ -n "${PR_WATCH_NOW:-}" ] && printf '%s\n' "$PR_WATCH_NOW" || date +%s; }
 file_for() { echo "$S/${1//\//_}-$2.json"; }   # file_for <repo> <n>
 lock() { exec 9>"$S/.lock"; command -v flock >/dev/null 2>&1 || return 0; flock "$@" 9; }
 
@@ -59,36 +65,164 @@ setf() { # setf <file> <jq filter> [jq args...]: update an entry in place
 
 notify() { claude-notify "$1" >/dev/null 2>&1 || say "notify failed: $1" >&2; }
 
-# checks_state <rollup json>: prints green|red|pending. Pending wins (a rerun needs the whole run finished).
+# ci_hours_for <owner/repo>: prints CI_HOURS of the conf in $CONF_DIR whose CODE_REPO matches, or empty.
+ci_hours_for() {
+  local target=$1 cf val
+  [ -d "$CONF_DIR" ] || return 0
+  for cf in "$CONF_DIR"/*.conf; do
+    [ -f "$cf" ] || continue
+    val=$(
+      set +u
+      CODE_REPO=""; CI_HOURS=""
+      # shellcheck disable=SC1090
+      . "$cf" >/dev/null 2>&1 || exit 0
+      if [ "${CODE_REPO:-}" = "$target" ] && [ -n "${CI_HOURS:-}" ]; then
+        printf '%s' "$CI_HOURS"
+      fi
+    )
+    if [ -n "$val" ]; then
+      printf '%s\n' "$val"
+      return 0
+    fi
+  done
+}
+
+# ci_window <spec> <now_epoch> <added_epoch>: prints "<0|1> <period|off> <on_seconds>", or exits 1 with one stderr line.
+# Parsing rules match parse_ci_hours in routines/bin/merge-path-check.
+ci_window() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import datetime, re, sys
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+DAY_NUM = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+CI_HOURS_RE = re.compile(
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:-(Mon|Tue|Wed|Thu|Fri|Sat|Sun))?\s+(\d{2}):(\d{2})-(\d{2}):(\d{2})\s+(\S+)$",
+    re.I,
+)
+
+def parse_ci_hours(spec):
+    m = CI_HOURS_RE.fullmatch(spec.strip())
+    if not m:
+        raise ValueError("expected format like 'Mon-Fri 09:00-18:00 Asia/Kolkata'")
+    d1 = DAY_NUM[m.group(1).lower()]
+    d2 = DAY_NUM[m.group(2).lower()] if m.group(2) else d1
+    h1, m1, h2, m2 = (int(m.group(i)) for i in (3, 4, 5, 6))
+    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 24 and 0 <= m2 <= 59):
+        raise ValueError("hour or minute out of range")
+    if h2 == 24 and m2 != 0:
+        raise ValueError("end time cannot exceed 24:00")
+    start_min = h1 * 60 + m1
+    end_min = h2 * 60 + m2
+    if start_min >= end_min:
+        raise ValueError("start time must precede end time")
+    try:
+        tz = ZoneInfo(m.group(7))
+    except ZoneInfoNotFoundError as e:
+        raise ValueError(f"unknown timezone {m.group(7)!r}") from e
+    if d1 <= d2:
+        days = set(range(d1, d2 + 1))
+    else:
+        days = set(range(d1, 7)) | set(range(0, d2 + 1))
+    return days, start_min, end_min, tz
+
+def wall_ts(d, minutes, tz):
+    if minutes == 1440:
+        d = d + datetime.timedelta(days=1)
+        minutes = 0
+    return int(datetime.datetime(d.year, d.month, d.day, minutes // 60, minutes % 60, tzinfo=tz).timestamp())
+
+spec = sys.argv[1]
+t_now = int(sys.argv[2])
+t_start = int(sys.argv[3])
+try:
+    days, start_min, end_min, tz = parse_ci_hours(spec)
+except ValueError as e:
+    print(f"pr-watch: ignoring malformed CI_HOURS={spec!r}: {e}", file=sys.stderr)
+    sys.exit(1)
+
+local_now = datetime.datetime.fromtimestamp(t_now, tz)
+cur_min = local_now.hour * 60 + local_now.minute
+is_on = local_now.weekday() in days and start_min <= cur_min < end_min
+period = local_now.date().isoformat() if is_on else "off"
+
+total = 0
+if t_now > t_start:
+    d = datetime.datetime.fromtimestamp(t_start, tz).date()
+    d_end = local_now.date()
+    one_day = datetime.timedelta(days=1)
+    while d <= d_end:
+        if d.weekday() in days:
+            ws = wall_ts(d, start_min, tz)
+            we = wall_ts(d, end_min, tz)
+            if we > ws:
+                lo = t_start if t_start > ws else ws
+                hi = t_now if t_now < we else we
+                if hi > lo:
+                    total += hi - lo
+        d += one_day
+
+print(f"{1 if is_on else 0} {period} {total}")
+PY
+}
+
+JQ_CHECK_DEFS='
+  def isctx: .__typename == "StatusContext";
+  def parse_ts: if type == "string" and length > 0 then (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | try fromdateiso8601 catch null) else null end;
+  def live_checks: . as $all | [.[] | . as $r | select((isctx | not) and $r.conclusion == "CANCELLED"
+      and any($all[]; (isctx | not) and (.workflowName // "") == ($r.workflowName // "") and .name == $r.name
+              and (.startedAt // "") > ($r.startedAt // "")) | not)];
+  def never_started:
+    (isctx | not) and .conclusion == "CANCELLED"
+    and ((.startedAt | parse_ts) as $s | (.completedAt | parse_ts) as $e | ($s != null and $e != null and ($e - $s) >= 86000));
+'
+
+# checks_state <rollup json> [has_hours 0|1]: prints green|red|never_started|pending. Pending wins (a rerun needs the whole run finished).
 # A CANCELLED run is ignored only when a later run of the same check exists, as in pr-automerge.
 checks_state() {
-  jq -r '
-    def isctx: .__typename == "StatusContext";
-    . as $all
-    | [.[] | . as $r | select((isctx | not) and $r.conclusion == "CANCELLED"
-        and any($all[]; (isctx | not) and (.workflowName // "") == ($r.workflowName // "") and .name == $r.name
-                and (.startedAt // "") > ($r.startedAt // "")) | not)] as $live
+  local hh=${2:-0}
+  jq -r --argjson hh "$hh" "$JQ_CHECK_DEFS"'
+    live_checks as $live
     | if ($live | length) == 0 then "pending"
       elif any($live[]; if isctx then (.state | IN("PENDING", "EXPECTED")) else .status != "COMPLETED" end) then "pending"
       elif any($live[]; if isctx then (.state | IN("FAILURE", "ERROR"))
-                        else (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED")) end) then "red"
+                        else ((.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"))
+                              or (.conclusion == "CANCELLED" and ($hh == 0 or (never_started | not)))) end) then "red"
+      elif $hh == 1 and any($live[]; never_started) then "never_started"
       else "green" end' <<<"$1"
 }
 
-failed_runs() { # failed_runs <rollup json>: run ids of the red check runs
-  jq -r '.[] | select(.__typename != "StatusContext" and (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED")))
-         | (.detailsUrl // "") | capture("/actions/runs/(?<id>[0-9]+)").id?' <<<"$1" | sort -u
+failed_runs() { # failed_runs <rollup json> [has_hours 0|1]: run ids of the live real-red check runs (includes CANCELLED)
+  local hh=${2:-0}
+  jq -r --argjson hh "$hh" "$JQ_CHECK_DEFS"'
+    live_checks[] | select((isctx | not) and ((.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"))
+      or (.conclusion == "CANCELLED" and ($hh == 0 or (never_started | not)))))
+    | (.detailsUrl // "") | capture("/actions/runs/(?<id>[0-9]+)").id?' <<<"$1" | sort -u
+}
+
+never_started_runs() { # never_started_runs <rollup json>: run ids of the live never-started CANCELLED check runs
+  jq -r "$JQ_CHECK_DEFS"'
+    live_checks[] | select(never_started) | (.detailsUrl // "") | capture("/actions/runs/(?<id>[0-9]+)").id?' <<<"$1" | sort -u
 }
 
 tick_one() {
-  local f=$1 repo n then sha st reruns rerun_at added task project pr pstate head rollup cs now_ s out id
+  local f=$1 repo n then sha st reruns rerun_at ns_period added task project pr pstate head rollup cs now_ s out id
+  local ci_hours has_hours=0 ci_on=1 ci_period=off on_secs=0 age
   repo=$(jq -r .repo "$f"); n=$(jq -r .n "$f"); then=$(jq -r .then "$f"); sha=$(jq -r .sha "$f")
   st=$(jq -r .state "$f"); reruns=$(jq -r '.reruns // 0' "$f"); rerun_at=$(jq -r '.rerun_at // 0' "$f")
+  ns_period=$(jq -r '.ns_period // ""' "$f")
   added=$(jq -r .added_at "$f"); task=$(jq -r '.task // ""' "$f"); project=$(jq -r '.project // ""' "$f"); now_=$(now)
   case "$st" in
     merged|closed|expired) [ $((now_ - $(jq -r '.ended_at // 0' "$f"))) -lt 86400 ] || rm -f -- "$f"; return ;;
   esac
-  if [ $((now_ - added)) -gt "$TTL" ]; then
+  ci_hours=$(ci_hours_for "$repo")
+  if [ -n "$ci_hours" ] && out=$(ci_window "$ci_hours" "$now_" "$added"); then
+    read -r ci_on ci_period on_secs <<<"$out"
+    has_hours=1
+    age=$on_secs
+  else
+    age=$((now_ - added))
+  fi
+  if [ "$age" -gt "$TTL" ]; then
     notify "pr-watch gave up on $repo#$n after 48 h (state $st). Look at it: gh pr view $n -R $repo"
     setf "$f" '.state = "expired" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: expired"; return
   fi
@@ -99,13 +233,24 @@ tick_one() {
     CLOSED) setf "$f" '.state = "closed" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: closed without merging"; return ;;
   esac
   if [ "$head" != "$sha" ]; then   # a new commit: the old verdict on the old head no longer counts
-    setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .state = "pending"' --arg h "$head"
-    say "$repo#$n: head moved to ${head:0:7}; watching the new commit"; st=pending; reruns=0; rerun_at=0
+    setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .ns_period = "" | .state = "pending"' --arg h "$head"
+    say "$repo#$n: head moved to ${head:0:7}; watching the new commit"; st=pending; reruns=0; rerun_at=0; ns_period=""
   fi
   [ "$st" = pending ] || { say "$repo#$n: $st, nothing to do"; return; }
-  rollup=$(jq -c '.statusCheckRollup // []' <<<"$pr"); cs=$(checks_state "$rollup")
+  rollup=$(jq -c '.statusCheckRollup // []' <<<"$pr"); cs=$(checks_state "$rollup" "$has_hours")
   case "$cs" in
     pending) say "$repo#$n: checks pending" ;;
+    never_started)
+      if [ "$ci_on" = 0 ]; then
+        say "$repo#$n: never-started check, CI machine off; waiting"
+      elif [ "$ns_period" = "$ci_period" ]; then
+        say "$repo#$n: never-started check already rerun for period $ci_period; waiting"
+      else
+        s=0
+        for id in $(never_started_runs "$rollup"); do gh run rerun "$id" -R "$repo" >/dev/null 2>&1 || { s=1; say "$repo#$n: rerun of run $id failed; next tick" >&2; }; done
+        # a refused rerun is tried again on the next tick: marking the day now would lose it
+        [ $s = 1 ] || { setf "$f" '.ns_period = $p' --arg p "$ci_period"; say "$repo#$n: never-started check, reran whole run(s) for period $ci_period"; }
+      fi ;;
     green)
       out=$("$AM" "$n" -R "$repo" --sha "$head" 2>&1); s=$?
       if [ $s = 0 ]; then
@@ -118,7 +263,7 @@ tick_one() {
       fi ;;
     red)
       if [ "$reruns" = 0 ]; then
-        for id in $(failed_runs "$rollup"); do gh run rerun "$id" -R "$repo" --failed >/dev/null 2>&1 || say "$repo#$n: rerun of run $id failed" >&2; done
+        for id in $(failed_runs "$rollup" "$has_hours"); do gh run rerun "$id" -R "$repo" --failed >/dev/null 2>&1 || say "$repo#$n: rerun of run $id failed" >&2; done
         setf "$f" '.reruns = 1 | .rerun_at = $t' --argjson t "$now_"; say "$repo#$n: red, reran failed jobs once"
       elif [ $((now_ - rerun_at)) -lt "$GRACE" ]; then
         say "$repo#$n: red, rerun started less than ${GRACE}s ago; waiting"
