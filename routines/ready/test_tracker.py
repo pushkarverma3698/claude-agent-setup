@@ -62,7 +62,7 @@ FAKE_CB = r'''#!/usr/bin/env bash
 echo "$*" >> "$FAKE_GH_DIR/cb.log"
 [ -n "${FAKE_CB_EXIT:-}" ] && { echo "claim-branch: held" >&2; exit "$FAKE_CB_EXIT"; }
 case "$1" in
-  --release) [ -f "$FAKE_GH_DIR/keep" ] && exit 3; git -C "$FAKE_ORIGIN" branch -qD "$3" 2>/dev/null; echo released ;;
+  --release) [ -f "$FAKE_GH_DIR/keep" ] && { echo "claim-branch: could not take back X" >&2; exit 3; }; git -C "$FAKE_ORIGIN" branch -qD "$3" 2>/dev/null; echo released ;;
   --resume) echo "CLAIM_HOURS=${CLAIM_HOURS:-12} cwd=$PWD" >> "$FAKE_GH_DIR/cb.log"   # claim-branch refuses a claim commit younger than CLAIM_HOURS
             [ -f "$FAKE_GH_DIR/tip_age" ] && [ "$(cat "$FAKE_GH_DIR/tip_age")" -lt "${CLAIM_HOURS:-12}" ] && { echo "claim-branch: claimed $(cat "$FAKE_GH_DIR/tip_age")h ago, someone holds the task" >&2; exit 3; }
             echo "noise line"; echo 2222222222222222222222222222222222222222 ;;
@@ -562,6 +562,128 @@ class Behaviour(Sandbox):
         os.remove(os.path.join(self.d, "conf", "proj-b.conf"))  # two confs for one repo would be ambiguous
         r = subprocess.run([sys.executable, TRACKER, "next"], cwd=self.clones["a"], env=e, capture_output=True, text=True)
         self.assertEqual(r.stdout.splitlines()[0], "NEXT NEW T-101", r.stderr)
+
+    def kept_release(self, subject="chore(claim): reserve", change=False, wip_change=False, lock=False, merging=False, conflict=False, rc=0):
+        """Release a PR leftover whose worktree sits one commit past origin (claim-branch took the claim commit back there)
+        and whose branch has a fresh WIP snapshot. Returns (worktree, origin tip)."""
+        self.branch_on_remote("feat/t101-thing", 9)
+        self.put([row("T-101", status="Building", Holder="x:y:z", Branch="feat/t101-thing", Updated=ago(9))])
+        r = self.tracker("claim", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wt = re.search(r"worktree=(\S+)", r.stdout).group(1)
+        tip = sh("git", "rev-parse", "HEAD", cwd=wt)
+        if change:
+            writef(os.path.join(wt, "work.txt"), "real")
+            sh("git", "add", "work.txt", cwd=wt)
+        sh("git", "commit", "-q", "--allow-empty", "-m", subject, cwd=wt)
+        tree = sh("git", "rev-parse", "HEAD^{tree}", cwd=wt)
+        if wip_change:
+            blob = sh("git", "hash-object", "-w", os.path.join(wt, ".git"), cwd=wt)
+            tree = subprocess.run(["git", "mktree"], input=f"100644 blob {blob}\tunsaved.txt\n", cwd=wt, capture_output=True,
+                                  text=True, check=True).stdout.strip()
+        snap = sh("git", "commit-tree", tree, "-p", "HEAD", "-m", "wip: x", cwd=wt)
+        sh("git", "push", "-q", "origin", f"{snap}:refs/wip/feat/t101-thing", cwd=wt)
+        writef(os.path.join(self.fake, "keep"), "")
+        if merging:   # stopped in the middle of a merge, as a conflict leaves it
+            other = sh("git", "commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-m", "other", cwd=wt)
+            sh("git", "merge", "-q", "--no-commit", "--no-ff", other, cwd=wt)
+        if conflict:   # unmerged files with no MERGE_HEAD, as wip-save's cherry-pick --no-commit or a stash pop leaves them
+            blob = sh("git", "rev-parse", "HEAD:f.txt", cwd=wt)
+            info = f"0 {'0' * 40}\tf.txt\n" + "".join(f"100644 {blob} {n}\tf.txt\n" for n in (1, 2, 3))
+            subprocess.run(["git", "update-index", "--index-info"], input=info, cwd=wt, text=True, check=True)
+        if lock:
+            writef(os.path.join(sh("git", "rev-parse", "--absolute-git-dir", cwd=wt), "index.lock"), "")
+        r = self.released = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual(r.returncode, rc, r.stderr)
+        return wt, tip
+
+    def wip_ref(self):
+        return sh("git", "for-each-ref", "--format=%(refname)", "refs/wip", cwd=self.origin)
+
+    def test_201_kept_release_frees_the_worktree_and_the_wip_snapshot(self):
+        # 2026-12-18 T-177: after the claim commit was taken back on GitHub, the worktree still had it: worktree-holds read
+        # "unpushed work" (72h) and the snapshot read "still working" (2h), so the released row could not be claimed
+        wt, tip = self.kept_release()
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
+        self.assertEqual(self.wip_ref(), "")
+        self.assertIn("NEXT LEFTOVER T-101", self.tracker("next").stdout)
+
+    def test_201d_the_worktree_is_freed_while_the_row_is_still_held(self):
+        # review of #168: cleaning up after the row was given up let the next holder claim the same worktree meanwhile
+        real = subprocess.run(["which", "git"], capture_output=True, text=True, check=True).stdout.strip()
+        wrap = os.path.join(self.bin, "git")
+        writef(wrap, f'''#!/usr/bin/env bash
+case "$*" in *" reset -q --keep "*) cp "$FAKE_GH_DIR/tracker.csv" "$FAKE_GH_DIR/at-reset.csv" ;; esac
+exec {real} "$@"
+''')
+        os.chmod(wrap, 0o755)
+        self.kept_release()
+        at = next(csv.DictReader(io.StringIO(readf(os.path.join(self.fake, "at-reset.csv")), newline="")))
+        self.assertNotEqual(at["Holder"], "")
+        self.assertEqual(self.rows()["T-101"]["Holder"], "")
+
+    def test_201f_a_failed_fetch_keeps_the_row_held_so_release_can_run_again(self):
+        # review of #168: freed with the claim commit still in the worktree, the row read as unpushed work for 72h
+        self.put([row("T-101", "Alpha")])
+        self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
+        wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
+        writef(os.path.join(self.fake, "keep"), "")
+        os.rename(self.origin, self.origin + ".off")
+        r = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotEqual(self.rows()["T-101"]["Holder"], "")
+        os.rename(self.origin + ".off", self.origin)
+        r = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual((r.returncode, self.rows()["T-101"]["Holder"]), (0, ""), r.stderr)
+
+    def test_201g_a_failed_reset_keeps_the_row_held_so_release_can_run_again(self):
+        wt, tip = self.kept_release(lock=True, rc=2)
+        self.assertNotEqual(self.rows()["T-101"]["Holder"], "")
+        os.remove(os.path.join(sh("git", "rev-parse", "--absolute-git-dir", cwd=wt), "index.lock"))
+        r = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual((r.returncode, self.rows()["T-101"]["Holder"]), (0, ""), r.stderr)
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
+
+    def test_201h_a_failed_snapshot_delete_keeps_the_row_held(self):
+        hook = os.path.join(self.origin, "hooks", "pre-receive")
+        os.makedirs(os.path.dirname(hook), exist_ok=True)
+        writef(hook, '#!/bin/sh\nread old new ref; case "$new" in *[!0]*) exit 0 ;; esac; exit 1\n')
+        os.chmod(hook, 0o755)
+        wt, _ = self.kept_release(rc=2)
+        self.assertNotEqual(self.rows()["T-101"]["Holder"], "")
+        os.remove(hook)
+        r = self.tracker("release", "T-101", cwd=wt)
+        self.assertEqual((r.returncode, self.rows()["T-101"]["Holder"], self.wip_ref()), (0, "", ""), r.stderr)
+
+    def test_201i_a_release_in_the_middle_of_a_merge_goes_through(self):
+        # git refuses reset --keep during a merge, so "run release again" could never work; the merge is left as it is
+        wt, _ = self.kept_release(merging=True)
+        self.assertEqual(self.rows()["T-101"]["Holder"], "")
+        self.assertTrue(sh("git", "rev-parse", "--verify", "MERGE_HEAD", cwd=wt))
+
+    def test_201j_a_release_with_unresolved_conflicts_goes_through(self):
+        wt, _ = self.kept_release(conflict=True)
+        self.assertEqual(self.rows()["T-101"]["Holder"], "")
+        self.assertTrue(sh("git", "ls-files", "-u", cwd=wt))
+
+    def test_201k_release_names_its_own_claim_commit(self):
+        self.kept_release()
+        self.assertIn("--release acme/app feat/t101-thing " + "2" * 40, self.log("cb.log"))
+
+    def test_201e_release_passes_on_what_claim_branch_could_not_do(self):
+        self.kept_release()
+        self.assertIn("could not take back X", self.released.stderr)
+
+    def test_201b_kept_release_keeps_unpushed_work(self):
+        wt, tip = self.kept_release(subject="feat: work", change=True)
+        self.assertNotEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
+        self.assertEqual(readf(os.path.join(wt, "work.txt")), "real")
+        self.assertEqual(self.wip_ref(), "refs/wip/feat/t101-thing")
+
+    def test_201c_kept_release_keeps_a_snapshot_with_unsaved_files(self):
+        wt, tip = self.kept_release(wip_change=True)
+        self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
+        self.assertEqual(self.wip_ref(), "refs/wip/feat/t101-thing")
 
     def test_15_release_gives_row_back_or_keeps_leftover(self):
         self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
