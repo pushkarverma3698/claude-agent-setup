@@ -345,8 +345,8 @@ def expire():
         st["focus"] = None
         save(st)
     audit("timer", "expire", [], target=f.get("target"), routines=f.get("routines"), until=f.get("until"))
-    msg = ("Routines — nothing needed from you.\nFocus on %s ended (%s): every routine is back to how it was before it."
-           % (f.get("target"), f.get("until")))
+    msg = ("Routines — nothing needed from you.\nFocus on %s ended at its set time: every routine is back to how it was before it."
+           % ", ".join(f.get("routines") or [f.get("target") or "?"]))
     try:
         subprocess.run([NOTIFY, msg], capture_output=True, timeout=120, env=dict(os.environ, CLAUDE_NOTIFY_SRC="runner:routine-switch"))
     except (OSError, subprocess.TimeoutExpired):   # allow-failopen: the audit line and the journal record the end
