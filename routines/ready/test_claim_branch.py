@@ -117,7 +117,8 @@ echo "$*" >> "$FAKE_LOG"
 case "$*" in
   "pr list"*) echo "$FAKE_PRS" ;;
   *"-X DELETE"*) ;;
-  *"graphql"*) exit "${FAKE_CAS:-0}" ;;
+  *"graphql"*) [ "$(grep -c graphql "$FAKE_LOG")" -gt "${FAKE_CAS_FAILS:-0}" ] || exit 1 ;;
+  *"compare/"*) echo "${FAKE_PARENT_AHEAD:-1}" ;;
   "api repos/owner/repo --jq .node_id") echo REPOID ;;
   *"git/ref/heads/"*) [ "$FAKE_NOBRANCH" = 1 ] && exit 1; echo 1111111111111111111111111111111111111111 ;;
   *"git/commits/1111111111111111111111111111111111111111 --jq [(.parents"*) [ -z "$FAKE_TIP" ] && exit 1; echo "$FAKE_TIP" ;;
@@ -222,9 +223,27 @@ class Release(unittest.TestCase):
         self.assertNotIn("-X PATCH", calls[0])
         self.assertIn("took back", r.stderr)
 
+    def setenv(self, k, v):
+        os.environ[k] = v
+        self.addCleanup(os.environ.pop, k)
+
+    def test_one_failed_update_is_retried(self):
+        self.setenv("FAKE_CAS_FAILS", "1")
+        r, _ = self.release(prs="1")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("took back", r.stderr)
+
+    def test_pr_that_holds_only_the_claim_is_not_rewound(self):
+        # its parent is the base commit: GitHub closes a PR whose head is moved there (no commits left)
+        self.setenv("FAKE_PARENT_AHEAD", "0")
+        calls = []
+        r, deleted = self.release(prs="1", calls_out=calls)
+        self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
+        self.assertNotIn("graphql", calls[0])
+        self.assertIn("only the claim", r.stderr)
+
     def test_a_push_during_release_is_kept_and_reported(self):
-        os.environ["FAKE_CAS"] = "1"
-        self.addCleanup(os.environ.pop, "FAKE_CAS")
+        self.setenv("FAKE_CAS_FAILS", "9")
         r, deleted = self.release(prs="1")
         self.assertEqual((r.returncode, deleted), (3, False), r.stderr)
         self.assertNotIn("took back", r.stderr)
@@ -247,6 +266,7 @@ class Release(unittest.TestCase):
         calls = []
         r, _ = self.release(prs="1", tip="", calls_out=calls)
         self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("could not look up", r.stderr)
         self.assertNotIn("graphql", calls[0])
 
     def test_work_tip_is_not_rewound(self):

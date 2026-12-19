@@ -62,7 +62,7 @@ FAKE_CB = r'''#!/usr/bin/env bash
 echo "$*" >> "$FAKE_GH_DIR/cb.log"
 [ -n "${FAKE_CB_EXIT:-}" ] && { echo "claim-branch: held" >&2; exit "$FAKE_CB_EXIT"; }
 case "$1" in
-  --release) [ -f "$FAKE_GH_DIR/keep" ] && exit 3; git -C "$FAKE_ORIGIN" branch -qD "$3" 2>/dev/null; echo released ;;
+  --release) [ -f "$FAKE_GH_DIR/keep" ] && { echo "claim-branch: could not take back X" >&2; exit 3; }; git -C "$FAKE_ORIGIN" branch -qD "$3" 2>/dev/null; echo released ;;
   --resume) echo "CLAIM_HOURS=${CLAIM_HOURS:-12} cwd=$PWD" >> "$FAKE_GH_DIR/cb.log"   # claim-branch refuses a claim commit younger than CLAIM_HOURS
             [ -f "$FAKE_GH_DIR/tip_age" ] && [ "$(cat "$FAKE_GH_DIR/tip_age")" -lt "${CLAIM_HOURS:-12}" ] && { echo "claim-branch: claimed $(cat "$FAKE_GH_DIR/tip_age")h ago, someone holds the task" >&2; exit 3; }
             echo "noise line"; echo 2222222222222222222222222222222222222222 ;;
@@ -584,7 +584,7 @@ class Behaviour(Sandbox):
         snap = sh("git", "commit-tree", tree, "-p", "HEAD", "-m", "wip: x", cwd=wt)
         sh("git", "push", "-q", "origin", f"{snap}:refs/wip/feat/t101-thing", cwd=wt)
         writef(os.path.join(self.fake, "keep"), "")
-        r = self.tracker("release", "T-101", cwd=wt)
+        r = self.released = self.tracker("release", "T-101", cwd=wt)
         self.assertEqual(r.returncode, 0, r.stderr)
         return wt, tip
 
@@ -598,6 +598,24 @@ class Behaviour(Sandbox):
         self.assertEqual(sh("git", "rev-parse", "HEAD", cwd=wt), tip)
         self.assertEqual(self.wip_ref(), "")
         self.assertIn("NEXT LEFTOVER T-101", self.tracker("next").stdout)
+
+    def test_201d_the_worktree_is_freed_while_the_row_is_still_held(self):
+        # review of #168: cleaning up after the row was given up let the next holder claim the same worktree meanwhile
+        real = subprocess.run(["which", "git"], capture_output=True, text=True, check=True).stdout.strip()
+        wrap = os.path.join(self.bin, "git")
+        writef(wrap, f'''#!/usr/bin/env bash
+case "$*" in *" reset -q --keep "*) cp "$FAKE_GH_DIR/tracker.csv" "$FAKE_GH_DIR/at-reset.csv" ;; esac
+exec {real} "$@"
+''')
+        os.chmod(wrap, 0o755)
+        self.kept_release()
+        at = next(csv.DictReader(io.StringIO(readf(os.path.join(self.fake, "at-reset.csv")), newline="")))
+        self.assertNotEqual(at["Holder"], "")
+        self.assertEqual(self.rows()["T-101"]["Holder"], "")
+
+    def test_201e_release_passes_on_what_claim_branch_could_not_do(self):
+        self.kept_release()
+        self.assertIn("could not take back X", self.released.stderr)
 
     def test_201b_kept_release_keeps_unpushed_work(self):
         wt, tip = self.kept_release(subject="feat: work", change=True)

@@ -51,13 +51,23 @@ if [ $release = 1 ]; then
     # the row is already a holderless leftover: `next` names it first and `claim` refuses it (2026-12-18: T-177, the
     # project queue stuck). Give that one commit back: move the branch to its parent, only while the tip is still it:
     # beforeOid makes GitHub refuse when a push landed after we read the tip (the REST ref update has no such check).
-    # inside the `if`: a failed lookup skips the rewind instead of tripping set -e (exit 1 is not "kept" to tracker release)
-    if IFS=$'\t' read -r np parent ctree < <(api "git/commits/$tip" --jq '[(.parents|length), .parents[0].sha, .tree.sha]|@tsv') &&
-       [ "$np" = 1 ] && [ "$(api "git/commits/$parent" --jq .tree.sha)" = "$ctree" ]; then
-      if rid=$(gh api "repos/$repo" --jq .node_id) && gh api graphql -f 'query=mutation($repo:ID!,$ref:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){
+    # Every lookup is inside an `if`: a failed one says so and skips the rewind, set -e must not turn it into exit 1.
+    if ! { IFS=$'\t' read -r np parent ctree < <(api "git/commits/$tip" --jq '[(.parents|length), .parents[0].sha, .tree.sha]|@tsv') &&
+           ptree=$(api "git/commits/$parent" --jq .tree.sha) &&
+           prbase=$(gh pr list -R "$repo" --head "$branch" --state all --json baseRefName --jq '.[0].baseRefName') &&
+           ahead=$(api "compare/$prbase...$parent" --jq .ahead_by) && rid=$(gh api "repos/$repo" --jq .node_id); }; then
+      echo "claim-branch: could not look up the claim commit on $branch, it stays the tip and holds the branch" >&2
+    elif [ "$ahead" = 0 ]; then   # GitHub closes a PR whose head is moved back onto its base
+      echo "claim-branch: the PR of $branch holds only the claim commit, it stays the tip" >&2
+    elif [ "$np" = 1 ] && [ "$ptree" = "$ctree" ]; then
+      took=0
+      for try in 1 2 3; do   # safe to repeat: beforeOid refuses once the tip has moved
+        gh api graphql -f 'query=mutation($repo:ID!,$ref:GitRefname!,$before:GitObjectID!,$after:GitObjectID!){
            updateRefs(input:{repositoryId:$repo,refUpdates:[{name:$ref,beforeOid:$before,afterOid:$after,force:true}]}){clientMutationId}}' \
-           -f "repo=$rid" -f "ref=refs/heads/$branch" -f "before=$tip" -f "after=$parent" >/dev/null; then
-        echo "claim-branch: took back the claim commit on $branch" >&2
+           -f "repo=$rid" -f "ref=refs/heads/$branch" -f "before=$tip" -f "after=$parent" >/dev/null && { took=1; break; }
+        [ $try = 3 ] || sleep 1
+      done
+      if [ $took = 1 ]; then echo "claim-branch: took back the claim commit on $branch" >&2
       else echo "claim-branch: could not take back the claim commit on $branch (it moved, or the call failed)" >&2; fi
     fi
     echo "claim-branch: $branch has a PR, not released" >&2; exit 3
