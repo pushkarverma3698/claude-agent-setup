@@ -267,6 +267,221 @@ class Ledger(unittest.TestCase):
         self.assertIn("survived", p.stdout)
         self.assertIn("run ledger not written", p.stdout)
 
+    def test_add_step_fields_and_validation(self):
+        self.runs("add", "--project", "repo-a", "--task", "T-220", "--harness", "claude", "--step", "build", "--model", "claude-sonnet-4-5",
+                  "--effort", "high", "--round", "1", "--risk", "normal", "--size", "small", "--verdict", "pass",
+                  "--seconds", "42.5", "--pr", "17", "--sha", "abc1234",
+                  "--tokens-in", "1000", "--tokens-out", "200", "--tokens-cached", "400")
+        (row,) = self.rows()
+        self.assertEqual(row["task"], "T-220")
+        self.assertEqual(row["harness"], "claude")
+        self.assertEqual(row["step"], "build")
+        self.assertEqual(row["model"], "claude-sonnet-4-5")
+        self.assertEqual(row["effort"], "high")
+        self.assertEqual(row["round"], 1)
+        self.assertEqual(row["risk"], "normal")
+        self.assertEqual(row["size"], "small")
+        self.assertEqual(row["verdict"], "pass")
+        self.assertEqual(row["seconds"], 42.5)
+        self.assertEqual(row["pr"], 17)
+        self.assertEqual(row["sha"], "abc1234")
+        self.assertEqual(row["tokens_in"], 1000)
+        self.assertEqual(row["tokens_out"], 200)
+        self.assertEqual(row["tokens_cached"], 400)
+        self.assertEqual(row["end"], row["start"])
+        self.assertIsNone(row["result"])
+
+        ledger = self.t / "runs.jsonl"
+        before = ledger.read_text()
+        bad_cases = [
+            ("add", "--step", "invalid"),
+            ("add", "--step", "build", "--round", "0"),
+            ("add", "--step", "build", "--round", "100"),
+            ("add", "--step", "build", "--round", "two"),
+            ("add", "--step", "build", "--risk", "extreme"),
+            ("add", "--step", "build", "--size", "huge"),
+            ("add", "--step", "build", "--verdict", "maybe"),
+            ("add", "--step", "build", "--seconds", "-1"),
+            ("add", "--step", "build", "--seconds", "nan"),
+            ("add", "--step", "build", "--task", "not-a-task"),
+            ("add", "--step", "build", "--sha", "nothex!"),
+            ("add", "--step", "build", "--pr", "0"),
+            ("add", "--step", "build", "--tokens-in", "-1"),
+            ("add", "--step", "build", "--tokens-out", "abc"),
+            ("add", "--step", "build", "--tokens-cached", "-10"),
+            ("add", "--routine", "proj"),  # missing --project/--result without --step
+        ]
+        for args in bad_cases:
+            with self.subTest(args=args):
+                p = subprocess.run([str(RUNS), *args], env=self.env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 2, f"expected exit 2 for {args}, got {p.returncode}: {p.stderr}")
+                self.assertEqual(ledger.read_text(), before)
+
+    def test_old_lines_parse_and_step_lines_leave_old_outputs_byte_identical(self):
+        legacy = [
+            {"run": "o1", "start": iso(60), "end": iso(50), "routine": "alpha", "project": "repo-a",
+             "tasks": ["T-1"], "account": "main", "model": "opus", "tokens_in": 1000, "tokens_out": 50,
+             "result": "merged", "prs": ["https://github.com/o/r/pull/1"], "why": None},
+            {"run": "o2", "start": iso(30), "end": None, "routine": "beta", "project": "repo-b",
+             "tasks": [], "account": "alt", "model": "sonnet", "tokens_in": None, "tokens_out": None,
+             "result": None, "prs": [], "why": "working"},
+        ]
+        (self.t / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in legacy))
+        t1 = self.runs("--since", "7d")
+        t2 = self.runs("--since", "7d", "--by", "account")
+        w1 = self.runs("where")
+        self.assertEqual(t1, (
+            "project  result   runs  tokens_in  tokens_out\n"
+            "repo-a   merged   1     1000       50\n"
+            "repo-b   running  1     0          0\n"
+        ))
+
+        self.runs("add", "--routine", "alpha", "--project", "repo-a", "--account", "main",
+                  "--harness", "claude", "--model", "claude-sonnet-4-5", "--task", "T-10",
+                  "--step", "build", "--round", "1", "--verdict", "pass", "--seconds", "30",
+                  "--tokens-in", "5000", "--tokens-out", "400")
+        self.runs("fault", "--project", "repo-a", "--task", "T-10", "--why", "broken test")
+
+        self.assertEqual(self.runs("--since", "7d"), t1)
+        self.assertEqual(self.runs("--since", "7d", "--by", "account"), t2)
+        self.assertEqual(self.runs("where"), w1)
+        self.runs("close", "--final")
+        rows = self.rows()
+        step_row = [r for r in rows if r.get("step") == "build"][0]
+        fault_row = [r for r in rows if r.get("found_after") == "T-10"][0]
+        self.assertIsNone(step_row["result"])
+        self.assertIsNotNone(step_row["end"])
+        self.assertIsNone(fault_row["result"])
+        self.assertIsNotNone(fault_row["end"])
+
+    def test_fault_charges_latest_build_and_review(self):
+        p = subprocess.run([str(RUNS), "fault", "--project", "repo-a", "--task", "T-99", "--why", "missing"],
+                           env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertTrue(p.stderr.strip() or p.stdout.strip())
+        self.assertFalse((self.t / "runs.jsonl").exists())
+
+        self.runs("add", "--project", "repo-a", "--task", "T-10", "--harness", "claude", "--model", "model-a", "--step", "build", "--verdict", "pass")
+        self.runs("add", "--project", "repo-a", "--task", "T-10", "--harness", "claude", "--model", "model-b", "--step", "build", "--verdict", "pass")
+        self.runs("add", "--project", "repo-a", "--task", "T-10", "--harness", "agy", "--model", "model-r", "--step", "review", "--verdict", "pass")
+        # the same task id in another project is another task
+        self.runs("add", "--project", "repo-b", "--task", "T-10", "--harness", "agy", "--model", "other", "--step", "build", "--verdict", "pass")
+        self.runs("fault", "--project", "repo-a", "--task", "T-10", "--why", "post-merge bug")
+        fault = self.rows()[-1]
+        self.assertEqual(fault["found_after"], "T-10")
+        self.assertEqual(fault["task"], "T-10")
+        self.assertEqual(fault["built_by"], "claude/model-b")
+        self.assertEqual(fault["reviewed_by"], "agy/model-r")
+        self.assertEqual(fault["why"], "post-merge bug")
+        self.assertIsNone(fault["result"])
+
+    def test_score_empty_ledger(self):
+        out = self.runs("score")
+        self.assertEqual(len(out.strip().splitlines()), 1)
+        self.assertEqual(json.loads(self.runs("score", "--json")), [])
+
+    def test_score_two_harnesses_exact_table_and_prices(self):
+        now_ts = datetime.datetime(2026, 12, 20, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        prices = self.t / "prices.json"
+        prices.write_text(json.dumps({
+            "_comment": "test list prices",
+            "models": {
+                "model-b": {"in": 3.0, "out": 15.0, "cached": 0.3},
+                "model-r": {"in": 1.0, "out": 5.0, "cached": 0.1},
+            },
+        }))
+        env = dict(self.env, RUNS_NOW=now_ts.strftime("%Y-%m-%dT%H:%M:%SZ"), RUNS_PRICES=str(prices))
+        # Also verify the repo's real lib/prices.json exists and is valid
+        repo_prices = json.loads((RUNS.parent.parent.parent / "lib" / "prices.json").read_text())
+        self.assertIn("models", repo_prices)
+        self.assertTrue(any("list" in str(v).lower() for k, v in repo_prices.items() if k != "models"))
+
+        def ts(days_ago):
+            return (now_ts - datetime.timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        fixture = [
+            # T-1: round 1 build + round 1 gate pass + round 1 review pass + release pass => first-time pass!
+            # model-b cost: (50k*3 + 50k*0.3 + 10k*15)/1e6 = (0.15 + 0.015 + 0.15) = 0.3150
+            {"run": "s1", "start": ts(2), "end": ts(2), "task": "T-1", "harness": "claude", "model": "model-b",
+             "step": "build", "round": 1, "verdict": "pass", "seconds": 100, "pr": 101,
+             "tokens_in": 100000, "tokens_out": 10000, "tokens_cached": 50000, "result": None},
+            {"run": "s2", "start": ts(2), "end": ts(2), "task": "T-1", "harness": "claude", "model": "model-b",
+             "step": "gate", "round": 1, "verdict": "pass", "seconds": 20, "pr": 101, "result": None},
+            # model-r cost: (100k*1 + 0 + 10k*5)/1e6 = 0.1500
+            {"run": "s3", "start": ts(2), "end": ts(2), "task": "T-1", "harness": "agy", "model": "model-r",
+             "step": "review", "round": 1, "verdict": "pass", "seconds": 40, "pr": 101,
+             "tokens_in": 100000, "tokens_out": 10000, "tokens_cached": 0, "result": None},
+            {"run": "s4", "start": ts(2), "end": ts(2), "task": "T-1", "harness": "claude", "model": "model-b",
+             "step": "release", "round": 1, "verdict": "pass", "seconds": 10, "pr": 101, "result": None},
+            # T-2: round 1 build + round 1 gate fail + round 2 build + round 1 review pass + release pass => send-back!
+            # T-2 model-b build cost: (100k*3 + 0 + 0)/1e6 = 0.3000 + 0.3000 = 0.6000; across 2 merged PRs => (0.315+0.600)/2 = 0.4575
+            {"run": "s5", "start": ts(1), "end": ts(1), "task": "T-2", "harness": "claude", "model": "model-b",
+             "step": "build", "round": 1, "verdict": "pass", "seconds": 200, "pr": 102,
+             "tokens_in": 100000, "tokens_out": 0, "tokens_cached": 0, "result": None},
+            {"run": "s6", "start": ts(1), "end": ts(1), "task": "T-2", "harness": "claude", "model": "model-b",
+             "step": "gate", "round": 1, "verdict": "fail", "seconds": 30, "pr": 102, "result": None},
+            {"run": "s7", "start": ts(1), "end": ts(1), "task": "T-2", "harness": "claude", "model": "model-b",
+             "step": "build", "round": 2, "verdict": "pass", "seconds": 150, "pr": 102,
+             "tokens_in": 100000, "tokens_out": 0, "tokens_cached": 0, "result": None},
+            {"run": "s8", "start": ts(1), "end": ts(1), "task": "T-2", "harness": "agy", "model": "model-r",
+             "step": "review", "round": 1, "verdict": "pass", "seconds": 60, "pr": 102,
+             "tokens_in": 50000, "tokens_out": 0, "tokens_cached": 0, "result": None},
+            {"run": "s9", "start": ts(1), "end": ts(1), "task": "T-2", "harness": "claude", "model": "model-b",
+             "step": "release", "round": 1, "verdict": "pass", "seconds": 10, "pr": 102, "result": None},
+            # T-3: unknown model => cost per merged PR must be "-", never 0
+            {"run": "s10", "start": ts(1), "end": ts(1), "task": "T-3", "harness": "agy", "model": "mystery-m",
+             "step": "build", "round": 1, "verdict": "pass", "seconds": 60, "pr": 103,
+             "tokens_in": 50000, "tokens_out": 5000, "tokens_cached": 0, "result": None},
+            {"run": "s11", "start": ts(1), "end": ts(1), "task": "T-3", "harness": "agy", "model": "mystery-m",
+             "step": "release", "round": 1, "verdict": "pass", "seconds": 10, "pr": 103, "result": None},
+            # Fault on T-2 charges claude/model-b (build) and agy/model-r (review)
+            {"run": "f1", "start": ts(0.5), "end": ts(0.5), "task": "T-2", "found_after": "T-2",
+             "built_by": "claude/model-b", "reviewed_by": "agy/model-r", "why": "regression", "result": None},
+            # Previous week row (must not appear in --since 7d, must appear in --since 7d --before 7d)
+            {"run": "p1", "start": ts(10), "end": ts(10), "task": "T-0", "harness": "claude", "model": "model-b",
+             "step": "build", "round": 2, "verdict": "pass", "seconds": 90, "pr": 100, "result": None},
+        ]
+        (self.t / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in fixture))
+
+        p = subprocess.run([str(RUNS), "score", "--since", "7d"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        expected = (
+            "harness/model   step     runs  first_time_pass  send_backs  faults  median_s  cost_per_pr\n"
+            "agy/model-r     review   2     -                0           1       50        $0.1000\n"
+            "agy/mystery-m   build    1     0                0           0       60        -\n"
+            "agy/mystery-m   release  1     -                0           0       10        -\n"
+            "claude/model-b  build    3     1                1           1       150       $0.4575\n"
+            "claude/model-b  gate     2     -                0           0       25        -\n"
+            "claude/model-b  release  2     -                0           0       10        -\n"
+        )
+        self.assertEqual(p.stdout, expected)
+
+        pj = subprocess.run([str(RUNS), "score", "--since", "7d", "--before", "7d", "--json"],
+                            env=env, capture_output=True, text=True)
+        self.assertEqual(pj.returncode, 0, pj.stderr)
+        prev = json.loads(pj.stdout)
+        self.assertEqual(len(prev), 1)
+        self.assertEqual((prev[0]["harness"], prev[0]["model"], prev[0]["step"], prev[0]["send_backs"]),
+                         ("claude", "model-b", "build", 1))
+
+    def test_step_and_fault_lines_ignored_by_routine_dispatch(self):
+        # Load routine-dispatch module helpers and prove step/fault lines are ignored
+        import importlib.machinery
+        import importlib.util
+        dp = RUNS.parent / "routine-dispatch"
+        loader = importlib.machinery.SourceFileLoader("routine_dispatch_mod", str(dp))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        step_row = {"run": "s1", "start": iso(1), "end": iso(1), "routine": "proj", "project": "repo",
+                    "account": "alt", "model": "claude-sonnet-4-5", "step": "build", "verdict": "fail",
+                    "tasks": [], "result": None}
+        fault_row = {"run": "f1", "start": iso(1), "end": iso(1), "routine": None, "project": "repo",
+                     "account": None, "model": None, "task": "T-1", "found_after": "T-1",
+                     "built_by": "claude/sonnet", "tasks": [], "result": None}
+        self.assertEqual(mod.live_runs([step_row, fault_row]), [])
+        self.assertEqual(mod.account_blocked("alt", [step_row, fault_row], interactive=False), "")
+
 
 if __name__ == "__main__":
     unittest.main()

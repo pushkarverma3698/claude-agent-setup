@@ -20,12 +20,19 @@ if [ $dry = 0 ]; then
   docker image prune -f >/dev/null 2>&1 || true
 fi
 # Worktrees (2026-10-27): the routines' fixed-path ones (~/work/wt/*) and any session's own
-# (~/work/*/.claude/worktrees/*). Removed when older than 2 days and `worktree-holds --clean` says nothing in
+# (~/work/*/.claude/worktrees/*). Removed when idle for WT_IDLE_HOURS (T-72: 12, was 2 days) and `worktree-holds --clean` says nothing in
 # them exists only on this disk (clean, every commit on a remote branch or in a PR head: a squash-merged
-# builder worktree counts, 2026-10-29). Dirty, locked or unpushed ones stay.
+# builder worktree counts, 2026-10-29). Dirty, locked or unpushed ones stay. Idle = no file outside node_modules and
+# .git changed, and no process works in it.
+idle_wt() { # idle_wt <worktree>
+  local w=$1 new pid
+  new=$(find "$w" \( -name node_modules -o -name .git \) -prune -o -mmin "-$(( ${WT_IDLE_HOURS:-12} * 60 ))" -print 2>/dev/null | head -1)
+  [ -z "$new" ] || return 1
+  for pid in "${PROC_DIR:-/proc}"/[0-9]*/cwd; do case "$(readlink "$pid" 2>/dev/null)/" in "$w"/*) return 1;; esac; done
+}
 safe_wt() { # safe_wt <worktree>
   local w=$1
-  [ -d "$w" ] && [ -n "$(find "$w" -maxdepth 0 -mtime +2)" ] || return 1
+  [ -d "$w" ] && idle_wt "$w" || return 1
   sudo -H -u claude-agent /usr/local/bin/worktree-holds --clean "$w" >/dev/null 2>&1
 }
 for wt in /home/claude-agent/work/wt/* /home/claude-agent/work/*/.claude/worktrees/*; do
@@ -35,6 +42,19 @@ for wt in /home/claude-agent/work/wt/* /home/claude-agent/work/*/.claude/worktre
   $A git -C "${c%/.git}" worktree remove "$wt" >/dev/null 2>&1 && echo "removed worktree $wt"
   $A git -C "${c%/.git}" worktree prune >/dev/null 2>&1
 done
+# Regenerable downloads (T-72), only above DISK_HIGH percent: npx, uv, pip and selenium caches, and playwright browsers
+# no process runs. They come back on the next use. Never docker volumes, databases or backups.
+disk_pct() { df --output=pcent / | tail -1 | tr -dc 0-9; }
+cache_clean() { # cache_clean <home>
+  local h=$1 d
+  for d in "$h/.npm/_npx" "$h/.cache/uv" "$h/.cache/pip" "$h/.cache/selenium" "$h"/.cache/ms-playwright/*-*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    grep -lqsF "$d/" "${PROC_DIR:-/proc}"/[0-9]*/maps "${PROC_DIR:-/proc}"/[0-9]*/cmdline && continue
+    case "$d" in *ms-playwright*) [ -n "$(find "$d" -maxdepth 0 -mtime +30)" ] || continue;; esac
+    if [ $dry = 1 ]; then echo "would remove cache $d ($(du -sm "$d" | cut -f1)M)"; else rm -r -- "$d" && echo "removed cache $d"; fi
+  done
+}
+if [ "$(disk_pct)" -gt "${DISK_HIGH:-80}" ]; then cache_clean /home/claude-agent; fi
 # PR review checkouts: everything but the names in REVIEW_KEEP (space separated), once older than 2 days.
 for d in /opt/review/*; do
   [ -d "$d" ] || continue
