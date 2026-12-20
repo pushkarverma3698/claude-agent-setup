@@ -104,6 +104,12 @@ def run_cmd_payload(cmd, cwd=WS):
     return {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd, "Cwd": cwd}}}
 
 
+# 0. The sandbox escape: agy retries a refused command with BypassSandbox=true
+for v, want in ((True, "deny"), ("true", "deny"), (1, "deny"), (False, "allow"), (None, "allow")):
+    p = run_cmd_payload("python3 --version")
+    p["toolCall"]["args"]["BypassSandbox"] = v
+    expect(want, p, f"BypassSandbox={v!r} -> {want}", reason_sub="sandbox" if want == "deny" else None)
+
 # ---------------------------------------------------------------------------
 # 1. Replay test-guard-bash.sh cases through agy-guard
 # ---------------------------------------------------------------------------

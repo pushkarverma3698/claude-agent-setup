@@ -570,6 +570,11 @@ def main():
         deny("agy-guard: missing or invalid toolCall.name")
 
     args = tc.get("args")
+    # agy re-runs a command outside its sandbox when the sandbox refuses it, without asking if the
+    # command is on the allow list. No setting turns that off, so the escape is refused here.
+    for k, v in (args.items() if isinstance(args, dict) else ()):
+        if re.search(r"bypass.?sandbox", k, re.I) and v not in (False, None, "", "false", "False", 0):
+            deny("agy-guard: running outside the sandbox is refused. Do not retry; finish without it and say what could not run")
     shape = tool_shape(name, args)
     if shape is None:
         allow()

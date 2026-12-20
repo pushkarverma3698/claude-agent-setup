@@ -12,6 +12,8 @@
     "~/.gemini/**/*oauth*",
     "~/.gemini/**/*token*",
     "~/.gemini/**/*secret*",
+    "~/.gemini/config/hooks.json",
+    "~/.claude/hooks/agy-guard*",
     "/opt/prod/**"
   ],
   "deny_commands": [
