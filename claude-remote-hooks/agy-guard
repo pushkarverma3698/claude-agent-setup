@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""PreToolUse translator for Antigravity (agy): runs Claude Code's shared guards beside itself
+(guard-bash.sh and token-guard.py --pr-only), plus secret/production path rules from agy-guard.json
+and workspace-bounded rm -r / main-master push / force-push guards.
+
+Reads agy's stdin JSON {toolCall: {name, args}}, prints {"decision":"allow"} or
+{"decision":"deny","reason":"..."} (max 600 chars) on stdout, and always exits 0.
+Fails closed on bad input, unknown shape of a known tool, missing/broken config or guards, or timeout.
+"""
+import fnmatch
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HOOK_DIR, "agy-guard.json")
+GUARD_BASH = os.path.join(HOOK_DIR, "guard-bash.sh")
+TOKEN_GUARD = os.path.join(HOOK_DIR, "token-guard.py")
+TOKEN_GUARD_FLAGS = ["--pr-only"]
+DEFAULT_TIMEOUT = 8
+MAX_REASON = 600
+
+KNOWN_TOOLS = {
+    "run_command": ("Bash", "CommandLine", "command"),
+    "view_file": ("Read", "AbsolutePath", "file_path"),
+    "write_to_file": ("Write", "TargetFile", "file_path"),
+    "replace_file_content": ("Edit", "TargetFile", "file_path"),
+    "multi_replace_file_content": ("Edit", "TargetFile", "file_path"),
+    "grep_search": ("Grep", "SearchPath", "path"),
+}
+# agy 1.6.1 sends read_file, edit_file ... with a `Path` argument, its documents still say view_file with AbsolutePath
+# (seen in a live run 2026-12-20: a guard that knew only the documented names let .env be read). So any tool with a path-like
+# argument is a file tool, whatever its name.
+PATH_ARG = re.compile(r"path|file$|dir$|directory|folder", re.I)
+
+
+def tool_shape(name, args):
+    """(claude tool, agy argument, claude argument) for a call, or None when it is neither a command nor a file tool."""
+    if isinstance(args, dict):
+        if "CommandLine" in args:
+            return KNOWN_TOOLS["run_command"]
+        known = KNOWN_TOOLS.get(name)
+        if known and known[1] in args:
+            return known
+        key = next((k for k in args if PATH_ARG.search(k) and isinstance(args[k], str) and args[k]), None)
+        if key:
+            kind = ("Write" if re.search(r"write|create", name) else "Edit" if re.search(r"edit|replace|delete|move", name) else
+                    "Grep" if re.search(r"grep|search", name) else "Read")
+            return kind, key, "path" if kind == "Grep" else "file_path"
+    return KNOWN_TOOLS.get(name)
+
+SHELLS = {"bash", "sh", "zsh", "dash"}
+RM_BINS = {"rm", "/bin/rm", "/usr/bin/rm"}
+FEEDERS = {"xargs", "-exec", "-execdir", "-ok", "-okdir"}
+WRAPPERS = {"command", "env", "timeout", "nice", "time", "nohup", "sudo"}
+SEP = set("();<>|&\n")
+HEREDOC = re.compile(r"(?<!<)<<(?!<)-?[ \t]*(['\"]?)(\w+)\1[^\n]*\n(.*?)(?:^[ \t]*\2[ \t]*$|\Z)", re.S | re.M)
+
+
+def allow():
+    sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
+    sys.exit(0)
+
+
+def deny(reason):
+    msg = (reason or "blocked by agy-guard").strip()
+    if len(msg) > MAX_REASON:
+        msg = msg[:MAX_REASON]
+    sys.stdout.write(json.dumps({"decision": "deny", "reason": msg}) + "\n")
+    sys.exit(0)
+
+
+def get_timeout():
+    raw = os.environ.get("AGY_GUARD_TIMEOUT")
+    if raw is None or raw == "":
+        return float(DEFAULT_TIMEOUT)
+    try:
+        val = float(raw)
+        if val <= 0:
+            raise ValueError("must be > 0")
+        return val
+    except ValueError:
+        deny(f"agy-guard: invalid AGY_GUARD_TIMEOUT={raw!r}")
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except Exception as e:
+        deny(f"agy-guard: cannot load {os.path.basename(CONFIG_PATH)}: {e}")
+    if not isinstance(cfg, dict):
+        deny("agy-guard: agy-guard.json must be a JSON object")
+    deny_paths = cfg.get("deny_paths")
+    deny_commands = cfg.get("deny_commands")
+    if not isinstance(deny_paths, list) or not all(isinstance(p, str) for p in deny_paths):
+        deny("agy-guard: agy-guard.json deny_paths must be a list of strings")
+    if not isinstance(deny_commands, list) or not all(isinstance(c, str) for c in deny_commands):
+        deny("agy-guard: agy-guard.json deny_commands must be a list of strings")
+    compiled_cmds = []
+    for pat in deny_commands:
+        try:
+            compiled_cmds.append((pat, re.compile(pat)))
+        except re.error as e:
+            deny(f"agy-guard: invalid regex in deny_commands ({pat!r}): {e}")
+    return deny_paths, compiled_cmds
+
+
+def glob_to_regex(pat):
+    """Convert a path glob supporting ** (zero or more path components), *, ?, [...] to a fullmatch regex."""
+    i, n = 0, len(pat)
+    out = ["^"]
+    while i < n:
+        if pat[i:i + 3] == "/**/":
+            out.append("(?:/.+/|/)")
+            i += 4
+        elif pat[i:i + 3] == "/**" and i + 3 == n:
+            out.append("(?:/.*)?")
+            i += 3
+        elif pat[i:i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif pat[i] == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape(pat[i]))
+                i += 1
+            else:
+                inner = pat[i + 1:j]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                out.append("[" + inner + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(pat[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def expand_home(s, home):
+    if s == "~":
+        return home
+    if s.startswith("~/"):
+        return home + s[1:]
+    s = s.replace("${HOME}", home).replace("$HOME", home)
+    return s
+
+
+def compile_path_rules(patterns, home):
+    allows, denies = [], []
+    for raw in patterns:
+        is_allow = raw.startswith("!")
+        pat = raw[1:] if is_allow else raw
+        target = allows if is_allow else denies
+        if "/" not in pat and not pat.startswith("~"):
+            target.append(("base", pat, None))
+        else:
+            exp = os.path.normpath(expand_home(pat, home))
+            has_glob = any(c in exp for c in "*?[")
+            if has_glob:
+                target.append(("glob", raw, glob_to_regex(exp)))
+                # Also match against realpath of home in case HOME is a symlink (e.g. macOS /var -> /private/var)
+                real_home = os.path.realpath(home)
+                if real_home != home and pat.startswith("~/"):
+                    exp_real = os.path.normpath(expand_home(pat, real_home))
+                    target.append(("glob", raw, glob_to_regex(exp_real)))
+            else:
+                target.append(("prefix", raw, exp))
+                real_exp = os.path.realpath(exp)
+                if real_exp != exp:
+                    target.append(("prefix", raw, real_exp))
+    return allows, denies
+
+
+def _matches_rule(kind, pat, compiled, candidates, basenames):
+    if kind == "base":
+        return any(fnmatch.fnmatchcase(b, pat) for b in basenames)
+    if kind == "glob":
+        return any(compiled.match(c) for c in candidates)
+    if kind == "prefix":
+        return any(c == compiled or c.startswith(compiled + "/") for c in candidates)
+    return False
+
+
+def check_path(raw_path, cwd, allows, denies, home):
+    """Return matched deny pattern if raw_path is denied, else None."""
+    if not raw_path:
+        return None
+    exp = expand_home(raw_path, home)
+    cands = set()
+    cands.add(os.path.normpath(exp))
+    if not os.path.isabs(exp) and cwd:
+        joined = os.path.normpath(os.path.join(cwd, exp))
+        cands.add(joined)
+        cands.add(os.path.realpath(joined))
+    elif os.path.isabs(exp):
+        cands.add(os.path.realpath(exp))
+    basenames = {os.path.basename(c.rstrip("/")) for c in cands if c.rstrip("/")}
+
+    for kind, pat, compiled in allows:
+        if _matches_rule(kind, pat, compiled, cands, basenames):
+            return None
+    for kind, pat, compiled in denies:
+        if _matches_rule(kind, pat, compiled, cands, basenames):
+            return pat
+    return None
+
+
+def shell_tokens(cmd):
+    cleaned = HEREDOC.sub(lambda m: m.group(0)[:m.start(3) - m.start(0)], cmd.replace("$$", "1"))
+    lex = shlex.shlex(cleaned, posix=True, punctuation_chars="();<>|&")
+    lex.whitespace_split = True
+    lex.whitespace = " \t\r"
+    lex.commenters = ""
+    lex.wordchars += "\n"
+    out = []
+    try:
+        for t in lex:
+            out.extend(x for x in re.split(r"(\n)", t) if x)
+    except ValueError:
+        return None
+    return out
+
+
+def shell_segments(toks):
+    seg, skip, op = [], False, ""
+    for t in toks:
+        if set(t) <= SEP:
+            if ("<" in t or ">" in t) and not (set(t) & set("()")):
+                if seg and seg[-1].isdigit():
+                    seg.pop()
+                skip = True
+                continue
+            if seg:
+                yield op, seg
+            seg, op = [], t
+            if "(" in t or ")" in t:
+                yield t, []
+            continue
+        if skip:
+            skip = False
+            continue
+        seg.append(t)
+    if seg:
+        yield op, seg
+
+
+def extract_shell_path_candidates(cmd):
+    """Extract plausible path tokens from shell command text (including inside quotes, redirects, assignments)."""
+    out = []
+    for raw in re.split(r"""[\s'"();|&<>,`]+""", cmd):
+        if not raw:
+            continue
+        out.append(raw)
+        if "=" in raw:
+            _, rhs = raw.split("=", 1)
+            if rhs:
+                out.append(rhs)
+        if ":" in raw and not raw.startswith(("http://", "https://")):
+            for part in raw.split(":"):
+                if part:
+                    out.append(part)
+    return out
+
+
+def check_shell_paths(cmd, cwd, allows, denies, home):
+    # Track cd across segments so `cd ~/.ssh && cat id_rsa` resolves relative names against ~/.ssh
+    toks = shell_tokens(cmd)
+    if toks is not None:
+        here = cwd
+        stack = []
+        for op, seg in shell_segments(toks):
+            if "(" in op and not seg:
+                stack.append(here)
+                continue
+            if ")" in op and not seg:
+                here = stack.pop() if stack else cwd
+                continue
+            base = os.path.basename(seg[0])
+            if base in ("cd", "pushd"):
+                d = seg[1] if len(seg) > 1 else home
+                d_exp = expand_home(d, home)
+                if "$" not in d_exp and d_exp != "-":
+                    here = d_exp if os.path.isabs(d_exp) else os.path.normpath(os.path.join(here or cwd, d_exp))
+                for arg in seg[1:]:
+                    hit = check_path(arg, cwd, allows, denies, home)
+                    if hit:
+                        deny(f"agy-guard: access to protected path ({hit}) is refused")
+                continue
+            for tok in seg:
+                for cand in extract_shell_path_candidates(tok):
+                    hit = check_path(cand, here or cwd, allows, denies, home)
+                    if hit:
+                        deny(f"agy-guard: access to protected path ({hit}) is refused")
+    # Also scan raw command string to catch redirects (<.env, >.env) and unparsed/quoted snippets
+    for cand in extract_shell_path_candidates(cmd):
+        hit = check_path(cand, cwd, allows, denies, home)
+        if hit:
+            deny(f"agy-guard: access to protected path ({hit}) is refused")
+
+
+def check_shell_commands(cmd, compiled_cmds):
+    for pat, rx in compiled_cmds:
+        if rx.search(cmd):
+            deny(f"agy-guard: command matched deny_commands rule ({pat})")
+
+
+def _strip_wrappers(seg):
+    """Return slice of seg starting at the real command after env assignments and common wrappers."""
+    i = 0
+    n = len(seg)
+    while i < n:
+        t = seg[i]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            i += 1
+            continue
+        base = os.path.basename(t.lstrip("\\"))
+        if base in WRAPPERS:
+            i += 1
+            while i < n and seg[i].startswith("-"):
+                i += 1
+            if base == "timeout" and i < n and re.match(r"^\d", seg[i]):
+                i += 1
+            if base == "nice" and i < n and re.match(r"^-?\d+$", seg[i]):
+                i += 1
+            continue
+        break
+    return seg[i:]
+
+
+def _rm_recursive(args):
+    rec = False
+    nopreserve = False
+    for a in args:
+        if a == "--":
+            break
+        if a == "--recursive":
+            rec = True
+        elif a == "--no-preserve-root":
+            return True, True
+        elif re.match(r"^-[A-Za-z]+$", a) and ("r" in a or "R" in a):
+            rec = True
+    return rec, nopreserve
+
+
+def check_rm_outside_cwd(cmd, cwd, home, depth=0):
+    if "rm" not in cmd:
+        return
+    toks = shell_tokens(cmd)
+    if toks is None:   # unbalanced quotes: the shape of the command is unknown, so a recursive rm in it is refused
+        if re.search(r"\brm\s+(?:-\S+\s+)*-{1,2}(?:recursive|[A-Za-z]*[rR])", cmd):
+            deny("agy-guard: recursive rm in a command that cannot be parsed is refused")
+        return
+    ws_real = os.path.realpath(cwd) if cwd else ""
+    here, stack, prev_cd = cwd, [], False
+    for op, seg in shell_segments(toks):
+        if "(" in op and not seg:
+            stack.append(here)
+            continue
+        if ")" in op and not seg:
+            here = stack.pop() if stack else None
+            continue
+        if prev_cd and op == "||":
+            here = None
+        base = os.path.basename(seg[0].lstrip("\\"))
+        prev_cd = base in ("cd", "pushd")
+        if prev_cd:
+            d = seg[1] if len(seg) > 1 else home
+            d_exp = expand_home(d, home)
+            here = None if ("$" in d_exp or d_exp == "-" or (here is None and not os.path.isabs(d_exp))) else (
+                d_exp if os.path.isabs(d_exp) else os.path.normpath(os.path.join(here, d_exp))
+            )
+            continue
+        if base in SHELLS and "-c" in seg and depth < 3:
+            k = seg.index("-c")
+            if k + 1 < len(seg):
+                check_rm_outside_cwd(seg[k + 1], here or cwd, home, depth + 1)
+            continue
+        rm_idx = None
+        for k, t in enumerate(seg):
+            if t.lstrip("\\") in RM_BINS:
+                rm_idx = k
+                break
+        if rm_idx is None:
+            continue
+        args = seg[rm_idx + 1:]
+        rec, nopreserve = _rm_recursive(args)
+        if not rec:
+            continue
+        if nopreserve:
+            deny("agy-guard: rm --no-preserve-root is refused")
+        if any(x in FEEDERS or os.path.basename(x) == "xargs" for x in seg[:rm_idx]):
+            deny("agy-guard: recursive rm via xargs or find -exec cannot be verified inside workspace Cwd")
+        if not ws_real:
+            deny("agy-guard: recursive rm refused because workspace Cwd is unknown")
+        seen_dd = False
+        for a in args:
+            if a == "--" and not seen_dd:
+                seen_dd = True
+                continue
+            if a.startswith("-") and not seen_dd:
+                continue
+            if any(c in a for c in "$`"):
+                deny(f"agy-guard: recursive rm on variable path {a!r} is refused")
+            a_exp = expand_home(a, home)
+            if not os.path.isabs(a_exp):
+                if here is None:
+                    deny(f"agy-guard: recursive rm on {a!r} from unknown directory is refused")
+                target = os.path.join(here, a_exp)
+            else:
+                target = a_exp
+            real_target = os.path.realpath(target)
+            if not real_target.startswith(ws_real + os.sep):
+                deny(f"agy-guard: recursive rm on {a!r} is outside workspace Cwd ({cwd})")
+
+
+GIT_GLOBAL_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+GIT_PUSH_VALUE_FLAGS = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
+
+
+def check_git_push(cmd, depth=0):
+    if "git" not in cmd or "push" not in cmd:
+        return
+    toks = shell_tokens(cmd)
+    if toks is None:
+        deny("agy-guard: git push in a command that cannot be parsed is refused")
+    for op, seg in shell_segments(toks):
+        if not seg:
+            continue
+        core = _strip_wrappers(seg)
+        if not core:
+            continue
+        base = os.path.basename(core[0].lstrip("\\"))
+        if base in SHELLS and "-c" in core and depth < 3:
+            k = core.index("-c")
+            if k + 1 < len(core):
+                check_git_push(core[k + 1], depth + 1)
+            continue
+        if base != "git":
+            continue
+        i = 1
+        while i < len(core):
+            t = core[i]
+            if t in GIT_GLOBAL_VALUE_FLAGS:
+                i += 2
+                continue
+            if t.startswith("-"):
+                i += 1
+                continue
+            break
+        if i >= len(core) or core[i] != "push":
+            continue
+        args = core[i + 1:]
+        pos = []
+        seen_dd = False
+        j = 0
+        while j < len(args):
+            a = args[j]
+            if a == "--" and not seen_dd:
+                seen_dd = True
+                j += 1
+                continue
+            if not seen_dd and a.startswith("-"):
+                if a in ("--force", "--force-with-lease", "--force-if-includes") or a.startswith("--force-with-lease="):
+                    deny(f"agy-guard: force push ({a}) is refused")
+                if re.match(r"^-[A-Za-z]*f[A-Za-z]*$", a):
+                    deny(f"agy-guard: force push ({a}) is refused")
+                if a in GIT_PUSH_VALUE_FLAGS:
+                    j += 2
+                    continue
+                j += 1
+                continue
+            pos.append(a)
+            j += 1
+        for ref in pos[1:]:
+            if ref.startswith("+"):
+                deny(f"agy-guard: force push refspec ({ref}) is refused")
+            dest = ref.split(":", 1)[-1].lstrip("+")
+            if dest.startswith("refs/heads/"):
+                dest = dest[len("refs/heads/"):]
+            if dest in ("main", "master"):
+                deny(f"agy-guard: direct push to {dest} is refused")
+
+
+def parse_stdout_deny(stdout):
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("decision") in ("deny", "block"):
+        return str(obj.get("reason") or "blocked by guard")
+    if obj.get("permissionDecision") == "deny":
+        return str(obj.get("permissionDecisionReason") or obj.get("reason") or "blocked by guard")
+    hso = obj.get("hookSpecificOutput")
+    if isinstance(hso, dict) and hso.get("permissionDecision") == "deny":
+        return str(hso.get("permissionDecisionReason") or hso.get("reason") or "blocked by guard")
+    return None
+
+
+def run_shared_guard(path, flags, claude_payload, timeout):
+    name = os.path.basename(path)
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        deny(f"agy-guard: required guard missing or not executable: {name}")
+    try:
+        r = subprocess.run(
+            [path, *flags],
+            input=claude_payload,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        deny(f"agy-guard: {name} timed out after {timeout:g}s")
+    except OSError as e:
+        deny(f"agy-guard: failed to run {name}: {e}")
+
+    if r.returncode == 2:
+        reason = r.stderr.strip() or f"{name} blocked the tool call (exit 2)"
+        deny(reason)
+    if r.returncode != 0:
+        detail = r.stderr.strip() or r.stdout.strip()
+        msg = f"agy-guard: {name} crashed with exit code {r.returncode}"
+        if detail:
+            msg += f": {detail}"
+        deny(msg)
+    json_reason = parse_stdout_deny(r.stdout)
+    if json_reason is not None:
+        deny(json_reason)
+
+
+def main():
+    raw = sys.stdin.read()
+    if not raw or not raw.strip():
+        deny("agy-guard: empty stdin")
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        deny(f"agy-guard: unreadable JSON input: {e}")
+    if not isinstance(data, dict):
+        deny("agy-guard: input must be a JSON object")
+
+    tc = data.get("toolCall")
+    if not isinstance(tc, dict):
+        deny("agy-guard: missing or invalid toolCall")
+    name = tc.get("name")
+    if not isinstance(name, str) or not name:
+        deny("agy-guard: missing or invalid toolCall.name")
+
+    args = tc.get("args")
+    shape = tool_shape(name, args)
+    if shape is None:
+        allow()
+    if not isinstance(args, dict):
+        deny(f"agy-guard: unknown shape for {name}: args must be an object")
+
+    claude_tool, agy_field, claude_field = shape
+    val = args.get(agy_field)
+    if claude_tool == "Bash":
+        if not isinstance(val, str):
+            deny(f"agy-guard: unknown shape for {name}: missing or invalid {agy_field}")
+        cwd_arg = args.get("Cwd")
+        if cwd_arg is not None and not isinstance(cwd_arg, str):
+            deny(f"agy-guard: unknown shape for {name}: invalid Cwd")
+        cwd = cwd_arg or (data.get("cwd") if isinstance(data.get("cwd"), str) else "") or os.getcwd()
+    else:
+        if not isinstance(val, str) or not val:
+            deny(f"agy-guard: unknown shape for {name}: missing or invalid {agy_field}")
+        cwd = (data.get("cwd") if isinstance(data.get("cwd"), str) else "") or os.getcwd()
+
+    timeout = get_timeout()
+    deny_paths, compiled_cmds = load_config()
+    home = os.path.expanduser("~")
+    allows, denies = compile_path_rules(deny_paths, home)
+
+    # Verify both shared guards exist beside agy-guard (fail closed on missing guard)
+    for req in (GUARD_BASH, TOKEN_GUARD):
+        if not os.path.isfile(req) or not os.access(req, os.X_OK):
+            deny(f"agy-guard: required guard missing or not executable: {os.path.basename(req)}")
+
+    claude_event = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": claude_tool,
+        "cwd": cwd,
+        "tool_input": {claude_field: val},
+    }
+    claude_payload = json.dumps(claude_event)
+
+    if claude_tool == "Bash":
+        run_shared_guard(GUARD_BASH, [], claude_payload, timeout)
+    run_shared_guard(TOKEN_GUARD, TOKEN_GUARD_FLAGS, claude_payload, timeout)
+
+    if claude_tool == "Bash":
+        check_shell_paths(val, cwd, allows, denies, home)
+        check_shell_commands(val, compiled_cmds)
+        check_rm_outside_cwd(val, cwd, home)
+        check_git_push(val)
+    else:
+        for other in [v for k, v in args.items() if PATH_ARG.search(k) and isinstance(v, str)] + [val]:
+            hit = check_path(other, cwd, allows, denies, home)
+            if hit:
+                deny(f"agy-guard: access to protected path ({hit}) is refused")
+
+    allow()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        deny(f"agy-guard: internal error: {exc}")
