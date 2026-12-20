@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Tests for routines/bin/task-doc (local temp git repos, no network).
+Usage: python3 routines/tests/test_task_doc.py"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent.parent / "bin" / "task-doc"
+
+
+def git(repo, *args):
+    return subprocess.run(
+        ["git", "-c", "user.name=tester", "-c", "user.email=tester@example.com", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def make_doc(base, **overrides):
+    fm = {
+        "task": "T-212",
+        "project": "acme-api",
+        "repo": "acme/acme-api",
+        "base": base,
+        "risk": "normal",
+        "size": "small",
+        "by": "planner",
+    }
+    fm.update(overrides.pop("fm", {}))
+    for k in overrides.pop("drop_fm", ()):
+        fm.pop(k, None)
+
+    sections = {
+        "Problem": "On 2026-12-20, 0 of 12 retries preserved the idempotency key.",
+        "Files": "- `src/app.py:process_item`\n- `src/new_guard.py` (new)",
+        "Done when": "1. Real path: POST /retry returns 200 and preserves the key on 3 consecutive calls.\n2. Duplicate key is refused with 409.",
+        "Tests": "- Failing first: `test_retry_keeps_key` fails before the fix.\n- Gate: `python3 -m unittest tests/test_app.py`",
+        "Must refuse": "- Missing or blank idempotency key returns 400.",
+        "Must not change": "- Existing `/health` response format stays identical.",
+        "Decisions": "- Keep key storage in memory for this slice (reversible).",
+        "Out of scope": "- Cross-region replication of keys.",
+    }
+    sections.update(overrides.pop("sections", {}))
+    for k in overrides.pop("drop_sections", ()):
+        sections.pop(k, None)
+
+    parts = []
+    if not overrides.pop("no_fm", False):
+        lines = ["---"] + [f"{k}: {v}" for k, v in fm.items()] + ["---"]
+        parts.append("\n".join(lines))
+    parts.append("# T-212: Preserve retry key")
+    for heading, body in sections.items():
+        parts.append(f"## {heading}\n{body}")
+    return "\n\n".join(parts) + "\n"
+
+
+class TaskDocTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name)
+        self.repo = self.t / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "app.py").write_text(
+            "def process_item(key):\n    return key\n\ndef handle_all():\n    return True\n"
+        )
+        (self.repo / "src" / "existing.py").write_text("VALUE = 1\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "initial")
+        self.base = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+    def write_doc(self, text, name="task.md"):
+        p = self.t / name
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def run_tool(self, *args):
+        return subprocess.run(
+            ["python3", str(TOOL), *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_new_prints_skeleton_that_fails_check(self):
+        r = self.run_tool("new", "T-99", "--project", "acme", "--repo", str(self.repo), "--title", "Fix retries")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"base: {self.base}", r.stdout)
+        self.assertIn("task: T-99", r.stdout)
+        self.assertIn("project: acme", r.stdout)
+        self.assertIn("Fix retries", r.stdout)
+        p = self.write_doc(r.stdout, "skel.md")
+        c = self.run_tool("check", str(p), "--repo", str(self.repo))
+        self.assertEqual(c.returncode, 1, c.stdout + c.stderr)
+        self.assertTrue(len(c.stdout.strip().splitlines()) >= 1)
+
+    def test_new_bad_repo_exits_2(self):
+        r = self.run_tool("new", "T-99", "--project", "acme", "--repo", str(self.t / "nope"))
+        self.assertEqual(r.returncode, 2)
+
+    def test_good_doc_passes_with_expected_output(self):
+        text = make_doc(self.base)
+        p = self.write_doc(text)
+        sha12 = hashlib.sha256(p.read_bytes()).hexdigest()[:12]
+        c = self.run_tool("check", str(p), "--repo", str(self.repo))
+        self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+        expected = f"OK {p} risk=normal size=small base={self.base[:7]} sha256={sha12}"
+        self.assertEqual(c.stdout.strip(), expected)
+
+    def test_allowed_emails_and_no_sk_false_positive(self):
+        text = make_doc(
+            self.base,
+            fm={"by": "noreply@example.org"},
+            sections={
+                "Problem": "On 2026-12-20, 3 of 10 task-doc checks missed risk-level on disk-usage (contact dev@example.com).",
+                "Decisions": "- Owner noreply@github.com approved keeping sub.example.com in docs.",
+            },
+        )
+        p = self.write_doc(text)
+        c = self.run_tool("check", str(p), "--repo", str(self.repo))
+        self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+
+    def test_missing_front_matter_block(self):
+        p = self.write_doc(make_doc(self.base, no_fm=True))
+        c = self.run_tool("check", str(p), "--repo", str(self.repo))
+        self.assertEqual(c.returncode, 1)
+        self.assertIn("front matter", c.stdout.lower())
+
+    def test_missing_each_front_matter_key(self):
+        for key in ("task", "project", "repo", "base", "risk", "size", "by"):
+            with self.subTest(key=key):
+                p = self.write_doc(make_doc(self.base, drop_fm=(key,)), f"drop_fm_{key}.md")
+                c = self.run_tool("check", str(p), "--repo", str(self.repo))
+                self.assertEqual(c.returncode, 1, c.stdout)
+                self.assertIn(key, c.stdout)
+
+    def test_invalid_risk_and_size(self):
+        p = self.write_doc(make_doc(self.base, fm={"risk": "high", "size": "huge"}))
+        c = self.run_tool("check", str(p), "--repo", str(self.repo))
+        self.assertEqual(c.returncode, 1)
+        self.assertIn("risk", c.stdout)
+        self.assertIn("size", c.stdout)
+
+    def test_base_must_be_commit_sha_in_repo(self):
+        for bad in ("deadbeefdeadbeef", "HEAD", "main"):
+            with self.subTest(base=bad):
+                p = self.write_doc(make_doc(bad), f"bad_base_{bad}.md")
+                c = self.run_tool("check", str(p), "--repo", str(self.repo))
+                self.assertEqual(c.returncode, 1)
+                self.assertIn("base", c.stdout)
+
+    def test_missing_each_required_section(self):
+        required = (
+            "Problem",
+            "Files",
+            "Done when",
+            "Tests",
+            "Must refuse",
+            "Must not change",
+            "Decisions",
+            "Out of scope",
+        )
+        for sec in required:
+            with self.subTest(section=sec):
+                p = self.write_doc(make_doc(self.base, drop_sections=(sec,)), f"drop_{sec.replace(' ', '_')}.md")
+                c = self.run_tool("check", str(p), "--repo", str(self.repo))
+                self.assertEqual(c.returncode, 1, c.stdout)
+                self.assertIn(sec, c.stdout)
+
+    def test_problem_requires_number_outside_date_and_valid_date(self):
+        p1 = self.write_doc(make_doc(self.base, sections={"Problem": "On 2026-12-20, retries broke."}), "p1.md")
+        c1 = self.run_tool("check", str(p1), "--repo", str(self.repo))
+        self.assertEqual(c1.returncode, 1)
+        self.assertIn("Problem", c1.stdout)
+        self.assertIn("number", c1.stdout.lower())
+
+        p2 = self.write_doc(make_doc(self.base, sections={"Problem": "0 of 12 retries preserved the key."}), "p2.md")
+        c2 = self.run_tool("check", str(p2), "--repo", str(self.repo))
+        self.assertEqual(c2.returncode, 1)
+        self.assertIn("Problem", c2.stdout)
+        self.assertIn("date", c2.stdout.lower())
+
+        p3 = self.write_doc(make_doc(self.base, sections={"Problem": "On 2026-99-99, 0 of 12 retries worked."}), "p3.md")
+        c3 = self.run_tool("check", str(p3), "--repo", str(self.repo))
+        self.assertEqual(c3.returncode, 1)
+        self.assertIn("Problem", c3.stdout)
+        self.assertIn("date", c3.stdout.lower())
+
+    def test_files_checked_at_base_not_working_tree(self):
+        # Modify working tree: delete existing file, add new symbol to app.py, create new_guard.py
+        (self.repo / "src" / "existing.py").unlink()
+        (self.repo / "src" / "app.py").write_text("def only_in_worktree():\n    pass\n")
+        (self.repo / "src" / "new_guard.py").write_text("# only in worktree\n")
+
+        # Doc referencing file & symbol that exist at base + (new) absent at base MUST PASS
+        ok_doc = make_doc(
+            self.base,
+            sections={"Files": "- `src/app.py:process_item`\n- `src/existing.py`\n- `src/new_guard.py` (new)"},
+        )
+        p_ok = self.write_doc(ok_doc, "wt_ok.md")
+        c_ok = self.run_tool("check", str(p_ok), "--repo", str(self.repo))
+        self.assertEqual(c_ok.returncode, 0, c_ok.stdout + c_ok.stderr)
+
+        # Doc referencing symbol added only in working tree MUST FAIL
+        bad_sym = make_doc(self.base, sections={"Files": "- `src/app.py:only_in_worktree`"})
+        p_sym = self.write_doc(bad_sym, "wt_sym.md")
+        c_sym = self.run_tool("check", str(p_sym), "--repo", str(self.repo))
+        self.assertEqual(c_sym.returncode, 1)
+        self.assertIn("Files", c_sym.stdout)
+        self.assertIn("only_in_worktree", c_sym.stdout)
+
+        # Doc referencing (new) file that exists at base (even though deleted in worktree) MUST FAIL
+        bad_new = make_doc(self.base, sections={"Files": "- `src/existing.py` (new)"})
+        p_new = self.write_doc(bad_new, "wt_new.md")
+        c_new = self.run_tool("check", str(p_new), "--repo", str(self.repo))
+        self.assertEqual(c_new.returncode, 1)
+        self.assertIn("Files", c_new.stdout)
+        self.assertIn("src/existing.py", c_new.stdout)
+
+    def test_files_missing_path_word_boundary_dir_and_bad_paths(self):
+        cases = [
+            ("missing", "- `src/missing.py`", "src/missing.py"),
+            ("partial_sym", "- `src/app.py:handle`", "handle"),
+            ("directory", "- `src`", "src"),
+            ("dotdot", "- `../etc/passwd`", "../etc/passwd"),
+            ("dotdot_mid", "- `src/../src/app.py`", "src/../src/app.py"),
+            ("leading_slash", "- `/src/app.py`", "/src/app.py"),
+        ]
+        for label, line, needle in cases:
+            with self.subTest(label=label):
+                p = self.write_doc(make_doc(self.base, sections={"Files": line}), f"f_{label}.md")
+                c = self.run_tool("check", str(p), "--repo", str(self.repo))
+                self.assertEqual(c.returncode, 1, c.stdout)
+                self.assertIn("Files", c.stdout)
+                self.assertIn(needle, c.stdout)
+
+    def test_done_when_requires_numbered_list_and_real_path(self):
+        p1 = self.write_doc(make_doc(self.base, sections={"Done when": "- Real path: works end to end."}), "d1.md")
+        c1 = self.run_tool("check", str(p1), "--repo", str(self.repo))
+        self.assertEqual(c1.returncode, 1)
+        self.assertIn("Done when", c1.stdout)
+
+        p2 = self.write_doc(make_doc(self.base, sections={"Done when": "1. Unit tests pass."}), "d2.md")
+        c2 = self.run_tool("check", str(p2), "--repo", str(self.repo))
+        self.assertEqual(c2.returncode, 1)
+        self.assertIn("Done when", c2.stdout)
+        self.assertIn("Real path:", c2.stdout)
+
+    def test_tests_requires_failing_first_and_gate(self):
+        p1 = self.write_doc(make_doc(self.base, sections={"Tests": "- Gate: `python3 -m unittest`"}), "t1.md")
+        c1 = self.run_tool("check", str(p1), "--repo", str(self.repo))
+        self.assertEqual(c1.returncode, 1)
+        self.assertIn("Tests", c1.stdout)
+        self.assertIn("Failing first", c1.stdout)
+
+        p2 = self.write_doc(make_doc(self.base, sections={"Tests": "- Failing first: `test_x` fails."}), "t2.md")
+        c2 = self.run_tool("check", str(p2), "--repo", str(self.repo))
+        self.assertEqual(c2.returncode, 1)
+        self.assertIn("Tests", c2.stdout)
+        self.assertIn("Gate", c2.stdout)
+
+    def test_placeholder_words_and_none_reason_rule(self):
+        for word in ("none", "n/a", "-", "TODO", "todo"):
+            with self.subTest(word=word):
+                p = self.write_doc(make_doc(self.base, sections={"Must refuse": word}), f"ph_{word.replace('/', '')}.md")
+                c = self.run_tool("check", str(p), "--repo", str(self.repo))
+                self.assertEqual(c.returncode, 1, c.stdout)
+                self.assertIn("Must refuse", c.stdout)
+
+        # Short reason fails
+        p_short = self.write_doc(make_doc(self.base, sections={"Must refuse": "none: too short"}), "none_short.md")
+        c_short = self.run_tool("check", str(p_short), "--repo", str(self.repo))
+        self.assertEqual(c_short.returncode, 1)
+        self.assertIn("Must refuse", c_short.stdout)
+
+        # 15+ char reason passes in the four allowed sections
+        p_ok = self.write_doc(
+            make_doc(
+                self.base,
+                sections={
+                    "Must refuse": "none: read-only helper takes no user input",
+                    "Must not change": "none: adds a new standalone module only",
+                    "Decisions": "none: follows the existing interface as is",
+                    "Out of scope": "none: single file fix covers the whole bug",
+                },
+            ),
+            "none_ok.md",
+        )
+        c_ok = self.run_tool("check", str(p_ok), "--repo", str(self.repo))
+        self.assertEqual(c_ok.returncode, 0, c_ok.stdout + c_ok.stderr)
+
+        # `none: <long reason>` refused in the other four sections
+        for sec in ("Problem", "Files", "Done when", "Tests"):
+            with self.subTest(section=sec):
+                p = self.write_doc(
+                    make_doc(self.base, sections={sec: "none: this reason is well over fifteen characters"}),
+                    f"none_bad_{sec.replace(' ', '_')}.md",
+                )
+                c = self.run_tool("check", str(p), "--repo", str(self.repo))
+                self.assertEqual(c.returncode, 1, c.stdout)
+                self.assertIn(sec, c.stdout)
+
+    def test_secrets_and_pii_refused_without_echoing(self):
+        secrets = [
+            ("ghp", "ghp" + "_" + "A" * 20),
+            ("github_pat", "github_" + "pat_" + "1234567890abcdef"),
+            ("sk", "sk" + "-" + "projtest1234567890"),
+            ("akia", "AK" + "IA" + "0000000000000000"),
+            ("aiza", "AI" + "za" + "FakeKeyMaterial12345"),
+            ("xox", "xo" + "xb-" + "12345-67890"),
+            ("pem", "-----" + "BEGIN" + " PRIVATE KEY-----"),
+            ("email", "alice" + "@" + "corp.invalid"),
+            ("phone_us", "555" + "-" + "234" + "-" + "5678"),
+            ("phone_intl", "+" + "91 " + "98765 " + "43210"),
+        ]
+        for label, value in secrets:
+            with self.subTest(label=label):
+                p = self.write_doc(
+                    make_doc(self.base, sections={"Decisions": f"- Found {value} in sample config."}),
+                    f"sec_{label}.md",
+                )
+                c = self.run_tool("check", str(p), "--repo", str(self.repo))
+                self.assertEqual(c.returncode, 1, c.stdout + c.stderr)
+                self.assertIn("looks like a secret", c.stdout.lower())
+                self.assertNotIn(value, c.stdout)
+                self.assertNotIn(value, c.stderr)
+
+                # show must also refuse to print secret-looking strings
+                s = self.run_tool("show", str(p))
+                self.assertEqual(s.returncode, 1, s.stdout + s.stderr)
+                self.assertNotIn(value, s.stdout)
+                self.assertNotIn(value, s.stderr)
+
+    def test_check_exit_2_on_missing_file_and_bad_usage(self):
+        c1 = self.run_tool("check", str(self.t / "missing.md"), "--repo", str(self.repo))
+        self.assertEqual(c1.returncode, 2)
+        c2 = self.run_tool("check")
+        self.assertEqual(c2.returncode, 2)
+        c3 = self.run_tool("unknown")
+        self.assertEqual(c3.returncode, 2)
+
+    def test_show_plain_section_and_json(self):
+        text = make_doc(self.base)
+        p = self.write_doc(text)
+
+        s_all = self.run_tool("show", str(p))
+        self.assertEqual(s_all.returncode, 0)
+        self.assertEqual(s_all.stdout, text)
+
+        s_sec = self.run_tool("show", str(p), "--section", "Must refuse")
+        self.assertEqual(s_sec.returncode, 0)
+        self.assertIn("idempotency key", s_sec.stdout)
+        self.assertNotIn("## Problem", s_sec.stdout)
+
+        s_bad = self.run_tool("show", str(p), "--section", "No such section")
+        self.assertEqual(s_bad.returncode, 2)
+
+        s_json = self.run_tool("show", str(p), "--json")
+        self.assertEqual(s_json.returncode, 0, s_json.stderr)
+        data = json.loads(s_json.stdout)
+        self.assertEqual(data["front_matter"]["task"], "T-212")
+        self.assertEqual(data["front_matter"]["base"], self.base)
+        self.assertEqual(data["sha256"], hashlib.sha256(p.read_bytes()).hexdigest())
+        self.assertIn("Problem", data["sections"])
+        self.assertTrue(any(item.startswith("Real path:") for item in data["done_when"]))
+        self.assertEqual(data["gate"], ["python3 -m unittest tests/test_app.py"])
+        self.assertEqual(data["files"], ["src/app.py:process_item", "src/new_guard.py (new)"])
+
+
+if __name__ == "__main__":
+    unittest.main()
