@@ -257,4 +257,24 @@ out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog" CLAUDE_NOTIFY_ENV="$T/env" 
 chmod 755 "$T/roq"
 eq "unwritable queue: alert sent now" "$out" sent
 
+# T-180: dq:show callback button and --file with --buttons
+printf 'Show my 3 cards|dq:show\n' >"$T/b_dq.txt"
+eq "buttons: dq:show callback accepted" "$(notify_buttons_json "$T/b_dq.txt")" \
+ '{"inline_keyboard":[[{"text":"Show my 3 cards","callback_data":"dq:show"}]]}'
+printf 'Other|dq:other\n' >"$T/b_dq_bad.txt"
+eq "buttons: other callback refused" "$(notify_buttons_json "$T/b_dq_bad.txt")" ""
+printf 'Extra|dq:show:1\n' >"$T/b_dq_bad2.txt"
+eq "buttons: callback with extra suffix refused" "$(notify_buttons_json "$T/b_dq_bad2.txt")" ""
+
+printf '#!/bin/bash\ncat >"%s/fcfg"; printf "%%s\\n" "$@" >"%s/fargs"; echo "{\\"ok\\":true}"\n' "$T" "$T" >"$T/bin/curl"
+chmod +x "$T/bin/curl"
+echo pdf >"$T/doc.pdf"
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest --file "$T/doc.pdf" --buttons "$T/b_dq.txt" 'digest caption' 2>&1)
+eq "file with button: sent as document" "$out/$(grep -c sendDocument "$T/fcfg")" sent/1
+eq "file with button: reply_markup passed" "$(grep -c '^reply_markup={"inline_keyboard":\[\[{"text":"Show my 3 cards","callback_data":"dq:show"}\]\]}$' "$T/fargs")" 1
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest --file "$T/doc.pdf" 'plain caption' 2>&1)
+eq "file without button: unchanged (no reply_markup)" "$out/$(grep -c sendDocument "$T/fcfg")/$(grep -c '^reply_markup=' "$T/fargs")" sent/1/0
+out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest --html --file "$T/doc.pdf" 'html caption' 2>&1)
+eq "file with --html: no parse_mode added" "$out/$(grep -c 'parse_mode' "$T/fargs")" sent/0
+
 exit $fail

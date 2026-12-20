@@ -13,8 +13,8 @@
 #   (default)         plain text, exactly as before.
 #   --html            parse_mode HTML: <b> <i> <u> <s> <code> <pre> <a href> <blockquote>. Escape dynamic text
 #                     with `claude-notify --escape "<text>"` (& < > only) or notify_escape when sourced.
-#   --buttons <file>  inline URL buttons: one `Label|https://url` per line, a blank line starts a new row.
-#                     Lines without a pipe or without an http(s) URL are skipped. Buttons ride on the last part.
+#   --buttons <file>  inline buttons: one `Label|https://url` (or `Label|dq:show`) per line, a blank line starts a new row.
+#                     Lines without a pipe or without an http(s) URL or `dq:show` are skipped. Buttons ride on the last part or --file.
 #   --file <path>     send that file as a document with the text as its caption (Telegram: caption 1024 characters, file 50 MB).
 #   --escape <text>   print <text> HTML-escaped and exit (no network).
 # Over 4096 characters the message is split at line breaks only, never inside a tag or entity; in --html
@@ -86,6 +86,7 @@ for ln in open(sys.argv[1], encoding="utf-8").read().split("\n"):
     if "|" not in ln: continue
     label, url = ln.rsplit("|", 1); label, url = label.strip(), url.strip()
     if label and url.startswith(("https://", "http://")): row.append({"text": label, "url": url})
+    elif label and url == "dq:show": row.append({"text": label, "callback_data": url})
 if row: rows.append(row)
 if rows: print(json.dumps({"inline_keyboard": rows}, separators=(",", ":"), ensure_ascii=False), end="")
 ' "$1"
@@ -256,7 +257,9 @@ deliver_message() {
   }
   if [ -n "$file" ]; then
     parts=1
-    out=$(printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$token" | curl -sS --max-time 90 -K - --form-string "chat_id=$chat" --form-string "caption=${text:0:1024}" -F "document=@\"$file\"" 2>&1) || true
+    local -a doc_args=(--form-string "chat_id=$chat" --form-string "caption=${text:0:1024}" -F "document=@\"$file\"")
+    [ -n "$markup" ] && doc_args+=(--form-string "reply_markup=$markup")
+    out=$(printf 'url = "https://api.telegram.org/bot%s/sendDocument"\n' "$token" | curl -sS --max-time 90 -K - "${doc_args[@]}" 2>&1) || true
     if [[ "$out" == *'"ok":true'* ]]; then sent=1; echo sent
     else err=$(printf '%s' "${out//$token/***}" | tr '\n' ' ' | cut -c1-300); echo "claude-notify: Telegram refused the file or is unreachable: $err" >&2; fi
   elif [ "$html" = 1 ]; then

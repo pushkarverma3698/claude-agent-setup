@@ -14,11 +14,14 @@ Facts come only from GitHub and the trackers, never from a model:
 A model rewords those facts for someone who does not code: one line per change for the complete list, and a short summary on
 top. It answers with ids; unknown ids are dropped, and a change it left out appears with its cleaned title, so the list is
 always complete. A repo or tracker that could not be read is named in the report, never shown as "nothing done".
-No Chromium, or Telegram refuses the PDF: the same content goes out as text.
+The caption is a plain-text digest (at most 1000 characters and 15 lines): waiting decision cards from DECISIONS_DIR (default
+/var/log/telegram/decisions, with a "Show my ..." dq:show button when at least one card waits), shipped counts per project
+with card links, and total agents fixing. No Chromium, or Telegram refuses the PDF: the digest goes out with its button first,
+then the full text.
 
 Config: routines.env DAILY_PROJECTS="Name One,Name Two" (the PROJ_<routine> names), CLAUDE_PROFILES (via agent-accounts --harness claude, default main alt alt2); per conf CODE_REPO, BASE, PROD_BRANCH, TRACKER_*.
---dry-run prints the text; --out writes the PDF; neither sends anything nor moves the window.
-Env for tests: ROUTINE_CONF_DIR, DAILY_STATE, DAILY_GH, DAILY_TRACKER, DAILY_NOTIFY, DAILY_MODEL_CMD, DAILY_CHROME, DAILY_NOW.
+--dry-run prints the digest, "---", then the text; --out writes only the PDF; neither sends anything nor moves the window.
+Env for tests: ROUTINE_CONF_DIR, DAILY_STATE, DAILY_GH, DAILY_TRACKER, DAILY_NOTIFY, DAILY_MODEL_CMD, DAILY_CHROME, DAILY_NOW, DECISIONS_DIR.
 Exit 1 when Telegram did not answer "sent"; the window then stays open and the next run covers it.
 """
 import datetime as dt
@@ -38,10 +41,12 @@ STATE = Path(os.environ.get("DAILY_STATE") or Path.home() / ".local/state/routin
 GH = os.environ.get("DAILY_GH") or "gh"
 TRACKER = os.environ.get("DAILY_TRACKER") or "tracker"
 NOTIFY = os.environ.get("DAILY_NOTIFY") or "/usr/local/bin/claude-notify"
+DECISIONS_DIR = Path(os.environ.get("DECISIONS_DIR") or "/var/log/telegram/decisions")
 PROFILE_ENV = "/usr/local/bin/claude-profile-env"
 MAX_WINDOW = dt.timedelta(days=4)      # a long outage must not turn into a report nobody can read
 LAG = dt.timedelta(minutes=10)         # GitHub's search index runs behind; a PR merged in these minutes is in the next report
 MAX_DONE, MAX_SIDE, BATCH = 8, 6, 20
+DIGEST_MAX_CARDS, DIGEST_MAX_Q, DIGEST_MAX_CHARS, DIGEST_MAX_LINES = 5, 45, 1000, 15
 KINDS = ("New", "Fixed", "Behind the scenes")
 SKIP_TITLE = re.compile(r"^(?:chore|docs)\(claim\)|^chore(?:\([^)]*\))?: integrate \d+|^merge (?:branch|remote)", re.I)
 PREFIX = re.compile(r"^\w+(?:\([^)]*\))?!?:\s*")
@@ -391,8 +396,118 @@ def make_pdf(page, path):
     return Path(path).exists() and Path(path).read_bytes()[:5] == b"%PDF-"
 
 
-def send(text, pdf=None):
-    cmd = [NOTIFY, "--kind", "digest"] + (["--file", str(pdf)] if pdf else [])
+def short_date(d):
+    return f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"
+
+
+def read_cards():
+    """(waiting, feed_extra) from DECISIONS_DIR, or None when cards.json or a present feed.json cannot be read."""
+    try:
+        raw_cards = json.loads((DECISIONS_DIR / "cards.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw_cards, dict) or not all(isinstance(v, dict) for v in raw_cards.values()):
+        return None
+    feed_extra = 0
+    try:
+        raw_feed = json.loads((DECISIONS_DIR / "feed.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raw_feed = None
+    except (OSError, ValueError):
+        return None
+    if raw_feed is not None:
+        if not isinstance(raw_feed, dict) or not isinstance(raw_feed.get("cards"), list):
+            return None
+        feed_extra = len({c["id"] for c in raw_feed["cards"]
+                          if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] not in raw_cards})
+    waiting = []
+    for cid, entry in raw_cards.items():
+        if entry.get("status") not in ("open", "later"):
+            continue
+        card = entry.get("card")
+        if not isinstance(card, dict):
+            return None
+        ts = entry.get("sentAt")
+        if not (isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0):
+            ts = entry.get("at")
+        if not (isinstance(ts, (int, float)) and not isinstance(ts, bool)):
+            return None
+        waiting.append({"id": cid, "ts": ts, "project": str(card.get("project") or ""),
+                        "label": " ".join(str(card.get("label") or "").split()),
+                        "question": str(card.get("question") or "")})
+    waiting.sort(key=lambda x: (x["ts"], x["id"]))
+    return waiting, feed_extra
+
+
+def cut_question(q, limit=DIGEST_MAX_Q):
+    """Word-boundary cut to <limit> chars, without a trailing . or ? and with no ellipsis."""
+    q = " ".join((q or "").split()).rstrip(" .?")
+    if len(q) > limit:
+        c = q.rfind(" ", 0, limit + 1)
+        q = (q[:c] if c > 0 else q[:limit]).rstrip(" .?")
+    return q
+
+
+def card_age(ts_ms, ref_now):
+    hours = int(max(0.0, ref_now.timestamp() - ts_ms / 1000.0) // 3600)
+    if hours < 1:
+        return "<1h"
+    return f"{hours // 24}d" if hours >= 48 else f"{hours}h"
+
+
+def digest(facts, shown, groups, until, tz, ref_now):
+    """(plain text <= 1000 chars and <= 15 lines, button line or None)."""
+    day = short_date(until.astimezone(tz))
+    loaded = read_cards()
+    shown_cards, btn = [], None
+    if loaded is None:
+        top = [day, "I could not read your cards.", ""]
+    else:
+        waiting, feed_extra = loaded
+        n = len(waiting)
+        head = f"{day} · nothing waits for you" if n == 0 else f"{day} · 1 card waits for you" if n == 1 else f"{day} · {n} cards wait for you"
+        shown_cards = waiting[:DIGEST_MAX_CARDS]
+        top = [head] + [f"{i}. {(c['label'] + ': ') if c['label'] else ''}{cut_question(c['question'])} ({card_age(c['ts'], ref_now)})"
+                        for i, c in enumerate(shown_cards, 1)]
+        more = max(0, n - DIGEST_MAX_CARDS) + feed_extra
+        if more > 0:
+            top.append(f"+{more} more in line")
+        top.append("")
+        if n > 0:
+            btn = "Show my card|dq:show" if n == 1 else f"Show my {n} cards|dq:show"
+    proj_lines = []
+    for project in facts:
+        v = shown[project]
+        confs = {name for name, _ in groups[project]}
+        waits = [str(i) for i, c in enumerate(shown_cards, 1) if c["project"] in confs]
+        if v["n"] == 0 and not v["unread"] and not waits:
+            continue
+        proj_lines.append(f"{project}: {count(v)}" + (f"; waits on card {', '.join(waits)}" if waits else ""))
+    fixing = sum(f["total"].get("doing", 0) for f in facts.values())
+    tail = [f"Agents are fixing: {fixing} (in the PDF)"] if fixing > 0 else []
+
+    def build(kept, dropped):
+        lines = list(top)
+        if proj_lines:
+            lines.append("Shipped today")
+            lines.extend(kept)
+            if dropped:
+                lines.append(f"+{dropped} project{'' if dropped == 1 else 's'} in the PDF")
+        else:
+            lines.append("Shipped today: nothing new")
+        lines.extend(tail)
+        return "\n".join(lines), len(lines)
+
+    kept = list(proj_lines)
+    text, nlines = build(kept, 0)
+    while kept and (len(text) > DIGEST_MAX_CHARS or nlines > DIGEST_MAX_LINES):
+        kept.pop()
+        text, nlines = build(kept, len(proj_lines) - len(kept))
+    return text, btn
+
+
+def send(text, pdf=None, buttons=None):
+    cmd = [NOTIFY, "--kind", "digest"] + (["--file", str(pdf)] if pdf else []) + (["--buttons", str(buttons)] if buttons else [])
     p = subprocess.run(cmd, input=text, capture_output=True, text=True, env=dict(os.environ, CLAUDE_NOTIFY_SRC="routine-daily"))
     if set(p.stdout.split()) & {"sent", "logged", "queued"}:
         return True
@@ -422,7 +537,8 @@ def main():
     if not wanted:
         print("routine-daily: DAILY_PROJECTS is not set in routines.env, nothing to report")
         return 0
-    until = now() - LAG
+    ref_now = now()
+    until = ref_now - LAG
     since = starts(args, wanted, until)
     groups = {p: [] for p in wanted}
     for path in sorted(CONF_DIR.glob("*.conf")):
@@ -445,16 +561,23 @@ def main():
     view = (facts, shown, since, until, tz, missing)
     print(f"routine-daily: {sum(len(f['done']) for f in facts.values())} changes up to {iso(until)}, {worded} worded by the model, "
           f"summary {'by model' if answer else 'from titles'}", file=sys.stderr)
-    if "--dry-run" in args:
-        print(as_text(*view))
-        return 0
     if "--out" in args:
         return 0 if make_pdf(as_html(*view), args[args.index("--out") + 1]) else 1
+    digest_text, btn_line = digest(facts, shown, groups, until, tz, ref_now)
+    if "--dry-run" in args:
+        print(digest_text)
+        print("---")
+        print(as_text(*view))
+        return 0
     with tempfile.TemporaryDirectory() as t:
         pdf = Path(t) / f"Daily-report-{until.astimezone(tz).date()}.pdf"
-        head = "\n".join([f"Daily report, {date(until.astimezone(tz))}"] + [f"{p}: {count(v)}" for p, v in shown.items()])
-        if not (make_pdf(as_html(*view), pdf) and send(head, pdf)) and not send(as_text(*view)):
-            return 1
+        btn = None
+        if btn_line:
+            btn = Path(t) / "buttons.txt"
+            btn.write_text(btn_line + "\n", encoding="utf-8")
+        if not (make_pdf(as_html(*view), pdf) and send(digest_text, pdf, btn)):
+            if not (send(digest_text, buttons=btn) and send(as_text(*view))):
+                return 1
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(iso(until) + "\n")
     print("routine-daily: sent")
