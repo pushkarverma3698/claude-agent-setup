@@ -38,4 +38,33 @@ run
 ok "send: one Telegram (--kind digest)" '[ $rc = 0 ] && grep -q "^Weekly review" "$T/note" && [ "$(cat "$T/note.kind")" = digest ]'
 FAKE_NOTIFY_ANS=logged run
 ok "logged accepted as delivered" '[ $rc = 0 ]'
+
+# Score changes ("what changed most"): at most 3 lines, omitted when nothing changed.
+cat >"$T/bin/runs" <<'EOS'
+#!/bin/bash
+if [ "${FAKE_SCORE_MODE:-none}" = none ]; then echo '[]'; exit 0; fi
+case "$*" in
+  *"--before 7d"*)
+    cat <<'J'
+[{"harness":"claude","model":"model-a","step":"build","first_time_pass":3,"send_backs":0,"faults":0},
+ {"harness":"agy","model":"model-b","step":"review","first_time_pass":null,"send_backs":1,"faults":0},
+ {"harness":"claude","model":"model-c","step":"build","first_time_pass":1,"send_backs":0,"faults":0}]
+J
+    ;;
+  *)
+    cat <<'J'
+[{"harness":"claude","model":"model-a","step":"build","first_time_pass":1,"send_backs":3,"faults":0},
+ {"harness":"agy","model":"model-b","step":"review","first_time_pass":null,"send_backs":2,"faults":2},
+ {"harness":"claude","model":"model-c","step":"build","first_time_pass":2,"send_backs":0,"faults":0}]
+J
+    ;;
+esac
+EOS
+chmod +x "$T/bin/runs"
+FAKE_SCORE_MODE=none run --dry-run
+ok "no score changes: Changed lines omitted" '! grep -q "^Changed:" <<<"$out"'
+FAKE_SCORE_MODE=changed run --dry-run
+ok "score changes: at most 3 Changed lines" '[ "$(grep -c "^Changed:" <<<"$out")" -eq 3 ]'
+ok "score changes: biggest deltas first" 'grep -q "claude/model-a build send-backs 0 -> 3 (+3)" <<<"$out" && grep -q "claude/model-a build first-time pass 3 -> 1 (-2)" <<<"$out" && grep -q "agy/model-b review faults 0 -> 2 (+2)" <<<"$out"'
+ok "score changes: total still at most 15 lines" '[ "$(wc -l <<<"$out")" -le 15 ]'
 exit $fail
