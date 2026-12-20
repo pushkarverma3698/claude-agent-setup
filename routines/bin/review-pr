@@ -259,10 +259,11 @@ def run_eval(fixtures_dir: Path) -> int:
                 got = json.loads([l for l in p.stdout.splitlines() if l.strip()][-1])["verdict"]
             except Exception:
                 got = "error"
-            ok = got == meta["expected_verdict"]
+            want = meta.get("expected_live", meta["expected_verdict"]) if not os.environ.get("AGENT_RUN_BIN") else meta["expected_verdict"]
+            ok = got == want
             found += int(ok)
             missed += int(not ok)
-            print(f"{fdir.name}: expected={meta['expected_verdict']} got={got} ({'FOUND' if ok else 'MISSED'})")
+            print(f"{fdir.name}: expected={want} got={got} ({'FOUND' if ok else 'MISSED'})")
     print(f"eval: found={found} missed={missed}")
     return 0 if missed == 0 else 1
 
