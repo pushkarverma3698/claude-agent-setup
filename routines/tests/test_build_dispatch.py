@@ -507,6 +507,38 @@ class BuildDispatchTests(unittest.TestCase):
         self.run_build(now="2026-12-20T10:00:00Z")
         self.assertEqual(self.builds(), ["T-10 --project alpha --user g2"])
 
+    def test_gemini_out_builds_carry_on_with_claude_builder_accounts_never_the_planner(self):
+        (self.t / "conf" / "routines.env").write_text(
+            'CLAUDE_PROFILES="main alt alt2 g1:agy g2:agy"\nCLAUDE_PLANNER="main"\nCLAUDE_BUILDERS="main alt alt2"\n')
+        (self.t / "bin" / "build-task").write_text(
+            '#!/bin/bash\necho "$* only=${MODEL_FOR_HARNESS:-} first=${AGENT_ACCOUNT_FIRST:-}" >> "$FAKE/builds.log"\n')
+        self.add_lane("alpha", runner="build-task", task="T-10")
+        def log(n=1):  # the build starts detached: wait for its line
+            for _ in range(100):
+                ls = (self.t / "builds.log").read_text().splitlines() if (self.t / "builds.log").exists() else []
+                if len(ls) >= n:
+                    break
+                time.sleep(0.05)
+            time.sleep(0.2)
+            return ls
+        self.run_build()
+        self.assertEqual(log(), ["T-10 --project alpha --user g1 only= first="], "Gemini first while it has quota")
+        self.set_quota("g1", 80, 0); self.set_quota("g2", 80, 0)
+        later = "2026-12-20T10:20:00Z"
+        self.run_build(now=later)
+        self.assertEqual(log(2)[-1], "T-10 --project alpha only=claude first=alt")
+        row = {"run": "x1", "start": later, "end": later, "routine": "alpha", "project": "alpha", "harness": "claude", "result": "limit"}
+        with open(self.t / "runs.jsonl", "a") as fh:
+            fh.write(json.dumps({**row, "account": "alt"}) + "\n")
+        self.run_build(now="2026-12-20T10:40:00Z")
+        self.assertEqual(log(3)[-1], "T-10 --project alpha only=claude first=alt2")
+        with open(self.t / "runs.jsonl", "a") as fh:
+            fh.write(json.dumps({**row, "run": "x2", "account": "alt2", "start": "2026-12-20T10:41:00Z", "end": "2026-12-20T10:41:00Z"}) + "\n")
+        n = len(log())
+        out = self.run_build(now="2026-12-20T10:50:00Z")
+        self.assertEqual(len(log()), n, "both builders out: wait, never the planner's account")
+        self.assertIn("waits", out)
+
     def test_end_date_near_weekly_digest_and_passed_skips_account(self):
         (self.t / "conf" / "routines.env").write_text(
             'CLAUDE_PROFILES="main g1:agy g2:agy"\n'

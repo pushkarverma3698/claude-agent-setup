@@ -717,8 +717,32 @@ class BuildTaskTest(unittest.TestCase):
         agent.write_text(good, encoding="utf-8")
         p = self.build42(agent)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual([c["role"] for c in self.read_jsonl(self.agent_log)], ["builder", "reviewer", "reviewer"])
+        self.assertEqual([c["role"] for c in self.read_jsonl(self.agent_log)], ["builder"] + ["reviewer"] * 4, "all three reviewers were out, then one answered")
         self.assertEqual(self.parse_last_json(p)["rounds"], 1)
+
+    def test_gemini_out_the_next_model_carries_on_and_it_is_no_failed_try(self):
+        code = "if model.startswith('gemini'):\n    status = 'limit'\nelif call_num == 3:\n    pass\nelse:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    ")
+        p = self.build42(self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        b = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
+        self.assertEqual(b, ["gemini-helium-high", "gemini-4-neon-high", "sonnet", "sonnet"], "Sonnet leads now, so it gets two tries")
+        self.assertEqual(self.parse_last_json(p)["rounds"], 2)
+
+    def test_claude_only_run_asks_no_gemini_and_opus_reviews(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual([(c["role"], c["opts"]["model"], c["opts"].get("pool")) for c in self.read_jsonl(self.agent_log)],
+                         [("builder", "sonnet", None), ("reviewer", "opus", "builders")])
+
+    def test_a_restart_on_the_last_model_never_lets_the_planner_build(self):
+        bad = "if call_num == 1 or call_num > 3:\n    status = 'limit' if model.startswith('gemini') else 'ok'\n"
+        agent = self.make_fake_agent_run("status = 'ok' if model in ('sonnet', 'opus') else 'limit'\n")
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertEqual({c["opts"]["model"] for c in self.read_jsonl(self.agent_log)}, {"sonnet"})
 
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)

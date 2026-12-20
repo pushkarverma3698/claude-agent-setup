@@ -45,12 +45,14 @@ ISO_RE = re.compile(
 RESETS_IN_RE = re.compile(r"\bresets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", re.IGNORECASE)
 
 LIMIT_RE = re.compile(
-    r"quota|rate[\s_-]?limit|resource_exhausted|limit\s+reached|usage\s+limit|session\s+limit|too\s+many\s+requests",
+    r"quota|rate[\s_-]?limit|resource_exhausted|limit\s+reached|usage\s+limit|session\s+limit|too\s+many\s+requests|hit\s+your\b.{0,30}\blimit",
     re.IGNORECASE,
 )
 
 AUTH_RE = re.compile(
-    r"not\s+signed\s+in|unauthenticated|\blogin\b|log\s+in|sign\s+in|invalid\s+api\s+key|oauth",
+    # the last four are Claude's, as claude-routine's probe_verdict knows them: that account cannot run now
+    r"not\s+signed\s+in|unauthenticated|\blogin\b|log\s+in|sign\s+in|invalid\s+api\s+key|oauth"
+    r"|authenticat|past\s+due|organization\s+has\s+disabled|can't\s+use\s+your\s+claude\s+subscription",
     re.IGNORECASE,
 )
 

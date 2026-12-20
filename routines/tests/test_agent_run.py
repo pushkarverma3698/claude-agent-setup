@@ -536,6 +536,38 @@ class AgentRunTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertEqual(self.parse_one_json(p)["status"], "ok")
 
+    def test_claude_accounts_builders_fail_over_and_never_use_the_planner(self):
+        env_f, conf, log = self.t / "profile-env", self.t / "routines.env", self.t / "acct.log"
+        conf.write_text('CLAUDE_PLANNER="main"\nCLAUDE_BUILDERS="main alt alt2"\n')
+        claude = self.make_fake_claude(f"""
+            import json, os, sys
+            a = os.environ["CLAUDE_CONFIG_DIR"]
+            open({str(log)!r}, "a").write(a + " " + " ".join(sys.argv[1:]) + "\\n")
+            if a in open({str(self.t / "out")!r}).read().split():
+                print("You've hit your limit", file=sys.stderr); sys.exit(1)
+            print(json.dumps({{"session_id": "s1", "result": "done", "usage": {{}}}}))
+        """)
+        env_f.write_text(f'export CLAUDE_CONFIG_DIR="$1"\nclaude={self.bin / "claude"}\n')
+        brief = self.t / "b.md"; brief.write_text("hi")
+        wd = self.t / "wd"; wd.mkdir()
+        def run(out, *extra):
+            (self.t / "out").write_text(out); log.unlink(missing_ok=True)
+            p = subprocess.run([sys.executable, str(AGENT_RUN), "--role", "builder", "--harness", "claude", "--model", "sonnet",
+                                "--dir", str(wd), "--brief", str(brief), *extra], capture_output=True, text=True,
+                               env=dict(os.environ, AGENT_PROFILE_ENV=str(env_f), AGENT_ACCOUNTS_ENV=str(conf)))
+            return json.loads(p.stdout.splitlines()[-1]), [ln.split()[0] for ln in log.read_text().splitlines()]
+        d, used = run("")
+        self.assertEqual((d["status"], d["session_id"], used), ("ok", "alt:s1", ["alt"]))
+        d, used = run("alt")
+        self.assertEqual((d["session_id"], used), ("alt2:s1", ["alt", "alt2"]))
+        d, used = run("alt alt2")
+        self.assertEqual((d["status"], used), ("limit", ["alt", "alt2"]), "never the planner's account")
+        d, used = run("", "--resume", "alt2:s1")
+        self.assertEqual(used, ["alt2"])
+        self.assertIn("--resume s1", log.read_text())
+        self.assertEqual(run("", "--pool", "planner")[1], ["main"])
+        self.assertEqual(run("main", "--pool", "planner")[1], ["main", "alt"])
+
 
 if __name__ == "__main__":
     unittest.main()

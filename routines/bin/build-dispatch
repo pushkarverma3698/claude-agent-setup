@@ -187,7 +187,7 @@ def read_conf(path):
 
 
 def read_routines_env():
-    """Read AGY_LANES, AGY_UNTIL and LABEL_* from routines.env (env vars override)."""
+    """Read AGY_LANES, AGY_UNTIL, CLAUDE_PLANNER, CLAUDE_BUILDERS and LABEL_* from routines.env (env vars override)."""
     env_file = CONF_DIR / "routines.env"
     out = {}
     if env_file.is_file():
@@ -195,6 +195,7 @@ def read_routines_env():
             'source "$1" >/dev/null 2>&1; '
             'printf "AGY_LANES=%s\\n" "${AGY_LANES:-}"; '
             'printf "AGY_UNTIL=%s\\n" "${AGY_UNTIL:-}"; '
+            'printf "CLAUDE_PLANNER=%s\\nCLAUDE_BUILDERS=%s\\n" "${CLAUDE_PLANNER:-}" "${CLAUDE_BUILDERS:-}"; '
             'for v in $(compgen -v LABEL_ 2>/dev/null || true); do printf "%s=%s\\n" "$v" "${!v:-}"; done'
         )
         p = subprocess.run(["bash", "-c", script, "_", str(env_file)], capture_output=True, text=True)
@@ -518,7 +519,7 @@ def record_merged_prs(rows, conf_map, dry):
 
     candidates = {}
     for r in rows:
-        if r.get("harness") != "agy":
+        if r.get("harness") != "agy" and "/builds/" not in str(r.get("state_file") or ""):
             continue
         proj = r.get("project") or r.get("routine") or ""
         if not proj:
@@ -809,8 +810,19 @@ def pick_account(name, repo, code_repo, accounts, lanes_map, acct_info, busy_acc
     return None, eligible
 
 
-def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now):
-    """Start `build-task T-n --project P --user U` detached via setsid, write state & ledger start line."""
+def pick_claude(renv, rows, busy_accounts, now):
+    """(account, detail): a Claude builder account (CLAUDE_BUILDERS in routines.env, never CLAUDE_PLANNER) with no limit,
+    sign-in or billing failure in the last 5 h. Used only when no Google account can build."""
+    planner = (renv.get("CLAUDE_PLANNER") or "").split()
+    names = [a for a in (renv.get("CLAUDE_BUILDERS") or "").split() if a not in planner]
+    out = {a: cd for a in names if (cd := ledger_cooldown(a, rows, now))}
+    free = sorted((a for a in names if a not in out), key=lambda a: a in busy_accounts)
+    return (free[0] if free else None), "; ".join(f"{a}: {cd[2]}" for a, cd in out.items())
+
+
+def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now, harness="agy"):
+    """Start `build-task T-n --project P --user U` detached via setsid, write state & ledger start line.
+    On a Claude account there is no --user: agent-run signs in as the account, and only Claude models are asked."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     builds_dir = STATE / "builds"
     builds_dir.mkdir(parents=True, exist_ok=True)
@@ -846,7 +858,8 @@ def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now):
         with open(log_path, "ab") as log_fh:
             proc = subprocess.Popen(
                 [sys.executable, "-c", RUNNER_STUB, str(state_path),
-                 *cmd_argv(BUILD_TASK, task, "--project", lane, "--user", acct)],
+                 *cmd_argv(BUILD_TASK, task, "--project", lane, *(["--user", acct] if harness == "agy" else []))],
+                env=dict(os.environ) if harness == "agy" else dict(os.environ, MODEL_FOR_HARNESS="claude", AGENT_ACCOUNT_FIRST=acct),
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
@@ -860,7 +873,6 @@ def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now):
     finally:
         os.close(lfd)
 
-    # Write ledger start line with harness agy
     ledger_row = {
         "run": run_id,
         "start": iso(now),
@@ -869,7 +881,7 @@ def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now):
         "project": repo or lane,
         "tasks": [task],
         "account": acct,
-        "harness": "agy",
+        "harness": harness,
         "model": None,
         "tokens_in": None,
         "tokens_out": None,
@@ -1061,6 +1073,10 @@ def main(argv):
                     continue
 
             acct, eligible = pick_account(name, repo, code_repo, accounts, lanes_map, acct_info, busy_accounts)
+            harness, claude_detail = "agy", ""
+            if not acct:
+                acct, claude_detail = pick_claude(renv, rows, busy_accounts, now)
+                harness = "claude"
             if not acct:
                 reasons = [acct_info.get(a, {}).get("reason") for a in eligible]
                 if eligible and all(r == "expired" for r in reasons):
@@ -1072,6 +1088,7 @@ def main(argv):
                 else:
                     block_key = "blocked:no-account"
                 detail = "; ".join(f"{a}: {acct_info.get(a, {}).get('detail', 'unavailable')}" for a in eligible) or "no agy accounts"
+                detail += f"; {claude_detail}" if claude_detail else ""
                 print(f"{name}: {task} {prio} waits, no usable agy account ({detail})")
                 record_blocked(name, repo, block_key, detail, now, dry, rows)
                 waiting_for_account.append(f"{name} {task}")
@@ -1084,7 +1101,7 @@ def main(argv):
                 busy_accounts.add(acct)
                 continue
 
-            run_id, st = start_build(name, repo, canonical_repo, task, acct, attempts, resumes, now)
+            run_id, st = start_build(name, repo, canonical_repo, task, acct, attempts, resumes, now, harness)
             print(f"start {name} ({task}) on {acct} (run {run_id}, attempt {attempts})")
             live_builds.append(st)
             live_repos.add(canonical_repo)

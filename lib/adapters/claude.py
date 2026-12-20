@@ -23,10 +23,16 @@ def run(
     *,
     env=None,
     on_pgid=None,
+    account=None,
+    profile_env=None,
 ) -> dict:
-    """Run claude -p with the brief on stdin and return canonical result dict."""
+    """Run claude -p with the brief on stdin and return canonical result dict. With `account`, sign in as that account
+    the way every routine does: claude-profile-env picks its config dir and token."""
     del role
     cmd = ["claude", "-p", "--model", model]
+    if account:
+        login = 'f=$1 a=$2; shift 2; source "$f" "$a" || exit 64; exec "$claude" "$@"'
+        cmd = ["bash", "-c", login, "claude-login", str(profile_env), account, *cmd[1:]]
     if effort:
         cmd += ["--effort", effort]
     cmd += ["--output-format", "json"]

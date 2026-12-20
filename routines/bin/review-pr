@@ -183,11 +183,13 @@ def gate_summary(text: str, keep: int = 15) -> str:
     return "\n".join(out)
 
 
-def run_agent(harness: str, model: str, effort, wt_dir: Path, brief_path: Path, resume=None) -> dict:
+def run_agent(harness: str, model: str, effort, wt_dir: Path, brief_path: Path, resume=None, pool="builders") -> dict:
     cmd = find_bin("AGENT_RUN_BIN", "agent-run") + [
         "--role", "reviewer", "--harness", harness, "--model", model, "--dir", str(wt_dir), "--brief", str(brief_path),
         "--timeout", os.environ.get("REVIEW_PR_TIMEOUT") or "1200",
     ]
+    if harness == "claude":
+        cmd += ["--pool", pool]
     if effort:
         cmd += ["--effort", str(effort)]
     if resume:
@@ -319,8 +321,9 @@ def main() -> None:
     doc_json = json.loads(td_p.stdout)
     fm = doc_json.get("front_matter") or {}
     risk, size = args.risk or fm.get("risk") or "normal", fm.get("size") or "normal"
-    mf_p = subprocess.run(find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "review", "--risk", risk, "--size", size, "--built-by", args.built_by],
-                          capture_output=True, text=True, errors="replace")
+    mf_cmd = find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "review", "--risk", risk, "--size", size, "--built-by", args.built_by]
+    mf_p = subprocess.run(mf_cmd, capture_output=True, text=True)
+    pool = "planner" if risk == "risky" else "builders"  # the planner's account judges what can do damage
     if mf_p.returncode != 0:
         usage_die(f"model-for failed: {(mf_p.stderr or mf_p.stdout).strip()}")
     route = json.loads(mf_p.stdout)
@@ -359,16 +362,25 @@ def main() -> None:
         try:
             bf = tmp_p / "brief.md"
             bf.write_text(brief, encoding="utf-8")
-            r1 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, bf)
-            seconds += float(r1.get("seconds") or 0.0)
-            for k in tokens:
-                tokens[k] += int((r1.get("tokens") or {}).get(k) or 0)
+            while True:
+                r1 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, bf, pool=pool)
+                seconds += float(r1.get("seconds") or 0.0)
+                for k in tokens:
+                    tokens[k] += int((r1.get("tokens") or {}).get(k) or 0)
+                if r1.get("status") not in ("limit", "auth") or not route.get("next"):
+                    break
+                # this reviewer is out of quota or signed out: the next one in the chain reviews
+                mf_p = subprocess.run(mf_cmd + ["--after", rev_model], capture_output=True, text=True)
+                if mf_p.returncode != 0:
+                    break
+                route = json.loads(mf_p.stdout)
+                rev_model, rev_harness, rev_effort = route["model"], route["harness"], route.get("effort")
             if r1.get("status") == "ok":
                 parsed, err = validate_answer(r1.get("text", ""), criteria, repo_dir, sha)
                 if parsed is None and r1.get("session_id"):
                     rf = tmp_p / "retry.md"
                     rf.write_text(f"Your previous response was unusable: {err}\nExpected IDs: {', '.join(c for c, _ in criteria)}.\nReply with ONLY one valid JSON object.", encoding="utf-8")
-                    r2 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, rf, resume=r1["session_id"])
+                    r2 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, rf, pool=pool, resume=r1["session_id"])
                     seconds += float(r2.get("seconds") or 0.0)
                     for k in tokens:
                         tokens[k] += int((r2.get("tokens") or {}).get(k) or 0)

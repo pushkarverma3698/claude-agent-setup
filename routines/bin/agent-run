@@ -68,8 +68,51 @@ def worktree_snapshot(work_dir: Path):
     return (st.stdout, h.hexdigest())
 
 
+PROFILE_ENV = Path(os.environ.get("AGENT_PROFILE_ENV") or "/usr/local/bin/claude-profile-env")
+
+
+def claude_accounts(pool: str) -> list[str]:
+    """Accounts to try, in order, from routines.env: CLAUDE_BUILDERS="alt alt2", CLAUDE_PLANNER="main".
+    Builders never use the planner's account; the planner's work may fall back to a builder's. None set: the default login."""
+    conf = Path(os.environ.get("AGENT_ACCOUNTS_ENV") or "/etc/claude-routines/routines.env")
+    if not (PROFILE_ENV.is_file() and conf.is_file()):
+        return []
+    r = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; echo "${CLAUDE_PLANNER:-}"; echo "${CLAUDE_BUILDERS:-}"', "_", str(conf)],
+                       env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True)
+    planner, builders = ([ln.split() for ln in r.stdout.splitlines()] + [[], []])[:2]
+    first = os.environ.get("AGENT_ACCOUNT_FIRST")
+    builders = sorted((a for a in builders if a not in planner), key=lambda a: a != first)
+    if planner and not builders and pool == "builders":
+        usage_die("CLAUDE_PLANNER is set but CLAUDE_BUILDERS names no other account: nothing may build on the planner's account")
+    return planner + builders if pool == "planner" else builders
+
+
+def run_claude(adapter, pool: str, resume, *args, **kw) -> dict:
+    """One Claude run on the first account that has usage left. A session lives in one account, so its id carries the
+    account ("alt:<id>") and a resume stays there."""
+    accounts = claude_accounts(pool)
+    if resume and ":" in resume:
+        acct, resume = resume.split(":", 1)
+        accounts = [acct]
+    if not accounts:
+        return adapter.run(*args, resume=resume, **kw)
+    resets = []
+    for acct in accounts:
+        res = adapter.run(*args, resume=resume, account=acct, profile_env=PROFILE_ENV, **kw)
+        res["account"] = acct
+        if res.get("session_id"):
+            res["session_id"] = f"{acct}:{res['session_id']}"
+        if res["status"] not in ("limit", "auth"):
+            return res
+        resets += [res["reset_at"]] if res.get("reset_at") else []
+        print(f"agent-run: {acct}: {res['status']}", file=sys.stderr)
+    res["reset_at"] = min(resets) if resets else None
+    return res
+
+
 def main() -> None:
     p = PlainArgumentParser(prog="agent-run", add_help=True)
+    p.add_argument("--pool", choices=("builders", "planner"), default="builders")
     p.add_argument("--selftest", default=None)
     p.add_argument("--role", default=None)
     p.add_argument("--harness", default=None)
@@ -146,13 +189,15 @@ def main() -> None:
             timeout=timeout_val,
         )
     else:
-        result = claude_adapter.run(
+        result = run_claude(
+            claude_adapter,
+            args.pool,
+            args.resume,
             args.role,
             args.model,
             args.effort,
             work_dir,
             brief_text,
-            resume=args.resume,
             timeout=timeout_val,
         )
 
