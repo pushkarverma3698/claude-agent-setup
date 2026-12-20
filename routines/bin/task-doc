@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""task-doc: scaffold, check and inspect per-task spec docs (T-212).
+
+Subcommands:
+  new T-n --project P --repo DIR [--title TEXT]
+      Print a markdown skeleton with base filled from DIR's HEAD.
+  check FILE --repo DIR
+      Exit 0: OK <file> risk=<r> size=<s> base=<sha7> sha256=<12 chars>
+      Exit 1: one line per gap, naming the section and what is missing.
+      Exit 2: wrong usage or unreadable file.
+  show FILE [--section NAME | --json]
+      Print the doc, one section, or JSON for build scripts:
+      {front_matter, sections, sha256, done_when, gate, files}.
+      Refuses to print secret-looking strings (exit 1, never echoed).
+
+Python standard library only.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REQUIRED_FM = ("task", "project", "repo", "base", "risk", "size", "by")
+RISK_VALUES = {"small", "normal", "risky"}
+SIZE_VALUES = {"small", "normal", "large"}
+REQUIRED_SECTIONS = (
+    "Problem",
+    "Files",
+    "Done when",
+    "Tests",
+    "Must refuse",
+    "Must not change",
+    "Decisions",
+    "Out of scope",
+)
+NONE_REASON_SECTIONS = {"Must refuse", "Must not change", "Decisions", "Out of scope"}
+PLACEHOLDER_RE = re.compile(r"^(?:none|n/a|-|todo)\.?$", re.I)
+NONE_REASON_RE = re.compile(r"^none:\s*(.*)$", re.I | re.S)
+DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+BULLET_RE = re.compile(r"^[-*]\s+(.*)$")
+NUMBERED_RE = re.compile(r"^\d+\.\s+(.*)$")
+BACKTICK_RE = re.compile(r"`([^`]+)`")
+NEW_MARKER_RE = re.compile(r"\(new\)", re.I)
+FAILING_FIRST_RE = re.compile(r"^(?:[-*]\s+)?Failing first:\s*\S", re.I)
+GATE_RE = re.compile(r"^(?:[-*]\s+)?Gate:\s*`([^`]+)`", re.I)
+REAL_PATH_RE = re.compile(r"^Real path:\s*\S", re.I)
+
+SECRET_TOKEN_PATTERNS = (
+    re.compile(r"ghp_"),
+    re.compile(r"github_pat_"),
+    re.compile(r"(?<![A-Za-z0-9])sk-"),
+    re.compile(r"\bAKIA"),
+    re.compile(r"\bAIza"),
+    re.compile(r"\bxox"),
+    re.compile(r"-----BEGIN"),
+)
+EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+PHONE_INTL_RE = re.compile(r"(?<!\w)\+\d{1,3}(?:[\s.-]?\d{2,5}){2,4}(?!\w)")
+PHONE_US_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\(\d{3}\)[\s.-]?|\d{3}[-.])\d{3}[-.]\d{4}(?![A-Za-z0-9_])")
+PHONE_BARE_RE = re.compile(r"(?<![A-Za-z0-9_])\d{10,12}(?![A-Za-z0-9_])")
+PHONE_IN_SPACED_RE = re.compile(r"(?<![A-Za-z0-9_])[6-9]\d{4}\s\d{5}(?![A-Za-z0-9_])")
+
+
+def die(msg, code=2):
+    print(f"task-doc: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def read_doc(path_str):
+    p = Path(path_str)
+    try:
+        raw = p.read_bytes()
+    except OSError as exc:
+        die(f"cannot read {path_str}: {exc}", 2)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        die(f"cannot decode {path_str} as UTF-8: {exc}", 2)
+    return raw, text
+
+
+def git_run(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+
+
+def parse_doc(text):
+    """Return (has_fm, front_matter_dict, sections_dict)."""
+    lines = text.splitlines()
+    has_fm = False
+    fm = {}
+    idx = 0
+    if lines and lines[0].strip() == "---":
+        end = None
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                end = i
+                break
+        if end is not None:
+            has_fm = True
+            for line in lines[1:end]:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    fm[k.strip()] = v.strip()
+            idx = end + 1
+
+    sections = {}
+    current = None
+    buf = []
+    in_fence = False
+    for line in lines[idx:]:
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        if not in_fence and line.startswith("## "):
+            if current is not None:
+                sections[current] = "\n".join(buf).strip()
+            current = line[3:].strip()
+            buf = []
+        elif current is not None:
+            buf.append(line)
+    if current is not None:
+        sections[current] = "\n".join(buf).strip()
+    return has_fm, fm, sections
+
+
+def find_secret_gaps(text):
+    """Return redacted gap lines for any secret-looking string, email or phone."""
+    gaps = []
+    in_fm = False
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if lineno == 1 and line.strip() == "---":
+            in_fm = True
+            continue
+        if in_fm and line.strip() == "---":
+            in_fm = False
+            continue
+
+        if any(pat.search(line) for pat in SECRET_TOKEN_PATTERNS):
+            gaps.append(f"secret: line {lineno} looks like a secret (token or key pattern)")
+
+        for m in EMAIL_RE.finditer(line):
+            local, domain = m.group(1).lower(), m.group(2).lower()
+            if local == "noreply" or domain == "example.com" or domain.endswith(".example.com"):
+                continue
+            gaps.append(f"secret: line {lineno} looks like a secret (email address)")
+
+        skip_phone = False
+        if in_fm and line.strip().startswith("base:"):
+            val = line.split(":", 1)[1].strip()
+            if SHA_RE.match(val):
+                skip_phone = True
+        if not skip_phone:
+            phone_hit = False
+            for m in PHONE_INTL_RE.finditer(line):
+                digits = re.sub(r"\D", "", m.group(0))
+                if 8 <= len(digits) <= 15:
+                    phone_hit = True
+                    break
+            if not phone_hit and (
+                PHONE_US_RE.search(line)
+                or PHONE_BARE_RE.search(line)
+                or PHONE_IN_SPACED_RE.search(line)
+            ):
+                phone_hit = True
+            if phone_hit:
+                gaps.append(f"secret: line {lineno} looks like a secret (phone number)")
+    return gaps
+
+
+def parse_file_entries(body):
+    """Parse bullet lines from ## Files into list of (raw_spec, path, symbol, is_new)."""
+    entries = []
+    for line in body.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = BULLET_RE.match(s)
+        if not m:
+            entries.append((s, None, None, False))
+            continue
+        content = m.group(1).strip()
+        bm = BACKTICK_RE.search(content)
+        if bm:
+            spec = bm.group(1).strip()
+            rest = content[: bm.start()] + content[bm.end() :]
+        else:
+            parts = content.split(None, 1)
+            spec = parts[0] if parts else ""
+            rest = parts[1] if len(parts) > 1 else ""
+        is_new = bool(NEW_MARKER_RE.search(rest))
+        if ":" in spec:
+            path, symbol = spec.split(":", 1)
+        else:
+            path, symbol = spec, None
+        entries.append((spec, path.strip(), symbol.strip() if symbol is not None else None, is_new))
+    return entries
+
+
+def extract_done_when(body):
+    items = []
+    for line in body.splitlines():
+        m = NUMBERED_RE.match(line.strip())
+        if m:
+            items.append(m.group(1).strip())
+    return items
+
+
+def extract_gates(body):
+    gates = []
+    for line in body.splitlines():
+        m = GATE_RE.match(line.strip())
+        if m and m.group(1).strip():
+            gates.append(m.group(1).strip())
+    return gates
+
+
+def format_files_json(entries):
+    out = []
+    for _spec, path, symbol, is_new in entries:
+        if not path:
+            continue
+        label = f"{path}:{symbol}" if symbol else path
+        if is_new:
+            label += " (new)"
+        out.append(label)
+    return out
+
+
+def strip_single_bullet(text):
+    s = text.strip()
+    m = BULLET_RE.match(s)
+    return m.group(1).strip() if m else s
+
+
+def check_section_body(name, body):
+    """Check empty, placeholder-only, and none: <reason> rules. Returns (ok_as_none, gaps)."""
+    gaps = []
+    stripped = body.strip()
+    if not stripped:
+        return False, [f"{name}: section is empty"]
+    candidate = strip_single_bullet(stripped)
+    if "\n" not in stripped and PLACEHOLDER_RE.match(candidate):
+        return False, [f"{name}: placeholder '{candidate}' alone is not allowed"]
+    nm = NONE_REASON_RE.match(candidate)
+    if nm and "\n" not in stripped:
+        reason = nm.group(1).strip()
+        if name not in NONE_REASON_SECTIONS:
+            return False, [f"{name}: 'none:' is not allowed in this section"]
+        if len(reason) < 15:
+            return False, [f"{name}: 'none:' reason must be at least 15 characters"]
+        return True, []
+    return False, gaps
+
+
+def check_doc(text, repo):
+    """Return (gaps, fm, sections)."""
+    gaps = []
+    gaps.extend(find_secret_gaps(text))
+
+    has_fm, fm, sections = parse_doc(text)
+    base_ok = False
+    base_sha = ""
+    if not has_fm:
+        gaps.append("front matter: missing --- block")
+    else:
+        for key in REQUIRED_FM:
+            val = fm.get(key, "").strip()
+            if not val or PLACEHOLDER_RE.match(val):
+                gaps.append(f"front matter: missing {key}")
+        risk = fm.get("risk", "").strip()
+        if risk and risk not in RISK_VALUES:
+            gaps.append(f"front matter: risk must be one of small, normal, risky (got '{risk}')")
+        size = fm.get("size", "").strip()
+        if size and size not in SIZE_VALUES:
+            gaps.append(f"front matter: size must be one of small, normal, large (got '{size}')")
+        base_sha = fm.get("base", "").strip()
+        if base_sha and not PLACEHOLDER_RE.match(base_sha):
+            if not SHA_RE.match(base_sha):
+                gaps.append(f"front matter: base '{base_sha}' is not a commit sha")
+            else:
+                res = git_run(repo, "cat-file", "-t", base_sha)
+                if res.returncode == 0 and res.stdout.strip() == "commit":
+                    base_ok = True
+                else:
+                    gaps.append(f"front matter: base '{base_sha}' is not a commit in {repo}")
+
+    for name in REQUIRED_SECTIONS:
+        if name not in sections:
+            gaps.append(f"{name}: missing section")
+            continue
+        body = sections[name]
+        ok_as_none, sgaps = check_section_body(name, body)
+        gaps.extend(sgaps)
+        if sgaps or ok_as_none:
+            continue
+
+        if name == "Problem":
+            dates = DATE_RE.findall(body)
+            valid_dates = []
+            for d in dates:
+                try:
+                    datetime.date.fromisoformat(d)
+                    valid_dates.append(d)
+                except ValueError:
+                    pass
+            if not valid_dates:
+                gaps.append("Problem: missing valid YYYY-MM-DD date")
+            without_dates = DATE_RE.sub("", body)
+            if not re.search(r"\d+", without_dates):
+                gaps.append("Problem: missing measured number")
+
+        elif name == "Files":
+            entries = parse_file_entries(body)
+            if not entries:
+                gaps.append("Files: missing file bullet")
+            for raw_spec, path, symbol, is_new in entries:
+                if path is None:
+                    gaps.append(f"Files: line must be a bullet (`path` or `path:symbol`): {raw_spec}")
+                    continue
+                if not path:
+                    gaps.append("Files: empty file path")
+                    continue
+                if path.startswith("/") or ".." in path:
+                    gaps.append(f"Files: invalid path '{path}' (leading / or .. not allowed)")
+                    continue
+                if symbol is not None and not symbol:
+                    gaps.append(f"Files: empty symbol for '{path}'")
+                    continue
+                if not base_ok:
+                    continue
+                obj_ref = f"{base_sha}:{path}"
+                cat = git_run(repo, "cat-file", "-t", obj_ref)
+                if is_new:
+                    if cat.returncode == 0:
+                        gaps.append(f"Files: '{path}' is marked (new) but already exists at base")
+                else:
+                    if cat.returncode != 0:
+                        gaps.append(f"Files: '{path}' not found at base {base_sha[:7]}")
+                    elif cat.stdout.strip() != "blob":
+                        gaps.append(f"Files: '{path}' is not a file at base {base_sha[:7]}")
+                    elif symbol is not None:
+                        shown = git_run(repo, "show", obj_ref)
+                        pat = re.compile(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)")
+                        if shown.returncode != 0 or not pat.search(shown.stdout):
+                            gaps.append(f"Files: symbol '{symbol}' not found in '{path}' at base {base_sha[:7]}")
+
+        elif name == "Done when":
+            items = extract_done_when(body)
+            if not items:
+                gaps.append("Done when: must be a numbered list")
+            elif not any(REAL_PATH_RE.match(it) for it in items):
+                gaps.append("Done when: at least one item must start with 'Real path:'")
+
+        elif name == "Tests":
+            lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+            if not any(FAILING_FIRST_RE.match(ln) for ln in lines):
+                gaps.append("Tests: missing 'Failing first: ...' line")
+            if not extract_gates(body):
+                gaps.append("Tests: missing 'Gate: `command`' line")
+
+    return gaps, fm, sections
+
+
+def cmd_new(args):
+    res = git_run(args.repo, "rev-parse", "HEAD")
+    if res.returncode != 0 or not res.stdout.strip():
+        die(f"cannot read HEAD commit from repo {args.repo}", 2)
+    base = res.stdout.strip()
+    repo_name = os.path.basename(os.path.abspath(args.repo)) or args.repo
+    heading = f"# {args.task}: {args.title.strip()}" if args.title else f"# {args.task}"
+    print(
+        f"---\n"
+        f"task: {args.task}\n"
+        f"project: {args.project}\n"
+        f"repo: {repo_name}\n"
+        f"base: {base}\n"
+        f"risk: normal\n"
+        f"size: normal\n"
+        f"by: TODO\n"
+        f"---\n"
+        f"\n"
+        f"{heading}\n"
+        f"\n"
+        f"## Problem\n"
+        f"TODO\n"
+        f"\n"
+        f"## Files\n"
+        f"- TODO\n"
+        f"\n"
+        f"## Done when\n"
+        f"1. TODO\n"
+        f"\n"
+        f"## Tests\n"
+        f"- TODO\n"
+        f"\n"
+        f"## Must refuse\n"
+        f"TODO\n"
+        f"\n"
+        f"## Must not change\n"
+        f"TODO\n"
+        f"\n"
+        f"## Decisions\n"
+        f"TODO\n"
+        f"\n"
+        f"## Out of scope\n"
+        f"TODO"
+    )
+    return 0
+
+
+def cmd_check(args):
+    raw, text = read_doc(args.file)
+    if not Path(args.repo).is_dir():
+        die(f"repo is not a directory: {args.repo}", 2)
+    gaps, fm, _sections = check_doc(text, args.repo)
+    if gaps:
+        for g in gaps:
+            print(g)
+        return 1
+    sha12 = hashlib.sha256(raw).hexdigest()[:12]
+    print(f"OK {args.file} risk={fm['risk']} size={fm['size']} base={fm['base'][:7]} sha256={sha12}")
+    return 0
+
+
+def cmd_show(args):
+    raw, text = read_doc(args.file)
+    secret_gaps = find_secret_gaps(text)
+    if secret_gaps:
+        for g in secret_gaps:
+            print(g)
+        return 1
+    _has_fm, fm, sections = parse_doc(text)
+    if args.json:
+        payload = {
+            "front_matter": fm,
+            "sections": sections,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "done_when": extract_done_when(sections.get("Done when", "")),
+            "gate": extract_gates(sections.get("Tests", "")),
+            "files": format_files_json(parse_file_entries(sections.get("Files", ""))),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+    if args.section is not None:
+        target = args.section.strip().lower()
+        for name, body in sections.items():
+            if name.lower() == target:
+                print(body)
+                return 0
+        die(f"section not found: {args.section}", 2)
+    sys.stdout.write(text)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="task-doc", description="Scaffold, check and inspect task docs.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_new = sub.add_parser("new", help="Print a task doc skeleton.")
+    p_new.add_argument("task", help="Task id, e.g. T-212")
+    p_new.add_argument("--project", required=True, help="Project name")
+    p_new.add_argument("--repo", required=True, help="Path to git repo directory")
+    p_new.add_argument("--title", default="", help="Optional task title")
+    p_new.set_defaults(func=cmd_new)
+
+    p_check = sub.add_parser("check", help="Validate a task doc against its base commit.")
+    p_check.add_argument("file", help="Path to task doc markdown file")
+    p_check.add_argument("--repo", required=True, help="Path to git repo directory")
+    p_check.set_defaults(func=cmd_check)
+
+    p_show = sub.add_parser("show", help="Print a task doc, one section, or JSON.")
+    p_show.add_argument("file", help="Path to task doc markdown file")
+    p_show.add_argument("--section", default=None, help="Section heading name")
+    p_show.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_show.set_defaults(func=cmd_show)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
