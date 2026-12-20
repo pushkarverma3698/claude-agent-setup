@@ -381,21 +381,20 @@ class AgentRunTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(self.parse_one_json(p)["status"], "ok")
 
-        # 2) Reviewer creates an untracked file -> error "reviewer changed files"
-        self.make_fake_claude("""
-            sys.stdin.read()
-            open("sneaky.txt", "w").write("oops")
-            print(json.dumps({"session_id": "r1", "result": "LGTM", "is_error": False, "usage": {}}))
-        """)
-        p2 = self.run_agent(
-            "--role", "reviewer", "--harness", "claude", "--model", "opus",
-            "--dir", str(self.repo), "--brief", str(self.brief),
-        )
-        self.assertEqual(p2.returncode, 1)
-        res2 = self.parse_one_json(p2)
-        self.assertEqual(res2["status"], "error")
-        self.assertEqual(res2["error"], "reviewer changed files")
-        (self.repo / "sneaky.txt").unlink()
+        # 2) An untracked leftover (a test cache) is fine, a changed tracked file is not
+        for name, want in (("leftover.pyc", "ok"), ("file.txt", "error")):
+            before = (self.repo / "file.txt").read_text()
+            self.make_fake_claude(f"""
+                sys.stdin.read()
+                open({name!r}, "w").write("oops")
+                print(json.dumps({{"session_id": "r1", "result": "LGTM", "is_error": False, "usage": {{}}}}))
+            """)
+            res2 = self.parse_one_json(self.run_agent(
+                "--role", "reviewer", "--harness", "claude", "--model", "opus",
+                "--dir", str(self.repo), "--brief", str(self.brief)))
+            self.assertEqual(res2["status"], want, res2)
+            (self.repo / "leftover.pyc").unlink(missing_ok=True)
+            (self.repo / "file.txt").write_text(before)
 
         # 3) Reviewer edits an ALREADY-dirty tracked file (same git status --porcelain, different diff hash!)
         (self.repo / "file.txt").write_text("dirty-before\n")
@@ -428,6 +427,15 @@ class AgentRunTest(unittest.TestCase):
             for kind in ("allow", "deny"):
                 for rule in data[role]["permissions"][kind]:  # Claude's Bash(...) syntax does nothing in agy
                     self.assertRegex(rule, r"^(command|read_file|write_file|read_url)\(.+\)$")
+
+    def test_reset_time_is_read_from_agys_own_words(self):
+        sys.path.insert(0, str(ADAPTERS_DIR.parent))
+        import datetime
+        from adapters import extract_reset_at
+        got = datetime.datetime.fromisoformat(extract_reset_at("Individual quota reached. Resets in 3h35m49s.").replace("Z", "+00:00"))
+        left = (got - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        self.assertAlmostEqual(left, 3 * 3600 + 35 * 60 + 49, delta=5)
+        self.assertIsNone(extract_reset_at("no reset named"))
 
     def test_no_guard_no_run(self):
         self.guarded = False

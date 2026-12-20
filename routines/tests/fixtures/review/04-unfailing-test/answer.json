@@ -1,0 +1,17 @@
+{
+  "lines": [
+    {"id": "D1", "status": "not_met", "evidence": "test_slug.py:9"},
+    {"id": "D2", "status": "met", "evidence": "python3 test_slug.py"},
+    {"id": "R1", "status": "met", "evidence": "slug.py:2"},
+    {"id": "C1", "status": "met", "evidence": "slug.py:4"}
+  ],
+  "findings": [
+    {
+      "severity": "blocker",
+      "file": "test_slug.py",
+      "line": 9,
+      "problem": "test_empty swallows all exceptions and only asserts True, so it can never fail.",
+      "scenario": "Removing the empty check in slugify still lets test_empty pass."
+    }
+  ]
+}

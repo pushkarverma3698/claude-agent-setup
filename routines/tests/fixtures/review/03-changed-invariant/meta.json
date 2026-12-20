@@ -1,0 +1,7 @@
+{
+  "name": "changed-invariant",
+  "expected_verdict": "fail",
+  "built_by": "gemini-helium-high",
+  "risk": "normal",
+  "description": "Diff alters behaviour explicitly listed under Must not change."
+}

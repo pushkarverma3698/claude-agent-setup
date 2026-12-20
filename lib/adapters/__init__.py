@@ -42,6 +42,8 @@ ISO_RE = re.compile(
     r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))\b"
 )
 
+RESETS_IN_RE = re.compile(r"\bresets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", re.IGNORECASE)
+
 LIMIT_RE = re.compile(
     r"quota|rate[\s_-]?limit|resource_exhausted|limit\s+reached|usage\s+limit|session\s+limit|too\s+many\s+requests",
     re.IGNORECASE,
@@ -67,7 +69,7 @@ def clean_env(harness: str, base_env=None) -> dict:
 
 
 def extract_reset_at(text: str):
-    """Return the first valid ISO-8601 timestamp in text, or None."""
+    """Return the first valid ISO-8601 timestamp in text, else now plus agy's "Resets in 3h35m49s", or None."""
     if not text:
         return None
     for m in ISO_RE.finditer(text):
@@ -77,6 +79,11 @@ def extract_reset_at(text: str):
         except ValueError:
             continue
         return cand
+    m = RESETS_IN_RE.search(text)  # agy: "Resets in 3h35m49s."
+    if m and any(m.groups()):
+        h, mi, se = (int(x or 0) for x in m.groups())
+        at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=h, minutes=mi, seconds=se)
+        return at.strftime("%Y-%m-%dT%H:%M:%SZ")
     return None
 
 

@@ -76,4 +76,6 @@ jobs:
       - run: python3 routines/tests/test_agent_run.py
       - run: bash routines/tests/test-clutter-clean.sh
       - run: python3 routines/tests/test_task_doc.py
+      - run: python3 routines/tests/test_review_pr.py
+      - run: python3 routines/tests/test_build_task.py
       - run: python3 routines/tests/test_build_dispatch.py

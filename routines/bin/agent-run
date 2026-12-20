@@ -50,9 +50,10 @@ def find_lib_dir() -> Path:
 
 
 def worktree_snapshot(work_dir: Path):
-    """Return (git status --porcelain, sha256 of unstaged+staged diff), or None if not a git repo."""
+    """Return (tracked changes, sha256 of unstaged+staged diff), or None if not a git repo. Untracked files do not
+    count: a reviewer runs the tests, and those leave caches behind."""
     st = subprocess.run(
-        ["git", "-C", str(work_dir), "status", "--porcelain"],
+        ["git", "-C", str(work_dir), "status", "--porcelain", "--untracked-files=no"],
         capture_output=True,
         text=True,
     )
