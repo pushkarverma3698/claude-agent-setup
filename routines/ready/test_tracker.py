@@ -2534,7 +2534,7 @@ class ProofAndVerification(Sandbox):
         r_dirty = self.prove("T-101", sys.executable, "-c", "print('dirty')", cwd=repo)
         self.assertEqual(r_dirty.returncode, 0, r_dirty.stderr)
         self.assertTrue(self.proofs_of("T-101")[-1]["dirty"])
-        ok, why = tracker.proof_usable_for_pr({}, self.proofs_of("T-101")[-1], {"mergeCommit": {"oid": e0["commit"]}}, cwd=repo)
+        ok, why = load_module().proof_usable_for_pr({}, self.proofs_of("T-101")[-1], {"mergeCommit": {"oid": e0["commit"]}}, cwd=repo)
         self.assertFalse(ok)
         self.assertIn("uncommitted", why)
         subprocess.run(["git", "-C", repo, "reset", "-q"], check=True)
