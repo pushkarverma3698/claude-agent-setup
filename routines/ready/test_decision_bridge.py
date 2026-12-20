@@ -105,6 +105,41 @@ class Pure(unittest.TestCase):
         self.assertIn("rename", db.note_for("May I rename it?", "Yes"))
         self.assertNotIn("open question", db.note_for("Is this an open question?", "Yes"))
 
+    def test_rule_5_omits_wait_default_only_for_cause_or_new_asks(self):
+        q = "needs founder: Update the billing card on the account"
+        # old ask without cause keeps its default button so cards already in his chat stay unchanged
+        card, acts = db.make_card("p", row(blocker=q, default="Wait until updated", asked="2026-12-20T23:59Z"))
+        self.assertEqual([b["key"] for b in card["buttons"]], ["default", "done"])
+        self.assertIn("default", acts)
+        # asked on or after 2026-12-21 without "?" and with NO_ACTION default: omit default, Done is there
+        card, acts = db.make_card("p", row(blocker=q, default="Wait until updated", asked="2026-12-21T00:00Z"))
+        self.assertEqual([b["key"] for b in card["buttons"]], ["done"])
+        self.assertNotIn("default", acts)
+        # row with a cause omits wait-default even when asked earlier
+        card, acts = db.make_card("p", row(blocker=q, default="Keep waiting", asked="2026-12-19T10:00Z", cause="billing"))
+        self.assertEqual([b["key"] for b in card["buttons"]], ["done"])
+        self.assertNotIn("default", acts)
+        # question with "?" keeps the wait default; non-wait default is kept too
+        card, _ = db.make_card("p", row(blocker="needs founder: Should we pause billing?", default="Wait until Monday", asked="2026-12-21T00:00Z"))
+        self.assertEqual([b["key"] for b in card["buttons"]], ["default"])
+        card, _ = db.make_card("p", row(blocker=q, default="Use backup key", asked="2026-12-21T00:00Z"))
+        self.assertEqual([b["key"] for b in card["buttons"]], ["default", "done"])
+
+    def test_rows_without_cause_give_exact_old_card(self):
+        r = row("T-25", blocker="needs founder: May I rename it now?", default="Keep the old name", reversible="no", asked="2026-12-01T09:00Z")
+        card, acts = db.make_card("founderos-jobs", r)
+        expected = {
+            "id": db.card_id("founderos-jobs", r),
+            "project": "founderos-jobs",
+            "label": "Job hunt",
+            "question": "May I rename it now?",
+            "ifNothing": "If you do nothing: this task waits. Suggested: Keep the old name.",
+            "buttons": [{"key": "yes", "label": "Yes"}, {"key": "default", "label": "Keep the old name"}],
+        }
+        self.assertEqual(card, expected)
+        self.assertNotIn("urgent", card)
+        self.assertEqual(acts, {"yes": ["unblock", "Yes"], "default": ["park", "Keep the old name"]})
+
 
 class Run(unittest.TestCase):
     def setUp(self):
@@ -332,6 +367,214 @@ class Run(unittest.TestCase):
         self.assertEqual(self.worker_log(), [])
         self.assertFalse(self.feed()["results"]["p4"]["ok"])
         self.assertFalse(self.feed()["results"]["p5"]["ok"])
+
+    def set_projects(self, *names):
+        with open(self.d + "/projects.json", "w") as f:
+            json.dump([{"project": n} for n in names], f)
+
+    def refresh(self):
+        p = self.d + "/st/state.json"
+        if os.path.exists(p):
+            with open(p) as f:
+                st = json.load(f)
+            st["fed"] = 0
+            with open(p, "w") as f:
+                json.dump(st, f)
+        self.assertEqual(self.run_bridge().returncode, 0)
+
+    def test_three_rows_in_two_projects_become_one_card_and_id_stays_when_fourth_joins(self):
+        self.set_projects("proj-a", "proj-b")
+        r1 = row("T-1", blocker="needs founder: Update the billing card on the account", default="Wait until fixed", asked="2026-12-21T08:00Z", cause="billing")
+        r2 = row("T-2", blocker="needs founder: PR #99 failed because of billing", default="Wait until fixed", asked="2026-12-21T07:00Z", cause="billing")  # un-cardable, still counted
+        r3 = row("T-3", blocker="needs founder: Renew the billing plan", default="Wait until fixed", asked="2026-12-21T09:00Z", cause="billing")
+        self.rows({"proj-a": [r1, r2], "proj-b": [r3]})
+        self.assertEqual(self.run_bridge().returncode, 0)
+        cards = self.feed()["cards"]
+        self.assertEqual(len(cards), 1)
+        c = cards[0]
+        self.assertEqual(c["question"], "Update the billing card on the account (3 tasks wait on this.)")
+        self.assertTrue(c["urgent"])
+        self.assertEqual([b["key"] for b in c["buttons"]], ["done"])
+        cid = c["id"]
+        # a fourth row joins later: card id stays the same, count updates to 4
+        r4 = row("T-4", blocker="needs founder: Billing is still down", default="Wait until fixed", asked="2026-12-21T10:00Z", cause="billing")
+        self.rows({"proj-a": [r1, r2], "proj-b": [r3, r4]})
+        self.refresh()
+        cards2 = self.feed()["cards"]
+        self.assertEqual(len(cards2), 1)
+        self.assertEqual(cards2[0]["id"], cid)
+        self.assertEqual(cards2[0]["question"], "Update the billing card on the account (4 tasks wait on this.)")
+        # when NO row of a cause can be a card, all of them are skipped
+        self.rows({"proj-a": [r2], "proj-b": [row("T-5", blocker="needs founder: Check ~/tmp/log for billing", default="Wait", asked="2026-12-21T11:00Z", cause="billing")]})
+        dry = subprocess.run([BRIDGE, "--once-dry"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertNotIn("CARD ", dry.stdout)
+        self.assertIn("NONE proj-a T-2", dry.stdout)
+        self.assertIn("NONE proj-b T-5", dry.stdout)
+
+    def test_cause_card_always_has_done_and_unblocks_all_including_late_joiner(self):
+        self.set_projects("proj-a", "proj-b")
+        r1 = row("T-1", blocker="needs founder: Can you top up billing?", default="Wait until fixed", asked="2026-12-21T08:00Z", cause="billing")
+        r2 = row("T-2", blocker="needs founder: PR #99 failed on billing", default="Wait until fixed", asked="2026-12-21T08:30Z", cause="billing")
+        self.rows({"proj-a": [r1], "proj-b": [r2]})
+        self.assertEqual(self.run_bridge().returncode, 0)
+        card = self.feed()["cards"][0]
+        self.assertIn("done", [b["key"] for b in card["buttons"]])
+        cid = card["id"]
+        # a third row joins AFTER the card was sent
+        r3 = row("T-3", blocker="needs founder: Billing failed again", default="Wait until fixed", asked="2026-12-21T09:00Z", cause="billing")
+        self.rows({"proj-a": [r1, r3], "proj-b": [r2]})
+        self.tap(cid, "done", tap_id="u1")
+        self.assertEqual(self.run_bridge().returncode, 0)
+        writes = self.writes()
+        self.assertEqual({(w[0], w[2], w[3]) for w in writes}, {("unblock", "proj-a", "T-1"), ("unblock", "proj-a", "T-3"), ("unblock", "proj-b", "T-2")})
+        res = self.feed()["results"]["u1"]
+        self.assertTrue(res["ok"])
+        self.assertIn("3 tasks are back in the queue.", res["text"])
+        self.assertEqual(self.feed()["cards"], [])
+
+    def test_cause_card_single_row_park_and_typed_answer(self):
+        self.set_projects("proj-a", "proj-b")
+        # single row of a cause: no suffix, n=1 keeps today's wording
+        r1 = row("T-1", blocker="needs founder: Fix the DNS record", default="Wait until fixed", asked="2026-12-21T08:00Z", cause="dns-setup")
+        self.rows({"proj-a": [r1]})
+        self.assertEqual(self.run_bridge().returncode, 0)
+        c = self.feed()["cards"][0]
+        self.assertEqual(c["question"], "Fix the DNS record")
+        self.assertNotIn("urgent", c)
+        self.tap(c["id"], "done", tap_id="s1")
+        self.assertEqual(self.run_bridge().returncode, 0)
+        self.assertIn("The task is back in the queue with your answer.", self.feed()["results"]["s1"]["text"])
+        # typed answer: empty and secret refused, valid unblocks all rows of the cause
+        a = row("T-2", blocker="needs founder: Fix the DNS record", default="Wait until fixed", asked="2026-12-21T09:00Z", cause="dns-setup")
+        b = row("T-3", blocker="needs founder: DNS still missing", default="Wait until fixed", asked="2026-12-21T09:05Z", cause="dns-setup")
+        self.rows({"proj-a": [a], "proj-b": [b]})
+        self.refresh()
+        cid2 = self.feed()["cards"][0]["id"]
+        self.tap(cid2, None, "   ", tap_id="t1")
+        self.tap(cid2, None, "key sk4abcdefgh1234567890abcdefgh", tap_id="t2")
+        self.run_bridge()
+        self.assertFalse(self.feed()["results"]["t1"]["ok"])
+        self.assertFalse(self.feed()["results"]["t2"]["ok"])
+        self.tap(cid2, None, "updated the record", tap_id="t3")
+        self.run_bridge()
+        self.assertTrue(self.feed()["results"]["t3"]["ok"])
+        self.assertIn("2 tasks are back in the queue.", self.feed()["results"]["t3"]["text"])
+        # park on multi-row cause card
+        p1 = row("T-4", blocker="needs founder: Should we pause billing?", default="Keep it paused", asked="2026-12-21T10:00Z", cause="billing")
+        p2 = row("T-5", blocker="needs founder: Should we pause billing?", default="Keep it paused", asked="2026-12-21T10:05Z", cause="billing")
+        self.rows({"proj-a": [p1], "proj-b": [p2]})
+        self.refresh()
+        cid3 = self.feed()["cards"][0]["id"]
+        self.tap(cid3, "default", tap_id="pk1")
+        self.run_bridge()
+        self.assertTrue(self.feed()["results"]["pk1"]["ok"])
+        self.assertIn("2 tasks are parked; nothing is built.", self.feed()["results"]["pk1"]["text"])
+        # no row left: "no longer waits" when not started, "Saved" when started after a crash
+        self.tap(cid3, "done", tap_id="gone1")
+        self.run_bridge()
+        self.assertFalse(self.feed()["results"]["gone1"]["ok"])
+        self.assertIn("no longer waits", self.feed()["results"]["gone1"]["text"])
+        d1 = row("T-6", blocker="needs founder: Renew billing", default="Wait", asked="2026-12-21T11:00Z", cause="billing")
+        self.rows({"proj-a": [d1]})
+        self.refresh()
+        cid4 = self.feed()["cards"][0]["id"]
+        self.touch("die-after")
+        self.tap(cid4, "done", tap_id="crash1")
+        self.assertEqual(self.run_bridge().returncode, -9)
+        os.remove(self.d + "/die-after")
+        self.assertEqual(self.run_bridge().returncode, 0)
+        self.assertTrue(self.feed()["results"]["crash1"]["ok"])
+        self.assertTrue(self.feed()["results"]["crash1"]["text"].startswith("Saved:"))
+
+    def test_cause_tap_one_project_unreadable_retries_and_finishes_rest(self):
+        self.set_projects("proj-a", "proj-b")
+        r1 = row("T-1", blocker="needs founder: Push refused by remote", default="Wait", asked="2026-12-21T08:00Z", cause="github-push")
+        r2 = row("T-2", blocker="needs founder: Push refused again", default="Wait", asked="2026-12-21T08:05Z", cause="github-push")
+        r3 = row("T-3", blocker="needs founder: Remote rejected push", default="Wait", asked="2026-12-21T08:10Z", cause="github-push")
+        self.rows({"proj-a": [r1, r2], "proj-b": [r3]})
+        self.assertEqual(self.run_bridge().returncode, 0)
+        cid = self.feed()["cards"][0]["id"]
+        self.touch("fail-proj-b")
+        self.tap(cid, "done", tap_id="r1")
+        self.assertEqual(self.run_bridge().returncode, 0)
+        self.assertNotIn("r1", self.feed().get("results", {}))
+        self.assertEqual({(w[2], w[3]) for w in self.writes()}, {("proj-a", "T-1"), ("proj-a", "T-2")})
+        os.remove(self.d + "/fail-proj-b")
+        self.assertEqual(self.run_bridge().returncode, 0)
+        self.assertTrue(self.feed()["results"]["r1"]["ok"])
+        self.assertEqual([(w[2], w[3]) for w in self.writes()], [("proj-a", "T-1"), ("proj-a", "T-2"), ("proj-b", "T-3")])
+        self.assertEqual(self.feed()["cards"], [])
+
+    def test_cause_yes_answers_only_the_rows_that_ask_the_same(self):
+        self.set_projects("proj-a", "proj-b")
+        kw = dict(default="Keep it", cause="rename")
+        self.rows({"proj-a": [row("T-1", blocker="needs founder: May I rename it?", asked="2026-12-21T08:00Z", **kw),
+                              row("T-2", blocker="needs founder: May I rename it?", asked="2026-12-21T08:05Z", **kw)],
+                   "proj-b": [row("T-3", blocker="needs founder: May I delete the old one?", asked="2026-12-21T08:10Z", **kw)]})
+        self.assertEqual(self.run_bridge().returncode, 0)
+        first = self.feed()["cards"][0]
+        self.tap(first["id"], "yes", tap_id="y1")
+        self.assertEqual(self.run_bridge().returncode, 0)
+        self.assertEqual({(w[2], w[3]) for w in self.writes()}, {("proj-a", "T-1"), ("proj-a", "T-2")})
+        left = self.feed()["cards"]
+        self.assertEqual([c["question"] for c in left], ["May I delete the old one?"])
+        self.assertNotEqual(left[0]["id"], first["id"])
+
+    def test_cause_card_with_a_changed_question_is_a_new_card_and_the_old_tap_is_refused(self):
+        self.set_projects("proj-a")
+        r1 = row("T-1", blocker="needs founder: Pay the small bill.", default="", asked="2026-12-21T08:00Z", cause="billing")
+        self.rows({"proj-a": [r1]})
+        self.assertEqual(self.run_bridge().returncode, 0)
+        old = self.feed()["cards"][0]["id"]
+        self.rows({"proj-a": [{**r1, "blocker": "needs founder: Pay the large bill."}]})
+        self.tap(old, "done", tap_id="c1")
+        self.assertEqual(self.run_bridge().returncode, 0)
+        res = self.feed()["results"]["c1"]
+        self.assertFalse(res["ok"])
+        self.assertIn("question changed", res["text"])
+        self.assertEqual(self.writes(), [])
+        self.assertNotEqual(self.feed()["cards"][0]["id"], old)
+
+    def test_late_cause_tap_that_reached_some_rows_does_not_say_nothing_was_saved(self):
+        self.set_projects("proj-a", "proj-b")
+        kw = dict(blocker="needs founder: Pay the bill.", default="", cause="billing")
+        self.rows({"proj-a": [row("T-1", asked="2026-12-21T08:00Z", **kw)], "proj-b": [row("T-2", asked="2026-12-21T08:05Z", **kw)]})
+        self.assertEqual(self.run_bridge().returncode, 0)
+        cid = self.feed()["cards"][0]["id"]
+        self.touch("fail-proj-b")
+        self.tap(cid, "done", tap_id="l1", age=31 * 60)
+        self.assertEqual(self.run_bridge().returncode, 0)
+        res = self.feed()["results"]["l1"]
+        self.assertTrue(res["ok"])
+        self.assertIn("Not every task list could be reached", res["text"])
+
+    def test_urgent_order_and_promotion_card_has_urgent(self):
+        self.set_projects("proj-a", "proj-b")
+        self.worker_cards()
+        self.rows({
+            "proj-a": [
+                row("T-1", blocker="needs founder: Old plain question?", default="Keep old", asked="2026-11-01T00:00Z"),
+                row("T-2", blocker="needs founder: Ticking question?", default="Rank lower", reversible="yes", asked="2026-11-02T00:00Z"),
+                row("T-3", blocker="needs founder: Fix DNS setup", default="Wait", asked="2026-11-03T00:00Z", cause="dns-setup"),
+            ],
+            "proj-b": [
+                row("T-4", blocker="needs founder: Renew login token", default="Wait", asked="2026-12-21T09:00Z", cause="claude-login"),
+            ],
+        })
+        self.assertEqual(self.run_bridge().returncode, 0)
+        cards = self.feed()["cards"]
+        self.assertEqual([c["question"] for c in cards], [
+            PROMO["question"],
+            "Renew login token",
+            "Ticking question?",
+            "Old plain question?",
+            "Fix DNS setup",
+        ])
+        self.assertTrue(cards[0].get("urgent"))
+        self.assertTrue(cards[1].get("urgent"))
+        for c in cards[2:]:
+            self.assertNotIn("urgent", c)
 
 
 if __name__ == "__main__":

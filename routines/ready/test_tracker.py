@@ -2098,5 +2098,70 @@ class NoEmptyWrites(Sandbox):
         self.assertIn("questions wait for you", log)
 
 
+class Cause(Sandbox):
+    """T-179: `tracker block --cause <key>` marks rows blocked on the same outage so decision-bridge groups them into one card."""
+    NOTES = HEADER + ["Notes"]
+
+    def block(self, *extra, task="T-101", text="Update the billing card on the account", needs="founder"):
+        cls = ["--class", "money"] if needs == "founder" else []
+        why = ["--why", "money"] if needs == "founder" else []
+        return self.tracker("block", task, text, "--needs", needs, *cls, "--default", "Wait until updated", *why, *extra)
+
+    def test_179a_cause_valid_invalid_and_without_founder(self):
+        self.put([row("T-101"), row("T-102"), row("T-103")], header=self.NOTES)
+        for task, key in (("T-101", "billing"), ("T-102", "github-push:acme-app"), ("T-103", "a" * 60)):
+            r = self.block("--cause", key, task=task)
+            self.assertEqual(r.returncode, 0, (key, r.stderr))
+            self.assertEqual(self.rows()[task]["Cause"], key)
+        listed = {x["task"]: x["cause"] for x in json.loads(self.tracker("list", "--json").stdout)}
+        self.assertEqual(listed, {"T-101": "billing", "T-102": "github-push:acme-app", "T-103": "a" * 60})
+        shown = self.tracker("show", "T-101").stdout.splitlines()
+        self.assertIn("Cause: billing", shown)
+        self.assertIn(["Cause", "billing"], json.loads(self.tracker("show", "T-101", "--json").stdout)["columns"])
+
+        # invalid keys and --needs stakeholder are refused with exit 2 and write nothing
+        self.put([row("T-101")], header=self.NOTES)
+        before = readf(os.path.join(self.fake, "tracker.csv"), "rb")
+        for bad in ("", "Billing", "1bad", "-bad", "bad-", "bad:", "a--b", "a_b", "a b", "a" * 61):
+            r = self.block("--cause", bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stdout, r.stderr))
+            self.assertIn("--cause", r.stderr)
+        r = self.block("--cause", "billing", needs="stakeholder")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("founder", r.stderr)
+        self.assertEqual(readf(os.path.join(self.fake, "tracker.csv"), "rb"), before)
+
+    def test_179b_cause_cleared_by_unblock_park_route_reopen_reblock_and_legacy_file_works(self):
+        self.put([row("T-101"), row("T-102"), row("T-103"), row("T-104", status="Building", PR="#13")], header=self.NOTES)
+        for task in ("T-101", "T-102", "T-103"):
+            self.assertEqual(self.block("--cause", "billing", task=task).returncode, 0)
+        # unblock clears Cause
+        self.assertEqual(self.tracker("unblock", "T-101", "--note", "paid").returncode, 0)
+        self.assertEqual(self.rows()["T-101"]["Cause"], "")
+        # park clears Cause (and ASK_COLS)
+        self.assertEqual(self.tracker("park", "T-102", "--note", "later").returncode, 0)
+        self.assertEqual((self.rows()["T-102"]["Cause"], self.rows()["T-102"]["Default"]), ("", ""))
+        # asking again without --cause clears Cause
+        self.assertEqual(self.block(task="T-103").returncode, 0)
+        self.assertEqual(self.rows()["T-103"]["Cause"], "")
+        # route clears Cause
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t104-thing", "mergedAt": "2026-10-30T11:00:00Z", "body": "Part of T-104\n"}]))
+        self.assertEqual(self.block("--cause", "billing", task="T-104").returncode, 0)
+        self.assertEqual(self.rows()["T-104"]["Cause"], "billing")
+        r = self.tracker("block", "T-104", "only the check on QA is left", "--needs", "founder")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.rows()["T-104"]["Status"], self.rows()["T-104"]["Cause"]), ("In review", ""))
+        # reopen clears Cause on a parked row that somehow still carried one
+        self.put([row("T-105", status="Parked", Blocker="parked 2026-12-10: later", Cause="billing")], header=HEADER + ["Cause", "Notes"])
+        self.assertEqual(self.tracker("reopen", "T-105").returncode, 0)
+        self.assertEqual(self.rows()["T-105"]["Cause"], "")
+        # legacy file without Cause column keeps working
+        self.put([row("T-106", status="Blocked", Blocker="needs founder: pick one?")], header=HEADER + ["Notes"])
+        j = json.loads(self.tracker("list", "--json").stdout)
+        self.assertEqual(j[0]["cause"], "")
+        self.assertEqual(self.tracker("show", "T-106").returncode, 0)
+        self.assertEqual(self.tracker("unblock", "T-106", "--note", "first").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

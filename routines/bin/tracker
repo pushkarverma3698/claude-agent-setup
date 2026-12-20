@@ -2,7 +2,7 @@
 """tracker: one CSV task tracker per project, kept in its own GitHub repo, is the single source of truth for who works on what.
 
   tracker sync | next [--json] | claim T-NNN [--slug s] [--worktree P] | beat T-NNN [--status S] [--pr N] [--next TXT]
-  tracker block T-NNN "<question>" --needs founder|stakeholder --default "<what happens with no answer>" --reversible|--why REASON
+  tracker block T-NNN "<question>" --needs founder|stakeholder --default "<what happens with no answer>" --reversible|--why REASON [--cause KEY]
   tracker needs [--send] [--all]   the Blocked rows the digest shows (--all: every one) of every project (or --project), oldest first, with its age and default | done T-NNN --pr N | release T-NNN | check [T-NNN] | migrate
   tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--dry-run]   queue a new task (a new row)
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
@@ -56,7 +56,7 @@ DEFAULT_PRIORITY = "P2"
 AGENT_COL = "Agent"  # who built it: <tool>[/<model>]@<host>, written by claim and kept after done/release so the history stays (2026-12-04)
 FEED_STALE = 1800  # s; decision-bridge rewrites its feed every 10 min
 CARD_SLOTS = 5  # MAX_OPEN in agent-bot: it sends no further card while this many are open
-ASK_COLS = ["Asked", "Default", "Reversible", "Class"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued
+ASK_COLS = ["Asked", "Default", "Reversible", "Class", "Cause"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued or stopped
 STATUSES = ["Not started", "Claimed", "Building", "In review", "Waiting", "Blocked", "Parked", "Cancelled", "Done"]
 STOPPED = {"Parked", "Cancelled"}  # his call to stop a task: neither Blocked (no question waits) nor Done (deps on it stay unmet)
 # how long a holderless row with a branch stays held (see state). It equals claim-branch LIVE_HOURS: a shorter grace makes
@@ -436,6 +436,8 @@ HANDBACK = re.compile(r"(?:^|[.;:,(]\s*(?:then |and )?|\b(?:please|you|to|and|th
 HANDBACK_WHY = ["money", "secret", "send", "personal"]
 # the only five things that wait for him (2026-12-08, T-83): anything else he is asked is a decision the builder takes itself
 ASK_CLASSES = ["money", "send", "irreversible", "access", "personal"]
+CAUSE_RE = re.compile(r"[a-z][a-z0-9]*(?:[-:][a-z0-9]+)*")
+CAUSE_MAX = 60
 DECIDE_IT = "decide it: take the default, write 'Decided <date> by Claude (reversible): ...' on the card and carry on"
 # waiting on a deploy, merge or CI is time, not a question for him
 DEPLOY_WAIT = re.compile(r"\bwait(?:s|ing)?\s+(?:for|until|on)\s+(?:the\s+|a\s+)?(?:deploy\w*|merge\w*|release|ci|prod\w*)\b", re.I)
@@ -871,7 +873,7 @@ def summary(t, rec):
     g = lambda c: t.get(rec, c)
     return {"task": g(t.cfg["ID_COL"]), "title": g(t.cfg["TITLE_COL"]), "status": t.status(rec), "holder": g("Holder"),
             "environment": g("Environment"), "run": g("Run"), "branch": g("Branch"), "pr": g("PR"), "next_step": g("Next step"),
-            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "agent": g(AGENT_COL), "updated": g("Updated"), "answered": g("Answered"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible"), "class": g("Class")}
+            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "agent": g(AGENT_COL), "updated": g("Updated"), "answered": g("Answered"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible"), "class": g("Class"), "cause": g("Cause")}
 
 
 def new_rec(t):
@@ -1366,6 +1368,13 @@ def card_comes(project, clock):
 
 
 def cmd_block(cfg, a):
+    cause = ""
+    if a.cause is not None:
+        if a.needs != "founder":
+            raise Fail(2, "--cause is only for --needs founder")
+        if len(a.cause) > CAUSE_MAX or not CAUSE_RE.fullmatch(a.cause):
+            raise Fail(2, "--cause must be lowercase, match ^[a-z][a-z0-9]*(?:[-:][a-z0-9]+)*$ and be at most 60 characters")
+        cause = a.cause
     blocker = f"needs {a.needs}: {a.text}"
     default = " ".join((a.default or "").split())
     t0 = fetch(cfg)[1]
@@ -1417,7 +1426,7 @@ def cmd_block(cfg, a):
         t.add_cols(ASK_COLS)
         before = summary(t, rec)  # the notice names the environment and run that held it, which the row no longer carries
         t.setmany(rec, Status="Blocked", Holder="", Environment="", Run="", Blocker=blocker, Asked=t.get(rec, "Asked") if keep else stamp(), Default=default, Reversible=rev,
-                  Class=a.ask_class or "")
+                  Class=a.ask_class or "", Cause=cause)
         return dup, {**summary(t, rec), "environment": before["environment"], "run": before["run"]}
     (dup, s), claim, gd = holder_cmd(cfg, a, "block", edit, allow_unheld=True)
     if dup == "routed":
@@ -1702,6 +1711,9 @@ def cmd_reopen(cfg, a):
             raise Fail(2, f"{a.task} is {st or 'empty'}, not Done, Parked or Cancelled, and not waiting")
         append_note(t, rec, "Reopened", note)
         if waiting:  # Updated is stamped so sync, which skips merges older than it, does not put the merged PR back
+            for c in ASK_COLS:
+                if t.index(c) >= 0:
+                    t.set(rec, c, "")
             t.setmany(rec, Status="Building", Holder="", Environment="", Run="", Branch="", PR="", Updated=stamp())
             return True, None
         if st == "Done":
@@ -1741,6 +1753,9 @@ def stop_task(cfg, a, status):
                           f"`tracker wait {a.task} --pr {mc[0].lstrip('#')} --check \"{mc[1] or '<the check>'}\" --from <YYYY-MM-DD>`. "
                           "Park it only when the founder said so: --founder-said \"<his words>\"")
         why = f"{note} (founder: {said})" if said else note
+        for c in ASK_COLS:
+            if t.index(c) >= 0:
+                t.set(rec, c, "")
         t.setmany(rec, Status=status, Holder="", Environment="", Run="", Blocker=f"{status.lower()} {stamp()[:10]}: {why}", Updated=stamp())
         return True, None
     mutate(cfg, f"tracker: {a.cmd} {a.task} ({identity(cfg)[2]})", fn)
@@ -1983,6 +1998,7 @@ def main(argv=None):
     k.add_argument("task"), k.add_argument("text"), k.add_argument("--needs", required=True, choices=["founder", "stakeholder"])
     k.add_argument("--default"), k.add_argument("--reversible", action="store_true"), k.add_argument("--why", choices=WHY)
     k.add_argument("--class", dest="ask_class", help="founder asks only: " + "|".join(ASK_CLASSES))
+    k.add_argument("--cause", help="founder asks only: lowercase key (<=60 chars) to group rows on the same outage into one card")
     ne = add("needs")
     ne.add_argument("--send", action="store_true"), ne.add_argument("--json", action="store_true")
     ne.add_argument("--all", action="store_true", help="also rows the digest hides (no class, or not due)")

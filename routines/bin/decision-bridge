@@ -8,7 +8,8 @@ routines/bin/agent-bot on a server without it (AGENT_BOT=1, where decision-bridg
   2. writes the waiting questions to feed.json (every REFRESH s, and right after a tap).
 
 Shared folder (DECISIONS_DIR, made here: group `users`, setgid): feed.json (worker), taps.jsonl (bot, read only here), cards.json (bot).
-Promotion cards (T-110): decision-worker's cards.json joins the feed, and a tap on one runs `decision-worker tap`.
+Shared causes (T-179): waiting rows sharing a non-empty Cause across all projects become one card (urgent for outage causes) and one tap settles every waiting row of that cause.
+Promotion cards (T-110): decision-worker's cards.json joins the feed (always urgent, first of all), and a tap on one runs `decision-worker tap`.
 Own state: ~/.local/state/decision-bridge.json. `--once-dry` prints the cards and the questions that get none, and changes nothing.
 Only a question he can read on a phone becomes a card (PLAIN rules); the rest stay in `tracker needs`.
 """
@@ -29,6 +30,9 @@ LABELS = {"founderos-app": "FounderOS product", "founderos-jobs": "Job hunt", "a
           "bh-morning": "BachelorHouse backend", "bh-client": "BachelorHouse website", "oplify-api": "Oplify server", "oplify-app": "Oplify app",
           "oplify-admin": "Oplify admin", "linkedin-growth": "LinkedIn growth", "founderos-ui": "FounderOS app screens"}
 ASKED_IN_ID = "2026-12-20"
+NO_WAIT_DEFAULT = "2026-12-21"
+URGENT = ("github-", "billing", "claude-login", "deploy-failed", "prod-down")
+DONE_ANSWER = "Done: I did it. Check it and carry on."
 REFRESH = 600            # s between two reads of the trackers
 MAX_QUESTION = 260       # characters: what a phone shows without scrolling
 MAX_LABEL = 36           # characters of a button before Telegram cuts it
@@ -85,6 +89,16 @@ def card_id(project, row):
     return hashlib.sha256(raw.encode()).hexdigest()[:10]
 
 
+def cause_card_id(cause, row):
+    """Of the cause and its first ask, so it stays when more rows join and changes when the text he reads changes."""
+    parts = ["cause", cause, row.get("asked") or "", *same_ask(row)]
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:10]
+
+
+def same_ask(row):
+    return question_of(row) or "", clean(row.get("default"))
+
+
 def why_no_card(question, default):
     """Why this ask cannot be a phone card, or "". `tracker block` refuses the same asks (its card_problem), so a new one is fixed
     where it is written; an ask with no "?" is a thing to do and gets a Done button (T-177: 11 of 12 asks had no card, 2026-12-16)."""
@@ -106,26 +120,31 @@ def yes_fits(question):
 def make_card(project, row):
     """(card for the feed, {button key: (verb, answer)})"""
     question, default, rev = question_of(row), clean(row.get("default")), clean(row.get("reversible")).lower() == "yes"
+    cause = clean(row.get("cause")).lower()
     buttons, actions = [], {}
     if yes_fits(question):
         buttons.append({"key": "yes", "label": "Yes"})
         actions["yes"] = ["unblock", "Yes"]
-    if default:
+    hide_wait = (bool(cause) or (row.get("asked") or "") >= NO_WAIT_DEFAULT) and "?" not in question and bool(NO_ACTION.match(default))
+    if default and not hide_wait:
         buttons.append({"key": "default", "label": default if len(default) <= MAX_LABEL else "Go with the suggestion"})
         actions["default"] = ["park" if NO_ACTION.match(default) else "unblock", default]
     # T-177: every card has a button that settles it. A thing to do (no "?") gets Done; a question that is not money, a send,
     # an irreversible change or a personal fact can be handed back with "You decide" (his standing order: decide and build on).
     if "?" not in question:
         buttons.append({"key": "done", "label": "Done"})
-        actions["done"] = ["unblock", "Done: I did it. Check it and carry on."]
+        actions["done"] = ["unblock", DONE_ANSWER]
     elif not default and clean(row.get("class")).lower() not in HIS_ONLY:   # a default is already the suggestion to tap
         buttons.append({"key": "decide", "label": "You decide"})
         actions["decide"] = ["unblock", "You decide: pick the best option, write down why, and build it."]
+    if cause and "done" not in actions:
+        buttons.append({"key": "done", "label": "Done"})
+        actions["done"] = ["unblock", DONE_ANSWER]
     if rev and default:
         nothing = f"If you do nothing: “{default}” is taken 72 hours after it was asked. It can be undone."
     else:
         nothing = "If you do nothing: this task waits." + (f" Suggested: {default}" if default else "")
-    cid = card_id(project, row)
+    cid = cause_card_id(cause, row) if cause else card_id(project, row)
     return {"id": cid, "project": project, "label": LABELS.get(project, project), "question": question,
             "ifNothing": nothing if nothing[-1] in ".!?" else nothing + ".", "buttons": buttons}, actions
 
@@ -174,7 +193,7 @@ def projects():
 
 def collect():
     """(cards in the order to ask, actions by card id, projects read, [(project, task, why)] without a card)"""
-    ready, actions, read, skipped = [], {}, [], []
+    ready, actions, read, skipped, by_cause = [], {}, [], [], {}
     for project in projects():
         try:
             rows = rows_of(project)
@@ -186,6 +205,10 @@ def collect():
             q = question_of(row)
             if q is None:
                 continue
+            cause = clean(row.get("cause")).lower()
+            if cause:
+                by_cause.setdefault(cause, []).append((project, row, q))
+                continue
             why = why_no_card(q, clean(row.get("default")))
             if why:
                 skipped.append((project, row["task"], why))
@@ -193,7 +216,30 @@ def collect():
             card, acts = make_card(project, row)
             actions[card["id"]] = {"project": project, "task": row["task"], "question": q, "actions": acts}
             ticking = clean(row.get("reversible")).lower() == "yes" and bool(row.get("default"))
-            ready.append(((not ticking, row.get("asked") or "9"), card))
+            ready.append(((True, not ticking, row.get("asked") or "9"), card))
+    for cause, items in by_cause.items():
+        cardable, reasons = [], []
+        for project, row, q in items:
+            why = why_no_card(q, clean(row.get("default")))
+            if why:
+                reasons.append((project, row["task"], why))
+            else:
+                cardable.append((project, row, q))
+        if not cardable:
+            skipped.extend(reasons)
+            continue
+        cardable.sort(key=lambda x: (x[1].get("asked") or "9", x[0], x[1]["task"]))
+        project, row, q = cardable[0]
+        card, acts = make_card(project, row)
+        if len(items) > 1:
+            card["question"] = f"{card['question']} ({len(items)} tasks wait on this.)"
+        urgent = cause.startswith(URGENT)
+        if urgent:
+            card["urgent"] = True
+        actions[card["id"]] = {"project": project, "task": row["task"], "cause": cause, "question": q,
+                               "default": clean(row.get("default")), "actions": acts}
+        ticking = clean(row.get("reversible")).lower() == "yes" and bool(row.get("default"))
+        ready.append(((not urgent, not ticking, row.get("asked") or "9"), card))
     ready.sort(key=lambda x: x[0])
     cards = [c for _, c in ready]
     try:
@@ -205,7 +251,7 @@ def collect():
         if w.get("read"):
             read.append("promote")
         for c in w.get("cards", []):
-            cards.insert(0, c)  # a release waiting on one tap goes first
+            cards.insert(0, {**c, "urgent": True})  # a release waiting on one tap goes first
             actions[c["id"]] = {"project": "promote", "worker": True, "question": c["question"],
                                 "actions": {b["key"]: None for b in c["buttons"]}}
     return cards, actions, read, skipped
@@ -255,6 +301,8 @@ def apply_tap(tap, known, now, started):
         return {"ok": False, "text": "Nothing was saved: that button is out of date."}
     late = now - tap["at"] > GIVE_UP
     failed = {"ok": False, "text": "Nothing was saved: the task list could not be reached. Try again later."} if late else None
+    if card.get("cause"):
+        return cause_tap(tap, card, verb, answer, late, started)
     try:
         row = next((r for r in rows_of(card["project"]) if r["task"] == card["task"]), None)
         if row is None or question_of(row) is None:
@@ -273,6 +321,50 @@ def apply_tap(tap, known, now, started):
         return failed
     log(f"tap {tap['tapId']}: {verb} {card['project']} {card['task']}")
     after = "The task is parked; nothing is built." if verb == "park" else "The task is back in the queue with your answer."
+    return {"ok": True, "text": f"Saved: {answer.rstrip('.')}. {after}"}
+
+
+def cause_tap(tap, card, verb, answer, late, started):
+    """One tap for every row that waits on this cause now. Done and a typed answer are about the cause, so they go to all of them;
+    any other button answers the question on the card, so a row that asks something else keeps waiting and gets its own card."""
+    rows, unread = [], False
+    for project in projects():
+        try:
+            rows += [(project, r) for r in rows_of(project) if question_of(r) is not None and clean(r.get("cause")).lower() == card["cause"]]
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+            log(f"tap {tap['tapId']}: {project} not read: {e}")
+            unread = True
+    asked = [x for x in rows if same_ask(x[1]) == (card["question"], card["default"])]
+    if rows and not asked and not started and not unread:
+        return {"ok": False, "text": "Nothing was saved: the question changed. The new one comes as its own message."}
+    if tap.get("key") not in (None, "done"):
+        rows = asked
+    done, failed = 0, unread
+    for project, row in rows:
+        mark_started(tap["tapId"])
+        try:
+            r = tracker(verb, "--project", project, row["task"], "--note=" + note_for(card["question"], answer))
+            why = "" if r.returncode == 0 else f"exit {r.returncode} {clean(r.stderr)[:200]}"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            why = str(e)
+        if why:
+            failed = True
+            log(f"tap {tap['tapId']}: tracker {verb} {project} {row['task']}: {why}")
+            continue
+        done += 1
+        log(f"tap {tap['tapId']}: {verb} {project} {row['task']} (cause {card['cause']})")
+    if failed and not late:
+        return None
+    if failed:
+        return {"ok": True, "text": f"Saved: {answer.rstrip('.')}. Not every task list could be reached: a task that still waits is asked again."} \
+            if done or started else {"ok": False, "text": "Nothing was saved: the task list could not be reached. Try again later."}
+    if not done:
+        return {"ok": True, "text": f"Saved: {answer.rstrip('.')}."} if started else \
+            {"ok": False, "text": "Nothing was saved: this task no longer waits for you."}
+    if done == 1:
+        after = "The task is parked; nothing is built." if verb == "park" else "The task is back in the queue with your answer."
+    else:
+        after = f"{done} tasks are parked; nothing is built." if verb == "park" else f"{done} tasks are back in the queue."
     return {"ok": True, "text": f"Saved: {answer.rstrip('.')}. {after}"}
 
 
