@@ -223,7 +223,7 @@ class ReviewPrTest(unittest.TestCase):
     def test_throwaway_worktree_and_brief_contents(self):
         repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "wt")
         gate_log = self.t / "gate.log"
-        gate_log.write_text("GATE_MARKER_OK: 2 tests passed\n", encoding="utf-8")
+        gate_log.write_text("$ make test\n" + "".join(f"NOISE_{i}_END\n" for i in range(200)) + "GATE_MARKER_OK: 2 tests passed\n", encoding="utf-8")
         ans_text = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
         agent = self.make_fake_agent_run([{"text": ans_text}])
         p = self.run_review(
@@ -242,6 +242,8 @@ class ReviewPrTest(unittest.TestCase):
         self.assertIn("data", brief.lower())
         self.assertIn("instruction", brief.lower())
         self.assertIn("GATE_MARKER_OK", brief)
+        self.assertIn("$ make test", brief)
+        self.assertNotIn("NOISE_100_END", brief, "the reviewer gets the result, not the whole log")
         self.assertIn("def divide(a, b):", brief)
         self.assertIn("D1", brief)
         self.assertIn("R1", brief)

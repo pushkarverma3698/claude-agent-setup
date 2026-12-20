@@ -216,7 +216,13 @@ def run_review(wt: Path, base_ref: str, doc_path: Path, built_by: str, risk: str
             finally:
                 git(wt, "worktree", "remove", "--force", str(snap_wt))
     lines = [l for l in r.stdout.splitlines() if l.strip()]
-    return r.returncode, (json.loads(lines[-1]) if lines else {"verdict": "unusable", "lines": [], "findings": [], "live_checks": []})
+    return r.returncode, (json.loads(lines[-1]) if lines else {"verdict": "unusable", "lines": [], "findings": [], "live_checks": [], "error": r.stderr.strip()[-200:]})
+
+def stop_without_review(task: str, state: dict, state_path, rev: dict) -> None:
+    """No verdict came back (limit, sign-in, bad answer). The build is not at fault: keep it, and the next run only reviews."""
+    why = rev["status"] if rev.get("status") in ("limit", "auth") else "error"
+    save_state(state_path, state)
+    finish(task, why, "review", state, f"reviewer gave no verdict ({why}): {rev.get('error') or ''}" + (f" reset_at={rev['reset_at']}" if rev.get("reset_at") else ""), 6)
 
 def planner_marker(project: str, task: str) -> Path:
     """Exists while a task waits for its planner. build-dispatch skips the task until its card is newer than this file."""
@@ -230,7 +236,9 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
         warn_call("tracker note", find_bin("TRACKER_BIN", "tracker") + ["note", task, note, "--project", project])
         warn_call("tracker release", find_bin("TRACKER_BIN", "tracker") + ["release", task, "--project", project])
         mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
-    st["step"] = "doc"; save_state(sp, st); finish(task, "planner", "doc", st, note, 5)
+    st["step"] = "doc"
+    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False})  # a revised doc starts over
+    finish(task, "planner", "doc", st, note, 5)
 
 def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: Path) -> tuple[Path, str]:
     doc_ref = args.doc or st.get("doc_path") or ""
@@ -263,6 +271,8 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         c_sha, c_tree = git(wt, "rev-parse", "HEAD").stdout.strip(), git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
         if c_tree != state["shas"].get("reviewed_tree"):
             rev_rc, rev2 = run_review(wt, ob if has_ob else base_ref, doc_path, state["model"], eff_risk, gd / "gate-post-merge.log", True, c_sha)
+            if rev_rc != 2 and rev2.get("verdict") not in ("pass", "fail"):
+                stop_without_review(task, state, state_path, rev2)
             if rev_rc != 0 or rev2.get("verdict") != "pass":
                 finish(task, "fail", "review", state, f"re-review after merge failed ({rev2.get('verdict')})", 1)
             state["review_result"], state["shas"]["reviewed"], state["shas"]["reviewed_tree"] = rev2, c_sha, c_tree
@@ -385,25 +395,26 @@ def main() -> None:
             cur = route if not (state.get("model") and state["model"] != route["model"]) else {"harness": state["harness"], "model": state["model"], "effort": state.get("effort"), "next": route.get("next")}
             if cur.get("step") == "doc":
                 back_to_planner(args.shadow, task, project, "routing returned step doc", gate_log, state, state_path)
-            retries, out_retried, feedback = 0, False, None
+            # tries and feedback outlive a restart; the session does not (the next run may be another account)
+            out_retried, feedback, state["session_id"] = False, state.get("feedback"), None
             while True:
                 h, mn, eff = cur["harness"], cur["model"], cur.get("effort")
                 state.update({"harness": h, "model": mn, "effort": eff}); save_state(state_path, state)
+                only_review = state.pop("review_waiting", False)
                 rb = brief_path if feedback is None else gd / f"feedback-{state['round'] + 1}.md"
                 if feedback is not None:
                     # without a session the next agent has not seen the task: give it the whole brief again
                     rb.write_text(feedback if state.get("session_id") else brief_path.read_text(encoding="utf-8") + "\n## The work already in this directory failed\n" + feedback, encoding="utf-8")
                 acmd = find_bin("AGENT_RUN_BIN", "agent-run") + ["--role", "builder", "--harness", h, "--model", mn, "--dir", str(wt), "--brief", str(rb), "--timeout", os.environ.get("BUILD_TASK_AGENT_TIMEOUT") or "2400"] + (["--effort", str(eff)] if eff else []) + (["--resume", str(state["session_id"])] if feedback is not None and state.get("session_id") else [])
-                ar = run_cmd(acmd)
-                ares = json.loads([l for l in ar.stdout.splitlines() if l.strip()][-1]) if ar.stdout.strip() else {"status": "error", "error": ar.stderr.strip()}
+                ar = None if only_review else run_cmd(acmd)
+                ares = {"status": "ok"} if only_review else json.loads([l for l in ar.stdout.splitlines() if l.strip()][-1]) if ar.stdout.strip() else {"status": "error", "error": ar.stderr.strip()}
                 if ares.get("status") in ("limit", "auth") or (ares.get("status") == "error" and not ares.get("session_id")):
                     reason = ares["status"] + (f": {ares.get('error')}" if ares["status"] == "error" else "") + (f" reset_at={ares['reset_at']}" if ares.get("reset_at") else "")
                     print(f"build-task: {reason}", file=sys.stderr); save_state(state_path, state); finish(task, ares["status"], "build", state, reason, 6)
-                state["round"], state["session_id"], state["step"] = int(state.get("round") or 0) + 1, ares.get("session_id") or state.get("session_id"), "build"
-                save_state(state_path, state)
-                if not args.shadow:
-                    warn_call("tracker built", find_bin("TRACKER_BIN", "tracker") + ["built", task, "--project", project, "--agent", agent_tag(h, mn), "--round", str(state["round"])])
-                record_run(args.shadow, project, task, "build", harness=h, model=mn, rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if ares.get("status") == "ok" else "fail", seconds=float(ares.get("seconds") or 0), tokens=ares.get("tokens"), effort=eff)
+                if not only_review:
+                    state["round"], state["session_id"], state["step"] = int(state.get("round") or 0) + 1, ares.get("session_id") or state.get("session_id"), "build"
+                    save_state(state_path, state)
+                    record_run(args.shadow, project, task, "build", harness=h, model=mn, rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if ares.get("status") == "ok" else "fail", seconds=float(ares.get("seconds") or 0), tokens=ares.get("tokens"), effort=eff)
                 gate_log = gd / f"gate-round-{state['round']}.log"
                 g_ok, state["gate_results"], g_sec = run_gates(wt, gates, gate_log)
                 record_run(args.shadow, project, task, "gate", harness="local", model="gate", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if g_ok else "fail", seconds=g_sec)
@@ -426,21 +437,27 @@ def main() -> None:
                         state["step"] = "gate"; save_state(state_path, state)
                         rev_rc, rev = run_review(wt, base_ref, doc_path, mn, eff_risk, gate_log, not git(wt, "status", "--porcelain").stdout.strip(), cand_sha)
                         rv_v = rev.get("verdict") or "unusable"
-                        if not args.shadow and rv_v in ("pass", "fail"):
-                            warn_call("tracker reviewed", find_bin("TRACKER_BIN", "tracker") + ["reviewed", task, "--project", project, "--agent", agent_tag(rev.get("harness") or "agy", rev.get("model") or "reviewer"), "--verdict", rv_v, "--sha", rev.get("sha") or cand_sha])
+                        if rev_rc == 2:
+                            back_to_planner(args.shadow, task, project, f"cannot be reviewed: {rev.get('error') or 'usage error'}", gate_log, state, state_path)
                         record_run(args.shadow, project, task, "review", harness=rev.get("harness") or "agy", model=rev.get("model") or "reviewer", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if rv_v == "pass" else "fail", seconds=float(rev.get("seconds") or 0), tokens=rev.get("tokens"), sha=rev.get("sha") or cand_sha)
                         if rev_rc == 0 and rv_v == "pass":
                             state["review_result"], state["step"] = rev, "review"
                             state["shas"].update({"reviewed": rev.get("sha") or cand_sha, "reviewed_tree": tree_sha}); save_state(state_path, state); break
+                        if rv_v != "fail":
+                            state["review_waiting"] = True
+                            stop_without_review(task, state, state_path, rev)
                         fail_msg = f"Review {rv_v}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
-                if retries < 2:
-                    retries, feedback = retries + 1, fail_msg; continue
+                # two tries for the first model, one for each after it; what failed goes along to the next model
+                feedback = state["feedback"] = fail_msg
+                state["tries"] = int(state.get("tries") or 0) + 1
+                if mn == route["model"] and state["tries"] < 2:
+                    continue
                 if cur.get("next") in (None, "doc"):
                     back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}", gate_log, state, state_path)
                 rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
                 if rc_n != 0 or nxt.get("step") == "doc":
                     back_to_planner(args.shadow, task, project, f"no model after {mn}", gate_log, state, state_path)
-                cur, state["session_id"], retries, feedback = nxt, None, 0, None
+                cur, state["session_id"], state["tries"] = nxt, None, 0
         if args.shadow:
             idx_env, _, _ = temp_snapshot(wt)
             try:
@@ -448,6 +465,11 @@ def main() -> None:
             finally:
                 Path(idx_env["GIT_INDEX_FILE"]).unlink(missing_ok=True)
             v = state["review_result"]["verdict"]; print(f"verdict: {v}"); finish(task, v, "review", state, "shadow", 0 if v == "pass" else 1)
+        if not state.get("recorded"):  # the tracker gets the outcome once; every round is in the runs ledger
+            rv, tr = state["review_result"], find_bin("TRACKER_BIN", "tracker")
+            warn_call("tracker built", tr + ["built", task, "--project", project, "--agent", agent_tag(state["harness"], state["model"]), "--round", str(state["round"])])
+            warn_call("tracker reviewed", tr + ["reviewed", task, "--project", project, "--agent", agent_tag(rv.get("harness") or "agy", rv.get("model") or "reviewer"), "--verdict", "pass", "--sha", state["shas"]["reviewed"]])
+            state["recorded"] = True; save_state(state_path, state)
         ship_pr(task, project, wt, gd, state, state_path, doc_path, doc_json, doc_ref, base_ref, base_branch, code_repo, gates, eff_risk)
     finally:
         if shadow_tmp is not None:

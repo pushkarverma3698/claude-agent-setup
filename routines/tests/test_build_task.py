@@ -440,9 +440,13 @@ class BuildTaskTest(unittest.TestCase):
         acalls = [c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
         helium_calls = [c for c in acalls if c["opts"]["model"] == "gemini-helium-high"]
         neon_calls = [c for c in acalls if c["opts"]["model"] == "gemini-4-neon-high"]
-        self.assertEqual(len(helium_calls), 3, f"1 initial + 2 retries for first model, got {len(helium_calls)}")
+        self.assertEqual(len(helium_calls), 2, f"two tries for the first model, got {len(helium_calls)}")
         self.assertEqual(len(neon_calls), 1)
         self.assertIsNone(neon_calls[0]["opts"].get("resume"))
+        self.assertIn("AssertionError", neon_calls[0]["brief_tail"], "the next model must be told what failed")
+        self.assertGreater(neon_calls[0]["brief_len"], helium_calls[0]["brief_len"], "and get the whole task")
+        writes = [c[0] for c in self.read_jsonl(self.tracker_log) if c[0] in ("built", "reviewed", "note", "beat")]
+        self.assertEqual(writes, ["built", "reviewed"], "the tracker gets the outcome once, not every round")
 
     def test_all_models_exhausted_goes_back_to_planner(self):
         bad_code = textwrap.dedent("""\
@@ -458,11 +462,15 @@ class BuildTaskTest(unittest.TestCase):
         agent = self.make_fake_agent_run(bad_code)
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
         self.assertEqual(p.returncode, 5, f"expected exit 5 back to planner: {p.stdout} {p.stderr}")
+        models = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
+        self.assertEqual(models, ["gemini-helium-high"] * 2 + ["gemini-4-neon-high", "sonnet"], "four builds at most")
         tcalls = self.read_jsonl(self.tracker_log)
         self.assertFalse(any(c and c[0] == "block" for c in tcalls), "tracker block must NOT be called")
         note_calls = [c for c in tcalls if c and c[0] == "note"]
         rel_calls = [c for c in tcalls if c and c[0] == "release"]
         self.assertTrue(note_calls and "back to the planner:" in " ".join(note_calls[0]))
+        st = json.loads(next(self.clone.glob(".git/worktrees/*/build-task.json")).read_text(encoding="utf-8"))
+        self.assertEqual((st["model"], st["feedback"], st["tries"]), (None, None, 0), "a revised doc starts over")
         self.assertTrue(rel_calls)
 
     def test_own_checks_stop_weakened_secret_deleted_outside(self):
@@ -696,6 +704,21 @@ class BuildTaskTest(unittest.TestCase):
         p = self.build42(agent)
         self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
         self.assertEqual(len(self.read_jsonl(self.agent_log)), 1)
+
+    def test_reviewer_out_of_quota_keeps_the_build_and_the_next_run_only_reviews(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        good = agent.read_text()
+        agent.write_text(good.replace('"status": "ok", "session_id": f"rev-', '"status": "limit", "session_id": f"rev-')
+                         .replace('"reset_at": None, "error": None', '"reset_at": "2026-12-20T18:30:00Z", "error": "quota"'), encoding="utf-8")
+        p = self.build42(agent)
+        out = self.parse_last_json(p)
+        self.assertEqual((p.returncode, out["status"], out["step"]), (6, "limit", "review"), p.stdout + p.stderr)
+        self.assertIn("2026-12-20T18:30:00Z", out["reason"])
+        agent.write_text(good, encoding="utf-8")
+        p = self.build42(agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual([c["role"] for c in self.read_jsonl(self.agent_log)], ["builder", "reviewer", "reviewer"])
+        self.assertEqual(self.parse_last_json(p)["rounds"], 1)
 
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)

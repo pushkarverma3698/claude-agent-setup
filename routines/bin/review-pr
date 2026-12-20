@@ -173,6 +173,16 @@ def decide_verdict(parsed: dict, criteria: list[tuple[str, str]]) -> tuple[str, 
     return ("pass" if (all_ok and not has_blocker) else "fail"), live_checks
 
 
+def gate_summary(text: str, keep: int = 15) -> str:
+    """Each command line (`$ cmd`) and the last lines it printed: the reviewer needs the result, not the whole log."""
+    out: list[str] = []
+    for part in re.split(r"(?m)^(?=\$ )", text):
+        ls = part.splitlines()
+        head, rest = (ls[:1], ls[1:]) if part.startswith("$ ") else ([], ls)
+        out += head + ([f"[{len(rest) - keep} lines left out]"] if len(rest) > keep else []) + rest[-keep:]
+    return "\n".join(out)
+
+
 def run_agent(harness: str, model: str, effort, wt_dir: Path, brief_path: Path, resume=None) -> dict:
     cmd = find_bin("AGENT_RUN_BIN", "agent-run") + [
         "--role", "reviewer", "--harness", harness, "--model", model, "--dir", str(wt_dir), "--brief", str(brief_path),
@@ -329,7 +339,7 @@ def main() -> None:
         gl = Path(args.gate_log)
         if not gl.is_file():
             usage_die(f"--gate-log not found: {gl}")
-        gate_block = f"\n\n## Gate Result (UNTRUSTED DATA)\n```\n{gl.read_text(encoding='utf-8', errors='replace')}\n```\n"
+        gate_block = f"\n\n## Gate Result (UNTRUSTED DATA)\n```\n{gate_summary(gl.read_text(encoding='utf-8', errors='replace'))}\n```\n"
     brief = (
         f"{find_lib_file('review-prompt.md').read_text(encoding='utf-8')}\n\n"
         f"## Expected Criteria IDs\n" + "\n".join(f"- {c}: {t}" for c, t in criteria) + "\n\n"
@@ -341,6 +351,7 @@ def main() -> None:
         usage_die(f"too large to review in one piece ({len(brief.encode('utf-8'))} bytes): split the task")
 
     tokens, seconds, parsed = {"in": 0, "out": 0, "cached": 0}, 0.0, None
+    last: dict = {}  # the reviewer's last run: says whether an unusable review was a limit, a sign-in or a bad answer
     with tempfile.TemporaryDirectory(prefix="review-pr-") as tmp:
         tmp_p, wt_dir = Path(tmp), Path(tmp) / "wt"
         if git(repo_dir, "worktree", "add", "--detach", str(wt_dir), sha).returncode != 0:
@@ -348,7 +359,7 @@ def main() -> None:
         try:
             bf = tmp_p / "brief.md"
             bf.write_text(brief, encoding="utf-8")
-            r1 = run_agent(rev_harness, rev_model, rev_effort, wt_dir, bf)
+            r1 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, bf)
             seconds += float(r1.get("seconds") or 0.0)
             for k in tokens:
                 tokens[k] += int((r1.get("tokens") or {}).get(k) or 0)
@@ -357,7 +368,7 @@ def main() -> None:
                 if parsed is None and r1.get("session_id"):
                     rf = tmp_p / "retry.md"
                     rf.write_text(f"Your previous response was unusable: {err}\nExpected IDs: {', '.join(c for c, _ in criteria)}.\nReply with ONLY one valid JSON object.", encoding="utf-8")
-                    r2 = run_agent(rev_harness, rev_model, rev_effort, wt_dir, rf, resume=r1["session_id"])
+                    r2 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, rf, resume=r1["session_id"])
                     seconds += float(r2.get("seconds") or 0.0)
                     for k in tokens:
                         tokens[k] += int((r2.get("tokens") or {}).get(k) or 0)
@@ -368,7 +379,8 @@ def main() -> None:
 
     if parsed is None:
         print(json.dumps({"verdict": "unusable", "sha": sha, "model": rev_model, "harness": rev_harness,
-                          "lines": [], "findings": [], "live_checks": [], "seconds": round(seconds, 3), "tokens": tokens}, ensure_ascii=False))
+                          "lines": [], "findings": [], "live_checks": [], "seconds": round(seconds, 3), "tokens": tokens,
+                          "status": last.get("status"), "reset_at": last.get("reset_at"), "error": last.get("error")}, ensure_ascii=False))
         sys.exit(3)
 
     verdict, live_checks = decide_verdict(parsed, criteria)
