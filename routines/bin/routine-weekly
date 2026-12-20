@@ -51,6 +51,38 @@ if [ ${#blocked[@]} -gt 0 ]; then
 else
   msg+=$'\n'"Nothing waits on you."
 fi
+cur_score=$(RUNS_NOW="$now" runs score --since 7d --json 2>/dev/null || true)
+prev_score=$(RUNS_NOW="$now" runs score --since 7d --before 7d --json 2>/dev/null || true)
+if [ -n "$cur_score" ] && [ -n "$prev_score" ]; then
+  changed=$(python3 - "$cur_score" "$prev_score" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    cur, prev = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+except ValueError:
+    sys.exit(0)
+if not isinstance(cur, list) or not isinstance(prev, list):
+    sys.exit(0)
+def idx(rows):
+    return {(r.get("harness", "-"), r.get("model", "-"), r.get("step", "-")): r for r in rows if isinstance(r, dict)}
+c, p = idx(cur), idx(prev)
+diffs = []
+for key in sorted(set(c) | set(p)):
+    cr, pr = c.get(key, {}), p.get(key, {})
+    for field, label in (("first_time_pass", "first-time pass"), ("send_backs", "send-backs"), ("faults", "faults")):
+        cv, pv = cr.get(field), pr.get(field)
+        if cv is None and pv is None:
+            continue
+        cv, pv = int(cv or 0), int(pv or 0)
+        d = cv - pv
+        if d:
+            diffs.append((-abs(d), key, label, pv, cv, d))
+diffs.sort()
+for _, (h, m, st), label, pv, cv, d in diffs[:3]:
+    print(f"Changed: {h}/{m} {st} {label} {pv} -> {cv} ({d:+d})")
+PY
+  )
+  [ -n "$changed" ] && msg+=$'\n'"$changed"
+fi
 msg=$(head -15 <<<"$msg")
 if [ $dry = 1 ]; then printf '%s\n' "$msg"; exit 0; fi
 printf '%s\n' "$(claude-notify --kind digest "$msg" 2>&1)" | grep -Eq '^(sent|logged|queued)$' || { echo "routine-weekly: send failed" >&2; exit 1; }
