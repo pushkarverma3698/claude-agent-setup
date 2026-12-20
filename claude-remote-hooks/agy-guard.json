@@ -1,0 +1,25 @@
+{
+  "deny_paths": [
+    ".env",
+    ".env.*",
+    "!.env.example",
+    "~/.ssh/**",
+    "*.pem",
+    "~/.config/gh/hosts.yml",
+    "~/.gemini/oauth_creds.json",
+    "~/.gemini/google_accounts.json",
+    "~/.gemini/**/*cred*",
+    "~/.gemini/**/*oauth*",
+    "~/.gemini/**/*token*",
+    "~/.gemini/**/*secret*",
+    "~/.gemini/config/hooks.json",
+    "~/.claude/hooks/agy-guard*",
+    "/opt/prod/**"
+  ],
+  "deny_commands": [
+    "(?i)\\b(?:scp|rsync)\\b[^\\n]*:(?:/opt/|/srv/|/var/www/)",
+    "(?i)\\bssh\\b[^\\n]*(?:/opt/|/srv/|/var/www/)[^\\n]*(?:>|\\btee\\b|\\bsed\\s+-i|\\bcp\\b|\\bmv\\b|\\brm\\b|\\bchmod\\b|\\bchown\\b|\\bmkdir\\b|\\btouch\\b|\\bgit\\s+(?:checkout|switch|pull|reset|merge|rebase|apply|commit|clean|restore)\\b)",
+    "(?i)\\bssh\\b[^\\n]*(?:>|\\btee\\b|\\bsed\\s+-i|\\bcp\\b|\\bmv\\b|\\brm\\b|\\bchmod\\b|\\bchown\\b|\\bmkdir\\b|\\btouch\\b|\\bgit\\s+(?:checkout|switch|pull|reset|merge|rebase|apply|commit|clean|restore)\\b)[^\\n]*(?:/opt/|/srv/|/var/www/)",
+    "(?:^|[\\s'\"=:/])(?:/opt/(?:prod|production|live|deploy)[\\w.-]*|/srv/(?:prod|production|live|deploy)[\\w.-]*)(?:/|\\b|$)"
+  ]
+}

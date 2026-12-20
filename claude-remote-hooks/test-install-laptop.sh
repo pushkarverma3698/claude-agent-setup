@@ -61,4 +61,109 @@ H="$T/linked"; mkdir -p "$H/.claude/skills" "$T/mine"; ln -s "$T/mine" "$H/.clau
 [ "$(inst "$H")" = 0 ] && [ "$(readlink "$H/.claude/skills/work-the-tracker")" = "$T/mine" ] && grep -q 'is a link' "$T/out" \
   && ok "a skill that is a link is left alone" || bad "linked skill: $(cat "$T/out")"
 
+# Build a clean PATH without agy so we can test both absent and present agy cleanly
+NO_AGY_BIN="$T/no-agy-bin"; mkdir -p "$NO_AGY_BIN"
+python3 - "$NO_AGY_BIN" <<'PY'
+import os, shutil, sys
+d = sys.argv[1]
+for tool in ("git", "python3", "jq", "gh", "bash", "env", "mkdir", "cp", "mv", "rm", "ln", "cmp", "diff", "chmod", "readlink", "sed", "cat", "grep", "ls", "dirname", "basename", "tr"):
+    p = shutil.which(tool)
+    if p:
+        dst = os.path.join(d, tool)
+        if not os.path.exists(dst):
+            os.symlink(p, dst)
+PY
+inst_path() { # inst_path <path> <home> [args]
+  local p=$1 h=$2; shift 2
+  env -u CLAUDE_CONFIG_DIR -u AGENT_SETUP_ENV -u INSTALL_BIN_DIR -u GEMINI_CONFIG_DIR PATH="$p" HOME="$h" bash "$REPO/install-laptop" "$@" >"$T/out" 2>&1; echo $?
+}
+
+# Neither agy nor ~/.gemini exists: agy-guard and ~/.gemini are untouched
+H="$T/noagy"; mkdir -p "$H"
+[ "$(inst_path "$NO_AGY_BIN" "$H")" = 0 ] && [ ! -e "$H/.claude/hooks/agy-guard" ] && [ ! -e "$H/.gemini" ] \
+  && ok "without agy or ~/.gemini: agy-guard and ~/.gemini not created" || bad "noagy: $(cat "$T/out")"
+
+# ~/.gemini exists (without agy on PATH): installs agy-guard, agy-guard.json, hooks.json, settings.json; idempotent
+H="$T/gemini"; mkdir -p "$H/.gemini"
+[ "$(inst_path "$NO_AGY_BIN" "$H" --check)" = 1 ] && [ ! -e "$H/.gemini/config/hooks.json" ] && [ ! -e "$H/.gemini/antigravity-cli/settings.json" ] \
+  && ok "agy --check on ~/.gemini: exit 1, writes nothing" || bad "agy --check: $(cat "$T/out")"
+[ "$(inst_path "$NO_AGY_BIN" "$H")" = 0 ] && [ -x "$H/.claude/hooks/agy-guard" ] && [ -f "$H/.claude/hooks/agy-guard.json" ] \
+  && [ -f "$H/.gemini/config/hooks.json" ] && [ -f "$H/.gemini/antigravity-cli/settings.json" ] \
+  && ok "agy install with ~/.gemini: installs agy-guard, hooks.json, settings.json" || bad "agy install: $(cat "$T/out")"
+python3 - "$H" <<'PY' && ok "agy fresh hooks.json and settings.json have expected structure and installed hook blocks secrets" || bad "agy verify failed"
+import json, os, subprocess, sys
+H = sys.argv[1]
+hk = json.load(open(os.path.join(H, ".gemini/config/hooks.json")))
+groups = hk["agy-guard"]["PreToolUse"]
+assert any("matcher" not in g for g in groups), "the guard must run for every tool"
+cmd = next(h["command"] for g in groups if "matcher" not in g for h in g["hooks"])
+st = json.load(open(os.path.join(H, ".gemini/antigravity-cli/settings.json")))
+deny = st["permissions"]["deny"]
+assert any(".env" in x for x in deny) and any(".ssh" in x for x in deny), deny
+r = subprocess.run([cmd], input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "cat .env", "Cwd": H}}}), text=True, capture_output=True, env=dict(os.environ, HOME=H))
+assert r.returncode == 0 and json.loads(r.stdout)["decision"] == "deny", (r.returncode, r.stdout, r.stderr)
+r2 = subprocess.run([cmd], input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "git status", "Cwd": H}}}), text=True, capture_output=True, env=dict(os.environ, HOME=H))
+assert r2.returncode == 0 and json.loads(r2.stdout)["decision"] == "allow", (r2.returncode, r2.stdout, r2.stderr)
+PY
+cp "$H/.gemini/config/hooks.json" "$T/agy_hooks_before.json"
+cp "$H/.gemini/antigravity-cli/settings.json" "$T/agy_settings_before.json"
+[ "$(inst_path "$NO_AGY_BIN" "$H")" = 0 ] && cmp -s "$T/agy_hooks_before.json" "$H/.gemini/config/hooks.json" \
+  && cmp -s "$T/agy_settings_before.json" "$H/.gemini/antigravity-cli/settings.json" && grep -q 'done (0 change' "$T/out" \
+  && ok "agy second run changes nothing" || bad "agy second run: $(cat "$T/out")"
+[ "$(inst_path "$NO_AGY_BIN" "$H" --check)" = 0 ] && grep -q 'up to date' "$T/out" \
+  && ok "agy --check after install: exit 0" || bad "agy --check after: $(cat "$T/out")"
+
+# Fake agy binary on PATH (no ~/.gemini yet) triggers install too
+FAKE_AGY_BIN="$T/fake-agy-bin"; mkdir -p "$FAKE_AGY_BIN"
+printf '#!/bin/sh\nexit 0\n' >"$FAKE_AGY_BIN/agy"; chmod 755 "$FAKE_AGY_BIN/agy"
+H="$T/withagy"; mkdir -p "$H"
+[ "$(inst_path "$FAKE_AGY_BIN:$NO_AGY_BIN" "$H")" = 0 ] && [ -x "$H/.claude/hooks/agy-guard" ] \
+  && [ -f "$H/.gemini/config/hooks.json" ] && [ -f "$H/.gemini/antigravity-cli/settings.json" ] \
+  && ok "agy on PATH without ~/.gemini still installs agy-guard and config" || bad "withagy: $(cat "$T/out")"
+
+# Existing hooks.json and antigravity-cli/settings.json: merged, backups written, trustedWorkspaces home -> ~/Projects
+H="$T/agyexist"; mkdir -p "$H/.gemini/config" "$H/.gemini/antigravity-cli"
+cat >"$H/.gemini/config/hooks.json" <<'JSON'
+{"custom-hook": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "/opt/mine/hook.sh"}]}]}}
+JSON
+cat >"$H/.gemini/antigravity-cli/settings.json" <<JSON
+{"theme": "dark", "permissions": {"deny": ["Bash(custom:*)"]}, "trustedWorkspaces": ["$H", "$H/Other"]}
+JSON
+[ "$(inst_path "$NO_AGY_BIN" "$H")" = 0 ] || bad "agyexist install: $(cat "$T/out")"
+python3 - "$H" <<'PY' && ok "existing agy files merged, trustedWorkspaces home replaced by ~/Projects" || bad "agyexist merge failed"
+import json, os, sys
+H = sys.argv[1]
+hk = json.load(open(os.path.join(H, ".gemini/config/hooks.json")))
+assert "custom-hook" in hk and "agy-guard" in hk, hk
+st = json.load(open(os.path.join(H, ".gemini/antigravity-cli/settings.json")))
+assert st["theme"] == "dark"
+assert st["permissions"]["deny"][0] == "Bash(custom:*)" and len(st["permissions"]["deny"]) > 5, st["permissions"]["deny"]
+tw = st["trustedWorkspaces"]
+assert H not in tw and os.path.join(H, "Projects") in tw and os.path.join(H, "Other") in tw, tw
+PY
+ls "$H/.gemini/config/"hooks.json.bak-* >/dev/null 2>&1 && ls "$H/.gemini/antigravity-cli/"settings.json.bak-* >/dev/null 2>&1 \
+  && ok "dated backups written for both existing agy files" || bad "missing agy backups"
+[ "$(inst_path "$NO_AGY_BIN" "$H")" = 0 ] && grep -q 'done (0 change' "$T/out" \
+  && ok "second run after agy merge changes nothing" || bad "agyexist second run: $(cat "$T/out")"
+
+# Invalid JSON in hooks.json: stops with message, leaves both agy files untouched
+H="$T/agybadhooks"; mkdir -p "$H/.gemini/config" "$H/.gemini/antigravity-cli"
+printf '{broken' >"$H/.gemini/config/hooks.json"
+printf '{"theme":"dark"}\n' >"$H/.gemini/antigravity-cli/settings.json"
+rc=$(inst_path "$NO_AGY_BIN" "$H")
+[ "$rc" = 1 ] && grep -q 'not valid JSON' "$T/out" \
+  && [ "$(cat "$H/.gemini/config/hooks.json")" = '{broken' ] \
+  && [ "$(cat "$H/.gemini/antigravity-cli/settings.json")" = '{"theme":"dark"}' ] \
+  && ok "invalid agy hooks.json: stops, says why, changes neither file" || bad "agybadhooks rc=$rc: $(cat "$T/out")"
+
+# Invalid JSON in antigravity-cli/settings.json: stops with message, leaves both agy files untouched
+H="$T/agybadsettings"; mkdir -p "$H/.gemini/config" "$H/.gemini/antigravity-cli"
+printf '{"keep": {}}\n' >"$H/.gemini/config/hooks.json"
+printf '{broken' >"$H/.gemini/antigravity-cli/settings.json"
+rc=$(inst_path "$NO_AGY_BIN" "$H")
+[ "$rc" = 1 ] && grep -q 'not valid JSON' "$T/out" \
+  && [ "$(cat "$H/.gemini/config/hooks.json")" = '{"keep": {}}' ] \
+  && [ "$(cat "$H/.gemini/antigravity-cli/settings.json")" = '{broken' ] \
+  && ok "invalid agy settings.json: stops, says why, changes neither file" || bad "agybadsettings rc=$rc: $(cat "$T/out")"
+
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }

@@ -19,6 +19,7 @@ case "${1:-}" in --check) CHECK=1;; "") ;; -h|--help) sed -n '2,15p' "$0" | sed 
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+GEMINI_DIR="${GEMINI_CONFIG_DIR:-$HOME/.gemini}"
 BIN_DIR="${INSTALL_BIN_DIR:-$HOME/.local/bin}"
 ENV_FILE="${AGENT_SETUP_ENV:-$HOME/.config/claude-agent-setup/env}"
 changes=0
@@ -127,6 +128,152 @@ if [ -e "$ENV_FILE" ]; then say "exists: left alone"
 else
   would "write it from examples/agent-setup.env (then set AGENT_RULES_HOST to your server's ssh host)"
   [ "$CHECK" = 1 ] || { mkdir -p "$(dirname "$ENV_FILE")"; cp "$HERE/examples/agent-setup.env" "$ENV_FILE"; chmod 600 "$ENV_FILE"; }
+fi
+
+if command -v agy >/dev/null 2>&1 || [ -d "$GEMINI_DIR" ]; then
+  echo "== antigravity -> ${GEMINI_DIR/#$HOME/~}"
+  agy_plan=$(python3 - "$GEMINI_DIR/config/hooks.json" "$GEMINI_DIR/antigravity-cli/settings.json" "$CLAUDE_DIR/hooks/agy-guard" "$CHECK" <<'PY'
+import json, os, sys, time
+
+hooks_path, settings_path, guard_cmd, check = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+MATCHERS = (None,)   # every tool: agy renames its tools between versions, the guard looks at the arguments
+AGY_DENY = [   # action(target), https://antigravity.google/docs/settings.md; the guard hook has the full rules
+    "read_file(.env)", "write_file(.env)", "read_file(~/.ssh)", "write_file(~/.ssh)",
+    "read_file(~/.config/gh/hosts.yml)", "command(git push --force)", "command(git push -f)",
+    "command(git push origin main)", "command(git push origin master)", "command(security)",
+]
+
+
+def load_obj(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+        data = json.loads(raw) if raw.strip() else {}
+    except FileNotFoundError:
+        return None, {}
+    except ValueError as e:
+        print("ERROR %s is not valid JSON (%s); fix it, then run again" % (path, e))
+        sys.exit(2)
+    if not isinstance(data, dict):
+        print("ERROR %s: top level is not a JSON object" % path)
+        sys.exit(2)
+    return raw, data
+
+
+# Validate both existing files before writing either one
+h_raw, h_data = load_obj(hooks_path)
+s_raw, s_data = load_obj(settings_path)
+
+agy_block = h_data.get("agy-guard")
+if agy_block is not None and not isinstance(agy_block, dict):
+    print("ERROR %s: agy-guard key is not an object" % hooks_path)
+    sys.exit(2)
+pre_existing = (agy_block or {}).get("PreToolUse")
+if pre_existing is not None and not isinstance(pre_existing, list):
+    print("ERROR %s: agy-guard.PreToolUse is not a list" % hooks_path)
+    sys.exit(2)
+
+perms_existing = s_data.get("permissions")
+if perms_existing is not None and not isinstance(perms_existing, dict):
+    print("ERROR %s: permissions key is not an object" % settings_path)
+    sys.exit(2)
+deny_existing = (perms_existing or {}).get("deny")
+if deny_existing is not None and not isinstance(deny_existing, list):
+    print("ERROR %s: permissions.deny is not a list" % settings_path)
+    sys.exit(2)
+tw_existing = s_data.get("trustedWorkspaces")
+if tw_existing is not None and not isinstance(tw_existing, list):
+    print("ERROR %s: trustedWorkspaces is not a list" % settings_path)
+    sys.exit(2)
+
+# Plan hooks.json merge
+agy_block = h_data.setdefault("agy-guard", {})
+pre = agy_block.setdefault("PreToolUse", [])
+entry = {"type": "command", "command": guard_cmd, "timeout": 10}
+h_done = []
+for matcher in MATCHERS:
+    def has_guard(g):
+        return (g.get("matcher") or None) == matcher and any(
+            "agy-guard" in str(h.get("command", "")) for h in g.get("hooks", []) if isinstance(h, dict)
+        )
+    if any(isinstance(g, dict) and has_guard(g) for g in pre):
+        continue
+    g = next((g for g in pre if isinstance(g, dict) and (g.get("matcher") or None) == matcher and isinstance(g.get("hooks"), list)), None)
+    if g is None:
+        g = {"hooks": []}
+        pre.append(g)
+    g["hooks"].append(dict(entry))
+    h_done.append("PreToolUse (every tool): agy-guard")
+
+# Plan settings.json merge
+perms = s_data.setdefault("permissions", {})
+deny = perms.setdefault("deny", [])
+s_done = []
+added_deny = 0
+for item in AGY_DENY:
+    if item not in deny:
+        deny.append(item)
+        added_deny += 1
+if added_deny:
+    s_done.append("permissions.deny (+%d rule(s))" % added_deny)
+
+if isinstance(s_data.get("trustedWorkspaces"), list):
+    home = os.path.normpath(os.environ.get("HOME", os.path.expanduser("~")))
+    proj = os.path.join(home, "Projects")
+    new_tw = []
+    replaced = False
+    for w in s_data["trustedWorkspaces"]:
+        if isinstance(w, str) and (os.path.normpath(w) == home or w.rstrip("/") == "~"):
+            replaced = True
+            if proj not in new_tw:
+                new_tw.append(proj)
+        else:
+            if w not in new_tw:
+                new_tw.append(w)
+    if replaced and new_tw != s_data["trustedWorkspaces"]:
+        s_data["trustedWorkspaces"] = new_tw
+        s_done.append("trustedWorkspaces (%s -> %s)" % (home, proj))
+
+for d in h_done:
+    print("CHANGE register " + d)
+for d in s_done:
+    print("CHANGE update antigravity-cli/settings.json: " + d)
+
+
+def write_with_backup(path, raw, data):
+    if raw is not None:
+        bak = "%s.bak-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+        with open(bak, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        print("NOTE backup " + bak)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.replace(path + ".new", path)
+
+
+if not check:
+    if h_done:
+        write_with_backup(hooks_path, h_raw, h_data)
+    if s_done:
+        write_with_backup(settings_path, s_raw, s_data)
+PY
+  ) || { echo "install-laptop: $agy_plan" >&2; exit 1; }
+  while IFS= read -r l; do
+    case "$l" in CHANGE\ *) would "${l#CHANGE }";; NOTE\ *) say "${l#NOTE }";; ERROR\ *) echo "install-laptop: ${l#ERROR }" >&2; exit 1;; esac
+  done <<<"$agy_plan"
+
+  src="$HERE/claude-remote-hooks/agy-guard"; dst="$CLAUDE_DIR/hooks/agy-guard"
+  if ! (cmp -s "$src" "$dst" && [ -x "$dst" ]); then
+    would "install agy-guard"
+    [ "$CHECK" = 1 ] || { mkdir -p "$CLAUDE_DIR/hooks"; cp "$src" "$dst.new"; chmod 755 "$dst.new"; mv -f "$dst.new" "$dst"; }
+  fi
+  cfg_src="$HERE/claude-remote-hooks/agy-guard.json"; cfg_dst="$CLAUDE_DIR/hooks/agy-guard.json"
+  if [ ! -e "$cfg_dst" ]; then
+    would "install agy-guard.json"
+    [ "$CHECK" = 1 ] || { mkdir -p "$CLAUDE_DIR/hooks"; cp "$cfg_src" "$cfg_dst.new"; mv -f "$cfg_dst.new" "$cfg_dst"; }
+  fi
 fi
 
 if [ "$CHECK" = 1 ]; then
