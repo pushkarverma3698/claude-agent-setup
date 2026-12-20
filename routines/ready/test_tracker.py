@@ -2163,5 +2163,269 @@ class Cause(Sandbox):
         self.assertEqual(self.tracker("unblock", "T-106", "--note", "first").returncode, 0)
 
 
+class Provenance(Sandbox):
+    """T-208: `tracker doc`, `tracker built` and `tracker reviewed` record who planned, built and reviewed a task."""
+    COLS = ["Doc", "Planned by", "Agent", "Reviewed by", "Rounds"]
+
+    def puts(self):
+        return self.log("gh.log").count("-X PUT")
+
+    def claim_t101(self):
+        r = self.tracker("claim", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wt = re.search(r"worktree=(\S+)", r.stdout).group(1)
+        gd = sh("git", "rev-parse", "--absolute-git-dir", cwd=wt)
+        return os.path.join(gd, "tracker-claim")
+
+    def test_208a_read_commands_do_not_add_columns_or_change_bytes(self):
+        self.put([row("T-101", "Alpha"), row("T-102", "Beta", status="Done")], header=HEADER + ["Notes"])
+        csvp = os.path.join(self.fake, "tracker.csv")
+        before = readf(csvp, "rb")
+        for cmd in (("list",), ("list", "--json"), ("next",), ("show", "T-101"), ("show", "T-101", "--json")):
+            r = self.tracker(*cmd)
+            self.assertEqual(r.returncode, 0, (cmd, r.stderr))
+        self.assertEqual(self.puts(), 0)
+        self.assertEqual(readf(csvp, "rb"), before)
+        j = json.loads(self.tracker("list", "--json").stdout)
+        for item in j:
+            for k in ("doc", "planned_by", "agent", "reviewed_by", "rounds"):
+                self.assertEqual(item[k], "", (item["task"], k))
+
+    def test_208b_doc_sets_path_and_planner_and_validates_inputs(self):
+        self.put([row("T-101", "Alpha", Updated="2026-12-01T10:00Z"),
+                  row("T-102", "Beta", status="Done", Updated="2026-12-02T10:00Z")])
+        cf = self.claim_t101()
+        claim_before = readf(cf, "rb")
+        held_holder = self.rows()["T-101"]["Holder"]
+        held_updated = self.rows()["T-101"]["Updated"]
+
+        r = self.tracker("doc", "T-101", "--path", "docs/plans/t208.md", "--by", "agy/helium-high@server")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        header = readf(os.path.join(self.fake, "tracker.csv")).splitlines()[0].split(",")
+        for c in self.COLS:
+            self.assertEqual(header.count(c), 1, (c, header))
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Doc"], got["Planned by"]), ("docs/plans/t208.md", "agy/helium-high@server"))
+        self.assertEqual((got["Status"], got["Holder"], got["Updated"]), ("Claimed", held_holder, held_updated))
+        self.assertEqual(readf(cf, "rb"), claim_before)
+
+        # works on a closed row and accepts https URL
+        r = self.tracker("doc", "T-102", "--path", "https://example.com/plans/t102", "--by", "agy")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got2 = self.rows()["T-102"]
+        self.assertEqual((got2["Doc"], got2["Planned by"], got2["Status"], got2["Holder"], got2["Updated"]),
+                         ("https://example.com/plans/t102", "agy/unknown@unknown", "Done", "", "2026-12-02T10:00Z"))
+
+        # idempotent repeat does not PUT again
+        n = self.puts()
+        r = self.tracker("doc", "T-102", "--path", "https://example.com/plans/t102", "--by", "agy/unknown@unknown")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.puts(), n)
+
+        # invalid paths and unknown task exit 2 without writing
+        for bad in ("", "../secret.md", "docs/../a.md", "docs/a..b.md", "has space.md", "tab\there.md",
+                    "/etc/passwd", "http://example.com/plan", "file:///etc/passwd", "javascript:alert(1)",
+                    "https://", "a" * 301):
+            r = self.tracker("doc", "T-101", "--path", bad, "--by", "agy")
+            self.assertEqual(r.returncode, 2, (bad, r.stdout, r.stderr))
+            self.assertEqual(len(r.stderr.strip().splitlines()), 1, (bad, r.stderr))
+        self.assertEqual(self.tracker("doc", "T-999", "--path", "a.md", "--by", "agy").returncode, 2)
+        self.assertEqual(self.puts(), n)
+
+    def test_208c_built_appends_when_not_last_and_keeps_max_round(self):
+        self.put([row("T-101", "Alpha", Updated="2026-12-01T10:00Z"),
+                  row("T-102", "Beta", status="Done", Updated="2026-12-02T10:00Z"),
+                  row("T-103", "Existing Agent", Agent="claude/opus@vps", Updated="2026-12-03T10:00Z"),
+                  row("T-104", "Fresh", Updated="2026-12-04T10:00Z")],
+                 header=HEADER + ["Agent"])
+        r = self.tracker("claim", "T-101", env={"TRACKER_AGENT": "init"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wt = re.search(r"worktree=(\S+)", r.stdout).group(1)
+        cf = os.path.join(sh("git", "rev-parse", "--absolute-git-dir", cwd=wt), "tracker-claim")
+        claim_before = readf(cf, "rb")
+        held_holder = self.rows()["T-101"]["Holder"]
+        held_updated = self.rows()["T-101"]["Updated"]
+
+        self.assertEqual(self.tracker("built", "T-101", "--agent", "agy@server", "--round", "1").returncode, 0)
+        self.assertEqual((self.rows()["T-101"]["Agent"], self.rows()["T-101"]["Rounds"]),
+                         ("init@laptop, agy/unknown@server", "1"))
+        # repeating the last entry does not duplicate it; round can go up
+        self.assertEqual(self.tracker("built", "T-101", "--agent", "agy/unknown@server", "--round", "2").returncode, 0)
+        self.assertEqual((self.rows()["T-101"]["Agent"], self.rows()["T-101"]["Rounds"]),
+                         ("init@laptop, agy/unknown@server", "2"))
+        # different agent appends; lower round never lowers Rounds
+        self.assertEqual(self.tracker("built", "T-101", "--agent", "codex/gpt-5@mac", "--round", "1").returncode, 0)
+        self.assertEqual((self.rows()["T-101"]["Agent"], self.rows()["T-101"]["Rounds"]),
+                         ("init@laptop, agy/unknown@server, codex/gpt-5@mac", "2"))
+        # earlier agent returning (not last) appends again
+        self.assertEqual(self.tracker("built", "T-101", "--agent", "agy@server", "--round", "3").returncode, 0)
+        self.assertEqual((self.rows()["T-101"]["Agent"], self.rows()["T-101"]["Rounds"]),
+                         ("init@laptop, agy/unknown@server, codex/gpt-5@mac, agy/unknown@server", "3"))
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["Holder"], got["Updated"]), ("Claimed", held_holder, held_updated))
+        self.assertEqual(readf(cf, "rb"), claim_before)
+
+        # starting from empty Agent
+        self.assertEqual(self.tracker("built", "T-104", "--agent", "agy@server", "--round", "1").returncode, 0)
+        self.assertEqual((self.rows()["T-104"]["Agent"], self.rows()["T-104"]["Rounds"]), ("agy/unknown@server", "1"))
+
+        # existing Agent column is not duplicated in header
+        header = readf(os.path.join(self.fake, "tracker.csv")).splitlines()[0].split(",")
+        self.assertEqual(header.count("Agent"), 1, header)
+        # closed row works
+        self.assertEqual(self.tracker("built", "T-102", "--agent", "claude/opus[1m]@vps", "--round", "99").returncode, 0)
+        self.assertEqual((self.rows()["T-102"]["Agent"], self.rows()["T-102"]["Rounds"], self.rows()["T-102"]["Updated"]),
+                         ("claude/opus[1m]@vps", "99", "2026-12-02T10:00Z"))
+        # existing value kept
+        self.assertEqual(self.tracker("built", "T-103", "--agent", "agy/helium@server", "--round", "1").returncode, 0)
+        self.assertEqual(self.rows()["T-103"]["Agent"], "claude/opus@vps, agy/helium@server")
+
+        # invalid rounds and unknown task exit 2 without writing
+        n = self.puts()
+        for bad in ("0", "-1", "100", "two", "1.5", ""):
+            r = self.tracker("built", "T-101", "--agent", "agy", "--round", bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stdout, r.stderr))
+            self.assertEqual(len(r.stderr.strip().splitlines()), 1, (bad, r.stderr))
+        self.assertEqual(self.tracker("built", "T-999", "--agent", "agy", "--round", "1").returncode, 2)
+        self.assertEqual(self.puts(), n)
+
+    def test_208d_reviewed_truncates_sha_dedups_and_validates(self):
+        self.put([row("T-101", "Alpha", Updated="2026-12-01T10:00Z"),
+                  row("T-102", "Beta", status="Done", Updated="2026-12-02T10:00Z")])
+        cf = self.claim_t101()
+        claim_before = readf(cf, "rb")
+        held_holder = self.rows()["T-101"]["Holder"]
+        held_updated = self.rows()["T-101"]["Updated"]
+
+        r = self.tracker("reviewed", "T-101", "--agent", "claude/opus@vps", "--verdict", "fail", "--sha", "ABCDEF1234567890")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Reviewed by"], "claude/opus@vps fail abcdef1")
+        # second review appends
+        self.assertEqual(self.tracker("reviewed", "T-101", "--agent", "codex", "--verdict", "pass", "--sha", "1234567").returncode, 0)
+        self.assertEqual(self.rows()["T-101"]["Reviewed by"],
+                         "claude/opus@vps fail abcdef1, codex/unknown@unknown pass 1234567")
+        # same entry twice is written once (and does not PUT)
+        n = self.puts()
+        self.assertEqual(self.tracker("reviewed", "T-101", "--agent", "claude/opus@vps", "--verdict", "fail", "--sha", "abcdef1").returncode, 0)
+        self.assertEqual(self.rows()["T-101"]["Reviewed by"],
+                         "claude/opus@vps fail abcdef1, codex/unknown@unknown pass 1234567")
+        self.assertEqual(self.puts(), n)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["Holder"], got["Updated"]), ("Claimed", held_holder, held_updated))
+        self.assertEqual(readf(cf, "rb"), claim_before)
+
+        # works on closed row with 40-char sha
+        r = self.tracker("reviewed", "T-102", "--agent", "agy@server", "--verdict", "pass", "--sha", "a" * 40)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.rows()["T-102"]["Reviewed by"], self.rows()["T-102"]["Updated"]),
+                         ("agy/unknown@server pass aaaaaaa", "2026-12-02T10:00Z"))
+
+        # invalid sha, verdict, unknown task exit 2 without writing
+        n = self.puts()
+        for bad_sha in ("", "abc123", "a" * 41, "zzzzzzz", "abc123g"):
+            r = self.tracker("reviewed", "T-101", "--agent", "agy", "--verdict", "pass", "--sha", bad_sha)
+            self.assertEqual(r.returncode, 2, (bad_sha, r.stdout, r.stderr))
+            self.assertEqual(len(r.stderr.strip().splitlines()), 1, (bad_sha, r.stderr))
+        r = self.tracker("reviewed", "T-101", "--agent", "agy", "--verdict", "maybe", "--sha", "abcdef1")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.tracker("reviewed", "T-999", "--agent", "agy", "--verdict", "pass", "--sha", "abcdef1").returncode, 2)
+        self.assertEqual(self.puts(), n)
+
+    def test_208e_agent_name_rules(self):
+        self.put([row("T-101", "Alpha")])
+        good = (("agy/helium-high@server", "agy/helium-high@server"),
+                ("agy", "agy/unknown@unknown"),
+                ("agy@server", "agy/unknown@server"),
+                ("agy/helium-high", "agy/helium-high@unknown"),
+                ("claude/opus[1m]_2.0@vps-1", "claude/opus[1m]_2.0@vps-1"))
+        for raw, norm in good:
+            r = self.tracker("doc", "T-101", "--path", "a.md", "--by", raw)
+            self.assertEqual(r.returncode, 0, (raw, r.stderr))
+            self.assertEqual(self.rows()["T-101"]["Planned by"], norm)
+
+        n = self.puts()
+        bad = ("", "a,b", "a b", " agy", "agy ", "a\nb", "a\tb", "a\x1fb", "a\x7fb",
+               "agy/", "/model@server", "agy@", "@server", "a/b/c@d", "a@b@c", "a:b@c", "a$b@c")
+        for raw in bad:
+            r = self.tracker("doc", "T-101", "--path", "a.md", "--by", raw)
+            self.assertEqual(r.returncode, 2, (repr(raw), r.stdout, r.stderr))
+            self.assertEqual(len(r.stderr.strip().splitlines()), 1, (repr(raw), r.stderr))
+        mod = load_module()
+        with self.assertRaises(mod.Fail) as cm:
+            mod.norm_agent("a\x00b")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(self.puts(), n)
+
+    def test_208f_claim_keeps_existing_agent_and_appends_new_one(self):
+        self.branch_on_remote("feat/t101-thing", 9)
+        self.put([row("T-101", status="Building", Holder="x:y:z", Branch="feat/t101-thing", Updated=ago(9), Agent="agy/helium@server")],
+                 header=HEADER + ["Agent"])
+        r = self.tracker("claim", "T-101", env={"TRACKER_AGENT": "codex"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.rows()["T-101"]["Agent"], "agy/helium@server, codex@laptop")
+
+    def test_208g_set_refuses_all_five_with_right_subcommand(self):
+        # both before and after columns exist
+        for header in (HEADER, HEADER + self.COLS):
+            self.put([row("T-101", "Alpha")], header=header)
+            n = self.puts()
+            for field, subcmd in (("Doc", "doc"), ("Planned by", "doc"), ("Agent", "built"),
+                                  ("Reviewed by", "reviewed"), ("Rounds", "built"), ("planned by", "doc")):
+                r = self.tracker("set", "T-101", "--field", field, "--value", "x")
+                self.assertEqual(r.returncode, 2, (field, header, r.stdout, r.stderr))
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1, (field, r.stderr))
+                self.assertIn(f"tracker {subcmd}", r.stderr, (field, r.stderr))
+            self.assertEqual(self.puts(), n)
+
+    def test_208h_show_and_list_json_surface_the_five(self):
+        self.put([row("T-101", "Alpha"), row("T-102", "Beta")])
+        self.assertEqual(self.tracker("doc", "T-101", "--path", "docs/a.md", "--by", "agy/helium@server").returncode, 0)
+        self.assertEqual(self.tracker("built", "T-101", "--agent", "codex/gpt@vps", "--round", "2").returncode, 0)
+        self.assertEqual(self.tracker("reviewed", "T-101", "--agent", "claude/opus@vps", "--verdict", "pass", "--sha", "1234567890").returncode, 0)
+
+        shown = self.tracker("show", "T-101").stdout.splitlines()
+        for line in ("Doc: docs/a.md", "Planned by: agy/helium@server", "Agent: codex/gpt@vps",
+                     "Reviewed by: claude/opus@vps pass 1234567", "Rounds: 2"):
+            self.assertIn(line, shown)
+        shown_empty = self.tracker("show", "T-102").stdout.splitlines()
+        for name in self.COLS:
+            self.assertFalse(any(l.startswith(f"{name}:") for l in shown_empty), (name, shown_empty))
+
+        j = {x["task"]: x for x in json.loads(self.tracker("list", "--json").stdout)}
+        self.assertEqual((j["T-101"]["doc"], j["T-101"]["planned_by"], j["T-101"]["agent"],
+                          j["T-101"]["reviewed_by"], j["T-101"]["rounds"]),
+                         ("docs/a.md", "agy/helium@server", "codex/gpt@vps",
+                          "claude/opus@vps pass 1234567", "2"))
+        self.assertEqual((j["T-102"]["doc"], j["T-102"]["planned_by"], j["T-102"]["agent"],
+                          j["T-102"]["reviewed_by"], j["T-102"]["rounds"]),
+                         ("", "", "", "", ""))
+
+    def test_208i_custom_column_names_still_load(self):
+        custom = ["ID", "Name", "State", "Deps", "Area", "Who", "Where", "Job", "Ref", "Pull", "Why", "After", "When"]
+        self.conf_extra = ("ID_COL=ID\nTITLE_COL=Name\nSTATUS_COL=State\nDEPS_COL=Deps\nORDER_COLS=Area\n"
+                           "COL_HOLDER=Who\nCOL_ENVIRONMENT=Where\nCOL_RUN=Job\nCOL_BRANCH=Ref\nCOL_PR=Pull\n"
+                           "COL_BLOCKER=Why\nCOL_NEXT_STEP=After\nCOL_UPDATED=When\n")
+        self.write_conf()
+        writef(os.path.join(self.fake, "tracker.csv"), render(
+            [{"ID": "T-101", "Name": "Custom", "State": "Not started", "Area": "A1"}], header=custom))
+        before = readf(os.path.join(self.fake, "tracker.csv"), "rb")
+        for cmd in (("list", "--json"), ("next",), ("show", "T-101")):
+            r = self.tracker(*cmd)
+            self.assertEqual(r.returncode, 0, (cmd, r.stderr))
+        self.assertEqual(readf(os.path.join(self.fake, "tracker.csv"), "rb"), before)
+        j = json.loads(self.tracker("list", "--json").stdout)
+        self.assertEqual((j[0]["task"], j[0]["doc"], j[0]["planned_by"], j[0]["agent"], j[0]["reviewed_by"], j[0]["rounds"]),
+                         ("T-101", "", "", "", "", ""))
+
+    def test_208j_help_lists_new_subcommands(self):
+        r = subprocess.run([sys.executable, TRACKER, "--help"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in ("doc", "built", "reviewed"):
+            self.assertIn(name, r.stdout)
+            rh = subprocess.run([sys.executable, TRACKER, name, "--help"], capture_output=True, text=True)
+            self.assertEqual(rh.returncode, 0, rh.stderr)
+            self.assertTrue(rh.stdout.strip())
+
+
 if __name__ == "__main__":
     unittest.main()
