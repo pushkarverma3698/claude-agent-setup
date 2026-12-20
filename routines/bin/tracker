@@ -3,8 +3,8 @@
 
   tracker sync | next [--json] | claim T-NNN [--slug s] [--worktree P] | beat T-NNN [--status S] [--pr N] [--next TXT]
   tracker block T-NNN "<question>" --needs founder|stakeholder --default "<what happens with no answer>" --reversible|--why REASON [--cause KEY]
-  tracker needs [--send] [--all]   the Blocked rows the digest shows (--all: every one) of every project (or --project), oldest first, with its age and default | done T-NNN --pr N | release T-NNN | check [T-NNN] | migrate
-  tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--dry-run]   queue a new task (a new row)
+  tracker needs [--send] [--all]   the Blocked rows the digest shows (--all: every one) of every project (or --project), oldest first, with its age and default | done T-NNN --pr N [--proof ID] [--cwd DIR] [--check TXT] | prove T-NNN [--cwd DIR] [--timeout S] -- CMD... | release T-NNN | check [T-NNN] | migrate
+  tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--not-duplicate-of T-NNN WHY] [--dry-run]   queue a new task (a new row)
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
   tracker list [--open] [--type T] [--json]   every row: id | status | type | title | notes; read it before `add` so nothing is filed twice
@@ -47,7 +47,7 @@ verify-after-deploy (In review, Next step `verify after deploy: ...`). `sync` an
 names only Done tasks (T-108).
 Exit codes: 0 ok, 2 usage/config/API error, 3 held by someone else, 4 leftover first, 5 not the holder, 6 at builder cap.
 """
-import argparse, base64, csv, datetime as dt, io, json, math, os, random, re, secrets, shlex, shutil, socket, subprocess, sys, time
+import argparse, base64, csv, datetime as dt, glob, io, json, math, os, random, re, secrets, shlex, shutil, signal, socket, subprocess, sys, tempfile, time
 import urllib.parse
 
 AGENT_COLS = ["Holder", "Environment", "Run", "Branch", "PR", "Blocker", "Next step", "Updated"]
@@ -221,12 +221,19 @@ def stamp(t=None):
 
 
 def parse_ts(s):
+    s = (s or "").strip()
+    if not s:
+        return None
     for f in (FMT, "%Y-%m-%dT%H:%M:%SZ"):
         try:
-            return dt.datetime.strptime(s.strip(), f).replace(tzinfo=dt.timezone.utc)
+            return dt.datetime.strptime(s, f).replace(tzinfo=dt.timezone.utc)
         except ValueError:
             pass
-    return None
+    try:
+        t = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return t.astimezone(dt.timezone.utc) if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
 
 
 def ago(t):
@@ -263,8 +270,460 @@ def json_stream(text):  # `gh api --paginate` prints one JSON array per page, ba
 
 def merged_prs(cfg):
     prs = json.loads(gh_out("pr", "list", "-R", cfg["CODE_REPO"], "--state", "merged", "--limit", "300",
-                            "--json", "number,body,headRefName,mergedAt") or "[]")
+                            "--json", "number,body,headRefName,mergedAt,mergeCommit") or "[]")
     return sorted(prs, key=lambda p: p.get("mergedAt") or "")
+
+
+PR_MISSING_RE = re.compile(r"could not resolve to a pullrequest|pull request .*not found|no pull requests? found|http 404|\b404\b", re.I)
+PR_VIEW_CACHE = {}
+PROOFS_CACHE = {}
+
+
+def view_pr(repo, n):
+    """Fetch PR metadata via `gh pr view` (cached per run). Returns ('ok', dict), ('missing', err), or ('unreachable', err)."""
+    key = (repo, str(n))
+    if key in PR_VIEW_CACHE:
+        return PR_VIEW_CACHE[key]
+    try:
+        rc, out, err = gh("pr", "view", str(n), "-R", repo, "--json", "number,state,mergedAt,mergeCommit,body,headRefName")
+    except Fail as e:
+        res = ("unreachable", str(e))
+        PR_VIEW_CACHE[key] = res
+        return res
+    if rc == 0:
+        try:
+            data = json.loads(out)
+            if isinstance(data, dict):
+                res = ("ok", data)
+                PR_VIEW_CACHE[key] = res
+                return res
+        except ValueError:
+            pass
+        res = ("unreachable", f"unexpected gh pr view output: {out.strip()[:200]}")
+        PR_VIEW_CACHE[key] = res
+        return res
+    text = (err or out).strip()
+    res = ("missing", text[:300]) if PR_MISSING_RE.search(text) else ("unreachable", text[:300])
+    PR_VIEW_CACHE[key] = res
+    return res
+
+
+def is_pr_merged(info):
+    return bool(info and (info.get("mergedAt") or (info.get("state") or "").upper() == "MERGED"))
+
+
+def merge_commit_of(info):
+    mc = (info or {}).get("mergeCommit")
+    if isinstance(mc, dict):
+        return (mc.get("oid") or "").strip()
+    return mc.strip() if isinstance(mc, str) else ""
+
+
+NO_CHECK = {"", "none", "n/a", "-", "nothing"}
+
+
+def clean_check(text):
+    c = " ".join((text or "").strip(" *_").split())
+    return "" if c.lower().rstrip(".") in NO_CHECK else c
+
+
+def verify_check_of(body):
+    """Extract 'Verify after deploy' check text from a PR body, or ''."""
+    lines = (body or "").splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^\s*(?:[-*+]\s+)?(?:\*\*|__)?\s*verify after deploy\b(?:\*\*|__)?\s*[:\-]\s*(.*)$", line, re.I)
+        if m and m.group(1).strip(" *_"):
+            return clean_check(m.group(1))
+        if re.match(r"^\s*(?:#{1,6}\s+)?(?:\*\*|__)?\s*verify after deploy\b(?:\*\*|__)?\s*:?\s*$", line, re.I):
+            parts = []
+            for nxt in lines[i + 1:]:
+                s = nxt.strip()
+                if not s:
+                    if parts:
+                        break
+                    continue
+                if s.startswith("#"):
+                    break
+                parts.append(s.lstrip("-*+ ").strip())
+            if parts:
+                return clean_check(" ".join(parts))
+    return ""
+
+
+def pr_check_text(cfg, body, explicit_check=""):
+    """Written check for a merged PR: explicit --check, PR body 'Verify after deploy', or waiting-only 'Left:', else ''."""
+    c = clean_check(explicit_check)
+    if c:
+        return c
+    c = verify_check_of(body)
+    if c:
+        return c
+    _, _, left = pr_refs(cfg, body)
+    return clean_check(left) if waits_only(left) else ""
+
+
+# ---------------------------------------------------------------- proofs & secret masking
+MASK_PATTERNS = [
+    (re.compile(r"\b(?:ghp|gho)_[A-Za-z0-9_]{10,}"), "[REDACTED]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}"), "[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{10,}"), "[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"), "[REDACTED]"),
+    (re.compile(r"\bxox[A-Za-z0-9-]{10,}"), "[REDACTED]"),
+    (re.compile(r"(?i)\b(Bearer)\s+\S+"), r"\1 [REDACTED]"),
+    (re.compile(r'(?i)\b([A-Za-z0-9_]*(?:_TOKEN|_KEY|_SECRET|_PASSWORD)|(?:password|passwd))\s*=\s*(?:"[^"]*"|\'[^\']*\'|\S+)'), r"\1=[REDACTED]"),
+    (re.compile(r"\b\d{5,}:[A-Za-z0-9_-]{30,}\b"), "[REDACTED]"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED]"),
+    (re.compile(r"(?<!\w)\+\d[\d\s().-]{7,18}\d(?!\w)"), lambda m: "[REDACTED]" if sum(c.isdigit() for c in m.group(0)) >= 7 else m.group(0)),
+    (re.compile(r"(?<!\w)(?:\(\d{2,4}\)[\s.-]?\d{3,4}[\s.-]?\d{4}|\d{3}[\s.-]\d{3}[\s.-]\d{4}|\d{5}[\s.-]\d{5})(?!\w)"), "[REDACTED]"),
+    (re.compile(r"(?<![\w.-])\d{10,12}(?![\w.-])"), "[REDACTED]"),
+]
+
+
+def mask_secrets(text):
+    out = text or ""
+    for rx, repl in MASK_PATTERNS:
+        out = rx.sub(repl, out)
+    return out
+
+
+def proof_path(cfg, task):
+    return f"proofs/{cfg['PROJECT']}/{task}.jsonl"
+
+
+def fetch_proofs(cfg, task, fresh=False):
+    """Read proofs/<project>/<task>.jsonl from TRACKER_REPO (cached per run unless fresh=True). Returns (sha_or_None, raw_text, [dict])."""
+    key = (cfg["TRACKER_REPO"], cfg["TRACKER_BRANCH"], cfg["PROJECT"], task)
+    if not fresh and key in PROOFS_CACHE:
+        return PROOFS_CACHE[key]
+    path = proof_path(cfg, task)
+    rc, out, err = gh("api", f"repos/{cfg['TRACKER_REPO']}/contents/{urllib.parse.quote(path)}?ref={cfg['TRACKER_BRANCH']}")
+    if rc != 0:
+        text = (err or out).strip()
+        if "404" in text or "not found" in text.lower():
+            res = (None, "", [])
+            PROOFS_CACHE[key] = res
+            return res
+        raise Fail(2, f"reading proofs for {task} failed: {text[:300]}")
+    data = json.loads(out)
+    if data.get("encoding") != "base64":
+        raise Fail(2, f"proofs file for {task} too large for the contents API")
+    raw = base64.b64decode(data["content"]).decode("utf-8", errors="replace")
+    entries = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                entries.append(obj)
+        except ValueError:
+            pass
+    res = (data["sha"], raw, entries)
+    PROOFS_CACHE[key] = res
+    return res
+
+
+def append_proof(cfg, task, entry):
+    """Append one JSONL entry to proofs/<project>/<task>.jsonl using compare-and-swap on file sha."""
+    path = proof_path(cfg, task)
+    key = (cfg["TRACKER_REPO"], cfg["TRACKER_BRANCH"], cfg["PROJECT"], task)
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    scale = float(os.environ.get("TRACKER_RETRY_SCALE", "1"))
+    msg = f"tracker: prove {task} {entry['id']} ({identity(cfg)[2]})"
+    for attempt in range(6):
+        sha, raw, entries = fetch_proofs(cfg, task, fresh=True)
+        new_raw = (raw if (not raw or raw.endswith("\n")) else raw + "\n") + line
+        body = {"message": msg, "content": base64.b64encode(new_raw.encode("utf-8")).decode(), "branch": cfg["TRACKER_BRANCH"]}
+        if sha:
+            body["sha"] = sha
+        rc, out, err = gh("api", "-X", "PUT", f"repos/{cfg['TRACKER_REPO']}/contents/{urllib.parse.quote(path)}", "--input", "-", stdin=json.dumps(body))
+        if rc == 0:
+            new_sha = None
+            try:
+                new_sha = json.loads(out).get("content", {}).get("sha")
+            except ValueError:
+                pass
+            PROOFS_CACHE[key] = (new_sha, new_raw, entries + [entry])
+            return
+        text = out + err
+        if not ("HTTP 409" in text or ("HTTP 422" in text and "sha" in text.lower())):
+            raise Fail(2, f"writing proof failed: {text.strip()[:300]}")
+        if attempt == 5:
+            raise Fail(2, "proof file changed under us 6 times in a row, giving up")
+        log(f"proof sha conflict, retry {attempt + 1}/5")
+        time.sleep(random.uniform(0.2, 1.5) * scale)
+
+
+def proof_passes(proof):
+    ex = (proof or {}).get("exit")
+    return isinstance(ex, int) and not isinstance(ex, bool) and ex == 0
+
+
+def is_ancestor_in(dirs, ancestor, descendant):
+    seen = set()
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        rp = os.path.realpath(d)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        r = subprocess.run(["git", "-C", d, "merge-base", "--is-ancestor", ancestor, descendant], capture_output=True, text=True)
+        if r.returncode == 0:
+            return True
+    return False
+
+
+def proof_usable_for_pr(cfg, proof, pr_info, cwd=None, branch=""):
+    """Whether `proof` satisfies `pr_info`. Returns (ok, reason)."""
+    if not proof_passes(proof):
+        return False, f"proof {proof.get('id')} exited with {proof.get('exit')}"
+    if proof.get("dirty"):
+        return False, f"proof {proof.get('id')} ran on uncommitted changes, not on the merged code"
+    commit = proof.get("commit")
+    if commit is None:
+        merged_at = parse_ts((pr_info or {}).get("mergedAt") or "")
+        proof_at = parse_ts(proof.get("at") or "")
+        if merged_at and proof_at and proof_at >= merged_at:
+            return True, ""
+        return False, f"proof {proof.get('id')} (commit null) was taken before PR merged"
+    merge_sha = merge_commit_of(pr_info)
+    if not merge_sha:
+        return False, f"PR has no merge commit sha to verify against proof {proof.get('id')}"
+    dirs = []
+    if cwd:
+        dirs.append(cwd)
+    if branch and cfg.get("REPO_DIR"):
+        wt = worktree_of(cfg["REPO_DIR"], branch)
+        if wt:
+            dirs.append(wt)
+    dirs.append(os.getcwd())
+    if cfg.get("REPO_DIR"):
+        dirs.append(cfg["REPO_DIR"])
+    if is_ancestor_in(dirs, merge_sha, commit):
+        return True, ""
+    return False, f"proof {proof.get('id')} commit {commit[:7]} does not contain merge commit {merge_sha[:7]}"
+
+
+def git_toplevel(path):
+    r = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def has_verifiable_source(cfg, task, text, proofs=None, require_pass=False, pr_seen=None, pr_limit=None):
+    """Rule 6 & 8: check whether `text` cites a source this script can verify."""
+    text = text or ""
+    # 1. proof id (p-<8 hex>) of this tracker
+    pids = re.findall(r"\bp-[0-9a-f]{8}\b", text, re.I)
+    if pids:
+        plist = proofs
+        if plist is None:
+            try:
+                plist = fetch_proofs(cfg, task)[2]
+            except Fail:
+                plist = []
+        by_id = {str(p.get("id", "")).lower(): p for p in plist}
+        for pid in pids:
+            p = by_id.get(pid.lower())
+            if p and (not require_pass or proof_passes(p)):
+                return True
+        for other in set(re.findall(cfg["ID_RE"], text)) - {task}:
+            try:
+                o_list = fetch_proofs(cfg, other)[2]
+            except Fail:
+                o_list = []
+            for p in o_list:
+                if str(p.get("id", "")).lower() in {x.lower() for x in pids} and (not require_pass or proof_passes(p)):
+                    return True
+
+    # 2. PR URL, owner/repo#n, or local PR #n
+    pr_refs_found = []
+    seen_pr = set()
+    scan = text
+    for rx, is_local in (
+        (re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b"), False),
+        (re.compile(r"\b([\w.-]+/[\w.-]+)#(\d+)\b"), False),
+        (re.compile(r"(?i)\bPR\s*#?(\d+)\b"), True),
+        (re.compile(r"(?<!\w)#(\d+)\b"), True),
+    ):
+        for m in rx.finditer(scan):
+            pair = (cfg["CODE_REPO"], m.group(1)) if is_local else (m.group(1), m.group(2))
+            if pair not in seen_pr:
+                seen_pr.add(pair)
+                pr_refs_found.append(pair)
+        scan = rx.sub(" ", scan)
+    for repo, num in pr_refs_found:
+        if pr_seen is not None and pr_limit is not None:
+            if (repo, num) not in pr_seen:
+                if len(pr_seen) >= pr_limit:
+                    continue
+                pr_seen.add((repo, num))
+        st, _ = view_pr(repo, num)
+        if st == "ok":
+            return True
+
+    # 3. run id of the run ledger
+    run_cands = set(re.findall(r"(?i)\brun[:\s]+([A-Za-z0-9_-]{4,})\b", text))
+    run_cands |= set(re.findall(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4,}){0,4}\b", text, re.I))
+    if run_cands:
+        ledger = os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl"
+        if os.path.isfile(ledger):
+            try:
+                with open(ledger, encoding="utf-8", errors="replace") as fh:
+                    for raw in fh:
+                        try:
+                            o = json.loads(raw)
+                        except ValueError:
+                            continue
+                        rid = str(o.get("run") or "") if isinstance(o, dict) else ""
+                        if not rid:
+                            continue
+                        for c in run_cands:
+                            if rid == c or (len(c) >= 8 and rid.startswith(c)):
+                                return True
+            except OSError:
+                pass
+
+    # 4. path:line of a file in the repo
+    roots = []
+    for cand in (cfg.get("REPO_DIR"), git_toplevel(os.getcwd())):
+        if cand and os.path.isdir(cand) and cand not in roots:
+            roots.append(cand)
+    if roots:
+        clean_urls = re.sub(r"https?://\S+", " ", text)
+        for m in re.finditer(r"(?<![:/\w])((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+):(\d+)\b", clean_urls):
+            rel, lno = m.group(1), int(m.group(2))
+            if lno < 1 or ".." in rel or rel.startswith("/") or ("/" not in rel and "." not in rel):
+                continue
+            for root in roots:
+                fp = os.path.join(root, rel)
+                if os.path.isfile(fp):
+                    try:
+                        with open(fp, encoding="utf-8", errors="replace") as fh:
+                            if sum(1 for _ in fh) >= lno:
+                                return True
+                    except OSError:
+                        pass
+
+    # 5. tg:<record id> in telegram log
+    tg_ids = set(re.findall(r"\btg:([A-Za-z0-9_.:-]+)", text))
+    if tg_ids:
+        tg_dir = os.environ.get("TELEGRAM_LOG_DIR") or "/var/log/telegram"
+        if os.path.isdir(tg_dir):
+            paths = []
+            for live in sorted(glob.glob(os.path.join(tg_dir, "*.jsonl"))):
+                paths += [p for p in (live + ".1", live) if os.path.isfile(p)]
+            taps = os.path.join(tg_dir, "decisions", "taps.jsonl")
+            if os.path.isfile(taps):
+                paths.append(taps)
+            for p in paths:
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        for raw in fh:
+                            try:
+                                o = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if not isinstance(o, dict):
+                                continue
+                            vals = {str(o.get(k)) for k in ("id", "mid", "tapId", "record_id") if o.get(k) is not None}
+                            if o.get("chat") is not None and o.get("mid") is not None:
+                                vals.add(f"{o.get('chat')}:{o.get('mid')}")
+                            if vals & tg_ids:
+                                return True
+                except OSError:
+                    pass
+    return False
+
+
+def kill_pgrp(pid, grace=2.0):
+    """Terminate the entire process group `pid` (SIGTERM, then SIGKILL after grace if any process remains)."""
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def cmd_prove(cfg, a):
+    if not a.command:
+        raise Fail(2, "tracker prove needs -- <command...>")
+    cwd = os.path.abspath(a.cwd) if a.cwd else os.getcwd()
+    if not os.path.isdir(cwd):
+        raise Fail(2, f"--cwd is not a directory: {cwd}")
+    try:
+        timeout = float(a.timeout)
+    except ValueError:
+        raise Fail(2, f"--timeout must be a number of seconds, not {a.timeout!r}")
+    if timeout <= 0:
+        raise Fail(2, "--timeout must be greater than 0")
+    t = fetch(cfg)[1]
+    rec = need_row(t, a.task)
+    task = t.get(rec, cfg["ID_COL"])
+    t0 = time.monotonic()
+    raw_out = ""
+    exit_val = 0
+    # Use a temporary file rather than a pipe so a background child holding stdout open cannot hang wait().
+    with tempfile.TemporaryFile() as outf:
+        try:
+            proc = subprocess.Popen(a.command, cwd=cwd, stdout=outf, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                exit_val = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                exit_val = "timeout"
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+            finally:
+                kill_pgrp(proc.pid)
+            outf.seek(0)
+            raw_out = outf.read().decode("utf-8", errors="replace")
+        except OSError as e:
+            raw_out = str(e)
+            exit_val = 127
+    elapsed = round(time.monotonic() - t0, 3)
+    r_head = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD"], capture_output=True, text=True)
+    head = r_head.stdout.strip() if r_head.returncode == 0 else ""
+    commit = head if re.fullmatch(r"[0-9a-f]{7,40}", head) else None
+    dirty = bool(subprocess.run(["git", "-C", cwd, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.strip()) if commit else False
+    tail = [mask_secrets(ln)[:300] for ln in raw_out.splitlines()[-20:]]
+    entry = {
+        "id": f"p-{secrets.token_hex(4)}",
+        "task": task,
+        "cmd": mask_secrets(shlex.join(a.command)),
+        "exit": exit_val,
+        "at": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "seconds": elapsed,
+        "commit": commit,
+        "dirty": dirty,
+        "host": socket.gethostname().split(".")[0],
+        "actor": agent_name(cfg),
+        "tail": tail,
+    }
+    append_proof(cfg, task, entry)
+    print(entry["id"])
+    return 0 if exit_val == 0 else 1
 
 
 def remote_branches(cfg, prefix=None):
@@ -805,7 +1264,8 @@ def ids(cfg, text):
 
 
 def apply_sync(t, prs):
-    """Merged PRs win: a `Closes T-1` line makes the row Done; a `Part of T-1` line (+ `Left: ...`) makes it a leftover."""
+    """Merged PRs win: a `Closes T-1` line with a written check waits for a usable proof (else Done);
+    old Done rows are untouched. A `Part of T-1` line (+ `Left: ...`) makes it a leftover."""
     changes = []
     best_part = {}
     epoch = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
@@ -816,8 +1276,26 @@ def apply_sync(t, prs):
         for task in closes:
             rec = t.find(task)
             if rec is not None and t.status(rec) != "Done":
-                changes.append(f"{task} {t.status(rec)} -> Done (#{n} Closes)")
-                t.setmany(rec, Status="Done", PR=f"#{n}", Updated=stamp(at), **{"Next step": "", "Blocker": ""})
+                tid = t.get(rec, t.cfg["ID_COL"])
+                check = pr_check_text(t.cfg, pr.get("body"))
+                if not check:
+                    changes.append(f"{task} {t.status(rec)} -> Done (#{n} Closes)")
+                    t.setmany(rec, Status="Done", PR=f"#{n}", Updated=stamp(at), **{"Next step": "", "Blocker": ""})
+                    continue
+                proofs = fetch_proofs(t.cfg, tid)[2]
+                usable = next((p for p in proofs if proof_usable_for_pr(t.cfg, p, pr, branch=t.get(rec, "Branch"))[0]), None)
+                if usable:
+                    changes.append(f"{task} {t.status(rec)} -> Done (#{n} Closes, proof {usable['id']})")
+                    t.setmany(rec, Status="Done", PR=f"#{n}", Updated=stamp(at), **{"Next step": "", "Blocker": ""})
+                else:
+                    if t.status(rec) == "Waiting" and t.get(rec, "PR") == f"#{n}" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
+                        continue
+                    changes.append(f"{task} {t.status(rec)} -> Waiting (#{n} Closes, no proof)")
+                    for c in ASK_COLS:
+                        if t.index(c) >= 0:
+                            t.set(rec, c, "")
+                    t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=f"#{n}",
+                              Updated=stamp(at), **{"Next step": f"{VERIFY_NEXT}{check}"})
         for task in part:
             rec = t.find(task)
             st = t.status(rec) if rec is not None else ""
@@ -881,8 +1359,13 @@ def waiting_ids(t, prs):
     merged = {f"#{p['number']}": p for p in prs}
     out = set()
     for rec in t.rows():
+        if t.state(rec) != "leftover":
+            continue
+        if t.status(rec) == "Waiting" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
+            out.add(t.get(rec, t.cfg["ID_COL"]))
+            continue
         pr = merged.get(t.get(rec, "PR"))
-        if pr and t.state(rec) == "leftover":
+        if pr:
             _, part, left = pr_refs(t.cfg, pr.get("body"))
             if (t.get(rec, t.cfg["ID_COL"]) in part and waits_only(left)) or t.get(rec, "Next step").startswith(VERIFY_NEXT):
                 out.add(t.get(rec, t.cfg["ID_COL"]))
@@ -1202,11 +1685,13 @@ def cmd_claim(cfg, a):
 CARD_CAP = 3000  # characters per column value: a card is read by a builder, not archived
 
 
-def card_value(name, val, cap=CARD_CAP):
+def card_value(name, val, cap=CARD_CAP, fmt_line=None):
     val = val.strip()
     if len(val) > cap:
         val = val[:cap].rstrip() + f" ... ({len(val) - cap} more characters)"
     lines = val.splitlines()
+    if fmt_line:
+        lines = [fmt_line(x) for x in lines]
     return [f"{name}: {lines[0]}"] if len(lines) == 1 else [f"{name}:"] + [f"  {x}" for x in lines]
 
 
@@ -1215,9 +1700,14 @@ def card(cfg, t, task):
     that named it."""
     rec = need_row(t, task)
     skip = {cfg["ID_COL"], cfg["TITLE_COL"], cfg["STATUS_COL"]} | {cfg["cols"][a] for a in AGENT_COLS}
-    d = {"task": task, "title": t.get(rec, cfg["TITLE_COL"]), "status": t.status(rec), "ready": "",
+    tid = t.get(rec, cfg["ID_COL"])
+    try:
+        proofs = fetch_proofs(cfg, tid)[2]
+    except Fail:
+        proofs = []
+    d = {"task": tid, "title": t.get(rec, cfg["TITLE_COL"]), "status": t.status(rec), "ready": "",
          "columns": [(h, t.get(rec, h)) for h in t.head.cells if h not in skip and t.get(rec, h)],
-         "work": [(a, t.get(rec, a)) for a in ("Branch", "PR", "Next step", "Blocker") if t.get(rec, a)], "prs": []}
+         "work": [(a, t.get(rec, a)) for a in ("Branch", "PR", "Next step", "Blocker") if t.get(rec, a)], "prs": [], "proofs": proofs}
     if d["status"] == "Not started":
         d["ready"] = notready_reason(t, rec) or "ready"
     for pr in merged_prs(cfg):
@@ -1229,14 +1719,38 @@ def card(cfg, t, task):
     return d
 
 
+EVIDENCE_LINE_RE = re.compile(r"^(Evidence|Claim|Verified)(?:\s+\d{4}-\d\d-\d\d)?\s*:(.*)$", re.I)
+
+
+CARD_PR_LIMIT = 10
+
+
 def card_lines(cfg, t, task, d=None):
     d = d or card(cfg, t, task)
     out = [f"TASK CARD {d['task']} | {d['title']}", f"Status: {d['status']}" + (f" ({d['ready']})" if d["ready"] else "")]
+    proofs = d.get("proofs") or []
+    pr_seen = set()
+
+    def annotate(line):
+        m = EVIDENCE_LINE_RE.match(line.strip())
+        if not m:
+            return line
+        lbl, body = m.group(1).lower(), m.group(2)
+        if lbl == "claim":
+            return f"{line} [claimed]"
+        ok = has_verifiable_source(cfg, d["task"], body, proofs=proofs, require_pass=(lbl == "verified"),
+                                   pr_seen=pr_seen, pr_limit=CARD_PR_LIMIT)
+        return f"{line} {'[proven]' if ok else '[claimed]'}"
+
     for name, val in d["columns"] + d["work"]:
-        out += card_value(name, val)
-    if d["prs"]:  # "from <head>", never "branch <name>": token-guard reads the first `branch <name>` of a builder prompt
+        out += card_value(name, val, fmt_line=annotate)
+    if d["prs"]:  # "from <head>", never "branch <name>": token-guard reads the first `branch <name>` of a prompt
         out.append("Earlier PRs:")
         out += [f"  #{p['number']} {p['kind']} (merged {p['merged']}) from {p['head']}" + (f": left: {p['left']}" if p["left"] else "") for p in d["prs"]]
+    if proofs:
+        out.append("Proofs:")
+        for p in proofs:
+            out.append(f"  {p.get('id', '?')} | exit={p.get('exit', '?')} | {p.get('at', '?')} | {p.get('cmd', '')}")
     return out
 
 
@@ -1311,55 +1825,120 @@ def holder_cmd(cfg, a, label, edit, allow_unheld=False, touch=True):
 def cmd_beat(cfg, a):
     if a.status and a.status.lower() not in ("building", "in review", "waiting"):
         raise Fail(2, "--status must be Building, In review or Waiting")
+    pr_to_set, pr_note = None, ""
+    if a.pr:
+        raw_pr = a.pr.strip()
+        if not re.fullmatch(r"#?\d+", raw_pr):
+            raise Fail(2, f"--pr takes a PR number, not {a.pr!r}")
+        num = raw_pr.lstrip("#")
+        t0 = fetch(cfg)[1]
+        rec0 = need_row(t0, a.task)
+        claim0, _ = find_claim(cfg, a.task, t0)
+        holder_guard(t0, rec0, a.task, claim0)
+        row_branch = t0.get(rec0, "Branch")
+        st, info = view_pr(cfg["CODE_REPO"], num)
+        if st == "missing":
+            raise Fail(2, f"PR #{num} does not exist in {cfg['CODE_REPO']}")
+        if st == "ok":
+            head = (info.get("headRefName") or "").strip()
+            if not row_branch or head != row_branch:
+                raise Fail(2, f"PR #{num} head branch {head!r} does not match {a.task} branch {row_branch!r}")
+            pr_to_set = f"#{num}"
+        else:
+            pr_note = f" (PR #{num} left out: GitHub unreachable)"
+            log(f"GitHub unreachable, leaving PR #{num} out of beat for {a.task}")
 
     def edit(t, rec):
         if a.status:
             t.set(rec, "Status", next(s for s in STATUSES if s.lower() == a.status.lower()))
-        if a.pr:
-            t.set(rec, "PR", f"#{a.pr.lstrip('#')}")
+        if pr_to_set:
+            t.set(rec, "PR", pr_to_set)
         if a.next is not None:
             t.set(rec, "Next step", a.next)
     holder_cmd(cfg, a, "beat", edit)
-    print(f"beat {a.task}")
+    print(f"beat {a.task}{pr_note}")
 
 
 def done_pr(cfg, raw):
     """`#n` (CODE_REPO) or `owner/repo#n` (work for this tracker that merged in another repo, e.g. agent-setup skills in scripts):
-    (value for the PR column, merged?)."""
+    (value for the PR column, merged?, pr_info_dict)."""
     m = re.fullmatch(r"(?:([\w.-]+/[\w.-]+)#|#)?(\d+)", raw.strip())  # a repo needs its `#`: owner/repo118 is refused
     if not m:
         raise Fail(2, f"--pr takes N, #N or owner/repo#N, not {raw!r}")
-    repo, n = m[1], m[2]
-    if not repo or repo == cfg["CODE_REPO"]:
-        return f"#{n}", f"#{n}" in {f"#{p['number']}" for p in merged_prs(cfg)}
-    rc, out, _ = gh("pr", "view", n, "-R", repo, "--json", "mergedAt", "-q", ".mergedAt // empty")
-    return f"{repo}#{n}", rc == 0 and bool(out.strip())
+    repo, n = m[1] or cfg["CODE_REPO"], m[2]
+    pr_label = f"#{n}" if repo == cfg["CODE_REPO"] else f"{repo}#{n}"
+    st, info = view_pr(repo, n)
+    if st == "unreachable":
+        raise Fail(2, f"GitHub could not be reached to check {pr_label}: {info[:200]}")
+    if st == "missing" or not is_pr_merged(info):
+        return pr_label, False, None
+    return pr_label, True, info
 
 
 def cmd_done(cfg, a):
     if bool(a.pr) == bool(a.no_pr):
         raise Fail(2, "tracker done needs --pr <merged PR> or --no-pr '<why there is no PR, with the proof>'")
     t0 = fetch(cfg)[1]
-    unheld = not t0.get(need_row(t0, a.task), "Holder")
+    rec0 = need_row(t0, a.task)
+    task = t0.get(rec0, cfg["ID_COL"])
+    unheld = not t0.get(rec0, "Holder")
+    claim0, _ = find_claim(cfg, task, t0)
+    holder_guard(t0, rec0, task, claim0, allow_unheld=unheld)
     why = " ".join((a.no_pr or "").split())
     if a.pr:
-        pr, merged = done_pr(cfg, a.pr)
-        # T-110: verify-after-deploy closes a waiting row nobody holds, but only on a merged PR: an unheld row is not a free close
-        if unheld and not merged:
-            raise Fail(5, f"{a.task} has no holder and {pr} is not a merged PR: claim it, or pass the merged PR")
-    else:  # done with no code change (a binary swapped on the VPS): the reason and proof go on the card, never a silent close
-        if len(why) < 20:
-            raise Fail(2, "--no-pr needs the reason and the proof (the command and its result), at least 20 characters")
-        pr = "none"
+        pr, merged, info = done_pr(cfg, a.pr)
+        if not merged:
+            raise Fail(2, f"{pr} is not a merged PR")
+        check = pr_check_text(cfg, info.get("body"), a.check or "")
+        usable, why_not = False, ""
+        if a.proof:
+            _, _, proofs = fetch_proofs(cfg, task)
+            p = next((x for x in proofs if x.get("id") == a.proof), None)
+            if p is None:
+                why_not = f"proof {a.proof} not found for {task}"
+            else:
+                usable, why_not = proof_usable_for_pr(cfg, p, info, cwd=a.cwd, branch=t0.get(rec0, "Branch"))
+            if not usable and not check:
+                raise Fail(2, why_not)
+        if usable or not check:
+            def edit_done(t, rec):
+                t.setmany(rec, Status="Done", PR=pr)
+                if not t.get(rec, "Holder"):
+                    t.setmany(rec, **{"Next step": "", "Blocker": ""})
+            holder_cmd(cfg, a, "done", edit_done, allow_unheld=unheld)
+            print(f"done {task}" if usable else f"done {task} (no proof stored)")
+            return
+
+        def edit_wait(t, rec):
+            for c in ASK_COLS:
+                if t.index(c) >= 0:
+                    t.set(rec, c, "")
+            t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=pr,
+                      **{"Next step": f"{VERIFY_NEXT}{check}"})
+        holder_cmd(cfg, a, "done", edit_wait, allow_unheld=unheld)
+        print(f"waiting {task} ({pr} merged; {why_not or 'no usable proof'}): {VERIFY_NEXT}{check}")
+        print(f"prove it: tracker prove {task} -- <command> && tracker done {task} --pr {pr.lstrip('#')} --proof <id>")
+        return
+    # done with no code change (a binary swapped on the VPS): needs text and a passing proof
+    if len(why) < 20:
+        raise Fail(2, "--no-pr needs the reason and the proof (the command and its result), at least 20 characters")
+    if not a.proof:
+        raise Fail(2, "--no-pr requires --proof <id> with exit 0")
+    _, _, proofs = fetch_proofs(cfg, task)
+    p = next((x for x in proofs if x.get("id") == a.proof), None)
+    if p is None:
+        raise Fail(2, f"proof {a.proof} not found for {task}")
+    if not proof_passes(p):
+        raise Fail(2, f"proof {a.proof} did not pass (exit {p.get('exit')})")
+    pr = "none"
 
     def edit(t, rec):
         t.setmany(rec, Status="Done", PR=pr)
-        if why:
-            append_note(t, rec, "Done without PR", why)
+        append_note(t, rec, "Done without PR", f"{why} (proof {a.proof})")
         if not t.get(rec, "Holder"):
             t.setmany(rec, **{"Next step": "", "Blocker": ""})
     holder_cmd(cfg, a, "done", edit, allow_unheld=unheld)
-    print(f"done {a.task}")
+    print(f"done {task}")
 
 
 NOTIFY_SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "founderos-vps", "claude-notify"]
@@ -1669,19 +2248,214 @@ def tracker_url(cfg):
     return f"https://github.com/{cfg['TRACKER_REPO']}/blob/{cfg['TRACKER_BRANCH']}/{urllib.parse.quote(cfg['TRACKER_PATH'])}"
 
 
+DUP_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "do", "does", "did",
+    "will", "would", "could", "should", "can", "may", "might", "must", "shall", "to", "of", "in", "on", "at", "by",
+    "for", "with", "from", "into", "onto", "out", "up", "down", "off", "over", "under", "about", "after", "before",
+    "between", "during", "without", "within", "through", "across", "against", "around", "among", "not", "no", "nor",
+    "or", "and", "but", "if", "then", "else", "when", "while", "where", "why", "how", "what", "which", "who", "whom",
+    "that", "this", "these", "those", "it", "its", "they", "them", "their", "we", "us", "our", "you", "your", "he",
+    "him", "his", "she", "her", "all", "any", "both", "each", "every", "few", "more", "most", "other", "some", "such",
+    "only", "own", "same", "so", "than", "too", "very", "just", "still", "also", "even", "now", "here", "there", "once",
+    "get", "gets", "got", "set", "sets", "use", "uses", "used", "using", "make", "makes", "made", "run", "runs",
+    "running", "add", "fix", "fixed", "broken", "bug", "error", "fail", "fails", "failed", "failure", "issue",
+    "problem", "task", "card", "check", "test", "tests", "work", "works", "working", "need", "needs", "needed",
+    "want", "wants", "show", "shows", "file", "files", "line", "lines", "code", "repo", "done", "repro", "evidence",
+    "note", "notes", "decided", "depends", "missing", "lacks", "lack", "drops", "drop", "unset", "empty", "omits",
+    "omit", "env", "var", "variable", "causes", "cause", "causes", "when", "still",
+}
+DUP_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_/@])(?:"
+    r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+"
+    r"|[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|sh|go|rs|sql|ya?ml|json|toml|md|css|html|conf|env|rb|java|kt|swift|c|h|cpp)"
+    r"|(?:Dockerfile|Makefile)"
+    r")\b"
+)
+DUP_QUOTE_RE = re.compile(r"`([^`\n]{4,200})`|\"([^\"\n]{4,200})\"|\u201c([^\u201d\n]{4,200})\u201d|(?<!\w)'([^'\n]{4,200})'(?!\w)")
+DUP_SYM_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
+GENERIC_FILES = {"index.ts", "index.js", "main.py", "init.py", "__init__.py", "readme.md"}
+
+
+def dup_extract_files(text):
+    clean = re.sub(r"https?://\S+", " ", text or "")
+    out = set()
+    for m in DUP_FILE_RE.finditer(clean):
+        p = m.group(0).lstrip("./").lower()
+        if p:
+            out.add(p)
+    return out
+
+
+def dup_file_overlap(f1, f2):
+    if not f1 or not f2:
+        return set()
+    hits = set(f1 & f2)
+    b1 = {os.path.basename(x): x for x in f1 if os.path.basename(x) not in GENERIC_FILES}
+    b2 = {os.path.basename(x): x for x in f2 if os.path.basename(x) not in GENERIC_FILES}
+    for b in set(b1) & set(b2):
+        hits.add(b)
+    return hits
+
+
+def dup_extract_quotes(text, files):
+    out = []
+    for m in DUP_QUOTE_RE.finditer(text or ""):
+        q = " ".join((m.group(1) or m.group(2) or m.group(3) or m.group(4) or "").split()).strip()
+        ql = q.lower()
+        if len(ql) < 6 or ql in files or ql.lstrip("./") in files or ql in ("tracker add", "not started", "in review"):
+            continue
+        if DUP_FILE_RE.fullmatch(q):
+            continue
+        out.append(ql)
+    return out
+
+
+def dup_words(text):
+    clean = re.sub(r"https?://\S+", " ", text or "")
+    clean = DUP_FILE_RE.sub(" ", clean)
+    words = set()
+    for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9_:-]*[A-Za-z0-9]|[A-Za-z0-9]{2,}", clean):
+        w = tok.lower().strip(":-")
+        if len(w) < 2 or w in DUP_STOPWORDS:
+            continue
+        if len(w) >= 5 and w.endswith("s") and not w.endswith(("ss", "us", "is")) and "_" not in w and ":" not in w and "-" not in w:
+            w = w[:-1]
+        if w not in DUP_STOPWORDS:
+            words.add(w)
+    return words
+
+
+def dup_quote_overlap(q1, q2):
+    for a in q1:
+        for b in q2:
+            if a == b:
+                return a
+            if min(len(a), len(b)) >= 12 and (a in b or b in a):
+                return a if len(a) <= len(b) else b
+            wa, wb = set(re.findall(r"[a-z0-9_]{3,}", a)), set(re.findall(r"[a-z0-9_]{3,}", b))
+            if len(wa & wb) >= 3 and len(wa & wb) / len(wa | wb) >= 0.7:
+                return a
+    return ""
+
+
+def row_closed_ts(t, rec):
+    ts = parse_ts(t.get(rec, "Updated"))
+    if ts is not None:
+        return ts
+    for col in ("Blocker", notes_col(t, "", "") or ""):
+        if not col:
+            continue
+        dates = re.findall(r"\b(\d{4}-\d\d-\d\d)\b", t.get(rec, col))
+        if dates:
+            try:
+                return dt.datetime.strptime(dates[-1], "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
+            except ValueError:
+                pass
+    return None
+
+
+def find_duplicate(t, title, notes, skip_ids=None):
+    """Rule 10: compare title, file names and quoted/code-marked error strings against open rows and rows closed in the last 30 days.
+    Returns (task_id, row_title, reason) or None."""
+    skip_ids = skip_ids or set()
+    cutoff = now() - dt.timedelta(days=30)
+    ncol = notes_col(t, "", "")
+    ccol = t.criteria_col()
+    new_norm = " ".join(title.lower().split())
+    new_full = title + ("\n" + notes if notes else "")
+    ntw = dup_words(title)
+    nf = dup_extract_files(new_full)
+    nq = dup_extract_quotes(new_full, nf)
+    ns = {m.group(0) for m in DUP_SYM_RE.finditer(new_full)}
+    ns_low = {s.lower() for s in ns}
+    best = None
+
+    for rec in t.rows():
+        tid = t.get(rec, t.cfg["ID_COL"])
+        if tid.lower() in skip_ids:
+            continue
+        st = t.status(rec)
+        if st in ("Done", "Cancelled"):
+            cts = row_closed_ts(t, rec)
+            if cts is None or cts < cutoff:
+                continue
+        otitle = t.get(rec, t.cfg["TITLE_COL"])
+        onotes = "\n".join(filter(None, {t.get(rec, ncol) if ncol else "", t.get(rec, ccol) if ccol else ""}))
+        ofull = otitle + ("\n" + onotes if onotes else "")
+        score, reason = 0.0, ""
+        if new_norm and new_norm == " ".join(otitle.lower().split()):
+            score, reason = 10.0, "identical title"
+        else:
+            otw = dup_words(otitle)
+            of = dup_extract_files(ofull)
+            oq = dup_extract_quotes(ofull, of)
+            os_ = {m.group(0) for m in DUP_SYM_RE.finditer(ofull)}
+            tcommon = ntw & otw
+            tmin = min(len(ntw), len(otw))
+            tov = len(tcommon) / tmin if tmin else 0.0
+            tjac = len(tcommon) / len(ntw | otw) if (ntw | otw) else 0.0
+            fcommon = dup_file_overlap(nf, of)
+            qhit = dup_quote_overlap(nq, oq)
+            scommon = ns & os_
+            non_sym_title = tcommon - ns_low
+
+            # Tuned on the live cards (2026-12-20): words, strings or files in the notes matched 63 of 128 different tasks.
+            # Only the titles count, plus a symbol both cards name when the titles or the symbol's own file agree too.
+            if len(tcommon) >= 4 and tov >= 0.6:
+                score = 4.0 + tov + 0.2 * len(tcommon)
+                reason = f"title words: {', '.join(sorted(tcommon)[:5])}"
+            elif len(tcommon) >= 3 and tjac >= 0.6:
+                score = 3.5 + tjac
+                reason = f"title words: {', '.join(sorted(tcommon)[:5])}"
+            elif scommon and len(non_sym_title) >= 2:
+                score = 4.5 + 0.5 * len(scommon) + 0.2 * len(non_sym_title)
+                reason = f"{', '.join(sorted(scommon)[:3])} in both, and title words: {', '.join(sorted(non_sym_title)[:4])}"
+        if score > 0 and (best is None or score > best[0]):
+            best = (score, tid, otitle, reason)
+    return (best[1], best[2], best[3]) if best else None
+
+
 def cmd_add(cfg, a):
     title, notes = " ".join(a.title.split()), (a.notes or "").strip()
     if not title:
         raise Fail(2, "tracker add needs a title")
+    not_dups = []
+    for tid, why in (a.not_duplicate_of or []):
+        tid, why = tid.strip(), " ".join(why.split())
+        if not tid or not why:
+            raise Fail(2, "--not-duplicate-of requires TASK and a non-empty reason")
+        not_dups.append((tid, why))
+    skip_ids = {tid.lower() for tid, _ in not_dups}
+    dup_lines = [f"Not duplicate of {tid}: {why}" for tid, why in not_dups]
+
+    def check_dup(t):
+        hit = find_duplicate(t, title, notes, skip_ids=skip_ids)
+        if hit:
+            mid, mtitle, reason = hit
+            note_text = notes.splitlines()[0] if notes else title
+            proj_flag = f" --project {cfg['PROJECT']}" if cfg.get("PROJECT") else ""
+            raise Fail(5, f"possible duplicate of {mid} ({mtitle}; {reason}). Add to it instead:\n"
+                          f"  tracker note{proj_flag} {mid} {shlex.quote(note_text[:180])} --label Evidence\n"
+                          f"Or file anyway: --not-duplicate-of {mid} \"<why it is different>\"")
+
+    def build_row(t):
+        check_dup(t)
+        full_notes = notes
+        if dup_lines:
+            if not notes_col(t, "", ""):
+                t.add_cols(["Notes"])
+            full_notes = (notes + "\n" if notes else "") + "\n".join(dup_lines)
+        return add_row(t, title, full_notes, a.type, a.priority)
+
     if a.dry_run:  # the same row, built on the current file, not written
         t = fetch(cfg)[1]
-        tid, rec = add_row(t, title, notes, a.type, a.priority)
+        tid, rec = build_row(t)
         print(f"dry run: would add {tid}: {title}" + added_note(t, rec))
         print("row: " + "; ".join(f"{h}={c}" for h, c in zip(t.head.cells, rec.cells) if c))
         print(tracker_url(cfg))
         return
     def fn(t):
-        tid, rec = add_row(t, title, notes, a.type, a.priority)
+        tid, rec = build_row(t)
         return True, (tid, added_note(t, rec))
     tid, extra = mutate(cfg, f"tracker: add {title[:50]!r} ({identity(cfg)[2]})", fn)[0]
     print(f"added {tid}: {title}{extra}\n{tracker_url(cfg)}")
@@ -1772,6 +2546,9 @@ def merged_check(t, rec, prs):
     return t.get(rec, "PR"), (nxt[len(VERIFY_NEXT):] if nxt.startswith(VERIFY_NEXT) else left or nxt or t.get(rec, "Blocker"))
 
 
+SOURCE_RE = re.compile(r"^(?:tg:[A-Za-z0-9_.:-]+|session:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
+
+
 def stop_task(cfg, a, status):
     """park/cancel: his call to stop a task, whoever holds it. The holder is cleared, so its builder's push hook (`check`) stops it;
     the branch, PR and Next step stay for `reopen`. The reason goes in Blocker, which a stopped row has no other use for."""
@@ -1780,6 +2557,9 @@ def stop_task(cfg, a, status):
         raise Fail(2, f"tracker {a.cmd} needs --note: why it stops")
 
     said = " ".join((getattr(a, "founder_said", "") or "").split())
+    source = (getattr(a, "source", "") or "").strip()
+    if said and not SOURCE_RE.fullmatch(source):
+        raise Fail(2, "--founder-said requires --source tg:<id> or session:<uuid>")
     prs = merged_prs(cfg) if status == "Parked" and not said else []
 
     def fn(t):
@@ -1790,8 +2570,8 @@ def stop_task(cfg, a, status):
         if mc:
             raise Fail(2, f"{a.task}'s PR {mc[0]} merged: what is left is a check, so it waits instead of parking. Run "
                           f"`tracker wait {a.task} --pr {mc[0].lstrip('#')} --check \"{mc[1] or '<the check>'}\" --from <YYYY-MM-DD>`. "
-                          "Park it only when the founder said so: --founder-said \"<his words>\"")
-        why = f"{note} (founder: {said})" if said else note
+                          "Park it only when the founder said so: --founder-said \"<his words>\" --source tg:<id>|session:<uuid>")
+        why = f"{note} (founder: {said}; source: {source})" if said else note
         for c in ASK_COLS:
             if t.index(c) >= 0:
                 t.set(rec, c, "")
@@ -1988,6 +2768,14 @@ def cmd_note(cfg, a):
     if not text:
         raise Fail(2, "tracker note needs the text")
     label = " ".join((a.label or "Note").split())
+    downgraded = False
+    if label.lower() == "evidence":
+        t0 = fetch(cfg)[1]
+        rec0 = need_row(t0, a.task)
+        task0 = t0.get(rec0, cfg["ID_COL"])
+        if not has_verifiable_source(cfg, task0, text):
+            label = "Claim"
+            downgraded = True
 
     def fn(t):
         rec = need_row(t, a.task)
@@ -2000,7 +2788,14 @@ def cmd_note(cfg, a):
             return True, (True, requeue(t, rec))
         return True, (True, None)
     added, rq = mutate(cfg, f"tracker: note {a.task} ({identity(cfg)[2]})", fn)[0]
-    print((requeued("noted and unblocked", a.task, *rq) if rq else f"noted {a.task}") if added else f"{a.task} already has that note")
+    if not added:
+        print(f"{a.task} already has that note")
+    elif rq:
+        print(requeued("noted and unblocked", a.task, *rq))
+    elif downgraded:
+        print(f"noted {a.task} as Claim (Evidence requires a verifiable source)")
+    else:
+        print(f"noted {a.task}")
 
 
 def cmd_check(args):
@@ -2107,6 +2902,12 @@ def main(argv=None):
     d = add("done")
     d.add_argument("task"), d.add_argument("--pr", help="N, #N, or owner/repo#N for work that merged in another repo")
     d.add_argument("--no-pr", metavar="WHY", help="done with no code change: the reason and the proof, kept on the card")
+    d.add_argument("--proof", help="proof id (p-...) with exit 0")
+    d.add_argument("--cwd", help="git directory to check merge-base --is-ancestor against the PR merge commit")
+    d.add_argument("--check", help="check text if the row moves to Waiting")
+    pv = add("prove")
+    pv.add_argument("task"), pv.add_argument("--cwd", help="working directory for the command")
+    pv.add_argument("--timeout", default="600", help="timeout in seconds (default 600)")
     add("release").add_argument("task")
     fr = add("free-run")
     fr.add_argument("job"), fr.add_argument("--why")
@@ -2115,6 +2916,8 @@ def main(argv=None):
     n.add_argument("title"), n.add_argument("--notes"), n.add_argument("--dry-run", action="store_true")
     n.add_argument("--priority", default=DEFAULT_PRIORITY, choices=PRIORITIES, type=str.upper, help="P0 urgent .. P3 someday (default P2)")
     n.add_argument("--type", required=True, choices=TYPES, type=str.lower, help="feature, bug, improvement or chore: picks the builder's process")
+    n.add_argument("--not-duplicate-of", nargs=2, action="append", metavar=("TASK", "WHY"),
+                   help="file even when similar to TASK, storing WHY on the new row")
     li = add("list")
     li.add_argument("--open", action="store_true"), li.add_argument("--json", action="store_true")
     li.add_argument("--type", choices=TYPES, type=str.lower)
@@ -2140,6 +2943,7 @@ def main(argv=None):
         x = add(name)
         x.add_argument("task"), x.add_argument("--note", required=True)
     sub.choices["park"].add_argument("--founder-said", help="his words asking to park a row whose PR merged")
+    sub.choices["park"].add_argument("--source", help="where he said it: tg:<id> or session:<uuid> (required with --founder-said)")
     wt = add("wait")
     wt.add_argument("task"), wt.add_argument("--pr", required=True), wt.add_argument("--check", required=True)
     wt.add_argument("--from", dest="date", help="YYYY-MM-DD: the first day the check can pass (default today)")
@@ -2149,7 +2953,15 @@ def main(argv=None):
     o.add_argument("task"), o.add_argument("--note")
     add("projects").add_argument("--json", action="store_true")
     try:
-        args = p.parse_args(argv)
+        raw_argv = list(sys.argv[1:] if argv is None else argv)
+        prove_cmd = []
+        if raw_argv and raw_argv[0] == "prove" and "--" in raw_argv:
+            sep = raw_argv.index("--")
+            prove_cmd = raw_argv[sep + 1:]
+            raw_argv = raw_argv[:sep]
+        args = p.parse_args(raw_argv)
+        if args.cmd == "prove":
+            args.command = prove_cmd
         if args.cmd == "check":
             return cmd_check(args)
         if args.cmd == "projects":
@@ -2158,8 +2970,8 @@ def main(argv=None):
             globals()["cmd_" + args.cmd](args)
             return 0
         cfg = load_conf(args)
-        globals()["cmd_" + args.cmd.replace("-", "_")](cfg, args)
-        return 0
+        res = globals()["cmd_" + args.cmd.replace("-", "_")](cfg, args)
+        return res if isinstance(res, int) else 0
     except Fail as e:
         log(str(e))
         return e.code
