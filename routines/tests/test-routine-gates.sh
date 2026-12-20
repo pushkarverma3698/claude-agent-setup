@@ -103,4 +103,20 @@ fresh m6; mv "$T/bin/merge-path-check" "$T/mp.off"; mgates 'TRACKER_REPO=o/t' 'C
 ok "merge-path-check not installed: the run goes on" '[ $GRC = 0 ] && grep -q REACHED "$FAKE/out"'
 mv "$T/mp.off" "$T/bin/merge-path-check"
 ok "MERGE_CHECK and CI_HOURS reset before the conf is read" 'grep -q "^MERGE_CHECK= CI_HOURS=" "$BIN/claude-routine"'
+
+# --- runner guard in claude-routine (T-225)
+runner_line=$(grep -m1 'runner is build-task' "$BIN/claude-routine" || true)
+ok "claude-routine has build-task runner guard" '[ -n "$runner_line" ]'
+if [ -n "$runner_line" ]; then
+  fresh r1; mkdir -p "$FAKE/conf" "$FAKE/sw"
+  printf 'PROFILE=main\nREPO=p\nRUNNER=build-task\n' >"$FAKE/conf/demo.conf"
+  ( set -euo pipefail; ROUTINE_SWITCH="$BIN/routine-switch" SWITCH_CONF_DIR="$FAKE/conf" SWITCH_FILE="$FAKE/sw/switch.json" \
+    bash -c "$runner_line; echo REACHED" _ demo ) >"$FAKE/out" 2>&1; RRC=$?
+  ok "runner=build-task: exits 0, one skip line, never says not started" \
+    '[ $RRC = 0 ] && ! grep -q REACHED "$FAKE/out" && grep -q "demo skipped, runner is build-task" "$FAKE/out" && ! grep -q "not started" "$FAKE/out"'
+  printf 'PROFILE=main\nREPO=p\n' >"$FAKE/conf/demo.conf"
+  ( set -euo pipefail; ROUTINE_SWITCH="$BIN/routine-switch" SWITCH_CONF_DIR="$FAKE/conf" SWITCH_FILE="$FAKE/sw/switch.json" \
+    bash -c "$runner_line; echo REACHED" _ demo ) >"$FAKE/out" 2>&1; RRC=$?
+  ok "runner=claude: continues as before" '[ $RRC = 0 ] && grep -q REACHED "$FAKE/out"'
+fi
 exit $fail

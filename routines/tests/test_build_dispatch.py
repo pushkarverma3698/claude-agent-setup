@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+"""Tests for routines/bin/agent-quota and routines/bin/build-dispatch (T-225, T-226).
+
+Uses fake commands only. No network, no sudo, no tokens, no private names.
+Usage: python3 routines/tests/test_build_dispatch.py
+"""
+import datetime
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent.parent / "bin"
+AGENT_QUOTA = BIN / "agent-quota"
+BUILD_DISPATCH = BIN / "build-dispatch"
+ROUTINE_DISPATCH = BIN / "routine-dispatch"
+ROUTINE_SWITCH = BIN / "routine-switch"
+RUNS = BIN / "runs"
+
+
+def iso_at(dt_obj):
+    return dt_obj.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class AgentQuotaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = self.t = Path(self.tmp.name)
+        self.fake_cmd = t / "fake-agy-usage"
+        self.fake_cmd.write_text(
+            "#!/bin/bash\n"
+            'u="${1:-$AGENT_QUOTA_USER}"\n'
+            'echo "$u" >> "$FAKE_DIR/calls.log"\n'
+            'rc=$(cat "$FAKE_DIR/$u.rc" 2>/dev/null || echo 0)\n'
+            'cat "$FAKE_DIR/$u.out" 2>/dev/null || true\n'
+            '[ -f "$FAKE_DIR/$u.err" ] && cat "$FAKE_DIR/$u.err" >&2 || true\n'
+            'exit "$rc"\n'
+        )
+        self.fake_cmd.chmod(0o755)
+        self.env = dict(
+            os.environ,
+            FAKE_DIR=str(t),
+            AGENT_QUOTA_CMD=str(self.fake_cmd),
+            AGENT_QUOTA_CACHE_DIR=str(t / "cache"),
+            AGENT_QUOTA_NOW="2026-12-20T10:00:00Z",
+        )
+
+    def run_quota(self, *args, env_extra=None):
+        env = dict(self.env, **(env_extra or {}))
+        return subprocess.run([sys.executable, str(AGENT_QUOTA), *args], env=env, capture_output=True, text=True)
+
+    def set_out(self, user, out, rc=0, err=""):
+        (self.t / f"{user}.out").write_text(out)
+        (self.t / f"{user}.rc").write_text(str(rc))
+        if err:
+            (self.t / f"{user}.err").write_text(err)
+
+    def calls(self):
+        p = self.t / "calls.log"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_parses_tab_lines_and_caches_10_minutes_per_user(self):
+        self.set_out(
+            "g1",
+            "Gemini Models\tWeekly Limit Remaining\t76%\t2026-12-25T13:38:03Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-20T15:00:00Z\n",
+        )
+        self.set_out(
+            "g2",
+            "Gemini Models\tWeekly Limit Remaining\t42%\t2026-12-26T00:00:00Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t8%\t2026-12-20T12:30:00Z\n",
+        )
+        p = self.run_quota("--user", "g1", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        d = json.loads(p.stdout)
+        self.assertEqual(d["state"], "ok")
+        self.assertEqual(d["weekly"], 76)
+        self.assertEqual(d["five_hour"], 100)
+        self.assertEqual(d["weekly_reset"], "2026-12-25T13:38:03Z")
+        self.assertEqual(d["five_hour_reset"], "2026-12-20T15:00:00Z")
+
+        # Within 10 minutes: cached, no second call
+        p2 = self.run_quota("--user", "g1", "--json", env_extra={"AGENT_QUOTA_NOW": "2026-12-20T10:09:00Z"})
+        self.assertEqual(p2.returncode, 0)
+        self.assertEqual(self.calls(), ["g1"])
+
+        # Another user has its own cache entry
+        p3 = self.run_quota("--user", "g2", "--json")
+        self.assertEqual(p3.returncode, 0)
+        self.assertEqual(json.loads(p3.stdout)["five_hour"], 8)
+        self.assertEqual(self.calls(), ["g1", "g2"])
+
+        # Past 10 minutes: refreshes
+        self.set_out(
+            "g1",
+            "Gemini Models\tWeekly Limit Remaining\t70%\t2026-12-25T13:38:03Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t90%\t2026-12-20T15:00:00Z\n",
+        )
+        p4 = self.run_quota("--user", "g1", "--json", env_extra={"AGENT_QUOTA_NOW": "2026-12-20T10:11:00Z"})
+        self.assertEqual(json.loads(p4.stdout)["weekly"], 70)
+        self.assertEqual(self.calls(), ["g1", "g2", "g1"])
+
+    def test_auth_and_unknown_states(self):
+        self.set_out("g1", "", rc=1, err="Error: not signed in, please run login")
+        p = self.run_quota("--user", "g1", "--json")
+        self.assertNotEqual(p.returncode, 0)
+        d = json.loads(p.stdout)
+        self.assertEqual(d["state"], "auth")
+        self.assertIsNone(d["weekly"])
+        self.assertIsNone(d["five_hour"])
+
+        self.set_out("g2", "garbage output without tabs", rc=0)
+        p2 = self.run_quota("--user", "g2", "--json")
+        self.assertNotEqual(p2.returncode, 0)
+        d2 = json.loads(p2.stdout)
+        self.assertEqual(d2["state"], "unknown")
+        self.assertIsNone(d2["weekly"])
+        self.assertIsNone(d2["five_hour"])
+
+    def test_plain_text_output(self):
+        self.set_out(
+            "g1",
+            "Gemini Models\tWeekly Limit Remaining\t80%\t2026-12-25T13:38:03Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t55%\t2026-12-20T15:00:00Z\n",
+        )
+        p = self.run_quota("--user", "g1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("ok", p.stdout)
+        self.assertIn("80", p.stdout)
+        self.assertIn("55", p.stdout)
+
+
+class BuildDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = self.t = Path(self.tmp.name)
+        for d in ("conf", "next", "state", "logs", "quota", "bin"):
+            (t / d).mkdir()
+
+        # routines.env: two agy accounts + one claude account
+        (t / "conf" / "routines.env").write_text(
+            'CLAUDE_PROFILES="main g1:agy g2:agy"\n'
+            'LABEL_g1="google-one"\n'
+            'LABEL_g2="google-two"\n'
+        )
+
+        # fake tracker: next --json reads $FAKE/next/<project>.json; note/block log calls
+        (t / "bin" / "tracker").write_text(
+            "#!/bin/bash\n"
+            'echo "$*" >> "$FAKE/tracker.log"\n'
+            'if [ "$1" = "next" ]; then\n'
+            '  proj=""\n'
+            '  for ((i=1; i<=$#; i++)); do\n'
+            '    if [ "${!i}" = "--project" ]; then j=$((i+1)); proj="${!j}"; fi\n'
+            '  done\n'
+            '  cat "$FAKE/next/$proj.json" 2>/dev/null || echo \'{"next":{"kind":"NONE"}}\'\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 0\n'
+        )
+        # fake merge-path-check
+        (t / "bin" / "merge-path-check").write_text(
+            "#!/bin/bash\n"
+            'echo "$*" >> "$FAKE/mp.log"\n'
+            'msg=$(cat "$FAKE/mp.msg" 2>/dev/null || echo ok)\n'
+            'rc=$(cat "$FAKE/mp.rc" 2>/dev/null || echo 0)\n'
+            'echo "$msg"\n'
+            'exit "$rc"\n'
+        )
+        # fake gh-push-canary
+        (t / "bin" / "gh-push-canary").write_text(
+            "#!/bin/bash\n"
+            'echo "$*" >> "$FAKE/canary.log"\n'
+            'w=$(cat "$FAKE/canary.word" 2>/dev/null || echo ok)\n'
+            'echo "$w"\n'
+            '[ "$w" = "ok" ] || exit 2\n'
+        )
+        # fake agy usage command (used by real agent-quota)
+        (t / "bin" / "fake-agy-usage").write_text(
+            "#!/bin/bash\n"
+            'u="${1:-$AGENT_QUOTA_USER}"\n'
+            'rc=$(cat "$FAKE/quota/$u.rc" 2>/dev/null || echo 0)\n'
+            'if [ -f "$FAKE/quota/$u.out" ]; then\n'
+            '  cat "$FAKE/quota/$u.out"\n'
+            'else\n'
+            '  printf "Gemini Models\\tWeekly Limit Remaining\\t80%%\\t2026-12-27T00:00:00Z\\n"\n'
+            '  printf "Gemini Models\\tFive Hour Limit Remaining\\t90%%\\t2026-12-20T15:00:00Z\\n"\n'
+            'fi\n'
+            '[ -f "$FAKE/quota/$u.err" ] && cat "$FAKE/quota/$u.err" >&2 || true\n'
+            'exit "$rc"\n'
+        )
+        # fake build-task: logs args, optionally sleeps or exits with a configured code
+        (t / "bin" / "build-task").write_text(
+            "#!/bin/bash\n"
+            'echo "$*" >> "$FAKE/builds.log"\n'
+            'if [ -f "$FAKE/build.sleep" ]; then\n'
+            '  sleep "$(cat "$FAKE/build.sleep")"\n'
+            'fi\n'
+            'exit "$(cat "$FAKE/build.rc" 2>/dev/null || echo 0)"\n'
+        )
+        # fake claude-notify
+        (t / "bin" / "claude-notify").write_text(
+            "#!/bin/bash\n"
+            'k=log\n'
+            'if [ "${1:-}" = "--kind" ]; then k=$2; shift 2; fi\n'
+            'printf "%s|%s\\n" "$k" "$1" >> "$FAKE/notify.log"\n'
+            'echo sent\n'
+        )
+        # fake gh (for merged PR checks)
+        (t / "bin" / "gh").write_text(
+            "#!/bin/bash\n"
+            'echo "$*" >> "$FAKE/gh.log"\n'
+            'if [ -f "$FAKE/gh.json" ]; then cat "$FAKE/gh.json"; exit 0; fi\n'
+            'exit 1\n'
+        )
+        # fake claude-routine (for routine-dispatch comparison)
+        (t / "bin" / "claude-routine").write_text(
+            "#!/bin/bash\n"
+            'echo "$1 $DISPATCH_PROFILE" >> "$FAKE/claude_starts.log"\n'
+        )
+        for f in (t / "bin").iterdir():
+            f.chmod(0o755)
+
+        self.now_str = "2026-12-20T10:00:00Z"
+        self.env = dict(
+            os.environ,
+            FAKE=str(t),
+            BUILD_DISPATCH_CONF_DIR=str(t / "conf"),
+            BUILD_DISPATCH_STATE=str(t / "state"),
+            BUILD_DISPATCH_LOG_DIR=str(t / "logs"),
+            BUILD_DISPATCH_LOCK=str(t / "state" / "build-dispatch.lock"),
+            BUILD_DISPATCH_TRACKER=str(t / "bin" / "tracker"),
+            BUILD_DISPATCH_MERGE_PATH=str(t / "bin" / "merge-path-check"),
+            BUILD_DISPATCH_CANARY=str(t / "bin" / "gh-push-canary"),
+            BUILD_DISPATCH_QUOTA=str(AGENT_QUOTA),
+            BUILD_DISPATCH_BUILD_TASK=str(t / "bin" / "build-task"),
+            BUILD_DISPATCH_NOTIFY=str(t / "bin" / "claude-notify"),
+            BUILD_DISPATCH_RUNS=str(RUNS),
+            BUILD_DISPATCH_GH=str(t / "bin" / "gh"),
+            BUILD_DISPATCH_SWITCH=str(ROUTINE_SWITCH),
+            BUILD_DISPATCH_FREE_GB="25",
+            BUILD_DISPATCH_NOW=self.now_str,
+            AGENT_QUOTA_CMD=str(t / "bin" / "fake-agy-usage"),
+            AGENT_QUOTA_CACHE_DIR=str(t / "state" / "quota-cache"),
+            AGENT_QUOTA_NOW=self.now_str,
+            AGENT_ACCOUNTS_ENV=str(t / "conf" / "routines.env"),
+            RUNS_FILE=str(t / "runs.jsonl"),
+            RUNS_NOW=self.now_str,
+            SWITCH_FILE=str(t / "state" / "switch.json"),
+            SWITCH_CONF_DIR=str(t / "conf"),
+            SWITCH_NOTIFY=str(t / "bin" / "claude-notify"),
+            # For routine-dispatch tests
+            DISPATCH_CONF_DIR=str(t / "conf"),
+            DISPATCH_HOME=str(t / "home"),
+            DISPATCH_TRACKER=str(t / "bin" / "tracker"),
+            DISPATCH_START=str(t / "bin" / "claude-routine"),
+            DISPATCH_RUNS="true",
+            DISPATCH_STATE=str(t / "state"),
+            DISPATCH_NOTIFY=str(t / "bin" / "claude-notify"),
+            DISPATCH_CANARY=str(t / "bin" / "gh-push-canary"),
+            DISPATCH_MERGE_PATH=str(t / "bin" / "merge-path-check"),
+            DISPATCH_SWITCH=str(ROUTINE_SWITCH),
+            DISPATCH_PROC=str(t / "proc"),
+            DISPATCH_SLOTS="2",
+        )
+        (t / "home").mkdir()
+        (t / "proc").mkdir()
+
+    def add_lane(self, name, repo=None, code_repo=None, runner=None, task="T-10", doc="docs/t10.md",
+                 kind="NEW", prio="P1", updated="2026-12-19T00:00Z", extra_conf=""):
+        repo = repo or name
+        code_repo = code_repo or f"org/{repo}"
+        lines = [
+            "PROFILE=main",
+            f"REPO={repo}",
+            f"CODE_REPO={code_repo}",
+            "TRACKER_REPO=org/tracker",
+            "DISPATCH=1",
+        ]
+        if runner:
+            lines.append(f"RUNNER={runner}")
+        if extra_conf:
+            lines.append(extra_conf)
+        (self.t / "conf" / f"{name}.conf").write_text("\n".join(lines) + "\n")
+        if task:
+            row = {"task": task, "priority": prio, "type": "feature", "updated": updated, "doc": doc}
+            key = "leftover" if kind == "LEFTOVER" else "new"
+            (self.t / "next" / f"{name}.json").write_text(json.dumps({
+                "next": {"kind": kind, "task": task, "type": "feature"},
+                "new": [row] if key == "new" else [],
+                "leftover": [row] if key == "leftover" else [],
+            }))
+        else:
+            (self.t / "next" / f"{name}.json").write_text(json.dumps({"next": {"kind": "NONE"}, "new": [], "leftover": []}))
+
+    def set_quota(self, user, weekly, five_hour, weekly_reset="2026-12-27T00:00:00Z",
+                  five_hour_reset="2026-12-20T14:30:00Z"):
+        (self.t / "quota" / f"{user}.out").write_text(
+            f"Gemini Models\tWeekly Limit Remaining\t{weekly}%\t{weekly_reset}\n"
+            f"Gemini Models\tFive Hour Limit Remaining\t{five_hour}%\t{five_hour_reset}\n"
+        )
+        (self.t / "quota" / f"{user}.rc").write_text("0")
+
+    def set_quota_auth(self, user):
+        (self.t / "quota" / f"{user}.out").write_text("")
+        (self.t / "quota" / f"{user}.err").write_text("not signed in: please login\n")
+        (self.t / "quota" / f"{user}.rc").write_text("1")
+
+    def set_quota_unknown(self, user):
+        (self.t / "quota" / f"{user}.out").write_text("unexpected output\n")
+        (self.t / "quota" / f"{user}.err").write_text("")
+        (self.t / "quota" / f"{user}.rc").write_text("1")
+
+    def run_switch(self, *args, rc=0):
+        p = subprocess.run([str(ROUTINE_SWITCH), *args], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, rc, p.stderr + p.stdout)
+        return p.stdout
+
+    def run_build(self, *args, now=None, env_extra=None, wait_builds=True):
+        env = dict(self.env, **(env_extra or {}))
+        if now:
+            env["BUILD_DISPATCH_NOW"] = now
+            env["AGENT_QUOTA_NOW"] = now
+            env["RUNS_NOW"] = now
+        p = subprocess.run([sys.executable, str(BUILD_DISPATCH), *args], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        if wait_builds:
+            # Let fast detached fake build-task wrappers flush their log/state
+            time.sleep(0.25)
+        return p.stdout
+
+    def run_claude_dispatch(self):
+        p = subprocess.run([str(ROUTINE_DISPATCH)], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        return p.stdout
+
+    def builds(self):
+        p = self.t / "builds.log"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def claude_starts(self):
+        p = self.t / "claude_starts.log"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def notifications(self):
+        p = self.t / "notify.log"
+        return [tuple(line.split("|", 1)) for line in p.read_text().splitlines()] if p.exists() else []
+
+    def ledger_rows(self):
+        p = self.t / "runs.jsonl"
+        return [json.loads(line) for line in p.read_text().splitlines() if line.strip()] if p.exists() else []
+
+    def tracker_calls(self):
+        p = self.t / "tracker.log"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_both_runners_and_rollback(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.add_lane("beta", task="T-2")  # default runner is claude
+
+        out_b = self.run_build()
+        out_c = self.run_claude_dispatch()
+        self.assertEqual(self.builds(), ["T-1 --project alpha --user g1"], out_b)
+        self.assertEqual(self.claude_starts(), ["beta main"], out_c)
+        self.assertIn("alpha: skipped, runner is build-task", out_c)
+
+        # Ledger start line has harness agy
+        rows = self.ledger_rows()
+        self.assertTrue(any(r.get("routine") == "alpha" and r.get("harness") == "agy" and r.get("account") == "g1" for r in rows), rows)
+
+        # Rollback alpha to claude overrides RUNNER=build-task in conf
+        self.run_switch("runner", "alpha", "claude")
+        self.assertEqual(self.run_switch("runner", "alpha").strip(), "claude")
+        (self.t / "builds.log").unlink()
+        (self.t / "claude_starts.log").unlink()
+        (self.t / "runs.jsonl").unlink()
+        self.run_build()
+        self.assertEqual(self.builds(), [])
+        self.run_claude_dispatch()
+        self.assertEqual(self.claude_starts(), ["alpha main"])
+
+    def test_switch_off_blocks_both_runners(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.add_lane("beta", task="T-2")
+        self.run_switch("off")
+        out_b = self.run_build()
+        out_c = self.run_claude_dispatch()
+        self.assertEqual(self.builds(), [], out_b)
+        self.assertEqual(self.claude_starts(), [], out_c)
+        self.assertIn("alpha: switched off", out_b)
+        self.assertIn("beta: switched off", out_c)
+
+        # Pause one lane under build-task
+        self.run_switch("on")
+        self.run_switch("pause", "alpha")
+        self.run_build()
+        self.assertEqual(self.builds(), [])
+
+    def test_failed_checks_write_one_zero_token_blocked_row_per_lane_reason_day(self):
+        # 1. Missing doc -> needs a doc + blocked:no-doc (0 tokens), deduped same day
+        self.add_lane("nodoc", runner="build-task", task="T-5", doc="")
+        out = self.run_build()
+        self.assertIn("nodoc: T-5 needs a doc", out)
+        self.assertEqual(self.builds(), [])
+        self.run_build()  # second tick same day -> still only 1 row
+        rows = [r for r in self.ledger_rows() if r.get("routine") == "nodoc" and r.get("result") == "blocked:no-doc"]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual((rows[0].get("tokens_in"), rows[0].get("tokens_out")), (0, 0))
+
+        # 2. merge-path-check blocks NEW
+        self.add_lane("mp", runner="build-task", task="T-6", doc="docs/t6.md")
+        (self.t / "mp.msg").write_text("5 open PRs wait to merge\n")
+        (self.t / "mp.rc").write_text("2")
+        out = self.run_build()
+        self.assertIn("merge path blocked", out)
+        self.assertEqual(self.builds(), [])
+        mp_rows = [r for r in self.ledger_rows() if r.get("routine") == "mp" and r.get("result") == "blocked:merge-path"]
+        self.assertEqual(len(mp_rows), 1, mp_rows)
+        self.assertEqual(mp_rows[0].get("tokens_in"), 0)
+
+        # 3. gh-push-canary blocks
+        (self.t / "mp.rc").write_text("0")
+        (self.t / "canary.word").write_text("email_unverified\n")
+        out = self.run_build()
+        self.assertIn("GitHub refuses pushes", out)
+        self.assertEqual(self.builds(), [])
+        gh_rows = [r for r in self.ledger_rows() if r.get("routine") == "mp" and r.get("result") == "blocked:github"]
+        self.assertEqual(len(gh_rows), 1, gh_rows)
+        self.assertEqual(gh_rows[0].get("tokens_in"), 0)
+
+        # 4. Under 5 GB free disk
+        (self.t / "canary.word").write_text("ok\n")
+        out = self.run_build(env_extra={"BUILD_DISPATCH_FREE_GB": "4.2"})
+        self.assertIn("disk", out.lower())
+        self.assertEqual(self.builds(), [])
+        disk_rows = [r for r in self.ledger_rows() if r.get("routine") == "mp" and r.get("result") == "blocked:disk"]
+        self.assertEqual(len(disk_rows), 1, disk_rows)
+        self.assertEqual(disk_rows[0].get("tokens_in"), 0)
+
+        # 5. Next day writes a new row if still blocked
+        self.run_build(now="2026-12-21T10:00:00Z", env_extra={"BUILD_DISPATCH_FREE_GB": "4.2"})
+        disk_rows = [r for r in self.ledger_rows() if r.get("routine") == "mp" and r.get("result") == "blocked:disk"]
+        self.assertEqual(len(disk_rows), 2, disk_rows)
+
+    def test_first_account_out_both_out_reset_passed_and_agy_lanes(self):
+        (self.t / "conf" / "routines.env").write_text(
+            'CLAUDE_PROFILES="main g1:agy g2:agy"\n'
+            'AGY_LANES="g1=repo1,repo2 g2=*"\n'
+            'LABEL_g1="google-one"\n'
+            'LABEL_g2="google-two"\n'
+        )
+        self.add_lane("alpha", repo="repo1", runner="build-task", task="T-10")
+        # g1 under 10% five_hour -> falls over to g2 (*)
+        self.set_quota("g1", 80, 9, five_hour_reset="2026-12-20T12:00:00Z")
+        self.set_quota("g2", 75, 50, five_hour_reset="2026-12-20T14:00:00Z")
+        self.run_build()
+        self.assertEqual(self.builds(), ["T-10 --project alpha --user g2"])
+
+        # Both out -> nothing starts, never starts claude, one digest line per UTC day with earliest reset
+        (self.t / "builds.log").unlink()
+        self.set_quota("g1", 80, 5, five_hour_reset="2026-12-20T11:30:00Z")
+        self.set_quota("g2", 5, 50, weekly_reset="2026-12-23T00:00:00Z")
+        out = self.run_build(now="2026-12-20T10:15:00Z")
+        self.assertEqual(self.builds(), [], out)
+        self.assertEqual(self.claude_starts(), [])
+        # Second tick same day -> still only one digest line
+        self.run_build(now="2026-12-20T10:25:00Z")
+        digests = [m for k, m in self.notifications() if k == "digest"]
+        self.assertEqual(len(digests), 1, digests)
+        self.assertIn("2026-12-20T11:30:00Z", digests[0])
+
+        # Reset passed (11:35Z > 11:30Z) and g1 has quota again -> starts on g1
+        self.set_quota("g1", 80, 100, five_hour_reset="2026-12-20T16:30:00Z")
+        self.run_build(now="2026-12-20T11:35:00Z")
+        self.assertEqual(self.builds(), ["T-10 --project alpha --user g1"])
+
+    def test_unknown_never_counts_as_quota_and_signed_out_digest(self):
+        self.add_lane("alpha", runner="build-task", task="T-10")
+        self.set_quota_auth("g1")
+        self.set_quota_unknown("g2")
+        self.run_build()
+        self.assertEqual(self.builds(), [])
+        # Second tick same day: only one signed-out digest for g1, naming label only
+        self.run_build(now="2026-12-20T10:15:00Z")
+        auth_msgs = [m for k, m in self.notifications() if k == "digest" and "signed out" in m.lower()]
+        self.assertEqual(len(auth_msgs), 1, auth_msgs)
+        self.assertIn("google-one", auth_msgs[0])
+        self.assertNotIn("@", auth_msgs[0])
+
+    def test_ledger_five_hour_cooldown_skips_account(self):
+        self.add_lane("alpha", runner="build-task", task="T-10")
+        (self.t / "runs.jsonl").write_text(
+            json.dumps({
+                "run": "r1", "start": "2026-12-20T07:00:00Z", "end": "2026-12-20T07:30:00Z",
+                "routine": "alpha", "project": "alpha", "account": "g1", "harness": "agy",
+                "result": "failed:limit",
+            }) + "\n"
+        )
+        self.run_build(now="2026-12-20T10:00:00Z")
+        self.assertEqual(self.builds(), ["T-10 --project alpha --user g2"])
+
+    def test_end_date_near_weekly_digest_and_passed_skips_account(self):
+        (self.t / "conf" / "routines.env").write_text(
+            'CLAUDE_PROFILES="main g1:agy g2:agy"\n'
+            'AGY_UNTIL="g1=2027-01-10 g2=2027-07-01"\n'
+            'LABEL_g1="google-one"\n'
+            'LABEL_g2="google-two"\n'
+        )
+        self.add_lane("alpha", runner="build-task", task="T-10")
+        # 21 days before 2027-01-10 -> within 30 days: sends one digest per week, still uses g1
+        self.run_build(now="2026-12-20T10:00:00Z")
+        self.assertEqual(self.builds(), ["T-10 --project alpha --user g1"])
+        # 2 days later: same week -> no second digest
+        (self.t / "builds.log").unlink()
+        self.run_build(now="2026-12-22T10:00:00Z")
+        until_msgs = [m for k, m in self.notifications() if k == "digest" and "2027-01-10" in m]
+        self.assertEqual(len(until_msgs), 1, until_msgs)
+        self.assertIn("google-one", until_msgs[0])
+        # 8 days later: new week -> sends a second weekly digest
+        self.run_build(now="2026-12-28T10:00:00Z")
+        until_msgs = [m for k, m in self.notifications() if k == "digest" and "2027-01-10" in m]
+        self.assertEqual(len(until_msgs), 2, until_msgs)
+
+        # Past end date (2027-01-11 > 2027-01-10) -> g1 is NOT used, uses g2
+        (self.t / "builds.log").unlink()
+        self.run_build(now="2027-01-11T10:00:00Z")
+        self.assertEqual(self.builds(), ["T-10 --project alpha --user g2"])
+
+    def test_two_ticks_at_once_flock_prevents_overlap(self):
+        self.add_lane("alpha", runner="build-task", task="T-10")
+        lock_path = self.t / "state" / "build-dispatch.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            out = self.run_build(wait_builds=False)
+            self.assertIn("already running", out.lower())
+            self.assertEqual(self.builds(), [])
+        finally:
+            os.close(fd)
+
+    def fake_build(self, rc, **result):
+        f = self.t / "bin" / "build-task"
+        f.write_text("#!/bin/bash\necho \"$*\" >> \"$FAKE/builds.log\"\necho '" + json.dumps(result) + "'\nexit " + str(rc) + "\n")
+        f.chmod(0o755)
+
+    def test_account_limit_is_not_a_crash_and_the_other_account_goes_on(self):
+        self.set_quota("g1", 80, 80); self.set_quota("g2", 80, 80)
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        self.fake_build(6, status="limit", step="build", reason="limit")
+        def at(minutes):  # real clock: the wrapper stamps the real end time
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60 * minutes))
+        for m in (1, 11):
+            self.run_build(now=at(m))
+            sf, end = self.t / "state" / "builds" / "alpha.json", time.time() + 10
+            while json.loads(sf.read_text())["status"] == "running" and time.time() < end:
+                time.sleep(0.05)
+        self.assertEqual([b.split("--user ")[1].split()[0] for b in self.builds()], ["g1", "g2"])
+        out = self.run_build(now=at(21))  # both hit their limit: wait, no third start, nothing given up
+        self.assertEqual(len(self.builds()), 2, out)
+        self.assertEqual([r["result"] for r in self.ledger_rows() if r.get("tasks") == ["T-42"]], ["limit", "limit"])
+        self.assertFalse(any(c.startswith("note ") for c in self.tracker_calls()))
+
+    def test_planner_task_is_skipped_until_its_card_changes_and_does_not_block_the_lane(self):
+        rows = [{"task": "T-1", "priority": "P0", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": ""},
+                {"task": "T-2", "priority": "P1", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": "docs/T-2.md"},
+                {"task": "T-3", "priority": "P2", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": "docs/T-3.md"}]
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        def write():
+            (self.t / "next" / "alpha.json").write_text(json.dumps({"next": {"kind": "NEW", "task": "T-1"}, "new": rows, "leftover": []}))
+        write()
+        mk = self.t / "bt" / "planner" / "alpha.T-2"
+        mk.parent.mkdir(parents=True); mk.write_text("x")
+        os.utime(mk, (1797760800, 1797760800))  # 2026-12-20T10:00Z
+        extra = {"BUILD_TASK_STATE_DIR": str(self.t / "bt")}
+        out = self.run_build("--dry-run", now="2026-12-20T10:10:00Z", env_extra=extra)
+        self.assertIn("T-1 needs a doc", out); self.assertIn("T-2 waits for its planner", out); self.assertIn("would start alpha (T-3)", out)
+        rows[1]["updated"] = "2026-12-20T23:00:00Z"; write()
+        self.assertIn("would start alpha (T-2)", self.run_build("--dry-run", now="2026-12-20T23:10:00Z", env_extra=extra))
+
+    def test_unreadable_switch_starts_nothing(self):
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        sw = self.t / "bin" / "broken-switch"
+        sw.write_text('#!/bin/bash\n[ "$1" = runner ] && { echo build-task; exit 0; }\nexit 1\n'); sw.chmod(0o755)
+        p = subprocess.run([sys.executable, str(BUILD_DISPATCH)], env=dict(self.env, BUILD_DISPATCH_SWITCH=str(sw)), capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        time.sleep(0.25)
+        self.assertEqual(self.builds(), [])
+
+    def test_dead_build_resumed_twice_then_stopped_with_note_and_log(self):
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        (self.t / "build.rc").write_text("1")  # every run dies
+
+        # Tick 1: initial start -> dies
+        self.run_build(now="2026-12-20T10:00:00Z")
+        self.assertEqual(len(self.builds()), 1)
+        # Tick 2: resume #1 -> dies
+        self.run_build(now="2026-12-20T10:10:00Z")
+        self.assertEqual(len(self.builds()), 2)
+        # Tick 3: resume #2 -> dies
+        self.run_build(now="2026-12-20T10:20:00Z")
+        self.assertEqual(len(self.builds()), 3)
+        # Tick 4: already resumed twice -> stops, no 4th start, tracker note + notify --kind log, NO tracker block
+        self.run_build(now="2026-12-20T10:30:00Z")
+        self.assertEqual(len(self.builds()), 3)
+        tcalls = self.tracker_calls()
+        self.assertFalse(any(c.startswith("block ") for c in tcalls), tcalls)
+        self.assertTrue(any(c.startswith("note T-42 ") and "--project alpha" in c for c in tcalls), tcalls)
+        log_msgs = [m for k, m in self.notifications() if k == "log" and "T-42" in m]
+        self.assertEqual(len(log_msgs), 1, log_msgs)
+        # Tick 5: stays stopped, does not re-start or duplicate note/notify
+        self.run_build(now="2026-12-20T10:40:00Z")
+        self.assertEqual(len(self.builds()), 3)
+        self.assertEqual(len([m for k, m in self.notifications() if k == "log" and "T-42" in m]), 1)
+
+    def test_live_build_blocks_second_on_same_repo_and_two_per_machine_cap(self):
+        self.add_lane("alpha", repo="repo1", code_repo="org/repo1", runner="build-task", task="T-1", prio="P0")
+        self.add_lane("alpha-two", repo="repo1", code_repo="org/repo1", runner="build-task", task="T-11", prio="P0")
+        self.add_lane("beta", repo="repo2", code_repo="org/repo2", runner="build-task", task="T-2", prio="P1")
+        self.add_lane("gamma", repo="repo3", code_repo="org/repo3", runner="build-task", task="T-3", prio="P2")
+        (self.t / "build.sleep").write_text("5")
+
+        try:
+            # Tick 1: starts alpha (repo1) and beta (repo2); alpha-two shares repo1 so skipped, gamma hits 2/machine cap
+            out1 = self.run_build(wait_builds=False)
+            time.sleep(0.3)
+            started = self.builds()
+            self.assertEqual(len(started), 2, out1)
+            self.assertTrue(any("--project alpha " in b for b in started), started)
+            self.assertTrue(any("--project beta " in b for b in started), started)
+            self.assertFalse(any("--project alpha-two " in b for b in started), started)
+            self.assertIn("alpha-two", out1)
+            self.assertIn("gamma", out1)
+
+            # Tick 2 while alpha & beta are still live: neither gets a second build, gamma still waits
+            out2 = self.run_build(wait_builds=False)
+            time.sleep(0.2)
+            self.assertEqual(len(self.builds()), 2, out2)
+        finally:
+            # Clean up sleeping fake build processes
+            for sf in (self.t / "state" / "builds").glob("*.json"):
+                try:
+                    pid = json.loads(sf.read_text()).get("pid")
+                    if pid:
+                        os.killpg(os.getpgid(pid), signal.SIGTERM)
+                except OSError:
+                    pass
+
+    def test_merged_pr_writes_release_ledger_line_once_and_populates_cost_per_pr(self):
+        self.add_lane("alpha", repo="repo1", code_repo="org/repo1", runner="build-task", task=None)
+        prices_file = self.t / "prices.json"
+        prices_file.write_text(json.dumps({"models": {"test-agy-model": {"in": 2.0, "out": 8.0, "cached": 0.2}}}))
+        env = dict(self.env, RUNS_PRICES=str(prices_file))
+        # Seed a build step row opened by build-task (harness agy, PR #77)
+        p = subprocess.run(
+            [str(RUNS), "add", "--step", "build", "--task", "T-77", "--harness", "agy",
+             "--model", "test-agy-model", "--project", "alpha", "--pr", "77",
+             "--tokens-in", "100000", "--tokens-out", "5000"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        (self.t / "gh.json").write_text(json.dumps({"state": "MERGED", "mergedAt": "2026-12-20T09:50:00Z"}))
+
+        self.run_build()
+        self.run_build(now="2026-12-20T10:10:00Z")  # second tick must not duplicate
+
+        rel_rows = [r for r in self.ledger_rows() if r.get("step") == "release" and r.get("verdict") == "pass" and r.get("pr") == 77]
+        self.assertEqual(len(rel_rows), 1, self.ledger_rows())
+
+        # Verify runs score --json computes non-empty cost_per_pr
+        sc = subprocess.run([str(RUNS), "score", "--json"], env=env, capture_output=True, text=True)
+        self.assertEqual(sc.returncode, 0, sc.stderr)
+        scores = json.loads(sc.stdout)
+        build_score = next((s for s in scores if s["step"] == "build" and s["harness"] == "agy"), None)
+        self.assertIsNotNone(build_score, scores)
+        self.assertIsNotNone(build_score["cost_per_pr"], build_score)
+
+    def test_dry_run_starts_nothing_and_writes_nothing(self):
+        self.add_lane("alpha", runner="build-task", task="T-10")
+        out = self.run_build("--dry-run", wait_builds=False)
+        self.assertIn("would start alpha (T-10) on g1", out)
+        self.assertEqual(self.builds(), [])
+        self.assertEqual(self.ledger_rows(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

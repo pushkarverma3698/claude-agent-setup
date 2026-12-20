@@ -1,0 +1,1100 @@
+#!/usr/bin/env python3
+"""build-dispatch [--dry-run]   (every 10 min, build-dispatch.timer; T-225, T-226)
+
+Dispatches lanes whose runner is `build-task` onto `agy` Google accounts. No model call.
+Uses one non-blocking flock so two ticks never overlap.
+
+Each tick:
+  1. Reconciles build state files: tracks live builds, cleans finished runs, marks dead runs.
+  2. Records `runs add --step release --verdict pass --pr N` (once per PR) for merged PRs
+     opened by `build-task` so `runs score` computes cost per merged PR.
+  3. Checks `agent-accounts --harness agy`, `AGY_UNTIL` end dates (30-day weekly digest,
+     skip after end date), ledger 5-hour limit/auth/billing cooldowns, and `agent-quota`
+     (skip < 10% of either window, auth, or unknown; daily digest for signed-out or all-out).
+  4. For each `build-task` lane that is switched on:
+     (a) Resumes a dead build up to twice; after 2 resumes stops, files `tracker note` and
+         `claude-notify --kind log` (never calls `tracker block`).
+     (b) Otherwise calls `tracker next --json --project P`; requires a Doc column value.
+     (c) Checks `merge-path-check` (NEW tasks) and `gh-push-canary` as routine-dispatch does.
+     (d) Picks an eligible `agy` account (lane's own account from `AGY_LANES` first, default `*`).
+     (e) Enforces at most 1 live build per repo, 2 per machine, and >= 5 GB free disk.
+  5. Starts `build-task T-n --project P --user U` detached via `setsid` (`start_new_session=True`)
+     with stdout/stderr redirected to a log file in `BUILD_DISPATCH_LOG_DIR`, writes the ledger
+     start line with `harness: "agy"`, and returns immediately.
+  6. Failed checks write one `blocked:<why>` ledger row with 0 tokens per lane, reason, and UTC day.
+
+Env (tests/overrides): BUILD_DISPATCH_CONF_DIR, BUILD_DISPATCH_STATE, BUILD_DISPATCH_LOG_DIR,
+BUILD_DISPATCH_LOCK, BUILD_DISPATCH_TRACKER, BUILD_DISPATCH_MERGE_PATH, BUILD_DISPATCH_CANARY,
+BUILD_DISPATCH_QUOTA, BUILD_DISPATCH_BUILD_TASK, BUILD_DISPATCH_NOTIFY, BUILD_DISPATCH_RUNS,
+BUILD_DISPATCH_GH, BUILD_DISPATCH_SWITCH, BUILD_DISPATCH_FREE_GB, BUILD_DISPATCH_DISK_PATH,
+BUILD_DISPATCH_MIN_FREE_GB, BUILD_DISPATCH_MAX_MACHINE, BUILD_DISPATCH_NOW, RUNS_FILE,
+AGENT_ACCOUNTS_BIN, AGENT_ACCOUNTS_ENV.
+Python standard library only.
+Written by setup-claude-routines on the founder's laptop; edit it there.
+"""
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONF_DIR = Path(os.environ.get("BUILD_DISPATCH_CONF_DIR") or "/etc/claude-routines")
+STATE = Path(os.environ.get("BUILD_DISPATCH_STATE") or "/home/claude-agent/.cache/claude-routine")
+LOG_DIR = Path(os.environ.get("BUILD_DISPATCH_LOG_DIR") or "/var/lib/claude-routines/logs")
+LOCK_FILE = Path(os.environ.get("BUILD_DISPATCH_LOCK") or (STATE / "build-dispatch.lock"))
+LEDGER = Path(os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl")
+TRACKER = os.environ.get("BUILD_DISPATCH_TRACKER") or os.environ.get("DISPATCH_TRACKER") or "tracker"
+MERGE_PATH = os.environ.get("BUILD_DISPATCH_MERGE_PATH") or os.environ.get("DISPATCH_MERGE_PATH") or "merge-path-check"
+CANARY = os.environ.get("BUILD_DISPATCH_CANARY") or os.environ.get("DISPATCH_CANARY") or "gh-push-canary"
+QUOTA = os.environ.get("BUILD_DISPATCH_QUOTA") or str(HERE / "agent-quota")
+BUILD_TASK = os.environ.get("BUILD_DISPATCH_BUILD_TASK") or "build-task"
+NOTIFY = os.environ.get("BUILD_DISPATCH_NOTIFY") or os.environ.get("DISPATCH_NOTIFY") or "claude-notify"
+RUNS = os.environ.get("BUILD_DISPATCH_RUNS") or str(HERE / "runs")
+GH = os.environ.get("BUILD_DISPATCH_GH") or os.environ.get("DISPATCH_GH") or "gh"
+SWITCH = os.environ.get("BUILD_DISPATCH_SWITCH") or os.environ.get("DISPATCH_SWITCH") or str(HERE / "routine-switch")
+MIN_FREE_GB = float(os.environ.get("BUILD_DISPATCH_MIN_FREE_GB") or 5)
+MAX_MACHINE = int(os.environ.get("BUILD_DISPATCH_MAX_MACHINE") or 2)
+COOLDOWN_SECONDS = 5 * 3600
+MAX_RESUMES = 2
+MIN_QUOTA_PCT = 10
+NEVER = {"supervisor", "telegram-triage", "agent-audit"}
+TASK_ID_RE = re.compile(r"^T-\d+$")
+PR_URL_RE = re.compile(r"https://[^/\s]+/([^/\s]+/[^/\s]+)/pull/(\d+)")
+
+# Small detached wrapper so build-task runs in its own session (setsid) and updates
+# its state file atomically under flock when it exits (even if build-task exits fast).
+RUNNER_STUB = r"""
+import datetime, fcntl, json, os, subprocess, sys
+sf, cmd = sys.argv[1], sys.argv[2:]
+lock_path = sf + ".lock"
+def update(patch):
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            with open(sf, encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception:
+            d = {}
+        d.update(patch)
+        d["updatedAt"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        tmp = f"{sf}.new-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=1, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, sf)
+    finally:
+        os.close(fd)
+p = subprocess.Popen(cmd)
+update({"child_pid": p.pid})
+rc = p.wait()
+now_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+# build-task: 0 shipped, 5 back to the planner, 3/4 somebody holds it: finished. 6 with limit/auth: wait, not a crash.
+last = {}
+try:
+    with open(sf, encoding="utf-8") as f:
+        log = json.load(f)["log"]
+    with open(log, encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            if ln.startswith("{"):
+                try:
+                    last = json.loads(ln)
+                except ValueError:
+                    pass
+except Exception:
+    pass
+why = last.get("status")
+if rc in (0, 3, 4, 5):
+    status, result = "done", {0: "done", 5: "failed:planner"}.get(rc, "skipped:held")
+elif rc == 6 and why in ("limit", "auth"):
+    status, result = "waiting", why
+elif rc == 6 and last.get("step") == "claim":
+    status, result = "done", "skipped:cap"
+else:
+    status, result = "dead", "failed:died"
+update({
+    "status": status,
+    "state": "done" if status == "done" else "failed",
+    "result": result,
+    "exit_code": rc,
+    "ended_at": now_s,
+    "detail": None if rc == 0 else f"build-task exited {rc}: {last.get('reason') or ''}"[:200],
+})
+sys.exit(rc)
+"""
+
+
+def cmd_argv(cmd, *args):
+    """Build argv for a tool; fall back to python/bash if a local script lacks +x."""
+    if os.path.isfile(cmd) and not os.access(cmd, os.X_OK):
+        try:
+            first = Path(cmd).read_text(encoding="utf-8", errors="replace").splitlines()[0]
+        except (OSError, IndexError):
+            first = ""
+        if "python" in first:
+            return [sys.executable, cmd, *args]
+        if "bash" in first or "sh" in first:
+            return ["bash", cmd, *args]
+    return [cmd, *args]
+
+
+def parse_iso(stamp):
+    if not stamp:
+        return None
+    s = str(stamp).strip()
+    if not s:
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t.astimezone(datetime.timezone.utc) if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def now_utc():
+    raw = os.environ.get("BUILD_DISPATCH_NOW")
+    if raw:
+        if re.fullmatch(r"\d+(?:\.\d+)?", raw.strip()):
+            return datetime.datetime.fromtimestamp(float(raw), tz=datetime.timezone.utc)
+        t = parse_iso(raw)
+        if t is not None:
+            return t
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(dt_obj):
+    return dt_obj.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def safe_slug(text):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(text or "")).strip("_") or "x"
+
+
+def read_conf(path):
+    keys = ("REPO", "CODE_REPO", "TRACKER_REPO", "PAUSED", "DISPATCH", "PUSH_CHECK", "MERGE_CHECK", "CI_HOURS", "RUNNER")
+    p = subprocess.run(
+        ["bash", "-c", 'source "$1" >/dev/null 2>&1; for k in ' + " ".join(keys)
+         + '; do printf "%s=%s\\n" "$k" "${!k:-}"; done', "_", str(path)],
+        capture_output=True, text=True,
+    )
+    return dict(line.split("=", 1) for line in p.stdout.splitlines() if "=" in line)
+
+
+def read_routines_env():
+    """Read AGY_LANES, AGY_UNTIL and LABEL_* from routines.env (env vars override)."""
+    env_file = CONF_DIR / "routines.env"
+    out = {}
+    if env_file.is_file():
+        script = (
+            'source "$1" >/dev/null 2>&1; '
+            'printf "AGY_LANES=%s\\n" "${AGY_LANES:-}"; '
+            'printf "AGY_UNTIL=%s\\n" "${AGY_UNTIL:-}"; '
+            'for v in $(compgen -v LABEL_ 2>/dev/null || true); do printf "%s=%s\\n" "$v" "${!v:-}"; done'
+        )
+        p = subprocess.run(["bash", "-c", script, "_", str(env_file)], capture_output=True, text=True)
+        for line in p.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if v:
+                    out[k] = v
+    for k in ("AGY_LANES", "AGY_UNTIL"):
+        if os.environ.get(k):
+            out[k] = os.environ[k]
+    return out
+
+
+def label_of(acct, renv):
+    key = "LABEL_" + acct.replace("-", "_")
+    return renv.get(key) or acct
+
+
+def load_agy_accounts():
+    bins = [
+        os.environ.get("AGENT_ACCOUNTS_BIN") or "",
+        str(HERE / "agent-accounts"),
+        shutil.which("agent-accounts") or "",
+        "/usr/local/bin/agent-accounts",
+    ]
+    cmd = next((b for b in bins if b and os.path.isfile(b)), None)
+    if not cmd:
+        print("build-dispatch: agent-accounts missing; no agy accounts", file=sys.stderr)
+        return []
+    env = dict(os.environ)
+    env.setdefault("AGENT_ACCOUNTS_ENV", str(CONF_DIR / "routines.env"))
+    try:
+        p = subprocess.run(cmd_argv(cmd, "--harness", "agy"), env=env, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"build-dispatch: agent-accounts failed ({e})", file=sys.stderr)
+        return []
+    if p.returncode != 0:
+        print(f"build-dispatch: agent-accounts exited {p.returncode}: {p.stderr.strip()[:160]}", file=sys.stderr)
+        return []
+    return [a.strip() for a in p.stdout.splitlines() if a.strip()]
+
+
+def parse_agy_lanes(raw, accounts):
+    """Parse AGY_LANES='g1=repo1,repo2 g2=*' -> {acct: [targets]}. Unlisted accounts default to ['*']."""
+    mapping = {a: ["*"] for a in accounts}
+    for tok in (raw or "").split():
+        if "=" not in tok:
+            continue
+        acct, rhs = tok.split("=", 1)
+        acct = acct.strip()
+        if not acct:
+            continue
+        items = [x.strip() for x in rhs.split(",") if x.strip()]
+        mapping[acct] = items or ["*"]
+    return mapping
+
+
+def parse_agy_until(raw):
+    """Parse AGY_UNTIL='g1=2027-07-01 g2=2027-07-01' -> {acct: date}."""
+    out = {}
+    for tok in (raw or "").split():
+        if "=" not in tok:
+            continue
+        acct, ds = tok.split("=", 1)
+        acct, ds = acct.strip(), ds.strip()
+        try:
+            out[acct] = datetime.date.fromisoformat(ds)
+        except ValueError:
+            print(f"build-dispatch: ignoring bad AGY_UNTIL entry {tok!r}", file=sys.stderr)
+    return out
+
+
+def lane_matches_target(target, name, repo, code_repo):
+    t = target.strip().lower().rstrip("/")
+    if not t:
+        return False
+    cands = {name.lower(), (repo or "").lower(), (code_repo or "").lower()}
+    if code_repo and "/" in code_repo:
+        cands.add(code_repo.rsplit("/", 1)[-1].lower())
+    cands.discard("")
+    return t in cands
+
+
+def ledger_lines():
+    try:
+        raw = LEDGER.read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in raw:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        out.append((line, row if isinstance(row, dict) else None))
+    return out
+
+
+def ledger_rows():
+    return [r for _, r in ledger_lines() if r is not None]
+
+
+def append_ledger_row(row):
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = f"{LEDGER}.lock"
+    with open(lock_path, "a", encoding="utf-8") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        with open(LEDGER, "a", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o644)
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def close_ledger_run(run_id, ended_at, result, why=None):
+    if not run_id or not LEDGER.exists():
+        return
+    lock_path = f"{LEDGER}.lock"
+    with open(lock_path, "a", encoding="utf-8") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        lines = ledger_lines()
+        changed = False
+        out_lines = []
+        for raw, row in lines:
+            if row and row.get("run") == run_id and row.get("end") is None and row.get("result") is None:
+                updated = {**row, "end": ended_at, "result": result}
+                if why:
+                    updated["why"] = why[:200]
+                out_lines.append(json.dumps(updated, ensure_ascii=False))
+                changed = True
+            else:
+                out_lines.append(raw)
+        if changed:
+            tmp = Path(f"{LEDGER}.new-{os.getpid()}")
+            tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, LEDGER)
+
+
+def record_blocked(lane, project, reason_key, why, now, dry, existing_rows):
+    """Write one blocked:<why> ledger row with 0 tokens, at most once per lane, reason and UTC day."""
+    if dry:
+        return
+    day = now.date().isoformat()
+    result = reason_key if reason_key.startswith("blocked:") else f"blocked:{reason_key}"
+    marker = STATE / f"blocked-{safe_slug(lane)}-{safe_slug(result)}-{day}"
+    if marker.exists():
+        return
+    # Avoid duplicating a row already written today (e.g. by real gh-push-canary or merge-path-check).
+    for r in existing_rows:
+        if r.get("routine") == lane and r.get("result") == result and str(r.get("start") or "").startswith(day):
+            STATE.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+            return
+    STATE.mkdir(parents=True, exist_ok=True)
+    cmd = cmd_argv(
+        RUNS, "add",
+        "--routine", lane,
+        "--project", project or lane,
+        "--result", result,
+        "--why", str(why or result)[:200],
+        "--harness", "agy",
+        "--tokens-in", "0",
+        "--tokens-out", "0",
+    )
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if p.returncode == 0:
+            marker.touch()
+        else:
+            print(f"build-dispatch: runs add failed for {lane} ({result}): {p.stderr.strip()[:160]}", file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"build-dispatch: runs add error for {lane} ({result}): {e}", file=sys.stderr)
+
+
+def send_notify(kind, text, dry):
+    if dry:
+        print(f"would notify ({kind}): {text}")
+        return True
+    try:
+        p = subprocess.run(
+            cmd_argv(NOTIFY, "--kind", kind, text),
+            capture_output=True, text=True, timeout=120,
+            env=dict(os.environ, CLAUDE_NOTIFY_SRC="runner:build-dispatch"),
+        )
+        return p.returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"build-dispatch: notify failed ({e})", file=sys.stderr)
+        return False
+
+
+def pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # Check /proc/<pid>/stat on Linux to avoid treating a zombie as live.
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            txt = stat_path.read_text(encoding="utf-8", errors="replace")
+            after = txt.rsplit(")", 1)[-1].split()
+            if after and after[0] == "Z":
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def read_state_locked(path):
+    lock_path = f"{path}.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    finally:
+        os.close(fd)
+
+
+def write_state_locked(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = f"{path}.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        tmp = path.with_name(f"{path.name}.new-{os.getpid()}")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        os.close(fd)
+
+
+def reconcile_builds(now, dry):
+    """Inspect STATE/builds/*.json -> (live_builds, dead_builds_by_lane, stopped_by_lane)."""
+    builds_dir = STATE / "builds"
+    live = []
+    dead = {}
+    stopped = {}
+    if not builds_dir.is_dir():
+        return live, dead, stopped
+    for sf in sorted(builds_dir.glob("*.json")):
+        d = read_state_locked(sf)
+        if not isinstance(d, dict):
+            continue
+        lane = d.get("lane") or sf.stem
+        status = d.get("status")
+        pid = d.get("pid")
+        run_id = d.get("run")
+        if status == "running":
+            if pid_alive(pid):
+                live.append(d)
+            else:
+                d["status"] = "dead"
+                d["state"] = "failed"
+                d["ended_at"] = iso(now)
+                d["detail"] = d.get("detail") or "process died"
+                if not dry:
+                    write_state_locked(sf, d)
+                    close_ledger_run(run_id, d["ended_at"], "failed:died", d["detail"])
+                dead[lane] = (sf, d)
+        elif status == "done":
+            if not dry:
+                close_ledger_run(run_id, d.get("ended_at") or iso(now), d.get("result") or "done", d.get("detail"))
+                try:
+                    sf.unlink()
+                except OSError:
+                    pass
+                try:
+                    Path(f"{sf}.lock").unlink()
+                except OSError:
+                    pass
+        elif status == "waiting":   # account out: the same task goes on when an account is free, and it costs no resume
+            if not dry:
+                close_ledger_run(run_id, d.get("ended_at") or iso(now), d.get("result") or "limit", d.get("detail"))
+            dead[lane] = (sf, d)
+        elif status == "dead":
+            if not dry:
+                close_ledger_run(run_id, d.get("ended_at") or iso(now), "failed:died", d.get("detail"))
+            dead[lane] = (sf, d)
+        elif status == "stopped":
+            stopped[lane] = d.get("task")
+    return live, dead, stopped
+
+
+def extract_pr_info(val):
+    """Return (pr_num_int, repo_or_none) from an int, digit string, or pull URL."""
+    if isinstance(val, int) and val > 0:
+        return val, None
+    s = str(val or "").strip().lstrip("#")
+    if s.isdigit() and int(s) > 0:
+        return int(s), None
+    m = PR_URL_RE.search(s)
+    if m:
+        return int(m.group(2)), m.group(1)
+    return None, None
+
+
+def record_merged_prs(rows, conf_map, dry):
+    """Write `runs add --step release --verdict pass --pr N` once per merged PR opened by build-task."""
+    released = set()
+    for r in rows:
+        if r.get("step") == "release" and r.get("verdict") == "pass":
+            pr_num, _ = extract_pr_info(r.get("pr"))
+            if pr_num is not None:
+                released.add((r.get("project") or "", pr_num))
+
+    # Map project/lane/repo names -> CODE_REPO
+    repo_by_name = {}
+    for lane, cv in conf_map.items():
+        cr = cv.get("CODE_REPO") or ""
+        if cr:
+            repo_by_name[lane] = cr
+            if cv.get("REPO"):
+                repo_by_name[cv["REPO"]] = cr
+
+    candidates = {}
+    for r in rows:
+        if r.get("harness") != "agy":
+            continue
+        proj = r.get("project") or r.get("routine") or ""
+        if not proj:
+            continue
+        task = r.get("task") or ((r.get("tasks") or [None])[0] if isinstance(r.get("tasks"), list) else None)
+        pr_vals = []
+        if r.get("pr") is not None:
+            pr_vals.append(r.get("pr"))
+        for u in r.get("prs") or []:
+            pr_vals.append(u)
+        for pv in pr_vals:
+            pr_num, url_repo = extract_pr_info(pv)
+            if pr_num is None:
+                continue
+            key = (proj, pr_num)
+            if key in released:
+                continue
+            repo = url_repo or repo_by_name.get(proj) or ""
+            prev = candidates.get(key)
+            if prev is None or (task and not prev[0]):
+                candidates[key] = (task, repo)
+
+    for (proj, pr_num), (task, repo) in sorted(candidates.items()):
+        marker = STATE / f"released-{safe_slug(proj)}-{pr_num}"
+        if marker.exists():
+            continue
+        if not repo:
+            continue
+        try:
+            p = subprocess.run(
+                cmd_argv(GH, "pr", "view", str(pr_num), "-R", repo, "--json", "state,mergedAt"),
+                capture_output=True, text=True, timeout=60,
+            )
+            info = json.loads(p.stdout) if p.returncode == 0 else {}
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        if not (info.get("state") == "MERGED" or info.get("mergedAt")):
+            continue
+        if dry:
+            print(f"{proj}: would record release for merged PR #{pr_num}")
+            continue
+        cmd = [
+            "add", "--step", "release", "--verdict", "pass",
+            "--pr", str(pr_num), "--project", proj, "--harness", "agy",
+        ]
+        if task and TASK_ID_RE.fullmatch(str(task)):
+            cmd += ["--task", str(task)]
+        try:
+            rp = subprocess.run(cmd_argv(RUNS, *cmd), capture_output=True, text=True, timeout=60)
+            if rp.returncode == 0:
+                STATE.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+                print(f"{proj}: recorded release for merged PR #{pr_num}")
+            else:
+                print(f"{proj}: runs add release PR #{pr_num} failed: {rp.stderr.strip()[:160]}", file=sys.stderr)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"{proj}: runs add release PR #{pr_num} failed ({e})", file=sys.stderr)
+
+
+def switched_off(dry):
+    """Names that are off, or None when the switch cannot be read: then no lane may start."""
+    try:
+        if not dry:
+            subprocess.run(cmd_argv(SWITCH, "expire"), capture_output=True, timeout=60)
+        p = subprocess.run(cmd_argv(SWITCH, "paused"), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"build-dispatch: routine-switch unreadable ({e}); nothing starts", file=sys.stderr)
+        return None
+    if p.returncode != 0:
+        print(f"build-dispatch: routine-switch paused exit {p.returncode}; nothing starts", file=sys.stderr)
+        return None
+    return set(p.stdout.split())
+
+
+def runner_of(name):
+    try:
+        p = subprocess.run(cmd_argv(SWITCH, "runner", name), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return "claude"
+    v = p.stdout.strip()
+    return v if p.returncode == 0 and v in ("claude", "build-task") else "claude"
+
+
+def waits_for_planner(project, row):
+    """build-task sent it back and nobody changed the card since (marker written by build-task)."""
+    d = os.environ.get("BUILD_TASK_STATE_DIR") or str(Path.home() / ".local" / "state" / "build-task")
+    try:
+        sent_back = (Path(d) / "planner" / f"{project}.{row.get('task')}").stat().st_mtime
+    except OSError:
+        return False
+    updated = parse_iso(row.get("updated") or "")
+    return updated is None or updated.timestamp() <= sent_back
+
+
+def first_buildable(td, nxt, lane, repo, stopped, now, dry, rows):
+    """tracker next's own pick, else the next row in its order that has a doc and was not given up on."""
+    order = [("LEFTOVER", r) for r in td.get("leftover") or []] + [("NEW", r) for r in td.get("new") or []]
+    order.sort(key=lambda kr: kr[1].get("task") != nxt.get("task"))
+    for kind, r in order:
+        task = r.get("task") or ""
+        if task == stopped:
+            print(f"{lane}: {task} stopped after dying; skipping")
+        elif not str(r.get("doc") or r.get("Doc") or "").strip():
+            print(f"{lane}: {task} needs a doc")
+            record_blocked(lane, repo, "blocked:no-doc", f"{task} needs a doc", now, dry, rows)
+        elif waits_for_planner(lane, r):
+            print(f"{lane}: {task} waits for its planner")
+        else:
+            return {"kind": kind, "task": task}
+    return None
+
+
+def ledger_cooldown(acct, rows, now):
+    """Return (reason_kind, reset_dt_or_none, detail) if acct had limit/auth/billing in last 5h, else None."""
+    for r in reversed(rows):
+        if r.get("account") != acct:
+            continue
+        res = str(r.get("result") or "")
+        if res in ("done", "merged", "pr-open") or (r.get("step") == "build" and r.get("verdict") == "pass"):
+            return None
+        if not res:
+            continue
+        when = parse_iso(r.get("end") or r.get("start"))
+        if when is None:
+            continue
+        age_s = (now - when).total_seconds()
+        if age_s < 0 or age_s >= COOLDOWN_SECONDS:
+            return None
+        if res == "limit" or res.endswith(":limit"):
+            return ("limit", when + datetime.timedelta(seconds=COOLDOWN_SECONDS), f"ledger {res} {int(age_s // 60)}m ago")
+        if res in ("auth", "blocked:login") or res.endswith(":auth"):
+            return ("auth", None, f"ledger {res} {int(age_s // 60)}m ago")
+        if res == "billing" or res.endswith(":billing"):
+            return ("billing", None, f"ledger {res} {int(age_s // 60)}m ago")
+        return None
+    return None
+
+
+def query_quota(acct):
+    try:
+        p = subprocess.run(cmd_argv(QUOTA, "--user", acct, "--json"), capture_output=True, text=True, timeout=90)
+        d = json.loads(p.stdout) if p.stdout.strip() else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {"state": "unknown", "weekly": None, "five_hour": None, "weekly_reset": None, "five_hour_reset": None}
+    if not isinstance(d, dict) or d.get("state") not in ("ok", "auth", "unknown"):
+        return {"state": "unknown", "weekly": None, "five_hour": None, "weekly_reset": None, "five_hour_reset": None}
+    return d
+
+
+def evaluate_accounts(accounts, rows, renv, now, dry):
+    """Evaluate each agy account: AGY_UNTIL, ledger 5h cooldown, agent-quota. Send end-date / signed-out digests."""
+    until_map = parse_agy_until(renv.get("AGY_UNTIL", ""))
+    today = now.date()
+    info = {}
+    for acct in accounts:
+        label = label_of(acct, renv)
+        # 1. End date check (AGY_UNTIL)
+        until_d = until_map.get(acct)
+        if until_d is not None:
+            days_left = (until_d - today).days
+            if days_left < 0:
+                info[acct] = {"usable": False, "reason": "expired", "reset": None,
+                              "detail": f"past end date {until_d.isoformat()}"}
+                continue
+            if days_left <= 30:
+                warn_file = STATE / f"until-warn-{safe_slug(acct)}"
+                need_warn = True
+                if warn_file.is_file():
+                    try:
+                        last_d = datetime.date.fromisoformat(warn_file.read_text(encoding="utf-8").strip())
+                        if (today - last_d).days < 7:
+                            need_warn = False
+                    except ValueError:
+                        pass
+                if need_warn:
+                    msg = f"Google account {label} ends on {until_d.isoformat()} ({days_left} day(s) left)."
+                    if send_notify("digest", msg, dry) and not dry:
+                        STATE.mkdir(parents=True, exist_ok=True)
+                        warn_file.write_text(today.isoformat() + "\n", encoding="utf-8")
+
+        # 2. Ledger 5-hour cooldown
+        cd = ledger_cooldown(acct, rows, now)
+
+        # 3. Quota via agent-quota
+        q = query_quota(acct)
+        qstate = q.get("state", "unknown")
+        if qstate == "auth":
+            marker = STATE / f"auth-notice-{safe_slug(acct)}-{today.isoformat()}"
+            if not marker.exists():
+                msg = f"Google account {label} is signed out."
+                if send_notify("digest", msg, dry) and not dry:
+                    STATE.mkdir(parents=True, exist_ok=True)
+                    marker.touch()
+            info[acct] = {"usable": False, "reason": "auth", "reset": None, "detail": "signed out"}
+            continue
+
+        if qstate != "ok":
+            info[acct] = {"usable": False, "reason": "unknown", "reset": None, "detail": "quota unknown"}
+            continue
+
+        w, f = q.get("weekly"), q.get("five_hour")
+        if w is None or f is None or w < MIN_QUOTA_PCT or f < MIN_QUOTA_PCT:
+            resets = []
+            if w is not None and w < MIN_QUOTA_PCT:
+                wt = parse_iso(q.get("weekly_reset"))
+                if wt:
+                    resets.append(wt)
+            if f is not None and f < MIN_QUOTA_PCT:
+                ft = parse_iso(q.get("five_hour_reset"))
+                if ft:
+                    resets.append(ft)
+            reset_dt = max(resets) if resets else None
+            info[acct] = {
+                "usable": False, "reason": "quota", "reset": reset_dt,
+                "detail": f"quota low (weekly={w}%, five_hour={f}%)",
+            }
+            continue
+
+        if cd is not None:
+            cd_kind, cd_reset, cd_detail = cd
+            info[acct] = {"usable": False, "reason": cd_kind, "reset": cd_reset, "detail": cd_detail}
+            continue
+
+        info[acct] = {"usable": True, "reason": "ok", "reset": None,
+                      "detail": f"weekly={w}%, five_hour={f}%"}
+    return info
+
+
+def free_disk_gb():
+    override = os.environ.get("BUILD_DISPATCH_FREE_GB")
+    if override is not None and override.strip() != "":
+        try:
+            return float(override)
+        except ValueError:
+            pass
+    path = os.environ.get("BUILD_DISPATCH_DISK_PATH") or "/"
+    st = os.statvfs(path)
+    return (st.f_bavail * st.f_frsize) / (1024.0 ** 3)
+
+
+def merge_path_blocked(name, code_repo, repo, ci_hours, dry):
+    if not code_repo:
+        return ""
+    args = ["--routine", name, "--repo", code_repo, "--project", repo or name]
+    if dry:
+        args.append("--dry-run")
+    env = dict(os.environ)
+    if ci_hours:
+        env["CI_HOURS"] = ci_hours
+    try:
+        p = subprocess.run(cmd_argv(MERGE_PATH, *args), env=env, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: match routine-dispatch
+        return ""
+    return (p.stdout.strip() or "blocked") if p.returncode == 2 else ""
+
+
+def github_refused(name, repo, dry):
+    args = [] if dry else ["--routine", name, "--project", repo or name]
+    try:
+        p = subprocess.run(cmd_argv(CANARY, *args), capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: match routine-dispatch
+        return ""
+    return (p.stdout.strip() or "error") if p.returncode == 2 else ""
+
+
+def pick_account(name, repo, code_repo, accounts, lanes_map, acct_info, busy_accounts):
+    """Return (chosen_acct, eligible_accts_list). Lane's own account first, then wildcard accounts."""
+    own = []
+    wildcard = []
+    for a in accounts:
+        targets = lanes_map.get(a, ["*"])
+        explicit = [t for t in targets if t != "*"]
+        if any(lane_matches_target(t, name, repo, code_repo) for t in explicit):
+            own.append(a)
+        elif "*" in targets:
+            wildcard.append(a)
+    eligible = own + [a for a in wildcard if a not in own]
+    # Prefer own accounts first, and within own/wildcard prefer accounts without a live build.
+    for group in (own, [a for a in wildcard if a not in own]):
+        usable = [a for a in group if acct_info.get(a, {}).get("usable")]
+        idle = [a for a in usable if a not in busy_accounts]
+        if idle:
+            return idle[0], eligible
+        if usable:
+            return usable[0], eligible
+    return None, eligible
+
+
+def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now):
+    """Start `build-task T-n --project P --user U` detached via setsid, write state & ledger start line."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    builds_dir = STATE / "builds"
+    builds_dir.mkdir(parents=True, exist_ok=True)
+
+    run_id = uuid.uuid4().hex[:8]
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    log_path = LOG_DIR / f"{lane}-{task}-{stamp}-{run_id}.log"
+    state_path = builds_dir / f"{lane}.json"
+    lock_path = f"{state_path}.lock"
+
+    state_data = {
+        "lane": lane,
+        "project": lane,
+        "repo": canonical_repo,
+        "task": task,
+        "user": acct,
+        "run": run_id,
+        "log": str(log_path),
+        "started_at": iso(now),
+        "updatedAt": iso(now),
+        "attempts": attempts,
+        "resumes": resumes,
+        "status": "running",
+        "state": "working",
+        "exit_code": None,
+        "pid": None,
+    }
+
+    # Hold state lock across Popen + state write so a fast-exiting child never races the initial write.
+    lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        with open(log_path, "ab") as log_fh:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", RUNNER_STUB, str(state_path),
+                 *cmd_argv(BUILD_TASK, task, "--project", lane, "--user", acct)],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+            )
+        state_data["pid"] = proc.pid
+        tmp = state_path.with_name(f"{state_path.name}.new-{os.getpid()}")
+        tmp.write_text(json.dumps(state_data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, state_path)
+    finally:
+        os.close(lfd)
+
+    # Write ledger start line with harness agy
+    ledger_row = {
+        "run": run_id,
+        "start": iso(now),
+        "end": None,
+        "routine": lane,
+        "project": repo or lane,
+        "tasks": [task],
+        "account": acct,
+        "harness": "agy",
+        "model": None,
+        "tokens_in": None,
+        "tokens_out": None,
+        "result": None,
+        "prs": [],
+        "why": None,
+        "state_file": str(state_path),
+    }
+    append_ledger_row(ledger_row)
+    return run_id, state_data
+
+
+def maybe_all_out_notice(accounts, acct_info, waiting, now, dry):
+    if not accounts or not waiting:
+        return
+    if any(acct_info.get(a, {}).get("usable") for a in accounts):
+        return
+    out_accts = [a for a in accounts if acct_info.get(a, {}).get("reason") in ("quota", "limit")]
+    if not out_accts:
+        return
+    day = now.date().isoformat()
+    marker = STATE / f"all-out-{day}"
+    if marker.exists():
+        return
+    resets = [acct_info[a]["reset"] for a in out_accts if acct_info[a].get("reset") is not None]
+    earliest = iso(min(resets)) if resets else "unknown"
+    msg = (
+        f"All Google accounts are out of quota; {len(waiting)} task(s) wait "
+        f"({', '.join(waiting[:3])}). Earliest reset: {earliest}."
+    )
+    if send_notify("digest", msg, dry) and not dry:
+        STATE.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    print(f"build-dispatch: all accounts out; earliest reset {earliest}")
+
+
+def main(argv):
+    dry = argv == ["--dry-run"]
+    if argv and not dry:
+        print("usage: build-dispatch [--dry-run]", file=sys.stderr)
+        return 64
+
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("build-dispatch: another tick is already running; skipping")
+            return 0
+
+        now = now_utc()
+        conf_map = {}
+        if CONF_DIR.is_dir():
+            for c in sorted(CONF_DIR.glob("*.conf")):
+                conf_map[c.stem] = read_conf(c)
+
+        live_builds, dead_builds, stopped_tasks = reconcile_builds(now, dry)
+        live_repos = {b.get("repo") for b in live_builds if b.get("repo")}
+        busy_accounts = {b.get("user") for b in live_builds if b.get("user")}
+
+        rows = ledger_rows()
+        record_merged_prs(rows, conf_map, dry)
+
+        renv = read_routines_env()
+        accounts = load_agy_accounts()
+        lanes_map = parse_agy_lanes(renv.get("AGY_LANES", ""), accounts)
+        acct_info = evaluate_accounts(accounts, rows, renv, now, dry)
+
+        switched = switched_off(dry)
+        if switched is None:
+            return 1
+        cands = []
+        for name, v in sorted(conf_map.items()):
+            if name in NEVER or not v.get("TRACKER_REPO") or v.get("DISPATCH") == "arg":
+                continue
+            if runner_of(name) != "build-task":
+                continue
+            if v.get("PAUSED") == "1":
+                print(f"{name}: paused (PAUSED=1)")
+                continue
+            if name in switched:
+                print(f"{name}: switched off (routine-switch)")
+                continue
+
+            repo = v.get("REPO") or name
+            code_repo = v.get("CODE_REPO") or ""
+            canonical_repo = (code_repo or repo).lower()
+
+            if name in dead_builds:
+                sf, d = dead_builds[name]
+                task = d.get("task") or ""
+                resumes = int(d.get("resumes") or 0)
+                attempts = int(d.get("attempts") or 1)
+                crashed = d.get("status") != "waiting"
+                if crashed and resumes >= MAX_RESUMES:
+                    reason = (
+                        f"{name}: {task} build died {attempts} times (resumed {resumes} times); "
+                        f"stopped without blocking (see {d.get('log') or 'build log'})"
+                    )
+                    print(reason)
+                    if not dry:
+                        try:
+                            subprocess.run(
+                                cmd_argv(TRACKER, "note", task, reason, "--project", name),
+                                capture_output=True, text=True, timeout=120,
+                            )
+                        except (OSError, subprocess.TimeoutExpired) as e:
+                            print(f"{name}: tracker note failed ({e})", file=sys.stderr)
+                        send_notify("log", reason, dry=False)
+                        record_blocked(name, repo, "blocked:build-died", reason, now, dry=False, existing_rows=rows)
+                        d["status"] = "stopped"
+                        write_state_locked(sf, d)
+                    continue
+                if canonical_repo in live_repos:
+                    print(f"{name}: a build is already live for {canonical_repo}")
+                    continue
+                cands.append(("P0", name != "agent-setup", "", name, task, "RESUME", resumes + int(crashed), attempts + 1, v))
+                continue
+
+            if canonical_repo in live_repos:
+                print(f"{name}: a build is already live for {canonical_repo}")
+                continue
+
+            try:
+                tp = subprocess.run(
+                    cmd_argv(TRACKER, "next", "--json", "--project", name),
+                    capture_output=True, text=True, timeout=300,
+                )
+            except (OSError, subprocess.TimeoutExpired) as e:
+                print(f"{name}: tracker next failed ({e})")
+                continue
+            if tp.returncode != 0:
+                print(f"{name}: tracker next failed (exit {tp.returncode}): {tp.stderr.strip()[:160]}")
+                continue
+            try:
+                td = json.loads(tp.stdout)
+            except ValueError as e:
+                print(f"{name}: tracker next unreadable ({e})")
+                continue
+            nxt = td.get("next") or {}
+            if nxt.get("kind") in ("LEFTOVER", "NEW"):
+                nxt = first_buildable(td, nxt, name, repo, stopped_tasks.get(name), now, dry, rows) or {"kind": "NONE"}
+            kind = nxt.get("kind")
+            if kind not in ("LEFTOVER", "NEW"):
+                print(f"{name}: no ready row")
+                continue
+            task = nxt.get("task") or ""
+            row = next((r for k in ("leftover", "new") for r in td.get(k) or [] if r.get("task") == task), {})
+            prio = row.get("priority") or "P2"
+            updated = row.get("updated") or ""
+            cands.append((prio, name != "agent-setup", updated, name, task, kind, 0, 1, v))
+
+        cands.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+
+        free_gb = free_disk_gb()
+        if cands and free_gb < MIN_FREE_GB:
+            msg = f"disk free {free_gb:.1f} GB < {MIN_FREE_GB:.0f} GB"
+            print(f"build-dispatch: {msg}; nothing starts")
+            for _, _, _, name, task, _, _, _, v in cands:
+                record_blocked(name, v.get("REPO") or name, "blocked:disk", msg, now, dry, rows)
+            return 0
+
+        waiting_for_account = []
+        for prio, _, _, name, task, kind, resumes, attempts, v in cands:
+            repo = v.get("REPO") or name
+            code_repo = v.get("CODE_REPO") or ""
+            canonical_repo = (code_repo or repo).lower()
+
+            if canonical_repo in live_repos:
+                print(f"{name}: {task} waits, a build is already live for {canonical_repo}")
+                continue
+            if len(live_builds) >= MAX_MACHINE:
+                print(f"{name}: {task} {prio} waits, {len(live_builds)}/{MAX_MACHINE} builds live on machine")
+                continue
+
+            if kind == "NEW" and v.get("MERGE_CHECK") != "0":
+                mp = merge_path_blocked(name, code_repo, repo, v.get("CI_HOURS"), dry)
+                if mp:
+                    print(f"{name}: {task} {prio} waits, merge path blocked ({mp})")
+                    record_blocked(name, repo, "blocked:merge-path", mp, now, dry, rows)
+                    continue
+
+            if v.get("PUSH_CHECK") != "0":
+                refused = github_refused(name, repo, dry)
+                if refused:
+                    print(f"{name}: {task} {prio} waits, GitHub refuses pushes ({refused})")
+                    record_blocked(name, repo, "blocked:github", refused, now, dry, rows)
+                    continue
+
+            acct, eligible = pick_account(name, repo, code_repo, accounts, lanes_map, acct_info, busy_accounts)
+            if not acct:
+                reasons = [acct_info.get(a, {}).get("reason") for a in eligible]
+                if eligible and all(r == "expired" for r in reasons):
+                    block_key = "blocked:account-expired"
+                elif any(r in ("quota", "limit") for r in reasons):
+                    block_key = "blocked:quota"
+                elif any(r == "auth" for r in reasons):
+                    block_key = "blocked:auth"
+                else:
+                    block_key = "blocked:no-account"
+                detail = "; ".join(f"{a}: {acct_info.get(a, {}).get('detail', 'unavailable')}" for a in eligible) or "no agy accounts"
+                print(f"{name}: {task} {prio} waits, no usable agy account ({detail})")
+                record_blocked(name, repo, block_key, detail, now, dry, rows)
+                waiting_for_account.append(f"{name} {task}")
+                continue
+
+            if dry:
+                print(f"would start {name} ({task}) on {acct}")
+                live_builds.append({"repo": canonical_repo, "user": acct, "lane": name})
+                live_repos.add(canonical_repo)
+                busy_accounts.add(acct)
+                continue
+
+            run_id, st = start_build(name, repo, canonical_repo, task, acct, attempts, resumes, now)
+            print(f"start {name} ({task}) on {acct} (run {run_id}, attempt {attempts})")
+            live_builds.append(st)
+            live_repos.add(canonical_repo)
+            busy_accounts.add(acct)
+
+        maybe_all_out_notice(accounts, acct_info, waiting_for_account, now, dry)
+        return 0
+    finally:
+        os.close(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

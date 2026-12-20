@@ -354,6 +354,16 @@ def merge_path_blocked(name, code_repo, repo, ci_hours, dry):
     return (p.stdout.strip() or "blocked") if p.returncode == 2 else ""
 
 
+def runner_of(name):
+    """Runner for this lane ('claude' or 'build-task'); missing or unreadable switch means claude."""
+    try:
+        p = subprocess.run([SWITCH, "runner", name], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: missing switch means claude
+        return "claude"
+    v = p.stdout.strip()
+    return v if p.returncode == 0 and v in ("claude", "build-task") else "claude"
+
+
 def switched_off(dry):
     """Routines the runtime switch holds off (/routines off, Pause, /focus; T-190). Ends a focus whose time ran out first
     (one audit line and one Telegram). Unreadable switch: nothing held off, as before the switch existed."""
@@ -461,6 +471,9 @@ def main():
             continue
         if name in switched:
             print(f"{name}: switched off (routine-switch)")
+            continue
+        if runner_of(name) == "build-task":
+            print(f"{name}: skipped, runner is build-task")
             continue
         if name in busy_routines:
             print(f"{name}: a run is live")
