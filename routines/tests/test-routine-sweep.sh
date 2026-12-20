@@ -99,6 +99,13 @@ echo '{}' >"$FAKE/sw/switch.json"
 ROUTINE_SWITCH="$HERE/../bin/routine-switch" SWITCH_FILE="$FAKE/sw/switch.json" SWITCH_CONF_DIR="$FAKE/conf" sweep
 [ "$RC" = 0 ] && [ "$(lines started '^proj$')" = 1 ] && ok "switched on: leftovers start" || bad "switch on: rc=$RC out=$(cat "$FAKE/out")"
 
+# 1f. runner=build-task (T-225): sweep skips the lane with exit 0 and one line
+fresh a9; echo "$LEFT" >"$FAKE/next.json"; mkdir -p "$FAKE/sw"
+printf '{"runners":{"proj":"build-task"}}' >"$FAKE/sw/switch.json"
+ROUTINE_SWITCH="$HERE/../bin/routine-switch" SWITCH_FILE="$FAKE/sw/switch.json" SWITCH_CONF_DIR="$FAKE/conf" sweep
+[ "$RC" = 0 ] && [ ! -e "$FAKE/started" ] && [ ! -e "$FAKE/tracker.log" ] && grep -q 'skip proj: runner is build-task' "$FAKE/out" \
+  && ok "runner=build-task: skipped with exit 0, tracker untouched" || bad "runner guard: rc=$RC out=$(cat "$FAKE/out")"
+
 # 2. nothing left over (new work is the routine's own schedule) -> no start
 fresh b; sweep
 [ "$RC" = 0 ] && [ ! -e "$FAKE/started" ] && grep -q 'skip proj: no leftovers' "$FAKE/out" && ok "no leftovers, no start, says why" || bad "none: rc=$RC out=$(cat "$FAKE/out")"

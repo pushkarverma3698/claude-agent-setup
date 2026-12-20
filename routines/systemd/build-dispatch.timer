@@ -1,0 +1,9 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+[Unit]
+Description=Every 10 min: start ready build-task lanes on agy accounts (T-225)
+
+[Timer]
+OnCalendar=*-*-* *:05/10:00
+
+[Install]
+WantedBy=timers.target
