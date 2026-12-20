@@ -193,7 +193,7 @@ def parse_feed(raw):
                     and isinstance(b.get("label"), str) for b in c["buttons"])
         if not ok:
             raise ValueError("decision feed has a card with the wrong shape")
-        cards.append({k: c[k] for k in ("id", "project", "label", "question", "ifNothing", "buttons")})
+        cards.append({k: c[k] for k in ("id", "project", "label", "question", "ifNothing", "buttons")} | ({"urgent": True} if c.get("urgent") is True else {}))
     results = {k: {"ok": r["ok"], "text": r["text"]} for k, r in v["results"].items()
                if isinstance(r, dict) and isinstance(r.get("ok"), bool) and isinstance(r.get("text"), str)}
     # generatedAt is epoch ms, as the FounderOS bot reads it
@@ -213,29 +213,29 @@ def plan_cards(feed, state, now):
             if res["ok"] or gone:
                 out.append(("edit", cid, outcome_text(s["card"], res["text"]), False, dict(s, status="closed", at=now)))
             else:
-                open_n += 1
+                open_n += 0 if s["card"].get("urgent") else 1
                 nxt = {k: v for k, v in s.items() if k not in ("tapId", "answer", "warned")}
                 out.append(("edit", cid, "%s\n\n%s" % (card_text(s["card"]), esc(res["text"])), True, dict(nxt, status="open", at=now)))
         elif s["status"] == "saving":
-            open_n += 1
+            open_n += 0 if s["card"].get("urgent") else 1
             if not s.get("warned") and now - s["at"] > SAVING_SLOW_S:
                 t = 'Your answer "%s" is kept but not applied yet: the helper on the server has not picked it up.' % s.get("answer", "")
                 out.append(("edit", cid, outcome_text(s["card"], t), False, dict(s, warned=True)))
         elif gone and s["status"] in ("open", "later"):
             out.append(("edit", cid, outcome_text(s["card"], "Closed: this was settled somewhere else."), False, dict(s, status="closed", at=now)))
         elif s["status"] == "open":
-            open_n += 1
+            open_n += 0 if s["card"].get("urgent") else 1
         elif s["status"] == "closed" and gone and now - s["at"] > FORGET_S:
             out.append(("forget", cid))
     if not fresh or not awake(now):
         return out
     for c in feed["cards"]:
-        if open_n >= MAX_OPEN:
-            break
+        if not c.get("urgent") and open_n >= MAX_OPEN:
+            continue
         s = state.get(c["id"])
         if s and not (s["status"] == "later" and now - s["at"] >= LATER_S):
             continue
-        open_n += 1
+        open_n += 0 if c.get("urgent") else 1
         out.append(("send", c))
     return out
 

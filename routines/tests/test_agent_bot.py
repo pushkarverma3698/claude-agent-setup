@@ -157,6 +157,14 @@ class Pure(unittest.TestCase):
         feed = {"generatedAt": now, "readProjects": ["p"], "cards": cards, "results": {}}
         self.assertEqual(len([a for a in ab.plan_cards(feed, {}, now) if a[0] == "send"]), ab.MAX_OPEN)
         self.assertEqual(ab.plan_cards(dict(feed, generatedAt=now - ab.FEED_STALE_S - 1), {}, now), [])
+        # T-179: an urgent card goes out past the limit and takes no place in it
+        urgent = dict(cards[6], id="f" * 10, urgent=True)
+        sends = [a[1]["id"] for a in ab.plan_cards(dict(feed, cards=cards + [urgent]), {}, now) if a[0] == "send"]
+        self.assertEqual((len(sends), urgent["id"] in sends), (ab.MAX_OPEN + 1, True))
+        parsed = ab.parse_feed(json.dumps(dict(feed, cards=[urgent, cards[0]])))["cards"]
+        self.assertEqual([c.get("urgent") for c in parsed], [True, None])
+        state = {urgent["id"]: {"mid": 1, "card": urgent, "status": "open", "at": now}}
+        self.assertEqual(len([a for a in ab.plan_cards(dict(feed, cards=[urgent] + cards), state, now) if a[0] == "send"]), ab.MAX_OPEN)
 
 
 class Login(Base):
