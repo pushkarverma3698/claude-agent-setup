@@ -232,6 +232,7 @@ echo "== routines: scripts, units and job files (real files in this folder and t
 # your own jobs, ready-set scripts and extra bins). No script text lives in this one.
 #   claude-notify, routine-verdict   -> /usr/local/bin
 #   routines/bin/*                   -> /usr/local/bin (claude-profile-env is sourced, so 644)
+#   lib/*                            -> /usr/local/lib/claude-routines (routing.json, adapters/*)
 #   routines/systemd/*               -> /etc/systemd/system
 #   routines/needrestart/claude.conf -> /etc/needrestart/conf.d (needrestart leaves claude-* units alone)
 #   routines/jobs/*.md               -> /home/claude-agent/agent-jobs (claude-agent owns them; founder-actions.md
@@ -241,7 +242,7 @@ echo "== routines: scripts, units and job files (real files in this folder and t
 #   fills (this repo's skills/ via ~/.claude/skills, the overlay's routines/skills/ via skills-routines/)
 #   routines/husky/init.sh           -> /home/claude-agent/.config/husky/init.sh (env for repos' pre-push hooks)
 stage=$(vps 'mktemp -d')
-( cd "$HERE" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - claude-notify routine-verdict routines ) | vps "tar -xf - -C '$stage'"
+( cd "$HERE" && COPYFILE_DISABLE=1 tar --no-xattrs --exclude='__pycache__' --exclude='*.pyc' -cf - claude-notify routine-verdict lib routines ) | vps "tar -xf - -C '$stage'"
 [ -z "$OVERLAY" ] || [ ! -d "$OVERLAY/routines" ] || ( cd "$OVERLAY" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - routines ) | vps "tar -xf - -C '$stage'"
 # The overlay's own timers (routines/systemd/*.timer, not templates) are armed below like the housekeeping ones;
 # without this an overlay timer was copied to /etc/systemd/system and never enabled.
@@ -283,6 +284,10 @@ for f in "$r"/bin/*; do
   n=$(basename "$f"); m=755; [ "$n" = claude-profile-env ] && m=644
   put "$m" "/usr/local/bin/$n" "$f"
 done
+while IFS= read -r f; do
+  rel="${f#$STAGE/lib/}"
+  put 644 "/usr/local/lib/claude-routines/$rel" "$f"
+done < <(find "$STAGE/lib" -type f -not -path '*/__pycache__/*' -not -name '*.pyc' | LC_ALL=C sort)
 # A changed socket unit only takes effect on a restart of the socket; remember that before the copy below overwrites it.
 sock_changed=0; cmp -s "$r/systemd/claude-login.socket" /etc/systemd/system/claude-login.socket || sock_changed=1
 ghsock_changed=0; cmp -s "$r/systemd/gh-login.socket" /etc/systemd/system/gh-login.socket || ghsock_changed=1

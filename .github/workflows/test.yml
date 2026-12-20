@@ -71,3 +71,5 @@ jobs:
       - run: bash routines/tests/test-no-news.sh
       - run: bash routines/tests/test-routine-gates.sh
       - run: python3 routines/tests/test_merge_path_check.py
+      - run: python3 routines/tests/test_model_for.py
+      - run: python3 routines/tests/test_agent_run.py

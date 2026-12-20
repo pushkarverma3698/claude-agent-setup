@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "risks": ["small", "normal", "risky"],
+  "sizes": ["small", "normal", "large"],
+  "risky_paths": [
+    "money",
+    "billing",
+    "payment",
+    "login",
+    "auth",
+    "session",
+    "schema",
+    "migration",
+    "tenant",
+    "deploy",
+    "guard",
+    "hook",
+    "sudoers",
+    "secrets?"
+  ],
+  "models": {
+    "opus": {"harness": "claude", "model": "opus", "effort": "high", "family": "opus"},
+    "sonnet": {"harness": "claude", "model": "sonnet", "effort": "medium", "family": "sonnet"},
+    "helium-high": {"harness": "agy", "model": "gemini-helium-high", "effort": null, "family": "helium"},
+    "helium-low": {"harness": "agy", "model": "gemini-helium-low", "effort": null, "family": "helium"},
+    "neon-high": {"harness": "agy", "model": "gemini-4-neon-high", "effort": null, "family": "neon"},
+    "hydrogen-high": {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": null, "family": "hydrogen"}
+  },
+  "steps": {
+    "plan": {"chain": ["opus"]},
+    "doc": {"chain": ["opus"]},
+    "architecture": {"chain": ["opus"]},
+    "debug": {"chain": ["opus"]},
+    "daily-review": {"chain": ["opus"]},
+    "screens": {"chain": ["sonnet"]},
+    "sort": {"chain": ["helium-low"]},
+    "build": {
+      "by_risk": {
+        "risky": {"chain": ["sonnet", "step:doc"], "extra": {"review": "opus"}}
+      },
+      "by_size": {
+        "small": {"chain": ["helium-high", "neon-high", "sonnet", "step:doc"]},
+        "normal": {"chain": ["helium-high", "neon-high", "sonnet", "step:doc"]},
+        "large": {"chain": ["neon-high", "sonnet", "step:doc"]}
+      }
+    },
+    "review": {
+      "exclude_built_by": true,
+      "by_risk": {
+        "risky": {"chain": ["opus"], "fallback_if_excluded": ["neon-high", "hydrogen-high"]}
+      },
+      "chain": ["neon-high", "hydrogen-high"]
+    }
+  }
+}
