@@ -24,36 +24,83 @@ HEADER = ["Task ID", "Title", "Milestone", "Owner", "Status", "Depends on", "Ope
           "Holder", "Environment", "Run", "Branch", "PR", "Blocker", "Next step", "Updated"]
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import base64, hashlib, json, os, sys
+import base64, hashlib, json, os, sys, urllib.parse
 D, a = os.environ["FAKE_GH_DIR"], sys.argv[1:]
 open(D + "/gh.log", "a").write(" ".join(a) + "\n")
 csvp = D + "/tracker.csv"
 def sha(b): return hashlib.sha1(b).hexdigest()
+def contents_target(args):
+    url = next((x for x in args if "/contents/" in x), "")
+    path = urllib.parse.unquote(url.split("/contents/", 1)[1].split("?", 1)[0])
+    if path.startswith("proofs/"):
+        return os.path.join(D, path), True
+    return (D + "/other.csv" if "other.csv" in url else csvp), False
+if a[:2] in (["pr", "list"], ["pr", "view"]) and (os.environ.get("FAKE_GH_PR_FAIL") or os.path.exists(D + "/pr.fail")):
+    sys.stderr.write("error connecting to api.github.com\n"); sys.exit(1)
 if a[:2] == ["pr", "list"]:
     sys.stdout.write(open(D + "/prs.json").read() if os.path.exists(D + "/prs.json") else "[]")
 elif a[0] == "api" and "PUT" in a:
     body = json.load(sys.stdin)
-    race = os.environ.get("FAKE_GH_RACE")  # another writer lands first, once
-    if race and not os.path.exists(D + "/race.done"):
-        open(D + "/race.done", "w").close()
-        os.replace(race, csvp)
-        sys.stderr.write("gh: tracker.csv does not match (HTTP 409)\n"); sys.exit(1)
-    cur = open(csvp, "rb").read()
-    if body["sha"] != sha(cur):
-        sys.stderr.write("gh: sha does not match (HTTP 409)\n"); sys.exit(1)
-    open(csvp, "wb").write(base64.b64decode(body["content"]))
-    print(json.dumps({"content": {"sha": sha(open(csvp, "rb").read())}}))
+    target, is_proof = contents_target(a)
+    if is_proof:
+        exists = os.path.exists(target)
+        if exists:
+            cur = open(target, "rb").read()
+            if body.get("sha") != sha(cur):
+                sys.stderr.write("gh: sha does not match (HTTP 409)\n"); sys.exit(1)
+        elif body.get("sha"):
+            sys.stderr.write("gh: sha does not match (HTTP 409)\n"); sys.exit(1)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        open(target, "wb").write(base64.b64decode(body["content"]))
+        print(json.dumps({"content": {"sha": sha(open(target, "rb").read())}}))
+    else:
+        race = os.environ.get("FAKE_GH_RACE")  # another writer lands first, once
+        if race and not os.path.exists(D + "/race.done"):
+            open(D + "/race.done", "w").close()
+            os.replace(race, csvp)
+            sys.stderr.write("gh: tracker.csv does not match (HTTP 409)\n"); sys.exit(1)
+        cur = open(csvp, "rb").read()
+        if body["sha"] != sha(cur):
+            sys.stderr.write("gh: sha does not match (HTTP 409)\n"); sys.exit(1)
+        open(csvp, "wb").write(base64.b64decode(body["content"]))
+        print(json.dumps({"content": {"sha": sha(open(csvp, "rb").read())}}))
 elif a[0] == "api" and "/contents/" in " ".join(a):
-    raw = open(D + "/other.csv" if "other.csv" in " ".join(a) else csvp, "rb").read()
+    target, is_proof = contents_target(a)
+    if not os.path.exists(target):
+        sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
+    raw = open(target, "rb").read()
     b64 = base64.encodebytes(raw).decode()
     print(json.dumps({"sha": sha(raw), "encoding": "base64", "content": b64}))
 elif a[0] == "api" and "matching-refs" in " ".join(a):
     prefix = "refs/heads/" + a[-1].split("/heads/", 1)[1]
     refs = json.load(open(D + "/refs.json")) if os.path.exists(D + "/refs.json") else []
     print(json.dumps([r for r in refs if r["ref"].startswith(prefix)]))
-elif a[:2] == ["pr", "view"]:  # another repo's PR: xmerged.json maps "owner/repo#n" to its mergedAt
-    xm = json.load(open(D + "/xmerged.json")) if os.path.exists(D + "/xmerged.json") else {}
-    print(xm.get(f"{a[a.index('-R') + 1]}#{a[2]}", ""))
+elif a[:2] == ["pr", "view"]:
+    repo = a[a.index("-R") + 1] if "-R" in a else "acme/app"
+    num = a[2]
+    key = f"{repo}#{num}"
+    pv = json.load(open(D + "/pr_views.json")) if os.path.exists(D + "/pr_views.json") else {}
+    info = pv.get(key) or pv.get(f"#{num}") or pv.get(str(num))
+    if info is None and repo == "acme/app" and os.path.exists(D + "/prs.json"):
+        prs = json.load(open(D + "/prs.json"))
+        hit = next((p for p in prs if str(p.get("number")) == str(num)), None)
+        if hit:
+            info = {"number": hit["number"], "state": "MERGED" if hit.get("mergedAt") else "OPEN",
+                    "mergedAt": hit.get("mergedAt"), "mergeCommit": hit.get("mergeCommit"),
+                    "body": hit.get("body", ""), "files": hit.get("files", []),
+                    "headRefName": hit.get("headRefName", "")}
+    if info is None and os.path.exists(D + "/xmerged.json"):
+        xm = json.load(open(D + "/xmerged.json"))
+        if key in xm and xm[key]:
+            v = xm[key]
+            info = v if isinstance(v, dict) else {"number": int(num), "state": "MERGED", "mergedAt": v,
+                                                   "mergeCommit": None, "body": "", "files": [], "headRefName": ""}
+    if "-q" in a:
+        print((info or {}).get("mergedAt") or "")
+    elif info is None:
+        sys.stderr.write(f"GraphQL: Could not resolve to a PullRequest with the number of {num}.\n"); sys.exit(1)
+    else:
+        print(json.dumps(info))
 elif a[0] == "api" and "/git/commits/" in a[-1]:
     print(json.dumps({"committer": {"date": json.load(open(D + "/commits.json"))[a[-1].rsplit("/", 1)[1]]}}))
 else:
@@ -911,11 +958,11 @@ class AddTask(Sandbox):
 
     def test_30c_note_appends_a_dated_labelled_line_once(self):
         self.put([row("T-101", "First", Notes="why: it broke")], header=self.NOTES)
-        r = self.tracker("note", "T-101", "07:10 IST · agent · sweep:   web-client dead", "--label", "Evidence")
+        r = self.tracker("note", "T-101", "07:10 IST · agent · sweep:   web-client dead at f.txt:1", "--label", "Evidence")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "noted T-101"), r.stderr)
         today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-        self.assertEqual(self.rows()["T-101"]["Notes"], f"why: it broke\nEvidence {today}: 07:10 IST · agent · sweep: web-client dead")
-        self.assertEqual(self.tracker("note", "T-101", "07:10 IST · agent · sweep: web-client dead", "--label", "Evidence").stdout.strip(),
+        self.assertEqual(self.rows()["T-101"]["Notes"], f"why: it broke\nEvidence {today}: 07:10 IST · agent · sweep: web-client dead at f.txt:1")
+        self.assertEqual(self.tracker("note", "T-101", "07:10 IST · agent · sweep: web-client dead at f.txt:1", "--label", "Evidence").stdout.strip(),
                          "T-101 already has that note")
         self.assertEqual(self.tracker("note", "T-101", "plain").returncode, 0)
         self.assertTrue(self.rows()["T-101"]["Notes"].endswith(f"\nNote {today}: plain"))
@@ -1720,9 +1767,9 @@ class WaitNotPark(Sandbox):
         self.assertEqual(r.returncode, 2)
         self.assertIn('tracker wait T-101 --pr 13 --check "7-day ledger proof after deploy"', r.stderr)
         self.assertEqual(self.rows()["T-101"]["Status"], "Building")
-        r = self.tracker("park", "T-101", "--note", "after the launch", "--founder-said", "park it till January")
+        r = self.tracker("park", "T-101", "--note", "after the launch", "--founder-said", "park it till January", "--source", "tg:42")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(self.rows()["T-101"]["Blocker"], r"^parked \d{4}-\d\d-\d\d: after the launch \(founder: park it till January\)$")
+        self.assertRegex(self.rows()["T-101"]["Blocker"], r"^parked \d{4}-\d\d-\d\d: after the launch \(founder: park it till January; source: tg:42\)$")
         self.assertEqual(self.tracker("park", "T-102", "--note", "later").returncode, 0)  # no merged PR: an ordinary park
 
     def test_110b_wait_files_the_check_with_its_date_and_frees_the_slot(self):
@@ -1757,9 +1804,13 @@ class WaitNotPark(Sandbox):
         self.put([row("T-101", status="Waiting", PR="#13", **{"Next step": "verify after deploy: from 2020-01-01: rows > 0"}),
                   row("T-102", status="Building", Holder="someone:run:x", Updated=ago(1))])
         r = self.tracker("done", "T-101", "--pr", "14")
-        self.assertEqual(r.returncode, 5)
+        self.assertEqual(r.returncode, 2)
         self.assertIn("not a merged PR", r.stderr)
-        r = self.tracker("done", "T-101", "--pr", "13")
+        conf = os.path.join(self.d, "conf", "proj-a.conf")
+        pid = subprocess.run([sys.executable, TRACKER, "prove", "T-101", "--conf", conf, "--", sys.executable, "-c", "print('rows=5')"],
+                             cwd=os.path.join(self.d, "cwd"), env={**self.env, "TRACKER_ENV": "laptop", "TRACKER_RUN": "runA"},
+                             capture_output=True, text=True).stdout.strip()
+        r = self.tracker("done", "T-101", "--pr", "13", "--proof", pid)
         self.assertEqual(r.returncode, 0, r.stderr)
         got = self.rows()["T-101"]
         self.assertEqual((got["Status"], got["Next step"], got["PR"]), ("Done", "", "#13"))
@@ -1771,14 +1822,20 @@ class WaitNotPark(Sandbox):
         self.put([row("T-101", status="Parked"), row("T-102", status="Parked"), row("T-103", status="Parked")], header=HEADER + ["Notes"])
         writef(os.path.join(self.fake, "xmerged.json"), json.dumps({"acme/scripts#118": "2026-12-09T10:00:00Z"}))
         r = self.tracker("done", "T-101", "--pr", "acme/scripts#119")
-        self.assertEqual(r.returncode, 5)
+        self.assertEqual(r.returncode, 2)
         self.assertIn("acme/scripts#119 is not a merged PR", r.stderr)
-        self.assertEqual(self.tracker("done", "T-101", "--pr", "acme/scripts#118").returncode, 0)
+        conf = os.path.join(self.d, "conf", "proj-a.conf")
+        env_a = {**self.env, "TRACKER_ENV": "laptop", "TRACKER_RUN": "runA"}
+        p1 = subprocess.run([sys.executable, TRACKER, "prove", "T-101", "--conf", conf, "--", sys.executable, "-c", "print('ok')"],
+                            cwd=os.path.join(self.d, "cwd"), env=env_a, capture_output=True, text=True).stdout.strip()
+        p2 = subprocess.run([sys.executable, TRACKER, "prove", "T-102", "--conf", conf, "--", sys.executable, "-c", "print('ok')"],
+                            cwd=os.path.join(self.d, "cwd"), env=env_a, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(self.tracker("done", "T-101", "--pr", "acme/scripts#118", "--proof", p1).returncode, 0)
         self.assertEqual(self.tracker("done", "T-102", "--pr", "acme/scripts118").returncode, 2)  # repo without its #
         self.assertEqual(self.tracker("done", "T-102").returncode, 2)  # neither flag
         self.assertEqual(self.tracker("done", "T-102", "--no-pr", "upgraded").returncode, 2)  # no proof
         self.assertEqual(self.tracker("done", "T-102", "--pr", "13", "--no-pr", "x" * 30).returncode, 2)  # both
-        r = self.tracker("done", "T-102", "--no-pr", "gh 2.105.0 on the VPS; gh pr edit rc=0 in 9 repos")
+        r = self.tracker("done", "T-102", "--no-pr", "gh 2.105.0 on the VPS; gh pr edit rc=0 in 9 repos", "--proof", p2)
         self.assertEqual(r.returncode, 0, r.stderr)
         got = self.rows()
         self.assertEqual((got["T-101"]["Status"], got["T-101"]["PR"]), ("Done", "acme/scripts#118"))
@@ -2425,6 +2482,496 @@ class Provenance(Sandbox):
             rh = subprocess.run([sys.executable, TRACKER, name, "--help"], capture_output=True, text=True)
             self.assertEqual(rh.returncode, 0, rh.stderr)
             self.assertTrue(rh.stdout.strip())
+
+
+class ProofAndVerification(Sandbox):
+    """T-209: prove, verified done/beat/note/founder-said/show/sync."""
+    NOTES = HEADER + ["Notes"]
+
+    def prove(self, task, *cmd, cwd=None, timeout=None, who="A", env=None):
+        e = {**self.env, "TRACKER_ENV": "laptop" if who == "A" else "vps", "TRACKER_RUN": "run" + who, **(env or {})}
+        conf = os.path.join(self.d, "conf", f"proj-{who.lower()}.conf")
+        argv = [sys.executable, TRACKER, "prove", task, "--conf", conf]
+        if cwd is not None:
+            argv += ["--cwd", cwd]
+        if timeout is not None:
+            argv += ["--timeout", str(timeout)]
+        argv += ["--", *cmd]
+        return subprocess.run(argv, cwd=os.path.join(self.d, "cwd"), env=e, capture_output=True, text=True)
+
+    def proofs_of(self, task, project="proj-a"):
+        p = os.path.join(self.fake, "proofs", project, f"{task}.jsonl")
+        if not os.path.exists(p):
+            return []
+        return [json.loads(line) for line in readf(p).splitlines() if line.strip()]
+
+    def test_209_01_prove_stores_masked_json_and_handles_fail_and_timeout(self):
+        self.put([row("T-101", "Alpha")], header=self.NOTES)
+        repo = self.clones["a"]
+        head = sh("git", "rev-parse", "HEAD", cwd=repo)
+        # passing command in clean git repo with 25 lines and a long line (>300 chars)
+        script = "for i in range(25): print(f'line-{i}: ' + ('x' * 350 if i == 24 else 'ok'))"
+        r = self.prove("T-101", sys.executable, "-c", script, cwd=repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pid = r.stdout.strip()
+        self.assertRegex(pid, r"^p-[0-9a-f]{8}$")
+        entries = self.proofs_of("T-101")
+        self.assertEqual(len(entries), 1)
+        e0 = entries[0]
+        self.assertEqual((e0["id"], e0["task"], e0["exit"], e0["commit"], e0["dirty"]),
+                         (pid, "T-101", 0, head, False))
+        self.assertIsInstance(e0["seconds"], (int, float))
+        self.assertTrue(e0["at"] and e0["host"] and e0["actor"])
+        self.assertEqual(len(e0["tail"]), 20)
+        self.assertTrue(all(len(line) <= 300 for line in e0["tail"]))
+        self.assertTrue(e0["tail"][0].startswith("line-5:"))
+
+        # dirty git repo sets dirty=True
+        writef(os.path.join(repo, "untracked.tmp"), "wip")
+        self.assertEqual(self.prove("T-101", sys.executable, "-c", "print('x')", cwd=repo).returncode, 0)
+        self.assertFalse(self.proofs_of("T-101")[-1]["dirty"])  # a stray untracked file is not a change to the code
+        subprocess.run(["git", "-C", repo, "add", "untracked.tmp"], check=True)
+        r_dirty = self.prove("T-101", sys.executable, "-c", "print('dirty')", cwd=repo)
+        self.assertEqual(r_dirty.returncode, 0, r_dirty.stderr)
+        self.assertTrue(self.proofs_of("T-101")[-1]["dirty"])
+        ok, why = load_module().proof_usable_for_pr({}, self.proofs_of("T-101")[-1], {"mergeCommit": {"oid": e0["commit"]}}, cwd=repo)
+        self.assertFalse(ok)
+        self.assertIn("uncommitted", why)
+        subprocess.run(["git", "-C", repo, "reset", "-q"], check=True)
+        os.remove(os.path.join(repo, "untracked.tmp"))
+
+        # non-git dir has commit=None, dirty=False; fake token + email + phone are masked in cmd and tail
+        fake_ghp = "ghp_" + "a1b2c3d4e5" * 3 + "123456"
+        fake_bot = "123456789:" + "AbCdEf0123456789_-AbCdEf01234567890"
+        fake_mail = "person.name@example.invalid"
+        fake_phone = "+1-555-019-2834"
+        fake_sk = "sk-" + "z9y8x7w6v5u4t3s2r1"
+        r_mask = self.prove(
+            "T-101", sys.executable, "-c",
+            "import sys; print('out', sys.argv[1], 'Bearer topsecretval', 'API_KEY=mysecret123', 'password=pw999')",
+            f"{fake_ghp} {fake_bot} {fake_mail} {fake_phone} {fake_sk}",
+            cwd=os.path.join(self.d, "cwd"),
+        )
+        self.assertEqual(r_mask.returncode, 0, r_mask.stderr)
+        em = self.proofs_of("T-101")[-1]
+        self.assertIsNone(em["commit"])
+        self.assertFalse(em["dirty"])
+        raw_blob = json.dumps(em)
+        for secret in (fake_ghp, fake_bot, fake_mail, fake_phone, fake_sk, "topsecretval", "mysecret123", "pw999"):
+            self.assertNotIn(secret, raw_blob, f"leaked {secret}")
+
+        # failing command stores exit code and exits 1
+        r_fail = self.prove("T-101", sys.executable, "-c", "import sys; print('boom'); sys.exit(3)", cwd=os.path.join(self.d, "cwd"))
+        self.assertEqual(r_fail.returncode, 1)
+        self.assertRegex(r_fail.stdout.strip(), r"^p-[0-9a-f]{8}$")
+        self.assertEqual(self.proofs_of("T-101")[-1]["exit"], 3)
+
+        # timed-out command kills process group, stores exit="timeout" and exits 1
+        r_to = self.prove("T-101", "sh", "-c", "sleep 30", cwd=os.path.join(self.d, "cwd"), timeout=1)
+        self.assertEqual(r_to.returncode, 1)
+        self.assertRegex(r_to.stdout.strip(), r"^p-[0-9a-f]{8}$")
+        self.assertEqual(self.proofs_of("T-101")[-1]["exit"], "timeout")
+
+        # normal exit kills background child holding stdout open without hanging
+        pidfile = os.path.join(self.d, "bg.pid")
+        t0 = time.monotonic()
+        r_bg = self.prove("T-101", "sh", "-c", f"sleep 30 & echo $! > {pidfile}; echo bg-done",
+                          cwd=os.path.join(self.d, "cwd"), timeout=5)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r_bg.returncode, 0, r_bg.stderr)
+        self.assertLess(elapsed, 4.0)
+        self.assertIn("bg-done", self.proofs_of("T-101")[-1]["tail"])
+        bg_pid = int(readf(pidfile).strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(bg_pid, 0)
+
+    def test_209_02_done_pr_refuses_unmerged_and_gh_unreachable(self):
+        self.put([row("T-101", "Held"), row("T-102", "Unheld")])
+        self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
+        wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-held")
+        writef(os.path.join(self.fake, "pr_views.json"), json.dumps({
+            "acme/app#20": {"number": 20, "state": "OPEN", "mergedAt": None, "mergeCommit": None,
+                            "body": "Closes T-101", "headRefName": "feat/t101-held"},
+            "acme/app#21": {"number": 21, "state": "MERGED", "mergedAt": "2026-10-30T10:00:00Z", "mergeCommit": {"oid": "a" * 40},
+                            "body": "Closes T-102", "headRefName": "feat/t102-unheld"},
+        }))
+        # refusal: unmerged PR on held row -> exit 2
+        r1 = self.tracker("done", "T-101", "--pr", "20", cwd=wt)
+        self.assertEqual(r1.returncode, 2, r1.stdout + r1.stderr)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Claimed")
+        # refusal: unmerged PR on unheld row -> exit 2
+        r2 = self.tracker("done", "T-102", "--pr", "20")
+        self.assertEqual(r2.returncode, 2, r2.stdout + r2.stderr)
+        self.assertEqual(self.rows()["T-102"]["Status"], "Not started")
+        # refusal: GitHub unreachable -> exit 2 with message, never assumes
+        writef(os.path.join(self.fake, "pr.fail"), "")
+        r3 = self.tracker("done", "T-102", "--pr", "21")
+        self.assertEqual(r3.returncode, 2, r3.stdout + r3.stderr)
+        self.assertIn("GitHub", r3.stderr)
+        self.assertEqual(self.rows()["T-102"]["Status"], "Not started")
+        os.remove(os.path.join(self.fake, "pr.fail"))
+        # pass: merged PR with no check -> exit 0, Done (no proof stored)
+        r4 = self.tracker("done", "T-102", "--pr", "21")
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertEqual(r4.stdout.strip(), "done T-102 (no proof stored)")
+        self.assertEqual(self.rows()["T-102"]["Status"], "Done")
+
+    def test_209_03_done_pr_check_waiting_no_check_and_bad_proof(self):
+        repo = self.clones["a"]
+        base_sha = sh("git", "rev-parse", "HEAD", cwd=repo)
+        writef(os.path.join(repo, "code.py"), "print(1)\n")
+        sh("git", "add", "code.py", cwd=repo)
+        sh("git", "commit", "-qm", "merge pr 30", cwd=repo)
+        merge_sha = sh("git", "rev-parse", "HEAD", cwd=repo)
+
+        self.put([row("T-101", "With check"), row("T-102", "No check none"), row("T-103", "Waiting Left"),
+                  row("T-104", "No check na"), row("T-105", "No check dash"), row("T-106", "No check nothing")], header=self.NOTES)
+        writef(os.path.join(self.fake, "pr_views.json"), json.dumps({
+            "acme/app#30": {"number": 30, "state": "MERGED", "mergedAt": "2026-10-30T10:00:00Z",
+                            "mergeCommit": {"oid": merge_sha},
+                            "body": "Closes T-101\n\nVerify after deploy: check /health returns 200\n",
+                            "headRefName": "feat/t101-code"},
+            "acme/app#31": {"number": 31, "state": "MERGED", "mergedAt": "2026-10-30T10:00:00Z",
+                            "mergeCommit": {"oid": merge_sha}, "body": "Closes T-102\nVerify after deploy: none\n",
+                            "headRefName": "feat/t102-none"},
+            "acme/app#32": {"number": 32, "state": "MERGED", "mergedAt": "2026-10-30T10:00:00Z",
+                            "mergeCommit": {"oid": merge_sha}, "body": "Closes T-103\nLeft: prod rows verified after deploy\n",
+                            "headRefName": "feat/t103-left"},
+            "acme/app#34": {"number": 34, "state": "MERGED", "mergedAt": "2026-10-30T10:00:00Z",
+                            "mergeCommit": {"oid": merge_sha}, "body": "Closes T-104\nVerify after deploy: n/a\n",
+                            "headRefName": "feat/t104-na"},
+            "acme/app#35": {"number": 35, "state": "MERGED", "mergedAt": "2026-10-30T10:00:00Z",
+                            "mergeCommit": {"oid": merge_sha}, "body": "Closes T-105\nVerify after deploy: -\n",
+                            "headRefName": "feat/t105-dash"},
+            "acme/app#36": {"number": 36, "state": "MERGED", "mergedAt": "2026-10-30T10:00:00Z",
+                            "mergeCommit": {"oid": merge_sha}, "body": "Closes T-106\nVerify after deploy: nothing\n",
+                            "headRefName": "feat/t106-nothing"},
+        }))
+        # check + no proof -> Waiting with PR body's "Verify after deploy" text, exit 0
+        r = self.tracker("done", "T-101", "--pr", "30")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tracker prove T-101", r.stdout)
+        got = self.rows()["T-101"]
+        self.assertEqual(got["Status"], "Waiting")
+        self.assertEqual(got["Next step"], "verify after deploy: check /health returns 200")
+
+        # check + bad explicit proof (stale commit) -> stays Waiting, exit 0
+        sh("git", "checkout", "-q", base_sha, cwd=repo)
+        p_stale = self.prove("T-101", sys.executable, "-c", "print('old')", cwd=repo).stdout.strip()
+        r_stale = self.tracker("done", "T-101", "--pr", "30", "--proof", p_stale, "--cwd", repo)
+        self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Waiting")
+
+        # check + valid proof on merge_sha -> closes Waiting row to Done!
+        sh("git", "checkout", "-q", "main", cwd=repo)
+        p_good = self.prove("T-101", sys.executable, "-c", "print('ok')", cwd=repo).stdout.strip()
+        r_good = self.tracker("done", "T-101", "--pr", "30", "--proof", p_good, "--cwd", repo)
+        self.assertEqual(r_good.returncode, 0, r_good.stderr)
+        self.assertEqual(r_good.stdout.strip(), "done T-101")
+        self.assertEqual(self.rows()["T-101"]["Status"], "Done")
+
+        # no check + bad explicit proof (unknown / failed / wrong commit) -> exit 2!
+        r_bad_nochk = self.tracker("done", "T-102", "--pr", "31", "--proof", "p-deadbeef")
+        self.assertEqual(r_bad_nochk.returncode, 2, r_bad_nochk.stdout + r_bad_nochk.stderr)
+        self.assertEqual(self.rows()["T-102"]["Status"], "Not started")
+        p_fail = self.prove("T-102", sys.executable, "-c", "import sys; sys.exit(1)", cwd=os.path.join(self.d, "cwd")).stdout.strip()
+        self.assertEqual(self.tracker("done", "T-102", "--pr", "31", "--proof", p_fail).returncode, 2)
+
+        # no check ("none", "n/a", "-", "nothing") without --proof -> Done, prints "(no proof stored)"
+        for tid, prn in (("T-102", "31"), ("T-104", "34"), ("T-105", "35"), ("T-106", "36")):
+            rn = self.tracker("done", tid, "--pr", prn)
+            self.assertEqual((rn.returncode, rn.stdout.strip(), self.rows()[tid]["Status"]),
+                             (0, f"done {tid} (no proof stored)", "Done"), (tid, rn.stderr))
+
+        # waiting-only "Left:" counts as a check -> Waiting, then null-commit proof after merge closes to Done
+        r_wait3 = self.tracker("done", "T-103", "--pr", "32")
+        self.assertEqual((r_wait3.returncode, self.rows()["T-103"]["Status"]), (0, "Waiting"))
+        self.assertEqual(self.rows()["T-103"]["Next step"], "verify after deploy: prod rows verified after deploy")
+        p_null = self.prove("T-103", sys.executable, "-c", "print('live ok')", cwd=os.path.join(self.d, "cwd")).stdout.strip()
+        r_done3 = self.tracker("done", "T-103", "--pr", "32", "--proof", p_null)
+        self.assertEqual((r_done3.returncode, r_done3.stdout.strip(), self.rows()["T-103"]["Status"]),
+                         (0, "done T-103", "Done"), r_done3.stderr)
+
+    def test_209_04_done_no_pr_requires_passing_proof(self):
+        self.put([row("T-101", "Ops swap")], header=self.NOTES)
+        why = "swapped binary on host and verified version output"
+        # refusal: missing --proof
+        self.assertEqual(self.tracker("done", "T-101", "--no-pr", why).returncode, 2)
+        # refusal: failing proof
+        p_bad = self.prove("T-101", sys.executable, "-c", "import sys; sys.exit(1)", cwd=os.path.join(self.d, "cwd")).stdout.strip()
+        self.assertEqual(self.tracker("done", "T-101", "--no-pr", why, "--proof", p_bad).returncode, 2)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Not started")
+        # pass: passing proof
+        p_ok = self.prove("T-101", sys.executable, "-c", "print('v2')", cwd=os.path.join(self.d, "cwd")).stdout.strip()
+        r = self.tracker("done", "T-101", "--no-pr", why, "--proof", p_ok)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.rows()["T-101"]["Status"], self.rows()["T-101"]["PR"]), ("Done", "none"))
+
+    def test_209_05_beat_pr_checks_existence_branch_and_gh_unreachable(self):
+        self.put([row("T-101", "Alpha")])
+        self.assertEqual(self.tracker("claim", "T-101").returncode, 0)
+        wt = os.path.join(self.clones["a"], ".claude", "worktrees", "feat-t101-alpha")
+        writef(os.path.join(self.fake, "pr_views.json"), json.dumps({
+            "acme/app#40": {"number": 40, "state": "OPEN", "headRefName": "feat/t101-alpha"},
+            "acme/app#41": {"number": 41, "state": "OPEN", "headRefName": "feat/t999-other"},
+        }))
+        # refusal: nonexistent PR -> exit 2, one plain line
+        r_miss = self.tracker("beat", "T-101", "--pr", "999", cwd=wt)
+        self.assertEqual(r_miss.returncode, 2)
+        self.assertEqual(len(r_miss.stderr.strip().splitlines()), 1)
+        # refusal: wrong head branch -> exit 2, one plain line
+        r_wrong = self.tracker("beat", "T-101", "--pr", "41", cwd=wt)
+        self.assertEqual(r_wrong.returncode, 2)
+        self.assertEqual(len(r_wrong.stderr.strip().splitlines()), 1)
+        self.assertEqual(self.rows()["T-101"]["PR"], "")
+        # pass: matching head branch
+        r_ok = self.tracker("beat", "T-101", "--status", "In review", "--pr", "40", cwd=wt)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual((self.rows()["T-101"]["Status"], self.rows()["T-101"]["PR"]), ("In review", "#40"))
+        # GitHub unreachable: keep beat (lease + next step updated), leave PR out, say so
+        writef(os.path.join(self.fake, "pr.fail"), "")
+        r_down = self.tracker("beat", "T-101", "--pr", "42", "--next", "still alive", cwd=wt)
+        self.assertEqual(r_down.returncode, 0, r_down.stderr)
+        self.assertEqual(self.rows()["T-101"]["Next step"], "still alive")
+        self.assertEqual(self.rows()["T-101"]["PR"], "#40")  # #42 left out
+        self.assertIn("GitHub", r_down.stdout + r_down.stderr)
+
+    def test_209_06_note_evidence_requires_verifiable_source(self):
+        self.put([row("T-101", "Alpha")], header=self.NOTES)
+        # refusal (downgraded to Claim, exit 0) when no verifiable source
+        r_no = self.tracker("note", "T-101", "looks fine on my laptop", "--label", "Evidence")
+        self.assertEqual(r_no.returncode, 0, r_no.stderr)
+        self.assertIn("Claim", r_no.stdout)
+        self.assertRegex(self.rows()["T-101"]["Notes"], r"Claim \d{4}-\d\d-\d\d: looks fine on my laptop")
+        # refusal when citing nonexistent proof id
+        r_fake_p = self.tracker("note", "T-101", "checked p-deadbeef", "--label", "Evidence")
+        self.assertEqual(r_fake_p.returncode, 0, r_fake_p.stderr)
+        self.assertRegex(self.rows()["T-101"]["Notes"], r"Claim \d{4}-\d\d-\d\d: checked p-deadbeef")
+
+        # pass 1: valid proof id of this tracker
+        pid = self.prove("T-101", sys.executable, "-c", "print('ok')", cwd=os.path.join(self.d, "cwd")).stdout.strip()
+        r_p = self.tracker("note", "T-101", f"verified via {pid}", "--label", "Evidence")
+        self.assertEqual(r_p.returncode, 0, r_p.stderr)
+        self.assertRegex(self.rows()["T-101"]["Notes"], rf"Evidence \d{{4}}-\d\d-\d\d: verified via {pid}")
+
+        # pass 2: valid PR ref
+        writef(os.path.join(self.fake, "pr_views.json"), json.dumps({
+            "acme/app#55": {"number": 55, "state": "OPEN", "headRefName": "feat/t101-alpha"},
+        }))
+        r_pr = self.tracker("note", "T-101", "PR acme/app#55 red after rerun", "--label", "Evidence")
+        self.assertEqual(r_pr.returncode, 0, r_pr.stderr)
+        self.assertRegex(self.rows()["T-101"]["Notes"], r"Evidence \d{4}-\d\d-\d\d: PR acme/app#55 red after rerun")
+
+        # pass 3: valid run id in run ledger
+        runs_file = os.path.join(self.d, "runs.jsonl")
+        writef(runs_file, json.dumps({"run": "9e88fcc3-420a-4c2b-99f3-9da59ebf3a15", "result": "done"}) + "\n")
+        r_run = self.tracker("note", "T-101", "run 9e88fcc3 saw timeout", "--label", "Evidence", env={"RUNS_FILE": runs_file})
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        self.assertRegex(self.rows()["T-101"]["Notes"], r"Evidence \d{4}-\d\d-\d\d: run 9e88fcc3 saw timeout")
+
+        # pass 4: valid path:line in repo
+        r_file = self.tracker("note", "T-101", "reproduced at f.txt:1", "--label", "Evidence")
+        self.assertEqual(r_file.returncode, 0, r_file.stderr)
+        self.assertRegex(self.rows()["T-101"]["Notes"], r"Evidence \d{4}-\d\d-\d\d: reproduced at f\.txt:1")
+
+        # pass 5: valid tg:<record id> in telegram log
+        tg_dir = os.path.join(self.d, "tg")
+        os.makedirs(tg_dir, exist_ok=True)
+        writef(os.path.join(tg_dir, "founderos.jsonl"), json.dumps({"ts": "2026-12-20T09:00:00Z", "mid": 7788, "text": "broken"}) + "\n")
+        r_tg = self.tracker("note", "T-101", "founder reported in tg:7788", "--label", "Evidence", env={"TELEGRAM_LOG_DIR": tg_dir})
+        self.assertEqual(r_tg.returncode, 0, r_tg.stderr)
+        self.assertRegex(self.rows()["T-101"]["Notes"], r"Evidence \d{4}-\d\d-\d\d: founder reported in tg:7788")
+
+    def test_209_07_founder_said_requires_source(self):
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([
+            {"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z", "body": "Part of T-101\n"}
+        ]))
+        self.put([row("T-101", status="Building", PR="#13"), row("T-102", status="Building", PR="#13")])
+        # refusal: missing --source or bad --source format
+        for extra in ([], ["--source", "chat:123"], ["--source", "session:not-a-uuid"], ["--source", "tg:"]):
+            r = self.tracker("park", "T-101", "--note", "later", "--founder-said", "park it", *extra)
+            self.assertEqual(r.returncode, 2, (extra, r.stdout, r.stderr))
+            self.assertEqual(self.rows()["T-101"]["Status"], "Building")
+        # pass: tg:<id> and session:<uuid>
+        r1 = self.tracker("park", "T-101", "--note", "later", "--founder-said", "park it", "--source", "tg:4455")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(self.rows()["T-101"]["Status"], "Parked")
+        r2 = self.tracker("park", "T-102", "--note", "later", "--founder-said", "hold off",
+                          "--source", "session:11111111-2222-3333-4444-555555555555")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.rows()["T-102"]["Status"], "Parked")
+
+    def test_209_08_show_tags_proven_or_claimed_and_lists_proofs(self):
+        self.put([row("T-101", "Alpha")], header=self.NOTES)
+        pid = self.prove("T-101", sys.executable, "-c", "print('hello')", cwd=os.path.join(self.d, "cwd")).stdout.strip()
+        notes = "\n".join([
+            f"Evidence 2026-12-20: verified by {pid}",
+            "Evidence 2026-12-20: unverified assertion with no source",
+            "Claim 2026-12-20: seems faster",
+            f"Verified 2026-12-20: confirmed with {pid}",
+            "Verified 2026-12-20: checked by hand",
+        ])
+        self.put([row("T-101", "Alpha", Notes=notes)], header=self.NOTES)
+        r = self.tracker("show", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertIn(f"Evidence 2026-12-20: verified by {pid} [proven]", out)
+        self.assertIn("Evidence 2026-12-20: unverified assertion with no source [claimed]", out)
+        self.assertIn("Claim 2026-12-20: seems faster [claimed]", out)
+        self.assertIn(f"Verified 2026-12-20: confirmed with {pid} [proven]", out)
+        self.assertIn("Verified 2026-12-20: checked by hand [claimed]", out)
+        self.assertIn("Proofs:", out)
+        self.assertIn(pid, out)
+        self.assertIn("exit=0", out)
+        self.assertIn("hello", out)
+        j = json.loads(self.tracker("show", "T-101", "--json").stdout)
+        self.assertEqual(len(j["proofs"]), 1)
+        self.assertEqual(j["proofs"][0]["id"], pid)
+
+        # view_pr caching + 10-PR cap per card: PR #101 cited twice -> 1 call; #111 and #112 -> [claimed] with no call
+        writef(os.path.join(self.fake, "pr_views.json"), json.dumps({
+            f"acme/app#{n}": {"number": n, "state": "OPEN", "headRefName": f"feat/t{n}"} for n in range(101, 113)
+        }))
+        many_notes = "\n".join(
+            [f"Evidence 2026-12-20: PR #{n} check" for n in range(101, 113)]
+            + ["Evidence 2026-12-20: PR #101 again"]
+        )
+        self.put([row("T-101", "Many PRs", Notes=many_notes)], header=self.NOTES)
+        writef(os.path.join(self.fake, "gh.log"), "")
+        r_many = self.tracker("show", "T-101")
+        self.assertEqual(r_many.returncode, 0, r_many.stderr)
+        for n in range(101, 111):
+            self.assertIn(f"Evidence 2026-12-20: PR #{n} check [proven]", r_many.stdout)
+        self.assertIn("Evidence 2026-12-20: PR #101 again [proven]", r_many.stdout)
+        self.assertIn("Evidence 2026-12-20: PR #111 check [claimed]", r_many.stdout)
+        self.assertIn("Evidence 2026-12-20: PR #112 check [claimed]", r_many.stdout)
+        gh_lines = self.log("gh.log").splitlines()
+        pr_views = [l for l in gh_lines if l.startswith("pr view ")]
+        self.assertEqual(len(pr_views), 10, pr_views)
+        self.assertFalse(any(" 111 " in l or " 112 " in l for l in pr_views), pr_views)
+        proof_reads = [l for l in gh_lines if "proofs/proj-a/T-101.jsonl" in l]
+        self.assertEqual(len(proof_reads), 1, proof_reads)
+
+    def test_209_09_sync_closes_pr_waits_only_with_check_and_fetches_proofs_once(self):
+        self.put([
+            row("T-101", "With check no proof"),
+            row("T-102", "No check PR"),
+            row("T-103", "Waiting Left with proof"),
+            row("T-104", "Old Done", status="Done", PR="#9", Updated="2026-09-01T10:00Z"),
+        ])
+        pid = self.prove("T-103", sys.executable, "-c", "print('live')", cwd=os.path.join(self.d, "cwd")).stdout.strip()
+        self.assertRegex(pid, r"^p-[0-9a-f]{8}$")
+        prs = [
+            {"number": 60, "headRefName": "feat/t101-code", "mergedAt": "2026-10-30T10:00:00Z",
+             "body": "Closes T-101\nVerify after deploy: curl /ping\n"},
+            {"number": 61, "headRefName": "feat/t102-nocheck", "mergedAt": "2026-10-30T10:00:00Z",
+             "body": "Closes T-102\nVerify after deploy: none\n"},
+            {"number": 62, "headRefName": "feat/t103-proved", "mergedAt": "2026-10-30T10:00:00Z",
+             "body": "Closes T-103\nLeft: prod rows verified after deploy\n"},
+            {"number": 9, "headRefName": "feat/t104-old", "mergedAt": "2026-09-01T10:00:00Z",
+             "body": "Closes T-104\nVerify after deploy: old check\n"},
+        ]
+        writef(os.path.join(self.fake, "prs.json"), json.dumps(prs))
+        writef(os.path.join(self.fake, "gh.log"), "")
+        r = self.tracker("sync")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = self.rows()
+        self.assertEqual((rows["T-101"]["Status"], rows["T-101"]["PR"], rows["T-101"]["Next step"]),
+                         ("Waiting", "#60", "verify after deploy: curl /ping"))
+        self.assertEqual((rows["T-102"]["Status"], rows["T-102"]["PR"]), ("Done", "#61"))
+        self.assertEqual((rows["T-103"]["Status"], rows["T-103"]["PR"]), ("Done", "#62"))
+        self.assertEqual((rows["T-104"]["Status"], rows["T-104"]["Updated"]), ("Done", "2026-09-01T10:00Z"))
+        gh_lines = self.log("gh.log").splitlines()
+        # merged_prs must not ask for "files"
+        pr_lists = [l for l in gh_lines if l.startswith("pr list ")]
+        self.assertTrue(pr_lists and all("files" not in l for l in pr_lists), pr_lists)
+        # fetch_proofs called only for rows with a check (T-101, T-103), at most once each; never for T-102 or old Done T-104
+        self.assertEqual(sum("proofs/proj-a/T-101.jsonl" in l for l in gh_lines), 1)
+        self.assertEqual(sum("proofs/proj-a/T-103.jsonl" in l for l in gh_lines), 1)
+        self.assertEqual(sum("proofs/proj-a/T-102.jsonl" in l for l in gh_lines), 0)
+        self.assertEqual(sum("proofs/proj-a/T-104.jsonl" in l for l in gh_lines), 0)
+        # idempotent second sync
+        self.assertEqual(self.tracker("sync").stdout.strip(), "nothing to sync")
+
+
+class DuplicateDetection(Sandbox):
+    """T-211: `tracker add` refuses likely duplicates with exit 5 and accepts --not-duplicate-of."""
+    NOTES = HEADER + ["Notes"]
+
+    def test_211_10_three_wordings_refused_and_override_and_same_file_pairs_accepted(self):
+        self.put([], header=self.NOTES)
+        # Three differently worded cards about ADMIN_APP_URL: 1st accepted, 2nd & 3rd refused (exit 5)
+        r1 = self.tracker("add", "--type", "bug", "bh-client-qa builds without ADMIN_APP_URL",
+                          "--notes", "web/Dockerfile omits ADMIN_APP_URL in the QA build; Done when QA client loads admin links")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        for wording, notes in (
+            ("client QA script: production build needs ADMIN_APP_URL set by bh-client-qa",
+             "QA build bundle has undefined ADMIN_APP_URL"),
+            ("bh-client-qa: production build fails without ADMIN_APP_URL",
+             "web/Dockerfile needs ADMIN_APP_URL at build time"),
+        ):
+            rd = self.tracker("add", "--type", "bug", wording, "--notes", notes)
+            self.assertEqual(rd.returncode, 5, (wording, rd.stdout, rd.stderr))
+            self.assertIn("T-1", rd.stderr)
+            self.assertIn("tracker note", rd.stderr)
+
+        # Override with --not-duplicate-of stores the reason on the new row
+        ro = self.tracker("add", "--type", "bug", "bh-client-qa: production build fails without ADMIN_APP_URL",
+                          "--notes", "Staging cluster uses separate compose file for ADMIN_APP_URL",
+                          "--not-duplicate-of", "T-1", "separate staging compose pipeline")
+        self.assertEqual(ro.returncode, 0, ro.stderr)
+        self.assertIn("Not duplicate of T-1: separate staging compose pipeline", self.rows()["T-2"]["Notes"])
+
+        # Three pairs of different faults in the same file: all 6 accepted
+        pairs = [
+            ("Expired refresh token causes 500 in src/auth/session.py", 'Error: "TokenExpiredError: signature expired"',
+             "CSRF cookie missing SameSite attribute in src/auth/session.py", 'Error: "Cookie rejected without SameSite=Lax"'),
+            ("tracker claim hangs when git fetch prompts for password", "Files: routines/bin/tracker",
+             "tracker needs prints wrong timezone for Asked column", "Files: routines/bin/tracker"),
+            ("Duplicate invoice created on webhook retry in api/billing/webhooks.ts", 'Error: "duplicate key value violates unique constraint"',
+             "Refund webhook ignores partial amount in api/billing/webhooks.ts", 'Error: "invalid refund amount: NaN"'),
+        ]
+        for t1, n1, t2, n2 in pairs:
+            a = self.tracker("add", "--type", "bug", t1, "--notes", n1)
+            self.assertEqual(a.returncode, 0, (t1, a.stderr))
+            b = self.tracker("add", "--type", "bug", t2, "--notes", n2)
+            self.assertEqual(b.returncode, 0, (t2, b.stderr))
+
+        # Two different tasks sharing a symbol and a file in their notes (not their titles): both accepted
+        s1 = self.tracker("add", "--type", "feature", "Add rotation reminder for billing webhook",
+                          "--notes", "Files: api/billing/config.py; reads ADMIN_APP_URL")
+        self.assertEqual(s1.returncode, 0, s1.stderr)
+        s2 = self.tracker("add", "--type", "improvement", "Log startup latency in worker boot",
+                          "--notes", "Files: api/billing/config.py; reads ADMIN_APP_URL")
+        self.assertEqual(s2.returncode, 0, s2.stderr)
+
+    def test_211_10b_recent_closed_refused_old_closed_accepted_and_failure_classes_ok(self):
+        recent = ago(24 * 5)   # 5 days ago
+        old = ago(24 * 45)     # 45 days ago
+        self.put([
+            row("T-101", "Webhook signature check rejects valid HMAC", status="Done", Updated=recent,
+                Notes='Error: "hmac digest mismatch" in api/hooks.ts'),
+            row("T-102", "Legacy exporter drops UTF-8 BOM", status="Done", Updated=old,
+                Notes="Files: export/csv_writer.py"),
+        ], header=self.NOTES)
+        # closed within 30 days -> refused (exit 5)
+        r_recent = self.tracker("add", "--type", "bug", "Valid HMAC rejected by webhook signature check",
+                                "--notes", 'Seeing "hmac digest mismatch" in api/hooks.ts')
+        self.assertEqual(r_recent.returncode, 5, r_recent.stdout + r_recent.stderr)
+        self.assertIn("T-101", r_recent.stderr)
+        # closed > 30 days ago -> accepted
+        r_old = self.tracker("add", "--type", "bug", "Legacy exporter drops UTF-8 BOM",
+                             "--notes", "Files: export/csv_writer.py")
+        self.assertEqual(r_old.returncode, 0, r_old.stderr)
+        # failure-classes distinct classes both accepted
+        fc_notes = lambda cls: (f"Problem: run failure class '{cls}' repeated 2 times in 7 days; nothing fixes a repeat by itself.\n"
+                                f"Raw lines:\n  routines/bin/routine-sweep failed\n"
+                                f"Done when: the cause is fixed and the class does not appear for 7 days.\n"
+                                f"Source: failure-classes (T-93); each further repeat adds a note here.")
+        self.assertEqual(self.tracker("add", "--type", "bug", "Repeated run failure: guard-deny:alpha",
+                                      "--notes", fc_notes("guard-deny:alpha")).returncode, 0)
+        self.assertEqual(self.tracker("add", "--type", "bug", "Repeated run failure: guard-deny:beta",
+                                      "--notes", fc_notes("guard-deny:beta")).returncode, 0)
 
 
 if __name__ == "__main__":
