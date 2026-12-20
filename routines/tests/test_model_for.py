@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Tests for routines/bin/model-for and lib/routing.json. No network, no real models.
+Usage: python3 routines/tests/test_model_for.py"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent.parent
+MODEL_FOR = REPO / "routines" / "bin" / "model-for"
+ROUTING_JSON = REPO / "lib" / "routing.json"
+
+
+class ModelForTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name)
+
+    def run_mf(self, *args, env=None, script=None):
+        e = dict(os.environ)
+        e.pop("MODEL_FOR_ROUTING", None)
+        e.pop("AGENT_LIB_DIR", None)
+        if env:
+            e.update(env)
+        cmd = ["python3", str(script or MODEL_FOR), *args]
+        return subprocess.run(cmd, env=e, capture_output=True, text=True)
+
+    def pick(self, *args, env=None, script=None):
+        p = self.run_mf(*args, env=env, script=script)
+        self.assertEqual(p.returncode, 0, f"stderr={p.stderr!r} stdout={p.stdout!r}")
+        lines = p.stdout.splitlines()
+        self.assertEqual(len(lines), 1, f"expected one JSON line, got: {p.stdout!r}")
+        out = json.loads(lines[0])
+        self.assertTrue(out.pop("step"))  # every answer names its step
+        return out
+
+    def assert_exit2_plain(self, p):
+        self.assertEqual(p.returncode, 2, f"expected exit 2, got {p.returncode}: out={p.stdout!r} err={p.stderr!r}")
+        self.assertEqual(p.stdout, "", f"expected empty stdout on exit 2, got {p.stdout!r}")
+        err_lines = [l for l in p.stderr.splitlines() if l.strip()]
+        self.assertEqual(len(err_lines), 1, f"expected one plain stderr line, got {p.stderr!r}")
+
+    def test_fixed_opus_steps(self):
+        for step in ("plan", "doc", "architecture", "debug", "daily-review"):
+            with self.subTest(step=step):
+                got = self.pick("--step", step, "--risk", "normal", "--size", "normal")
+                self.assertEqual(got, {"harness": "claude", "model": "opus", "effort": "high", "next": None})
+
+    def test_screens_and_sort_steps(self):
+        self.assertEqual(
+            self.pick("--step", "screens", "--risk", "small", "--size", "small"),
+            {"harness": "claude", "model": "sonnet", "effort": "medium", "next": None},
+        )
+        self.assertEqual(
+            self.pick("--step", "sort", "--risk", "small", "--size", "small"),
+            {"harness": "agy", "model": "gemini-helium-low", "effort": None, "next": None},
+        )
+
+    def test_build_small_and_normal_chain(self):
+        for size in ("small", "normal"):
+            for risk in ("small", "normal"):
+                with self.subTest(risk=risk, size=size):
+                    base = ("--step", "build", "--risk", risk, "--size", size)
+                    self.assertEqual(
+                        self.pick(*base),
+                        {"harness": "agy", "model": "gemini-helium-high", "effort": None, "next": "gemini-4-neon-high"},
+                    )
+                    self.assertEqual(
+                        self.pick(*base, "--after", "gemini-helium-high"),
+                        {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "sonnet"},
+                    )
+                    self.assertEqual(
+                        self.pick(*base, "--after", "gemini-4-neon-high"),
+                        {"harness": "claude", "model": "sonnet", "effort": "medium", "next": "doc"},
+                    )
+                    self.assertEqual(
+                        self.pick(*base, "--after", "sonnet"),
+                        {"harness": "claude", "model": "opus", "effort": "high", "next": None},
+                    )
+                    self.assert_exit2_plain(self.run_mf(*base, "--after", "opus"))
+
+    def test_build_large_chain(self):
+        base = ("--step", "build", "--risk", "normal", "--size", "large")
+        self.assertEqual(
+            self.pick(*base),
+            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "sonnet"},
+        )
+        self.assertEqual(
+            self.pick(*base, "--after", "gemini-4-neon-high"),
+            {"harness": "claude", "model": "sonnet", "effort": "medium", "next": "doc"},
+        )
+        self.assertEqual(
+            self.pick(*base, "--after", "sonnet"),
+            {"harness": "claude", "model": "opus", "effort": "high", "next": None},
+        )
+        self.assert_exit2_plain(self.run_mf(*base, "--after", "gemini-helium-high"))
+
+    def test_build_risky_any_size(self):
+        for size in ("small", "normal", "large"):
+            with self.subTest(size=size):
+                base = ("--step", "build", "--risk", "risky", "--size", size)
+                self.assertEqual(
+                    self.pick(*base),
+                    {"harness": "claude", "model": "sonnet", "effort": "medium", "next": "doc", "review": "opus"},
+                )
+                self.assertEqual(
+                    self.pick(*base, "--after", "sonnet"),
+                    {"harness": "claude", "model": "opus", "effort": "high", "next": None, "review": "opus"},
+                )
+
+    def test_risky_paths_escalate_risk(self):
+        risky_samples = [
+            "src/money/ledger.py",
+            "app/billing/invoice.ts",
+            "services/payment_gateway.go",
+            "web/pages/login.tsx",
+            "api/auth/jwt.py",
+            "lib/session_store.rb",
+            "db/schema.prisma",
+            "db/migrations/004_init.sql",
+            "core/tenant_scope.py",
+            "scripts/deploy.sh",
+            "hooks/token-guard.py",
+            ".git/hooks/pre-commit",
+            "examples/agent.sudoers",
+            "config/secrets.yaml",
+        ]
+        for path in risky_samples:
+            with self.subTest(path=path):
+                got_build = self.pick("--step", "build", "--risk", "small", "--size", "small", "--paths", "README.md", path)
+                self.assertEqual(got_build["model"], "sonnet")
+                self.assertEqual(got_build["review"], "opus")
+                got_rev = self.pick("--step", "review", "--risk", "small", "--size", "small", "--paths", path)
+                self.assertEqual(got_rev, {"harness": "claude", "model": "opus", "effort": "high", "next": None})
+
+        # Non-risky path does not escalate; explicit --risk risky still wins over safe path
+        safe = self.pick("--step", "build", "--risk", "small", "--size", "small", "--paths", "README.md", "docs/guide.md")
+        self.assertEqual(safe["model"], "gemini-helium-high")
+        still_risky = self.pick("--step", "build", "--risk", "risky", "--size", "small", "--paths", "README.md")
+        self.assertEqual(still_risky["model"], "sonnet")
+        self.assertEqual(still_risky["review"], "opus")
+
+    def test_review_step_and_never_same_as_builder(self):
+        # Normal review defaults to Neon, fallback Hydrogen
+        self.assertEqual(
+            self.pick("--step", "review", "--risk", "normal", "--size", "normal"),
+            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "gemini-4-hydrogen-high"},
+        )
+        # Built by Helium -> Neon reviews
+        self.assertEqual(
+            self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "gemini-helium-high"),
+            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "gemini-4-hydrogen-high"},
+        )
+        # Built by any Neon model -> Hydrogen reviews
+        for neon in ("gemini-4-neon-high", "gemini-4-neon-medium", "agy/gemini-4-neon-high"):
+            with self.subTest(built_by=neon):
+                self.assertEqual(
+                    self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", neon),
+                    {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": None},
+                )
+        # Built by Hydrogen -> Neon reviews, next is null (never Hydrogen)
+        self.assertEqual(
+            self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "gemini-4-hydrogen-high"),
+            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": None},
+        )
+        # Risky review -> opus
+        self.assertEqual(
+            self.pick("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "sonnet"),
+            {"harness": "claude", "model": "opus", "effort": "high", "next": None},
+        )
+        # Risky review when built by opus -> never returns opus
+        alt = self.pick("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "opus")
+        self.assertNotEqual(alt["model"], "opus")
+        self.assertEqual(alt["model"], "gemini-4-neon-high")
+        # Review --after fallback
+        self.assertEqual(
+            self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--after", "gemini-4-neon-high"),
+            {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": None},
+        )
+
+    def test_unknown_inputs_exit_2_plain_line(self):
+        bad_cases = [
+            ("--step", "bogus", "--risk", "normal", "--size", "normal"),
+            ("--step", "build", "--risk", "extreme", "--size", "normal"),
+            ("--step", "build", "--risk", "normal", "--size", "huge"),
+            ("--step", "build", "--risk", "normal", "--size", "normal", "--after", "no-such-model"),
+            ("--step", "plan", "--risk", "normal", "--size", "normal", "--after", "opus"),
+            ("--step", "build"),
+        ]
+        for args in bad_cases:
+            with self.subTest(args=args):
+                self.assert_exit2_plain(self.run_mf(*args))
+
+    def test_broken_routing_json_exits_2_never_defaults(self):
+        missing = self.t / "does-not-exist.json"
+        self.assert_exit2_plain(
+            self.run_mf("--step", "plan", "--risk", "normal", "--size", "normal", env={"MODEL_FOR_ROUTING": str(missing)})
+        )
+        bad_json = self.t / "bad.json"
+        bad_json.write_text("{not valid json")
+        self.assert_exit2_plain(
+            self.run_mf("--step", "plan", "--risk", "normal", "--size", "normal", env={"MODEL_FOR_ROUTING": str(bad_json)})
+        )
+        bad_schema = self.t / "bad_schema.json"
+        bad_schema.write_text(json.dumps({"models": {}, "steps": {}}))
+        self.assert_exit2_plain(
+            self.run_mf("--step", "plan", "--risk", "normal", "--size", "normal", env={"MODEL_FOR_ROUTING": str(bad_schema)})
+        )
+        bad_regex = self.t / "bad_regex.json"
+        data = json.loads(ROUTING_JSON.read_text())
+        data["risky_paths"] = ["[unclosed"]
+        bad_regex.write_text(json.dumps(data))
+        self.assert_exit2_plain(
+            self.run_mf("--step", "plan", "--risk", "normal", "--size", "normal", env={"MODEL_FOR_ROUTING": str(bad_regex)})
+        )
+
+    def test_one_line_model_change_in_routing_json(self):
+        raw = ROUTING_JSON.read_text()
+        self.assertEqual(raw.count('"gemini-helium-high"'), 1, "each model id should appear once in routing.json")
+        changed = self.t / "routing.json"
+        changed.write_text(raw.replace('"gemini-helium-high"', '"gemini-helium-v2-high"'))
+        got = self.pick("--step", "build", "--risk", "small", "--size", "small", env={"MODEL_FOR_ROUTING": str(changed)})
+        self.assertEqual(got["model"], "gemini-helium-v2-high")
+
+    def test_finds_lib_when_installed(self):
+        bin_dir = self.t / "usr" / "local" / "bin"
+        lib_dir = self.t / "usr" / "local" / "lib" / "claude-routines"
+        bin_dir.mkdir(parents=True)
+        lib_dir.mkdir(parents=True)
+        installed_bin = bin_dir / "model-for"
+        shutil.copy2(MODEL_FOR, installed_bin)
+        shutil.copy2(ROUTING_JSON, lib_dir / "routing.json")
+        got = self.pick("--step", "sort", "--risk", "small", "--size", "small", script=installed_bin)
+        self.assertEqual(got, {"harness": "agy", "model": "gemini-helium-low", "effort": None, "next": None})
+
+
+if __name__ == "__main__":
+    unittest.main()

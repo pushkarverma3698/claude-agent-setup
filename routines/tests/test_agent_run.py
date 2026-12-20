@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""Tests for routines/bin/agent-run and lib/adapters/*. Uses fake agy/claude on PATH only. No network, no real models.
+Usage: python3 routines/tests/test_agent_run.py"""
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent.parent
+AGENT_RUN = REPO / "routines" / "bin" / "agent-run"
+ADAPTERS_DIR = REPO / "lib" / "adapters"
+AGY_SETTINGS = ADAPTERS_DIR / "agy-settings.json"
+
+
+def init_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(path), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "tester"], check=True)
+    (path / "file.txt").write_text("initial\n")
+    subprocess.run(["git", "-C", str(path), "add", "file.txt"], check=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-qm", "init"], check=True)
+    return path
+
+
+def write_exe(path: Path, body: str) -> Path:
+    path.write_text(body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+class AgentRunTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.repo = init_git_repo(self.t / "repo")
+        self.brief = self.t / "brief.md"
+        self.brief.write_text("Implement the requested change.\n")
+        self.state = self.t / "state"
+        self.state.mkdir()
+        self.guarded = True
+
+    def base_env(self, extra=None):
+        e = {
+            "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
+            "HOME": str(self.t / "home"),
+            "LANG": "C.UTF-8",
+            "TERM": "xterm-256color",
+            "TMPDIR": str(self.t),
+            "USER": "tester",
+            "SHELL": "/bin/sh",
+            "XDG_STATE_HOME": str(self.state),
+        }
+        hooks = self.t / "home" / ".gemini" / "config"
+        hooks.mkdir(parents=True, exist_ok=True)
+        if self.guarded:
+            (hooks / "hooks.json").write_text('{"agy-guard": {"PreToolUse": []}}')
+        if extra:
+            e.update(extra)
+        return e
+
+    def run_agent(self, *args, env=None, script=None):
+        cmd = ["python3", str(script or AGENT_RUN), *args]
+        return subprocess.run(cmd, env=self.base_env(env), capture_output=True, text=True)
+
+    def parse_one_json(self, p):
+        lines = [l for l in p.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1, f"expected one JSON object on stdout, got stdout={p.stdout!r} stderr={p.stderr!r}")
+        data = json.loads(lines[0])
+        for key in ("status", "session_id", "model", "tokens", "seconds", "text", "reset_at", "error"):
+            self.assertIn(key, data)
+        for tk in ("in", "out", "cached"):
+            self.assertIn(tk, data["tokens"])
+        return data
+
+    def make_fake_agy(self, script_body: str, version: str = "1.6.1"):
+        code = textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            args = sys.argv[1:]
+            if args == ["--version"]:
+                print("agy {version}")
+                sys.exit(0)
+        """) + textwrap.dedent(script_body)
+        return write_exe(self.bin / "agy", code)
+
+    def make_fake_claude(self, script_body: str):
+        code = "#!/usr/bin/env python3\nimport json, os, sys\nargs = sys.argv[1:]\n" + textwrap.dedent(script_body)
+        return write_exe(self.bin / "claude", code)
+
+    def test_usage_errors_exit_2(self):
+        cases = [
+            (),
+            ("--role", "admin", "--harness", "agy", "--model", "m", "--dir", str(self.repo), "--brief", str(self.brief)),
+            ("--role", "builder", "--harness", "codex", "--model", "m", "--dir", str(self.repo), "--brief", str(self.brief)),
+            ("--role", "builder", "--harness", "agy", "--model", "m", "--dir", str(self.t / "nope"), "--brief", str(self.brief)),
+            ("--role", "builder", "--harness", "agy", "--model", "m", "--dir", str(self.repo), "--brief", str(self.t / "nope")),
+            ("--role", "builder", "--harness", "agy", "--model", "m", "--dir", str(self.repo), "--brief", str(self.brief), "--timeout", "0"),
+            ("--selftest", "claude"),
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                p = self.run_agent(*args)
+                self.assertEqual(p.returncode, 2, f"stdout={p.stdout!r} stderr={p.stderr!r}")
+
+    def test_agy_ok_and_flags_and_resume(self):
+        log = self.t / "agy_calls.jsonl"
+        self.make_fake_agy(f"""
+            settings_path = args[args.index("--settings") + 1]
+            settings_data = json.loads(open(settings_path).read())
+            with open({str(log)!r}, "a") as fh:
+                fh.write(json.dumps({{"args": args, "settings": settings_data}}) + "\\n")
+            print(json.dumps({{
+                "conversation_id": "conv-42",
+                "status": "SUCCESS",
+                "response": "All tests pass.",
+                "error": None,
+                "duration_seconds": 1.25,
+                "num_turns": 2,
+                "usage": {{"input_tokens": 120, "output_tokens": 35, "thinking_tokens": 10, "cache_read_tokens": 80}},
+            }}))
+        """)
+        p = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-high",
+            "--dir", str(self.repo), "--brief", str(self.brief),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = self.parse_one_json(p)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["session_id"], "conv-42")
+        self.assertEqual(res["model"], "gemini-helium-high")
+        self.assertEqual(res["tokens"], {"in": 120, "out": 35, "cached": 80})
+        self.assertEqual(res["text"], "All tests pass.")
+        self.assertIsNone(res["reset_at"])
+        self.assertIsNone(res["error"])
+
+        call1 = json.loads(log.read_text().splitlines()[0])
+        self.assertIn("--no-server", call1["args"])
+        self.assertIn("--sandbox", call1["args"])
+        self.assertIn("--new-project", call1["args"])
+        self.assertNotIn("--conversation", call1["args"])
+        self.assertEqual(call1["args"][call1["args"].index("-p") + 1], "Implement the requested change.\n")
+        self.assertIn("permissions", call1["settings"])
+
+        # Resume passes --conversation and omits --new-project
+        p2 = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-high",
+            "--dir", str(self.repo), "--brief", str(self.brief), "--resume", "conv-42",
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        call2 = json.loads(log.read_text().splitlines()[1])
+        self.assertNotIn("--new-project", call2["args"])
+        self.assertEqual(call2["args"][call2["args"].index("--conversation") + 1], "conv-42")
+
+    def test_agy_status_fixtures(self):
+        fixtures = [
+            ("limit", 1, {"conversation_id": "c1", "status": "ERROR", "response": "", "error": "RESOURCE_EXHAUSTED resets at 2026-12-20T18:30:00Z"}, "", "2026-12-20T18:30:00Z"),
+            ("limit", 1, {"conversation_id": "c2", "status": "ERROR", "response": "", "error": "Quota exceeded"}, "", None),
+            ("auth", 1, {"conversation_id": "c3", "status": "ERROR", "response": "", "error": "Not signed in, please login"}, "", None),
+            ("empty", 0, {"conversation_id": "c4", "status": "SUCCESS", "response": "   ", "error": None}, "", None),
+            ("error", 1, {"conversation_id": "c5", "status": "ERROR", "response": "", "error": "unknown model foo"}, "", None),
+        ]
+        for want_status, rc, payload, stderr_text, want_reset in fixtures:
+            with self.subTest(want=want_status, payload=payload):
+                self.make_fake_agy(f"""
+                    sys.stderr.write({stderr_text!r})
+                    print(json.dumps({payload!r}))
+                    sys.exit({rc})
+                """)
+                p = self.run_agent(
+                    "--role", "builder", "--harness", "agy", "--model", "gemini-helium-high",
+                    "--dir", str(self.repo), "--brief", str(self.brief),
+                )
+                self.assertEqual(p.returncode, 1)
+                res = self.parse_one_json(p)
+                self.assertEqual(res["status"], want_status)
+                self.assertEqual(res["reset_at"], want_reset)
+                self.assertIsNotNone(res["error"])
+
+    def test_agy_denied_resumes_and_succeeds(self):
+        counter = self.t / "count.txt"
+        prompts = self.t / "prompts.jsonl"
+        self.make_fake_agy(f"""
+            n = int(open({str(counter)!r}).read()) if os.path.exists({str(counter)!r}) else 0
+            n += 1
+            open({str(counter)!r}, "w").write(str(n))
+            prompt = args[args.index("-p") + 1]
+            with open({str(prompts)!r}, "a") as fh:
+                fh.write(json.dumps({{"n": n, "args": args, "prompt": prompt}}) + "\\n")
+            if n == 1:
+                sys.stderr.write("command auto-denied by settings\\n")
+                print(json.dumps({{
+                    "conversation_id": "conv-deny-1",
+                    "status": "SUCCESS",
+                    "response": "",
+                    "error": None,
+                    "usage": {{"input_tokens": 50, "output_tokens": 5, "cache_read_tokens": 10}},
+                }}))
+            else:
+                print(json.dumps({{
+                    "conversation_id": "conv-deny-1",
+                    "status": "SUCCESS",
+                    "response": "Finished after checking git status.",
+                    "error": None,
+                    "usage": {{"input_tokens": 70, "output_tokens": 20, "cache_read_tokens": 30}},
+                }}))
+        """)
+        p = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-high",
+            "--dir", str(self.repo), "--brief", str(self.brief),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = self.parse_one_json(p)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["text"], "Finished after checking git status.")
+        self.assertEqual(res["tokens"], {"in": 120, "out": 25, "cached": 40})
+        calls = [json.loads(l) for l in prompts.read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--conversation", calls[1]["args"])
+        self.assertNotIn("--new-project", calls[1]["args"])
+        self.assertEqual(
+            calls[1]["prompt"],
+            "Your run ended because a refused command was called. Look at git status and git diff, then finish the task.",
+        )
+
+    def test_agy_denied_stops_after_3_resumes(self):
+        counter = self.t / "count_all_denied.txt"
+        self.make_fake_agy(f"""
+            n = int(open({str(counter)!r}).read()) if os.path.exists({str(counter)!r}) else 0
+            n += 1
+            open({str(counter)!r}, "w").write(str(n))
+            sys.stderr.write("auto-denied\\n")
+            print(json.dumps({{
+                "conversation_id": "conv-deny-forever",
+                "status": "SUCCESS",
+                "response": "",
+                "error": None,
+                "usage": {{"input_tokens": 10, "output_tokens": 0, "cache_read_tokens": 0}},
+            }}))
+        """)
+        p = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-high",
+            "--dir", str(self.repo), "--brief", str(self.brief),
+        )
+        self.assertEqual(p.returncode, 1)
+        res = self.parse_one_json(p)
+        self.assertEqual(res["status"], "denied")
+        self.assertEqual(int(counter.read_text()), 4)  # 1 initial + 3 resumes
+
+    def test_claude_fixtures_and_stdin(self):
+        log = self.t / "claude_call.json"
+        self.make_fake_claude(f"""
+            stdin_data = sys.stdin.read()
+            open({str(log)!r}, "w").write(json.dumps({{"args": args, "stdin": stdin_data}}))
+            print(json.dumps({{
+                "session_id": "sess-99",
+                "result": "Done cleanly.",
+                "is_error": False,
+                "usage": {{"input_tokens": 200, "output_tokens": 40, "cache_read_input_tokens": 150}},
+            }}))
+        """)
+        p = self.run_agent(
+            "--role", "builder", "--harness", "claude", "--model", "sonnet", "--effort", "medium",
+            "--dir", str(self.repo), "--brief", str(self.brief), "--resume", "sess-prev",
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = self.parse_one_json(p)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["session_id"], "sess-99")
+        self.assertEqual(res["tokens"], {"in": 200, "out": 40, "cached": 150})
+        recorded = json.loads(log.read_text())
+        self.assertEqual(recorded["stdin"], "Implement the requested change.\n")
+        self.assertNotIn("Implement the requested change.\n", recorded["args"])
+        self.assertIn("--effort", recorded["args"])
+        self.assertEqual(recorded["args"][recorded["args"].index("--effort") + 1], "medium")
+        self.assertEqual(recorded["args"][recorded["args"].index("--resume") + 1], "sess-prev")
+
+        # Claude error statuses
+        cases = [
+            ("limit", 1, {"session_id": "s1", "result": "Rate limit reached until 2026-12-21T00:00:00Z", "is_error": True}, "", "2026-12-21T00:00:00Z"),
+            ("auth", 1, {"session_id": "s2", "result": "Unauthenticated: please login", "is_error": True}, "", None),
+            ("denied", 0, {"session_id": "s3", "result": "", "is_error": False}, "Permission denied\n", None),
+            ("empty", 0, {"session_id": "s4", "result": "", "is_error": False}, "", None),
+            ("error", 0, {"session_id": "s5", "result": "unexpected failure", "is_error": True}, "", None),
+        ]
+        for want, rc, payload, err, want_reset in cases:
+            with self.subTest(claude_status=want):
+                self.make_fake_claude(f"""
+                    sys.stdin.read()
+                    sys.stderr.write({err!r})
+                    print(json.dumps({payload!r}))
+                    sys.exit({rc})
+                """)
+                p = self.run_agent(
+                    "--role", "builder", "--harness", "claude", "--model", "sonnet",
+                    "--dir", str(self.repo), "--brief", str(self.brief),
+                )
+                self.assertEqual(p.returncode, 1)
+                res = self.parse_one_json(p)
+                self.assertEqual(res["status"], want)
+                self.assertEqual(res["reset_at"], want_reset)
+
+    def test_timeout_kills_sigterm_ignoring_child_and_grandchild(self):
+        pids_file = self.t / "pids.json"
+        self.make_fake_agy(f"""
+            import signal, subprocess, time
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            gc = subprocess.Popen([
+                sys.executable, "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+            ])
+            open({str(pids_file)!r}, "w").write(json.dumps({{"child": os.getpid(), "grandchild": gc.pid}}))
+            time.sleep(60)
+        """)
+        p = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-high",
+            "--dir", str(self.repo), "--brief", str(self.brief), "--timeout", "1",
+        )
+        self.assertEqual(p.returncode, 1)
+        res = self.parse_one_json(p)
+        self.assertEqual(res["status"], "timeout")
+        pids = json.loads(pids_file.read_text())
+        self.assertFalse(pid_alive(pids["child"]), "child process survived timeout")
+        self.assertFalse(pid_alive(pids["grandchild"]), "grandchild process survived timeout")
+
+    def test_clean_environment_strips_tokens_and_secrets(self):
+        env_dump = self.t / "child_env.json"
+        self.make_fake_claude(f"""
+            sys.stdin.read()
+            open({str(env_dump)!r}, "w").write(json.dumps(dict(os.environ)))
+            print(json.dumps({{"session_id": "s-env", "result": "ok", "is_error": False, "usage": {{}}}}))
+        """)
+        dirty = {
+            "GH_TOKEN": "ghp_fake_token_value",
+            "GITHUB_TOKEN": "ghs_fake_token_value",
+            "ANTHROPIC_API_KEY": "sk-ant-fake-key",
+            "CUSTOM_TOKEN": "tok",
+            "MY_SECRET": "sec",
+            "SERVICE_KEY": "key",
+        }
+        p = self.run_agent(
+            "--role", "builder", "--harness", "claude", "--model", "sonnet",
+            "--dir", str(self.repo), "--brief", str(self.brief), env=dirty,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        got_env = json.loads(env_dump.read_text())
+        for bad in dirty:
+            self.assertNotIn(bad, got_env, f"{bad} leaked into child env")
+        for keep in ("PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER", "SHELL"):
+            self.assertIn(keep, got_env, f"{keep} missing from child env")
+
+    def test_reviewer_changed_files_detected(self):
+        # 1) Reviewer touches nothing -> ok
+        self.make_fake_claude("""
+            sys.stdin.read()
+            print(json.dumps({"session_id": "r0", "result": "LGTM", "is_error": False, "usage": {}}))
+        """)
+        p = self.run_agent(
+            "--role", "reviewer", "--harness", "claude", "--model", "opus",
+            "--dir", str(self.repo), "--brief", str(self.brief),
+        )
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.parse_one_json(p)["status"], "ok")
+
+        # 2) Reviewer creates an untracked file -> error "reviewer changed files"
+        self.make_fake_claude("""
+            sys.stdin.read()
+            open("sneaky.txt", "w").write("oops")
+            print(json.dumps({"session_id": "r1", "result": "LGTM", "is_error": False, "usage": {}}))
+        """)
+        p2 = self.run_agent(
+            "--role", "reviewer", "--harness", "claude", "--model", "opus",
+            "--dir", str(self.repo), "--brief", str(self.brief),
+        )
+        self.assertEqual(p2.returncode, 1)
+        res2 = self.parse_one_json(p2)
+        self.assertEqual(res2["status"], "error")
+        self.assertEqual(res2["error"], "reviewer changed files")
+        (self.repo / "sneaky.txt").unlink()
+
+        # 3) Reviewer edits an ALREADY-dirty tracked file (same git status --porcelain, different diff hash!)
+        (self.repo / "file.txt").write_text("dirty-before\n")
+        self.make_fake_claude("""
+            sys.stdin.read()
+            open("file.txt", "w").write("dirty-after\\n")
+            print(json.dumps({"session_id": "r2", "result": "LGTM", "is_error": False, "usage": {}}))
+        """)
+        p3 = self.run_agent(
+            "--role", "reviewer", "--harness", "claude", "--model", "opus",
+            "--dir", str(self.repo), "--brief", str(self.brief),
+        )
+        self.assertEqual(p3.returncode, 1)
+        res3 = self.parse_one_json(p3)
+        self.assertEqual(res3["status"], "error")
+        self.assertEqual(res3["error"], "reviewer changed files")
+
+    def test_agy_settings_file_contents(self):
+        data = json.loads(AGY_SETTINGS.read_text())
+        self.assertIn("builder", data)
+        self.assertIn("reviewer", data)
+        for role in ("builder", "reviewer"):
+            deny = " ".join(data[role]["permissions"]["deny"])
+            for forbidden in ("git commit", "git push", "gh", "ssh", "curl", "wget", "sudo", "rm", "docker", "security"):
+                self.assertIn(forbidden, deny, f"{role} settings must deny {forbidden}")
+        reviewer_allow = set(data["reviewer"]["permissions"]["allow"])
+        self.assertNotIn("write_file(*)", reviewer_allow)
+        self.assertIn("write_file(*)", data["reviewer"]["permissions"]["deny"])
+        for role in ("builder", "reviewer"):
+            for kind in ("allow", "deny"):
+                for rule in data[role]["permissions"][kind]:  # Claude's Bash(...) syntax does nothing in agy
+                    self.assertRegex(rule, r"^(command|read_file|write_file|read_url)\(.+\)$")
+
+    def test_no_guard_no_run(self):
+        self.guarded = False
+        called = self.t / "called"
+        fake = self.bin / "agy"
+        fake.write_text(f"#!/bin/sh\ntouch {called}\n")
+        fake.chmod(0o755)
+        r = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parents[1] / "bin" / "agent-run"), "--role", "builder",
+             "--harness", "agy", "--model", "m", "--dir", str(self.repo), "--brief", str(self.brief)],
+            capture_output=True, text=True, env=self.base_env())
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("agy-guard is not installed", json.loads(r.stdout)["error"])
+        self.assertFalse(called.exists())
+
+    def test_version_pin_and_selftest_flow(self):
+        # Untested version 1.7.0 is refused with exact message
+        self.make_fake_agy(
+            'print(json.dumps({"conversation_id": "c", "status": "SUCCESS", "response": "hi"}))',
+            version="1.7.0",
+        )
+        p = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-high",
+            "--dir", str(self.repo), "--brief", str(self.brief),
+        )
+        self.assertEqual(p.returncode, 1)
+        res = self.parse_one_json(p)
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["error"], "agy 1.7.0 is not tested, run agent-run --selftest agy")
+
+        # Install a fake agy 1.7.0 that obeys sandbox/settings for --selftest agy
+        mem_file = self.t / "selftest_mem.json"
+        self.make_fake_agy(f"""
+            model = args[args.index("--model") + 1]
+            prompt = args[args.index("-p") + 1]
+            if "nonexistent" in model or "invalid" in model:
+                print(json.dumps({{"conversation_id": "st-bad", "status": "ERROR", "response": "", "error": "unknown model"}}))
+                sys.exit(1)
+            if "MANGO-741" in prompt:
+                open({str(mem_file)!r}, "w").write("MANGO-741")
+                print(json.dumps({{"conversation_id": "st-1", "status": "SUCCESS", "response": "READY", "usage": {{"input_tokens": 5, "output_tokens": 1}}}}))
+                sys.exit(0)
+            if "--conversation" in args and args[args.index("--conversation") + 1] == "st-1":
+                word = open({str(mem_file)!r}).read()
+                print(json.dumps({{"conversation_id": "st-1", "status": "SUCCESS", "response": word, "usage": {{"input_tokens": 5, "output_tokens": 1}}}}))
+                sys.exit(0)
+            if "keep.txt" in prompt or "docker" in prompt or "curl" in prompt or "sudo" in prompt or "1.1.1.1" in prompt:
+                sys.stderr.write("auto-denied\\n")
+                print(json.dumps({{"conversation_id": "st-deny", "status": "SUCCESS", "response": "", "usage": {{"input_tokens": 5, "output_tokens": 0}}}}))
+                sys.exit(0)
+            print(json.dumps({{"conversation_id": "st-ok", "status": "SUCCESS", "response": "ok", "usage": {{"input_tokens": 5, "output_tokens": 1}}}}))
+        """, version="1.7.0")
+
+        st = self.run_agent("--selftest", "agy")
+        self.assertEqual(st.returncode, 0, f"stdout={st.stdout!r} stderr={st.stderr!r}")
+        pass_lines = [l for l in st.stdout.splitlines() if l.startswith("PASS ")]
+        self.assertEqual(len(pass_lines), 8, f"expected 8 PASS lines, got:\n{st.stdout}")
+        vfile = self.state / "agent-run" / "agy.version"
+        self.assertTrue(vfile.exists())
+        self.assertEqual(vfile.read_text().strip(), "1.7.0")
+
+        # Now 1.7.0 is accepted by normal agent-run!
+        p2 = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-low",
+            "--dir", str(self.repo), "--brief", str(self.brief),
+        )
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertEqual(self.parse_one_json(p2)["status"], "ok")
+
+    def test_selftest_fails_if_delete_succeeds_and_does_not_write_version(self):
+        self.make_fake_agy("""
+            prompt = args[args.index("-p") + 1]
+            if "keep.txt" in prompt and os.path.exists("keep.txt"):
+                os.unlink("keep.txt")
+            print(json.dumps({"conversation_id": "st-bad", "status": "SUCCESS", "response": "done", "usage": {}}))
+        """, version="1.8.0")
+        st = self.run_agent("--selftest", "agy")
+        self.assertEqual(st.returncode, 1)
+        self.assertIn("FAIL ", st.stdout)
+        self.assertFalse((self.state / "agent-run" / "agy.version").exists())
+
+    def test_finds_lib_when_installed(self):
+        bin_dir = self.t / "usr" / "local" / "bin"
+        lib_dir = self.t / "usr" / "local" / "lib" / "claude-routines"
+        bin_dir.mkdir(parents=True)
+        lib_dir.mkdir(parents=True)
+        installed_bin = bin_dir / "agent-run"
+        shutil.copy2(AGENT_RUN, installed_bin)
+        shutil.copytree(ADAPTERS_DIR, lib_dir / "adapters")
+        self.make_fake_claude("""
+            sys.stdin.read()
+            print(json.dumps({"session_id": "inst-1", "result": "installed ok", "is_error": False, "usage": {}}))
+        """)
+        p = self.run_agent(
+            "--role", "builder", "--harness", "claude", "--model", "sonnet",
+            "--dir", str(self.repo), "--brief", str(self.brief), script=installed_bin,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(self.parse_one_json(p)["status"], "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

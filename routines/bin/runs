@@ -76,7 +76,7 @@ LEDGER = Path(os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.json
 CGROUP = Path(os.environ.get("RUNS_CGROUP") or "/sys/fs/cgroup/claude.slice")
 PRICES = Path(os.environ.get("RUNS_PRICES") or next(
     (p for p in (Path(__file__).resolve().parent.parent.parent / "lib" / "prices.json",   # this clone
-                 Path("/usr/local/lib/claude-agent-setup/prices.json")) if p.is_file()), "/usr/local/lib/claude-agent-setup/prices.json"))
+                 Path("/usr/local/lib/claude-routines/prices.json")) if p.is_file()), "/usr/local/lib/claude-routines/prices.json"))
 STEPS = ("doc", "build", "gate", "review", "release")
 RISKS = ("small", "normal", "risky")
 SIZES = ("small", "normal", "large")

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""agent-run — one command to run any coding agent (agy or claude) with clean env, pgrp cleanup and JSON output.
+
+  agent-run --role builder|reviewer --harness agy|claude --model M [--effort E]
+            --dir D --brief FILE [--resume ID] [--timeout S]
+  agent-run --selftest agy
+
+Prints exactly one JSON object on stdout:
+  {status, session_id, model, tokens: {in, out, cached}, seconds, text, reset_at, error}
+Exit codes: 0 only for status ok, 1 for all other statuses, 2 for wrong usage.
+Env (override/tests): AGENT_LIB_DIR, XDG_STATE_HOME.
+Written by setup-claude-routines on the founder's laptop; edit it there.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def usage_die(msg: str) -> None:
+    line = " ".join(str(msg).splitlines()).strip()
+    print(f"agent-run: {line}", file=sys.stderr)
+    sys.exit(2)
+
+
+class PlainArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        usage_die(message)
+
+
+def find_lib_dir() -> Path:
+    candidates = []
+    env_lib = os.environ.get("AGENT_LIB_DIR")
+    if env_lib:
+        candidates.append(Path(env_lib))
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3:
+        candidates.append(here.parents[2] / "lib")
+    if len(here.parents) >= 2:
+        candidates.append(here.parents[1] / "lib" / "claude-routines")
+    candidates.append(Path("/usr/local/lib/claude-routines"))
+    for p in candidates:
+        if (p / "adapters" / "__init__.py").is_file():
+            return p
+    usage_die(f"cannot find lib/adapters (checked: {', '.join(str(c) for c in candidates)})")
+    return candidates[0]
+
+
+def worktree_snapshot(work_dir: Path):
+    """Return (git status --porcelain, sha256 of unstaged+staged diff), or None if not a git repo."""
+    st = subprocess.run(
+        ["git", "-C", str(work_dir), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+    )
+    if st.returncode != 0:
+        return None
+    d1 = subprocess.run(["git", "-C", str(work_dir), "diff"], capture_output=True)
+    d2 = subprocess.run(["git", "-C", str(work_dir), "diff", "--cached"], capture_output=True)
+    h = hashlib.sha256()
+    h.update(d1.stdout)
+    h.update(b"\0")
+    h.update(d2.stdout)
+    return (st.stdout, h.hexdigest())
+
+
+def main() -> None:
+    p = PlainArgumentParser(prog="agent-run", add_help=True)
+    p.add_argument("--selftest", default=None)
+    p.add_argument("--role", default=None)
+    p.add_argument("--harness", default=None)
+    p.add_argument("--model", default=None)
+    p.add_argument("--effort", default=None)
+    p.add_argument("--dir", dest="work_dir", default=None)
+    p.add_argument("--brief", default=None)
+    p.add_argument("--resume", default=None)
+    p.add_argument("--timeout", default=None)
+    args = p.parse_args()
+
+    lib_dir = find_lib_dir()
+    if str(lib_dir) not in sys.path:
+        sys.path.insert(0, str(lib_dir))
+
+    from adapters import agy as agy_adapter
+    from adapters import claude as claude_adapter
+
+    if args.selftest is not None:
+        if args.selftest != "agy":
+            usage_die(f"unknown --selftest harness {args.selftest!r} (expected: agy)")
+        timeout_val = 60.0
+        if args.timeout is not None:
+            try:
+                timeout_val = float(args.timeout)
+            except ValueError:
+                usage_die(f"invalid --timeout {args.timeout!r}")
+            if timeout_val <= 0:
+                usage_die("--timeout must be > 0")
+        sys.exit(agy_adapter.selftest(timeout=timeout_val))
+
+    if args.role not in ("builder", "reviewer"):
+        usage_die(f"--role must be builder or reviewer (got {args.role!r})")
+    if args.harness not in ("agy", "claude"):
+        usage_die(f"--harness must be agy or claude (got {args.harness!r})")
+    if not args.model or not args.model.strip():
+        usage_die("--model is required")
+    if not args.work_dir:
+        usage_die("--dir is required")
+    if not args.brief:
+        usage_die("--brief is required")
+
+    work_dir = Path(args.work_dir)
+    if not work_dir.is_dir():
+        usage_die(f"--dir is not a directory: {work_dir}")
+
+    brief_path = Path(args.brief)
+    if not brief_path.is_file():
+        usage_die(f"--brief is not a readable file: {brief_path}")
+    try:
+        brief_text = brief_path.read_text(encoding="utf-8")
+    except OSError as e:
+        usage_die(f"cannot read --brief {brief_path}: {e}")
+
+    timeout_val = None
+    if args.timeout is not None:
+        try:
+            timeout_val = float(args.timeout)
+        except ValueError:
+            usage_die(f"invalid --timeout {args.timeout!r}")
+        if timeout_val <= 0:
+            usage_die("--timeout must be > 0")
+
+    before_snap = worktree_snapshot(work_dir) if args.role == "reviewer" else None
+
+    if args.harness == "agy":
+        result = agy_adapter.run(
+            args.role,
+            args.model,
+            args.effort,
+            work_dir,
+            brief_text,
+            resume=args.resume,
+            timeout=timeout_val,
+        )
+    else:
+        result = claude_adapter.run(
+            args.role,
+            args.model,
+            args.effort,
+            work_dir,
+            brief_text,
+            resume=args.resume,
+            timeout=timeout_val,
+        )
+
+    if args.role == "reviewer":
+        after_snap = worktree_snapshot(work_dir)
+        if before_snap != after_snap:
+            result["status"] = "error"
+            result["error"] = "reviewer changed files"
+
+    print(json.dumps(result, ensure_ascii=False))
+    sys.exit(0 if result["status"] == "ok" else 1)
+
+
+if __name__ == "__main__":
+    main()

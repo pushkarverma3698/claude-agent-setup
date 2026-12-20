@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""model-for --step S --risk R --size Z [--paths F...] [--after MODEL] [--built-by MODEL]
+
+Picks the harness, model, effort and next fallback for one workflow step from lib/routing.json.
+Prints one JSON line {harness, model, effort, next} (plus any step extra fields, e.g. review).
+Exits 2 with one plain stderr line on unknown input or broken routing.json; never returns a default.
+Env (override/tests): MODEL_FOR_ROUTING, AGENT_LIB_DIR.
+Written by setup-claude-routines on the founder's laptop; edit it there.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+
+def die(msg: str) -> None:
+    line = " ".join(str(msg).splitlines()).strip()
+    print(f"model-for: {line}", file=sys.stderr)
+    sys.exit(2)
+
+
+class PlainArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        die(message)
+
+
+def find_routing_path() -> Path:
+    explicit = os.environ.get("MODEL_FOR_ROUTING")
+    if explicit:
+        return Path(explicit)
+    candidates = []
+    env_lib = os.environ.get("AGENT_LIB_DIR")
+    if env_lib:
+        candidates.append(Path(env_lib) / "routing.json")
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3:
+        candidates.append(here.parents[2] / "lib" / "routing.json")
+    if len(here.parents) >= 2:
+        candidates.append(here.parents[1] / "lib" / "claude-routines" / "routing.json")
+    candidates.append(Path("/usr/local/lib/claude-routines/routing.json"))
+    for p in candidates:
+        if p.is_file():
+            return p
+    return candidates[0]
+
+
+def validate_chain(chain, models, steps, label):
+    if not isinstance(chain, list) or not chain:
+        die(f"broken routing.json: {label} chain must be a non-empty list")
+    for item in chain:
+        if not isinstance(item, str) or not item:
+            die(f"broken routing.json: bad entry in {label} chain")
+        if item.startswith("step:"):
+            target = item[5:]
+            if target not in steps:
+                die(f"broken routing.json: {label} references unknown step {target!r}")
+        elif item not in models:
+            die(f"broken routing.json: {label} references unknown model key {item!r}")
+
+
+def load_routing() -> tuple[dict, list[re.Pattern]]:
+    path = find_routing_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as e:
+        die(f"cannot read routing.json ({path}): {e}")
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        die(f"broken routing.json ({path}): {e}")
+    if not isinstance(data, dict):
+        die("broken routing.json: top level must be an object")
+
+    for key in ("risks", "sizes", "risky_paths"):
+        val = data.get(key)
+        if not isinstance(val, list) or not val or not all(isinstance(x, str) and x for x in val):
+            die(f"broken routing.json: {key} must be a non-empty string list")
+
+    patterns = []
+    for pat in data["risky_paths"]:
+        try:
+            patterns.append(re.compile(pat, re.IGNORECASE))
+        except re.error as e:
+            die(f"broken routing.json: bad risky_paths regex {pat!r}: {e}")
+
+    models = data.get("models")
+    if not isinstance(models, dict) or not models:
+        die("broken routing.json: models must be a non-empty object")
+    for key, spec in models.items():
+        if not isinstance(spec, dict):
+            die(f"broken routing.json: model {key!r} must be an object")
+        if not isinstance(spec.get("harness"), str) or not spec["harness"]:
+            die(f"broken routing.json: model {key!r} missing harness")
+        if not isinstance(spec.get("model"), str) or not spec["model"]:
+            die(f"broken routing.json: model {key!r} missing model")
+        if "effort" not in spec or (spec["effort"] is not None and not isinstance(spec["effort"], str)):
+            die(f"broken routing.json: model {key!r} has invalid effort")
+
+    steps = data.get("steps")
+    if not isinstance(steps, dict) or not steps:
+        die("broken routing.json: steps must be a non-empty object")
+    for name, cfg in steps.items():
+        if not isinstance(cfg, dict):
+            die(f"broken routing.json: step {name!r} must be an object")
+        if "chain" in cfg:
+            validate_chain(cfg["chain"], models, steps, f"step {name}")
+        for bucket in ("by_risk", "by_size"):
+            sub = cfg.get(bucket)
+            if sub is not None:
+                if not isinstance(sub, dict):
+                    die(f"broken routing.json: step {name!r} {bucket} must be an object")
+                for k, v in sub.items():
+                    if not isinstance(v, dict):
+                        die(f"broken routing.json: step {name!r} {bucket}.{k} must be an object")
+                    validate_chain(v.get("chain"), models, steps, f"step {name}.{bucket}.{k}")
+                    if "fallback_if_excluded" in v:
+                        validate_chain(v["fallback_if_excluded"], models, steps, f"step {name}.{bucket}.{k}.fallback")
+
+    return data, patterns
+
+
+def normalize_model(name: str) -> str:
+    s = name.strip().lower()
+    if "@" in s:
+        s = s.split("@", 1)[0]
+    if "/" in s:
+        s = s.split("/", 1)[1]
+    return s
+
+
+def matches_built_by(built_by: str, spec: dict) -> bool:
+    norm = normalize_model(built_by)
+    if not norm:
+        return False
+    if norm == spec["model"].lower():
+        return True
+    family = spec.get("family")
+    if isinstance(family, str) and family and family.lower() in norm:
+        return True
+    return False
+
+
+def resolve_entry(entry: str, models: dict, steps: dict) -> tuple[dict, str]:
+    """Return (model_spec, next_label) for a chain entry."""
+    if entry.startswith("step:"):
+        target = entry[5:]
+        target_cfg = steps[target]
+        first = target_cfg.get("chain", [None])[0]
+        if not first or first.startswith("step:"):
+            die(f"broken routing.json: step target {target!r} has no direct model")
+        return models[first], target
+    spec = models[entry]
+    return spec, spec["model"]
+
+
+def select_rule(step_cfg: dict, risk: str, size: str) -> dict:
+    by_risk = step_cfg.get("by_risk") or {}
+    if risk in by_risk:
+        return by_risk[risk]
+    by_size = step_cfg.get("by_size") or {}
+    if size in by_size:
+        return by_size[size]
+    if "chain" in step_cfg:
+        return step_cfg
+    die(f"no routing rule for risk={risk} size={size}")
+    return {}
+
+
+def main() -> None:
+    p = PlainArgumentParser(prog="model-for", add_help=True)
+    p.add_argument("--step", required=True)
+    p.add_argument("--risk", required=True)
+    p.add_argument("--size", required=True)
+    p.add_argument("--paths", action="extend", nargs="+", default=[])
+    p.add_argument("--after", default=None)
+    p.add_argument("--built-by", default=None)
+    args = p.parse_args()
+
+    data, risky_patterns = load_routing()
+    risks = data["risks"]
+    sizes = data["sizes"]
+    models = data["models"]
+    steps = data["steps"]
+
+    if args.step not in steps:
+        die(f"unknown step {args.step!r} (expected: {', '.join(sorted(steps))})")
+    if args.risk not in risks:
+        die(f"unknown risk {args.risk!r} (expected: {', '.join(risks)})")
+    if args.size not in sizes:
+        die(f"unknown size {args.size!r} (expected: {', '.join(sizes)})")
+
+    risk_rank = risks.index(args.risk)
+    if args.paths and any(rx.search(path) for path in args.paths for rx in risky_patterns):
+        risk_rank = max(risk_rank, risks.index("risky") if "risky" in risks else len(risks) - 1)
+    effective_risk = risks[risk_rank]
+
+    step_cfg = steps[args.step]
+    rule = select_rule(step_cfg, effective_risk, args.size)
+    extra = dict(rule.get("extra") or {})
+
+    raw_chain = list(rule["chain"])
+    if step_cfg.get("exclude_built_by") and args.built_by:
+        filtered = [e for e in raw_chain if not matches_built_by(args.built_by, resolve_entry(e, models, steps)[0])]
+        if not filtered and rule.get("fallback_if_excluded"):
+            filtered = [
+                e for e in rule["fallback_if_excluded"]
+                if not matches_built_by(args.built_by, resolve_entry(e, models, steps)[0])
+            ]
+        if not filtered:
+            die(f"no reviewer model available distinct from --built-by {args.built_by!r}")
+        raw_chain = filtered
+
+    resolved = [resolve_entry(e, models, steps) for e in raw_chain]
+
+    idx = 0
+    if args.after is not None:
+        after_norm = normalize_model(args.after)
+        found = None
+        for i, (spec, label) in enumerate(resolved):
+            if after_norm in (spec["model"].lower(), label.lower()):
+                found = i
+                break
+        if found is None:
+            die(f"unknown --after model {args.after!r} for step {args.step!r}")
+        idx = found + 1
+        if idx >= len(resolved):
+            die(f"no fallback after {args.after!r} for step {args.step!r}")
+
+    chosen_spec, _ = resolved[idx]
+    next_val = resolved[idx + 1][1] if idx + 1 < len(resolved) else None
+    out = {
+        "step": args.step,
+        "harness": chosen_spec["harness"],
+        "model": chosen_spec["model"],
+        "effort": chosen_spec["effort"],
+        "next": next_val,
+        **extra,
+    }
+    print(json.dumps(out))
+
+
+if __name__ == "__main__":
+    main()

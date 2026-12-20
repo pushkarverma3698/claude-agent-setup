@@ -22,7 +22,7 @@ case "$cmd" in
   "mktemp -d") mktemp -d ;;
   "tar -xf - -C "*) bash -c "$cmd" ;;
   "sudo -n env STAGE="*)
-    sed -e "s#/usr/local/bin#$ROOT/usr/local/bin#g" -e "s#/etc/systemd/system#$ROOT/etc/systemd/system#g" \
+    sed -e "s#/usr/local/bin#$ROOT/usr/local/bin#g" -e "s#/usr/local/lib/claude-routines#$ROOT/usr/local/lib/claude-routines#g" -e "s#/etc/systemd/system#$ROOT/etc/systemd/system#g" \
         -e "s#/etc/claude-routines#$ROOT/etc/claude-routines#g" -e "s#/etc/claude-tokens#$ROOT/etc/claude-tokens#g" -e "s#/home/claude-agent#$ROOT/home/claude-agent#g" \
         -e "s#/var/lib/systemd#$ROOT/var/lib/systemd#g" -e "s#/etc/needrestart#$ROOT/etc/needrestart#g" \
         -e "s#/var/log/telegram#$ROOT/var/log/telegram#g" \
@@ -81,6 +81,14 @@ units="claude-agent-fetch.service claude-agent-fetch.timer claude-clutter-clean.
 for f in $bins; do
   d="$R/usr/local/bin/$f"
   if cmp -s "$REPO/routines/bin/$f" "$d" && [ "$(mode "$d")" = 755 ]; then ok "$f installed, 755, same bytes"; else bad "$f missing, differs or wrong mode"; fi
+done
+for f in model-for agent-run; do
+  d="$R/usr/local/bin/$f"
+  if cmp -s "$REPO/routines/bin/$f" "$d" && [ "$(mode "$d")" = 755 ]; then ok "$f installed, 755, same bytes"; else bad "$f missing, differs or wrong mode"; fi
+done
+for f in routing.json adapters/__init__.py adapters/agy.py adapters/claude.py adapters/agy-settings.json; do
+  d="$R/usr/local/lib/claude-routines/$f"
+  if cmp -s "$REPO/lib/$f" "$d" && [ "$(mode "$d")" = 644 ]; then ok "lib/$f installed, 644, same bytes"; else bad "lib/$f missing, differs or wrong mode"; fi
 done
 for f in $units; do
   d="$R/etc/systemd/system/$f"
