@@ -231,8 +231,8 @@ echo "== routines: scripts, units and job files (real files in this folder and t
 # Everything below is copied from files next to this script, then from $AGENT_OVERLAY_DIR/routines (same layout,
 # your own jobs, ready-set scripts and extra bins). No script text lives in this one.
 #   claude-notify, routine-verdict   -> /usr/local/bin
-#   routines/bin/*                   -> /usr/local/bin (claude-profile-env is sourced, so 644)
-#   lib/*                            -> /usr/local/lib/claude-routines (routing.json, adapters/*)
+#   routines/bin/*                   -> /usr/local/bin (claude-profile-env is sourced, so 644; includes build-task, review-pr)
+#   lib/*                            -> /usr/local/lib/claude-routines (routing.json, adapters/*, review-prompt.md, builder-rules.md)
 #   routines/systemd/*               -> /etc/systemd/system
 #   routines/needrestart/claude.conf -> /etc/needrestart/conf.d (needrestart leaves claude-* units alone)
 #   routines/jobs/*.md               -> /home/claude-agent/agent-jobs (claude-agent owns them; founder-actions.md

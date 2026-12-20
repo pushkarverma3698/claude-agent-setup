@@ -1,0 +1,9 @@
+{
+  "lines": [
+    {"id": "D1", "status": "met", "evidence": "calc.py:5"},
+    {"id": "D2", "status": "met", "evidence": "python3 test_calc.py"},
+    {"id": "R1", "status": "met", "evidence": "calc.py:6"},
+    {"id": "C1", "status": "met", "evidence": "calc.py:1"}
+  ],
+  "findings": []
+}

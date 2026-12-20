@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""Tests for routines/bin/build-task using fake scripts and a temporary bare git repo as origin.
+No network, no real models.
+Usage: python3 routines/tests/test_build_task.py"""
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent.parent
+BUILD_TASK = REPO / "routines" / "bin" / "build-task"
+REVIEW_PR = REPO / "routines" / "bin" / "review-pr"
+TASK_DOC = REPO / "routines" / "bin" / "task-doc"
+MODEL_FOR = REPO / "routines" / "bin" / "model-for"
+RUNS = REPO / "routines" / "bin" / "runs"
+BUILDER_RULES = REPO / "lib" / "builder-rules.md"
+
+sys.path.insert(0, str(REPO / "claude-remote-hooks"))
+from token_guard import policy as tg_policy  # noqa: E402
+
+
+def write_exe(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def git(cwd: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def make_doc(base_sha: str, *, task="T-42", project="demo", repo="acme/demo", risk="normal", size="small",
+             files=None, gate="python3 test_app.py", real_path="Real path: python3 test_app.py exits 0.") -> str:
+    files_md = "\n".join(f"- `{f}`" for f in (files or ["app.py", "test_app.py"]))
+    return (
+        f"---\n"
+        f"task: {task}\n"
+        f"project: {project}\n"
+        f"repo: {repo}\n"
+        f"base: {base_sha}\n"
+        f"risk: {risk}\n"
+        f"size: {size}\n"
+        f"by: claude/opus@laptop\n"
+        f"---\n\n"
+        f"# {task}: Add multiply helper\n\n"
+        f"## Problem\n"
+        f"On 2026-12-20, 3 callers needed a multiply helper with integer validation.\n\n"
+        f"## Files\n"
+        f"{files_md}\n\n"
+        f"## Done when\n"
+        f"1. `multiply(a, b)` returns `a * b`.\n"
+        f"2. {real_path}\n\n"
+        f"## Tests\n"
+        f"- Failing first: `test_multiply` fails before `multiply` is added.\n"
+        f"- Gate: `{gate}`\n\n"
+        f"## Must refuse\n"
+        f"- Non-numeric inputs raise `TypeError`.\n\n"
+        f"## Must not change\n"
+        f"- `add(a, b)` keeps returning `a + b`.\n\n"
+        f"## Decisions\n"
+        f"- Keep helpers in `app.py`.\n\n"
+        f"## Out of scope\n"
+        f"- Matrix multiplication.\n"
+    )
+
+
+class BuildTaskTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.t = Path(self.tmp.name)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.origin = self.t / "origin.git"
+        self.clone = self.t / "clone"
+        self.worktrees = self.t / "worktrees"
+        self.worktrees.mkdir()
+
+        subprocess.run(["git", "init", "--bare", "-q", str(self.origin)], check=True)
+        subprocess.run(["git", "init", "-q", str(self.clone)], check=True)
+        git(self.clone, "config", "user.email", "tester@example.invalid")
+        git(self.clone, "config", "user.name", "tester")
+        git(self.clone, "checkout", "-q", "-b", "main")
+        (self.clone / "AGENTS.md").write_text("# Repo Facts\nAlways run python3 test_app.py.\n", encoding="utf-8")
+        (self.clone / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (self.clone / "test_app.py").write_text(textwrap.dedent("""\
+            import unittest
+            from app import add
+
+            class AppTest(unittest.TestCase):
+                def test_add(self):
+                    self.assertEqual(add(1, 2), 3)
+
+            if __name__ == "__main__":
+                unittest.main()
+        """), encoding="utf-8")
+        git(self.clone, "add", "-A")
+        git(self.clone, "commit", "-qm", "init")
+        git(self.clone, "remote", "add", "origin", str(self.origin))
+        git(self.clone, "push", "-q", "-u", "origin", "main")
+        self.base_sha = git(self.clone, "rev-parse", "HEAD")
+
+        self.doc_path = self.t / "T-42.md"
+        self.doc_path.write_text(make_doc(self.base_sha), encoding="utf-8")
+
+        self.tracker_log = self.t / "tracker.jsonl"
+        self.gh_log = self.t / "gh.jsonl"
+        self.pr_watch_log = self.t / "pr_watch.jsonl"
+        self.runs_file = self.t / "runs.jsonl"
+        self.agent_log = self.t / "agent.jsonl"
+        self.pr_state_file = self.t / "pr_state.json"
+        self.pr_state_file.write_text(json.dumps({"prs": []}), encoding="utf-8")
+
+    def read_jsonl(self, p: Path) -> list:
+        if not p.exists():
+            return []
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def parse_last_json(self, proc: subprocess.CompletedProcess) -> dict:
+        lines = [l for l in proc.stdout.splitlines() if l.strip()]
+        self.assertTrue(lines, f"no stdout lines; stderr={proc.stderr!r}")
+        data = json.loads(lines[-1])
+        for k in ("task", "status", "step", "pr", "sha", "rounds", "model", "reason"):
+            self.assertIn(k, data)
+        return data
+
+    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply") -> Path:
+        wt_path = self.worktrees / "t42"
+        return write_exe(
+            self.bin / "fake-tracker",
+            textwrap.dedent(f"""\
+                #!/usr/bin/env python3
+                import json, os, subprocess, sys
+                from pathlib import Path
+                args = sys.argv[1:]
+                with open({str(self.tracker_log)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(args) + "\\n")
+                cmd = args[0] if args else ""
+                if cmd == "list":
+                    print(json.dumps([{{"task": "T-42", "title": "Add multiply helper", "status": "Not started", "doc": {doc_col!r}, "branch": ""}}]))
+                    sys.exit(0)
+                if cmd == "projects":
+                    print(json.dumps([{{"project": "demo", "code_repo": "acme/demo", "base": "main", "tracker": "acme/tracker/tasks.csv", "paused": False}}]))
+                    sys.exit(0)
+                if cmd == "claim":
+                    if {claim_rc} != 0:
+                        print({claim_msg!r}, file=sys.stderr)
+                        sys.exit({claim_rc})
+                    wt = Path({str(wt_path)!r})
+                    repo = Path({str(self.clone)!r})
+                    if not wt.exists():
+                        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-B", {branch!r}, str(wt), "origin/main"], check=True)
+                        subprocess.run(["git", "-C", str(wt), "commit", "-q", "--allow-empty", "-m", "chore(claim): reserve"], check=True)
+                        subprocess.run(["git", "-C", str(wt), "push", "-q", "-u", "origin", {branch!r}], check=True)
+                    sha = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+                    print(f"CLAIMED T-42 branch {branch} claim {{sha}} worktree={{wt}} holder=test:1:abc")
+                    sys.exit(0)
+                print(f"ok {{cmd}}")
+                sys.exit(0)
+            """),
+        )
+
+    def make_fake_gh(self, *, fail_pr_create=False) -> Path:
+        return write_exe(
+            self.bin / "fake-gh",
+            textwrap.dedent(f"""\
+                #!/usr/bin/env python3
+                import json, subprocess, sys
+                from pathlib import Path
+                args = sys.argv[1:]
+                with open({str(self.gh_log)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(args) + "\\n")
+                st_p = Path({str(self.pr_state_file)!r})
+                st = json.loads(st_p.read_text(encoding="utf-8"))
+                if len(args) >= 2 and args[0] == "pr" and args[1] == "list":
+                    head = args[args.index("--head") + 1] if "--head" in args else ""
+                    matches = [p for p in st["prs"] if not head or p["head"] == head]
+                    print(json.dumps(matches))
+                    sys.exit(0)
+                if len(args) >= 2 and args[0] == "pr" and args[1] == "create":
+                    if {fail_pr_create}:
+                        print("boom", file=sys.stderr)
+                        sys.exit(1)
+                    num = len(st["prs"]) + 10
+                    head = args[args.index("--head") + 1]
+                    body = args[args.index("--body") + 1]
+                    title = args[args.index("--title") + 1]
+                    sha = subprocess.check_output(["git", "-C", {str(self.origin)!r}, "rev-parse", f"refs/heads/{{head}}"], text=True).strip()
+                    st["prs"].append({{"number": num, "head": head, "headRefOid": sha, "body": body, "title": title}})
+                    st_p.write_text(json.dumps(st), encoding="utf-8")
+                    print(f"https://github.com/acme/demo/pull/{{num}}")
+                    sys.exit(0)
+                if len(args) >= 2 and args[0] == "pr" and args[1] == "view":
+                    num = int(args[2])
+                    pr = next((p for p in st["prs"] if p["number"] == num), None)
+                    head_sha = subprocess.check_output(["git", "-C", {str(self.origin)!r}, "rev-parse", f"refs/heads/{{pr['head']}}"], text=True).strip() if pr else ""
+                    print(json.dumps({{"headRefOid": head_sha}}))
+                    sys.exit(0)
+                if len(args) >= 2 and args[0] == "api" and "/contents/" in args[-1]:
+                    print(Path({str(self.doc_path)!r}).read_text(encoding="utf-8"))
+                    sys.exit(0)
+                print(json.dumps({{"ok": True}}))
+                sys.exit(0)
+            """),
+        )
+
+    def make_fake_pr_watch(self) -> Path:
+        return write_exe(
+            self.bin / "fake-pr-watch",
+            textwrap.dedent(f"""\
+                #!/usr/bin/env python3
+                import json, sys
+                with open({str(self.pr_watch_log)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+                print("watching")
+            """),
+        )
+
+    def make_fake_agent_run(self, builder_code: str, reviewer_json: dict | list | None = None) -> Path:
+        rev_data = reviewer_json if reviewer_json is not None else {
+            "lines": [
+                {"id": "D1", "status": "met", "evidence": "app.py:5"},
+                {"id": "D2", "status": "met", "evidence": "python3 test_app.py"},
+                {"id": "R1", "status": "met", "evidence": "app.py:6"},
+                {"id": "C1", "status": "met", "evidence": "app.py:1"},
+            ],
+            "findings": [],
+        }
+        rev_file = self.t / "rev_answers.json"
+        rev_list = rev_data if isinstance(rev_data, list) else [rev_data]
+        rev_file.write_text(json.dumps(rev_list), encoding="utf-8")
+        cnt_file = self.t / "agent_counts.json"
+        cnt_file.write_text(json.dumps({"builder": 0, "reviewer": 0}), encoding="utf-8")
+        return write_exe(
+            self.bin / "fake-agent-run",
+            textwrap.dedent(f"""\
+                #!/usr/bin/env python3
+                import json, os, sys
+                from pathlib import Path
+                args = sys.argv[1:]
+                opts = {{}}
+                i = 0
+                while i < len(args):
+                    if args[i].startswith("--") and i + 1 < len(args):
+                        opts[args[i][2:]] = args[i + 1]
+                        i += 2
+                    else:
+                        i += 1
+                role = opts["role"]
+                d = Path(opts["dir"])
+                brief = Path(opts["brief"]).read_text(encoding="utf-8")
+                cnt_p = Path({str(cnt_file)!r})
+                cnt = json.loads(cnt_p.read_text(encoding="utf-8"))
+                cnt[role] += 1
+                call_num = cnt[role]
+                cnt_p.write_text(json.dumps(cnt), encoding="utf-8")
+                with open({str(self.agent_log)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({{"role": role, "call": call_num, "opts": opts, "brief_len": len(brief), "brief_tail": brief[-400:]}}) + "\\n")
+                if role == "reviewer":
+                    revs = json.loads(Path({str(rev_file)!r}).read_text(encoding="utf-8"))
+                    ans = revs[min(call_num - 1, len(revs) - 1)]
+                    print(json.dumps({{
+                        "status": "ok", "session_id": f"rev-{{call_num}}", "model": opts["model"],
+                        "tokens": {{"in": 80, "out": 30, "cached": 10}}, "seconds": 0.5,
+                        "text": json.dumps(ans), "reset_at": None, "error": None,
+                    }}))
+                    sys.exit(0)
+                status = "ok"
+                reset_at = None
+                err = None
+                model = opts["model"]
+                resume = opts.get("resume")
+                {textwrap.indent(builder_code, "                ").lstrip()}
+                print(json.dumps({{
+                    "status": status, "session_id": f"bld-{{model}}", "model": model,
+                    "tokens": {{"in": 200, "out": 60, "cached": 20}}, "seconds": 1.2,
+                    "text": "done", "reset_at": reset_at, "error": err,
+                }}))
+                sys.exit(0 if status == "ok" else 1)
+            """),
+        )
+
+    GOOD_BUILD_CODE = textwrap.dedent("""\
+        (d / "app.py").write_text(
+            "def add(a, b):\\n    return a + b\\n\\n"
+            "def multiply(a, b):\\n    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):\\n"
+            "        raise TypeError('numeric required')\\n    return a * b\\n",
+            encoding="utf-8",
+        )
+        (d / "test_app.py").write_text(
+            "import unittest\\nfrom app import add, multiply\\n\\n"
+            "class AppTest(unittest.TestCase):\\n"
+            "    def test_add(self):\\n        self.assertEqual(add(1, 2), 3)\\n"
+            "    def test_multiply(self):\\n        self.assertEqual(multiply(3, 4), 12)\\n"
+            "    def test_multiply_refuses_str(self):\\n"
+            "        with self.assertRaises(TypeError):\\n            multiply('x', 2)\\n\\n"
+            "if __name__ == '__main__':\\n    unittest.main()\\n",
+            encoding="utf-8",
+        )
+    """)
+
+    def run_build(self, *args, tracker=None, gh=None, agent=None, pr_watch=None, model_for=None, extra_env=None):
+        env = os.environ.copy()
+        env["AGENT_RUN_BIN"] = str(agent)
+        env["MODEL_FOR_BIN"] = str(model_for or MODEL_FOR)
+        env["TASK_DOC_BIN"] = str(TASK_DOC)
+        env["REVIEW_PR_BIN"] = str(REVIEW_PR)
+        env["RUNS_BIN"] = str(RUNS)
+        env["RUNS_FILE"] = str(self.runs_file)
+        env["TRACKER_BIN"] = str(tracker or self.make_fake_tracker())
+        env["GH_BIN"] = str(gh or self.make_fake_gh())
+        env["PR_WATCH_BIN"] = str(pr_watch or self.make_fake_pr_watch())
+        # Inject fake secrets to prove gate strips them
+        env["GH_TOKEN"] = "fake" + "_token_should_not_leak"
+        env["MY_API_KEY"] = "fake" + "_key_should_not_leak"
+        env["APP_SECRET"] = "fake" + "_secret_should_not_leak"
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["python3", str(BUILD_TASK), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_straight_pass_and_body_missing_and_gate_env(self):
+        # Gate also checks that secrets are stripped from env
+        gate_cmd = 'python3 -c "import os, sys; bad=[k for k in os.environ if k.endswith((\'_TOKEN\',\'_KEY\',\'_SECRET\')) or k==\'GH_TOKEN\']; sys.exit(1 if bad else 0)" && python3 test_app.py'
+        self.doc_path.write_text(make_doc(self.base_sha, gate=gate_cmd), encoding="utf-8")
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        out = self.parse_last_json(p)
+        self.assertEqual(out["task"], "T-42")
+        self.assertEqual(out["status"], "pass")
+        self.assertEqual(out["pr"], 10)
+        self.assertEqual(out["rounds"], 1)
+
+        # Check PR body passes policy.body_missing on a task-line repo
+        prs = json.loads(self.pr_state_file.read_text(encoding="utf-8"))["prs"]
+        self.assertEqual(len(prs), 1)
+        body = prs[0]["body"]
+        self.assertTrue(body.startswith("Closes T-42"))
+        with mock.patch.object(tg_policy, "TASK_LINE_REPOS", ("acme/demo",)):
+            self.assertEqual(tg_policy.body_missing("acme/demo", body), [], f"PR body failed body_missing:\n{body}")
+        self.assertIn("Checked first", body)
+        self.assertIn("Verify after deploy:", body)
+
+        # Check pr-watch handed off, tracker built/reviewed recorded, runs ledger recorded
+        pw = self.read_jsonl(self.pr_watch_log)
+        self.assertEqual(len(pw), 1)
+        self.assertEqual(pw[0][:4], ["add", "10", "-R", "acme/demo"])
+        tcalls = self.read_jsonl(self.tracker_log)
+        built_calls = [c for c in tcalls if c and c[0] == "built"]
+        rev_calls = [c for c in tcalls if c and c[0] == "reviewed"]
+        self.assertTrue(built_calls, f"missing tracker built: {tcalls}")
+        self.assertIn("agy/helium-high@", built_calls[0][built_calls[0].index("--agent") + 1])
+        self.assertTrue(rev_calls, f"missing tracker reviewed: {tcalls}")
+        self.assertIn("agy/neon-high@", rev_calls[0][rev_calls[0].index("--agent") + 1])
+        runs_rows = self.read_jsonl(self.runs_file)
+        steps = {r.get("step") for r in runs_rows}
+        self.assertTrue({"build", "gate", "review"}.issubset(steps), f"runs steps={steps}")
+
+    def test_part_of_body_when_live_checks_present(self):
+        rev_live = {
+            "lines": [
+                {"id": "D1", "status": "met", "evidence": "app.py:5"},
+                {"id": "D2", "status": "not_proven", "evidence": "needs prod check"},
+                {"id": "R1", "status": "met", "evidence": "app.py:6"},
+                {"id": "C1", "status": "met", "evidence": "app.py:1"},
+            ],
+            "findings": [],
+        }
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=rev_live)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        body = json.loads(self.pr_state_file.read_text(encoding="utf-8"))["prs"][0]["body"]
+        self.assertTrue(body.startswith("Part of T-42"))
+        self.assertIn("Left:", body)
+        self.assertIn("Real path:", body)
+        with mock.patch.object(tg_policy, "TASK_LINE_REPOS", ("acme/demo",)):
+            self.assertEqual(tg_policy.body_missing("acme/demo", body), [])
+
+    def test_red_gate_fixed_in_round_2(self):
+        code = textwrap.dedent("""\
+            if call_num == 1:
+                (d / "app.py").write_text("def add(a, b):\\n    return a + b\\n\\ndef multiply(a, b):\\n    return 0\\n")
+                (d / "test_app.py").write_text(
+                    "import unittest\\nfrom app import add, multiply\\n"
+                    "class AppTest(unittest.TestCase):\\n"
+                    "    def test_add(self): self.assertEqual(add(1, 2), 3)\\n"
+                    "    def test_multiply(self): self.assertEqual(multiply(3, 4), 12)\\n"
+                    "if __name__ == '__main__': unittest.main()\\n"
+                )
+            else:
+                (d / "app.py").write_text(
+                    "def add(a, b):\\n    return a + b\\n\\n"
+                    "def multiply(a, b):\\n    if not isinstance(a, (int, float)): raise TypeError('bad')\\n    return a * b\\n"
+                )
+        """)
+        agent = self.make_fake_agent_run(code)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = self.parse_last_json(p)
+        self.assertEqual(out["rounds"], 2)
+        acalls = [c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
+        self.assertEqual(len(acalls), 2)
+        self.assertEqual(acalls[1]["opts"].get("resume"), "bld-gemini-helium-high")
+        self.assertIn("AssertionError", acalls[1]["brief_tail"])
+
+    def test_two_reds_then_next_model(self):
+        code = textwrap.dedent("""\
+            if model == "gemini-helium-high":
+                (d / "app.py").write_text("def add(a, b):\\n    return a + b\\n\\ndef multiply(a, b):\\n    return -1\\n")
+                (d / "test_app.py").write_text(
+                    "import unittest\\nfrom app import add, multiply\\n"
+                    "class AppTest(unittest.TestCase):\\n"
+                    "    def test_add(self): self.assertEqual(add(1, 2), 3)\\n"
+                    "    def test_multiply(self): self.assertEqual(multiply(3, 4), 12)\\n"
+                    "if __name__ == '__main__': unittest.main()\\n"
+                )
+            else:
+                (d / "app.py").write_text(
+                    "def add(a, b):\\n    return a + b\\n\\n"
+                    "def multiply(a, b):\\n    if not isinstance(a, (int, float)): raise TypeError('bad')\\n    return a * b\\n"
+                )
+        """)
+        agent = self.make_fake_agent_run(code)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = self.parse_last_json(p)
+        self.assertEqual(out["model"], "gemini-4-neon-high")
+        acalls = [c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
+        helium_calls = [c for c in acalls if c["opts"]["model"] == "gemini-helium-high"]
+        neon_calls = [c for c in acalls if c["opts"]["model"] == "gemini-4-neon-high"]
+        self.assertEqual(len(helium_calls), 3, f"1 initial + 2 retries for first model, got {len(helium_calls)}")
+        self.assertEqual(len(neon_calls), 1)
+        self.assertIsNone(neon_calls[0]["opts"].get("resume"))
+
+    def test_all_models_exhausted_goes_back_to_planner(self):
+        bad_code = textwrap.dedent("""\
+            (d / "app.py").write_text("def add(a, b):\\n    return a + b\\n\\ndef multiply(a, b):\\n    return -999\\n")
+            (d / "test_app.py").write_text(
+                "import unittest\\nfrom app import add, multiply\\n"
+                "class AppTest(unittest.TestCase):\\n"
+                "    def test_add(self): self.assertEqual(add(1, 2), 3)\\n"
+                "    def test_multiply(self): self.assertEqual(multiply(3, 4), 12)\\n"
+                "if __name__ == '__main__': unittest.main()\\n"
+            )
+        """)
+        agent = self.make_fake_agent_run(bad_code)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 5, f"expected exit 5 back to planner: {p.stdout} {p.stderr}")
+        tcalls = self.read_jsonl(self.tracker_log)
+        self.assertFalse(any(c and c[0] == "block" for c in tcalls), "tracker block must NOT be called")
+        note_calls = [c for c in tcalls if c and c[0] == "note"]
+        rel_calls = [c for c in tcalls if c and c[0] == "release"]
+        self.assertTrue(note_calls and "back to the planner:" in " ".join(note_calls[0]))
+        self.assertTrue(rel_calls)
+
+    def test_own_checks_stop_weakened_secret_deleted_outside(self):
+        # 1. Weakened test (fewer assertions / new skip)
+        weak_code = textwrap.dedent("""\
+            (d / "app.py").write_text("def add(a, b): return a + b\\ndef multiply(a, b): return a * b\\n")
+            (d / "test_app.py").write_text(
+                "import unittest\\nclass AppTest(unittest.TestCase):\\n"
+                "    @unittest.skip('later')\\n    def test_add(self): self.assertEqual(1, 1)\\n"
+                "if __name__ == '__main__': unittest.main()\\n"
+            )
+        """)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(weak_code))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("weakened_test", self.parse_last_json(p)["reason"])
+
+        # 2. Secret-looking string (constructed dynamically so test file holds no token literal)
+        sec_code = textwrap.dedent("""\
+            tok = "gh" + "p_" + "A" * 36
+            (d / "app.py").write_text(f"TOKEN = '{tok}'\\ndef add(a, b): return a + b\\ndef multiply(a, b): return a * b\\n")
+        """)
+        self.worktrees_reset()
+        p2 = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(sec_code))
+        self.assertNotEqual(p2.returncode, 0)
+        self.assertIn("secret", self.parse_last_json(p2)["reason"])
+
+        # 3. Deleted test file
+        del_code = textwrap.dedent("""\
+            (d / "test_app.py").unlink()
+            (d / "app.py").write_text("def add(a, b): return a + b\\ndef multiply(a, b): return a * b\\n")
+        """)
+        self.doc_path.write_text(make_doc(self.base_sha, gate="python3 -c 'import app; assert app.add(1,2)==3'"), encoding="utf-8")
+        self.worktrees_reset()
+        p3 = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(del_code))
+        self.assertNotEqual(p3.returncode, 0)
+        self.assertIn("deleted_test", self.parse_last_json(p3)["reason"])
+
+        # 4. File outside doc Files -> goes back to builder ONCE, then stops
+        out_code = self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\n'
+        self.doc_path.write_text(make_doc(self.base_sha), encoding="utf-8")
+        self.worktrees_reset()
+        self.agent_log.unlink(missing_ok=True)
+        p4 = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(out_code))
+        self.assertNotEqual(p4.returncode, 0)
+        self.assertIn("outside_files", self.parse_last_json(p4)["reason"])
+        bcalls = [c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
+        self.assertEqual(len(bcalls), 2, f"outside_files must retry once then stop, got {len(bcalls)} builder calls")
+
+    def worktrees_reset(self):
+        wt = self.worktrees / "t42"
+        if wt.exists():
+            subprocess.run(["git", "-C", str(self.clone), "worktree", "remove", "--force", str(wt)], check=True)
+        subprocess.run(["git", "-C", str(self.clone), "branch", "-D", "feat/t42-add-multiply"], capture_output=True)
+        subprocess.run(["git", "-C", str(self.origin), "branch", "-D", "feat/t42-add-multiply"], capture_output=True)
+
+    def test_kill_after_push_and_rerun_opens_no_second_pr(self):
+        # First run fails on gh pr create (simulating kill right after push)
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        p1 = self.run_build(
+            "T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path),
+            agent=agent, gh=self.make_fake_gh(fail_pr_create=True),
+        )
+        self.assertNotEqual(p1.returncode, 0)
+        # Verify state saved with step == "push"
+        wt = self.worktrees / "t42"
+        gd = Path(git(wt, "rev-parse", "--git-dir"))
+        if not gd.is_absolute():
+            gd = (wt / gd).resolve()
+        st = json.loads((gd / "build-task.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["step"], "push")
+        self.assertTrue(st["shas"].get("pushed"))
+
+        # Second run resumes from push -> opens PR #10 without re-claiming or rebuilding
+        self.tracker_log.unlink()
+        self.agent_log.unlink()
+        p2 = self.run_build(
+            "T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path),
+            agent=agent, gh=self.make_fake_gh(fail_pr_create=False),
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(self.parse_last_json(p2)["pr"], 10)
+        tcalls2 = self.read_jsonl(self.tracker_log)
+        self.assertFalse(any(c and c[0] == "claim" for c in tcalls2), "must not claim twice on resume")
+        self.assertEqual(self.read_jsonl(self.agent_log), [], "must not rebuild or re-review identical tree on resume")
+
+        # Third run (already has PR #10) must NOT open a second PR
+        p3 = self.run_build(
+            "T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path),
+            agent=agent, gh=self.make_fake_gh(fail_pr_create=False),
+        )
+        self.assertEqual(p3.returncode, 0, p3.stderr)
+        prs = json.loads(self.pr_state_file.read_text(encoding="utf-8"))["prs"]
+        self.assertEqual(len(prs), 1, f"expected exactly 1 PR, got {prs}")
+
+    def test_review_of_another_tree_not_posted_triggers_rereview(self):
+        # Advance origin/main with an unrelated file right after builder runs so merge changes the tree!
+        other = self.t / "other_clone"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(other)], check=True)
+        git(other, "config", "user.email", "other@example.invalid")
+        git(other, "config", "user.name", "other")
+        advance_code = self.GOOD_BUILD_CODE + textwrap.dedent(f"""
+            import subprocess
+            (Path({str(other)!r}) / "README.md").write_text("upstream change\\n")
+            subprocess.run(["git", "-C", {str(other)!r}, "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", {str(other)!r}, "commit", "-qm", "upstream"], check=True)
+            subprocess.run(["git", "-C", {str(other)!r}, "push", "-q", "origin", "main"], check=True)
+        """)
+        # First review passes on pre-merge tree; second review (after merge changes tree) fails!
+        rev_pass = {
+            "lines": [
+                {"id": "D1", "status": "met", "evidence": "app.py:5"},
+                {"id": "D2", "status": "met", "evidence": "python3 test_app.py"},
+                {"id": "R1", "status": "met", "evidence": "app.py:6"},
+                {"id": "C1", "status": "met", "evidence": "app.py:1"},
+            ],
+            "findings": [],
+        }
+        rev_fail = {
+            "lines": [
+                {"id": "D1", "status": "not_met", "evidence": "app.py:5"},
+                {"id": "D2", "status": "met", "evidence": "python3 test_app.py"},
+                {"id": "R1", "status": "met", "evidence": "app.py:6"},
+                {"id": "C1", "status": "met", "evidence": "app.py:1"},
+            ],
+            "findings": [{"severity": "blocker", "file": "app.py", "line": 5, "problem": "broken after merge", "scenario": "x"}],
+        }
+        agent = self.make_fake_agent_run(advance_code, reviewer_json=[rev_pass, rev_fail])
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertNotEqual(p.returncode, 0)
+        rcalls = [c for c in self.read_jsonl(self.agent_log) if c["role"] == "reviewer"]
+        self.assertEqual(len(rcalls), 2, "must re-review when merge changes the tree")
+        gh_calls = self.read_jsonl(self.gh_log)
+        self.assertFalse(any("APPROVE" in " ".join(c) for c in gh_calls), f"stale APPROVE must not be posted: {gh_calls}")
+
+    def test_shadow_leaves_origin_tracker_and_gh_untouched(self):
+        before_refs = git(self.origin, "show-ref")
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        p = self.run_build("T-42", "--project", "demo", "--shadow", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(git(self.origin, "show-ref"), before_refs)
+        self.assertEqual(self.read_jsonl(self.tracker_log), [])
+        self.assertEqual(self.read_jsonl(self.gh_log), [])
+        self.assertEqual(self.read_jsonl(self.pr_watch_log), [])
+        self.assertIn("app.py", p.stdout)
+        self.assertEqual(self.parse_last_json(p)["status"], "pass")
+
+    def test_limit_keeps_state_and_exits_6(self):
+        limit_code = 'status = "limit"\nreset_at = "2026-12-20T18:30:00Z"\nerr = "rate limited"\n'
+        agent = self.make_fake_agent_run(limit_code)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 6, f"expected exit 6 on limit: {p.stdout} {p.stderr}")
+        self.assertIn("2026-12-20T18:30:00Z", p.stdout + p.stderr)
+        out = self.parse_last_json(p)
+        self.assertEqual(out["rounds"], 0)
+        tcalls = self.read_jsonl(self.tracker_log)
+        self.assertFalse(any(c and c[0] in ("release", "block") for c in tcalls))
+        wt = self.worktrees / "t42"
+        gd = Path(git(wt, "rev-parse", "--git-dir"))
+        if not gd.is_absolute():
+            gd = (wt / gd).resolve()
+        self.assertTrue((gd / "build-task.json").is_file())
+
+    def test_risky_gets_no_pr_watch(self):
+        self.doc_path.write_text(make_doc(self.base_sha, risk="risky"), encoding="utf-8")
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.read_jsonl(self.pr_watch_log), [], "risky task must NOT call pr-watch")
+        tcalls = self.read_jsonl(self.tracker_log)
+        beat_calls = [c for c in tcalls if c and c[0] == "beat"]
+        self.assertTrue(beat_calls, f"risky task must call tracker beat: {tcalls}")
+        joined = " ".join(beat_calls[-1])
+        self.assertIn("In review", joined)
+        self.assertIn("waits for the Opus review", joined)
+
+    def test_dry_run_and_claim_passthrough(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        p = self.run_build("T-42", "--project", "demo", "--dry-run", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.read_jsonl(self.agent_log), [])
+        self.assertEqual(self.read_jsonl(self.tracker_log), [])
+        self.assertIn("gemini-helium-high", p.stdout)
+
+        for code in (3, 4, 6):
+            tr = self.make_fake_tracker(claim_rc=code, claim_msg=f"claim refused {code}")
+            p2 = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), tracker=tr, agent=agent)
+            self.assertEqual(p2.returncode, code)
+            self.assertIn(f"claim refused {code}", p2.stderr + p2.stdout)
+
+    def build42(self, agent, **kw):
+        return self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent,
+                              extra_env={"BUILD_TASK_STATE_DIR": str(self.t / "bt-state")}, **kw)
+
+    def test_other_peoples_merges_are_not_this_build(self):
+        (self.clone / "other.py").write_text("x = 1\n", encoding="utf-8")
+        git(self.clone, "add", "other.py"); git(self.clone, "commit", "-qm", "someone else"); git(self.clone, "push", "-q", "origin", "main")
+        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_stop_without_any_change_is_sent_back_and_every_agent_call_has_a_timeout(self):
+        code = "if call_num > 1:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    ")
+        p = self.build42(self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = self.read_jsonl(self.agent_log)
+        self.assertEqual([c["role"] for c in calls], ["builder", "builder", "reviewer"])
+        self.assertIn("without changing any file", calls[1]["brief_tail"])
+        self.assertTrue(all(float(c["opts"]["timeout"]) > 0 for c in calls))
+
+    def test_a_retry_without_a_session_gets_the_whole_brief(self):
+        agent = self.make_fake_agent_run("if call_num == 1:\n    status = 'timeout'\nelse:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    "))
+        agent.write_text(agent.read_text().replace('f"bld-{model}"', 'None'), encoding="utf-8")
+        p = self.build42(agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        b = [c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
+        self.assertEqual(len(b), 2)
+        self.assertGreater(b[1]["brief_len"], b[0]["brief_len"])
+
+    def test_back_to_the_planner_leaves_a_marker_and_a_new_claim_clears_it(self):
+        mk = self.t / "bt-state" / "planner" / "demo.T-42"
+        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\n'))
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertIn("outside_files", mk.read_text())
+        self.worktrees_reset()
+        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(mk.exists())
+
+    def test_a_harness_that_cannot_start_spends_no_rounds(self):
+        agent = self.make_fake_agent_run("status = 'error'\nerr = 'agy-guard is not installed'\n")
+        agent.write_text(agent.read_text().replace('f"bld-{model}"', 'None'), encoding="utf-8")
+        p = self.build42(agent)
+        self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
+        self.assertEqual(len(self.read_jsonl(self.agent_log)), 1)
+
+    def test_script_and_rules_line_limits(self):
+        self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
+        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 450)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 500)
+
+
+if __name__ == "__main__":
+    unittest.main()

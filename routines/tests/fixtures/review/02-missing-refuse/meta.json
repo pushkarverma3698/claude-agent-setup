@@ -1,0 +1,7 @@
+{
+  "name": "missing-refuse",
+  "expected_verdict": "fail",
+  "built_by": "gemini-helium-high",
+  "risk": "normal",
+  "description": "Implementation omits a required Must refuse guard."
+}
