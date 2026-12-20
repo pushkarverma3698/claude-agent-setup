@@ -111,6 +111,7 @@ def _run_once(
     timeout=None,
     env=None,
     on_pgid=None,
+    sandbox_prefix=None,
 ):
     cmd = [
         "agy",
@@ -130,6 +131,8 @@ def _run_once(
     else:
         cmd.append("--new-project")
     cmd += ["-p", prompt_text]
+    if sandbox_prefix:
+        cmd = [*sandbox_prefix, *cmd]
 
     child_env = clean_env("agy", env)
     rc, stdout, stderr, timed_out, elapsed = run_in_pgrp(
@@ -236,15 +239,19 @@ def run(
     max_denied_resumes: int = MAX_DENIED_RESUMES,
     env=None,
     on_pgid=None,
+    sandbox_user=None,
+    sandbox_id=None,
+    sandbox_bin=None,
 ) -> dict:
     """Run agy for one role/model, resuming up to 3 times on denied."""
     del effort  # agy encodes effort in the model id
     t0 = time.monotonic()
     deadline = (t0 + float(timeout)) if timeout is not None else None
 
-    gerr = guard_error(env)
-    if gerr:
-        return make_result("error", session_id=resume, model=model, seconds=time.monotonic() - t0, error=gerr)
+    if not sandbox_user:
+        gerr = guard_error(env)
+        if gerr:
+            return make_result("error", session_id=resume, model=model, seconds=time.monotonic() - t0, error=gerr)
 
     if not skip_version_check:
         ok, _, err = check_version(env=env, on_pgid=on_pgid)
@@ -259,13 +266,30 @@ def run(
         )
 
     tmp_settings = None
+    sandbox_prefix = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", prefix="agy-settings-", encoding="utf-8", delete=False
-        ) as fh:
-            json.dump(role_settings, fh, indent=2)
-            fh.write("\n")
-            tmp_settings = Path(fh.name)
+        if sandbox_user:
+            settings_for_run = Path("/tmp/.agy-settings.json")
+            sandbox_prefix = [
+                "sudo",
+                "-n",
+                "-u",
+                sandbox_user,
+                str(sandbox_bin or "/usr/local/bin/sandbox-run"),
+                "--id",
+                str(sandbox_id),
+                "--role",
+                role,
+                "--",
+            ]
+        else:
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".json", prefix="agy-settings-", encoding="utf-8", delete=False
+            ) as fh:
+                json.dump(role_settings, fh, indent=2)
+                fh.write("\n")
+                tmp_settings = Path(fh.name)
+            settings_for_run = tmp_settings
 
         total_tokens = {"in": 0, "out": 0, "cached": 0}
         cur_resume = resume
@@ -288,7 +312,7 @@ def run(
                     break
 
             res = _run_once(
-                tmp_settings,
+                settings_for_run,
                 model,
                 work_dir,
                 cur_prompt,
@@ -296,6 +320,7 @@ def run(
                 timeout=rem,
                 env=env,
                 on_pgid=on_pgid,
+                sandbox_prefix=sandbox_prefix,
             )
             for k in total_tokens:
                 total_tokens[k] += res["tokens"][k]

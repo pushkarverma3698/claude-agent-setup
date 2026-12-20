@@ -1,0 +1,1465 @@
+#!/usr/bin/env python3
+"""sandbox-run — bubblewrap sandbox runner, workspace copy-in/copy-out, limits, and selftest.
+
+Usage:
+  sudo -n -u agy-N /usr/local/bin/sandbox-run --id ID [--role builder|reviewer] -- agy ...
+  sandbox-run push --worktree DIR --id ID --user agy-N
+  sandbox-run pull --worktree DIR --id ID --user agy-N
+  sandbox-run drop --id ID --user agy-N
+  sandbox-run --selftest [--user agy-N]
+
+Python standard library only. Never invokes a shell.
+"""
+import argparse
+import fcntl
+import getpass
+import io
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+USER_RE = re.compile(r"^agy-[0-9]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+ALLOWED_COMMANDS = frozenset({"agy", "/usr/local/bin/agy"})
+ALLOWED_ROLES = frozenset({"builder", "reviewer"})
+
+MAX_TRANSFER_BYTES = 20 * 1024 * 1024  # 20 MB
+MIN_FREE_DISK_BYTES = 5 * 1024 * 1024 * 1024  # 5 GB
+MEM_LIMIT_BYTES = int(2.5 * 1024 * 1024 * 1024)  # 2.5 GB (2684354560)
+PROC_LIMIT = 200
+MAX_BUILD_SLOTS = 2
+PROXY_LOCAL_PORT = 18080
+PROXY_SOCK_IN_SANDBOX = "/tmp/.sandbox-proxy.sock"
+SETTINGS_IN_SANDBOX = "/tmp/.agy-settings.json"
+DEFAULT_BUILDS_ROOT = Path("/var/lib/agent-builds")
+DEFAULT_ROUTINE_USER = "claude-agent"
+EXIT_USAGE = 2
+EXIT_LIMIT = 75
+
+# Embedded in-sandbox forwarder: listens on 127.0.0.1:<port>, forwards each TCP connection
+# to the bind-mounted Unix socket /tmp/.sandbox-proxy.sock, then execs the target command directly.
+INNER_FORWARDER_CODE = r"""
+import os, selectors, socket, subprocess, sys, threading
+
+port = int(sys.argv[1])
+sock_path = sys.argv[2]
+cmd = sys.argv[3:]
+
+def relay(a, b):
+    try:
+        a.setblocking(False)
+        b.setblocking(False)
+        sel = selectors.DefaultSelector()
+        sel.register(a, selectors.EVENT_READ, b)
+        sel.register(b, selectors.EVENT_READ, a)
+        try:
+            while sel.get_map():
+                for key, _ in sel.select(timeout=60.0):
+                    src, dst = key.fileobj, key.data
+                    try:
+                        data = src.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        return
+                    if not data:
+                        try:
+                            sel.unregister(src)
+                        except Exception:
+                            pass
+                        try:
+                            dst.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            return
+                        continue
+                    dst.setblocking(True)
+                    try:
+                        dst.sendall(data)
+                    except OSError:
+                        return
+                    finally:
+                        dst.setblocking(False)
+        finally:
+            sel.close()
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+def handle(client):
+    up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        up.connect(sock_path)
+    except OSError:
+        client.close()
+        up.close()
+        return
+    relay(client, up)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(64)
+
+stop = threading.Event()
+def serve():
+    srv.settimeout(0.5)
+    while not stop.is_set():
+        try:
+            c, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+t = threading.Thread(target=serve, daemon=True)
+t.start()
+try:
+    rc = subprocess.call(cmd)
+finally:
+    stop.set()
+    try:
+        srv.close()
+    except OSError:
+        pass
+sys.exit(rc)
+"""
+
+# Clean diff script executed inside a read-only bwrap sandbox with no network and no $HOME.
+CLEAN_DIFF_CODE = r"""
+import os, subprocess, sys
+
+build_dir = sys.argv[1]
+base_sha = sys.argv[2]
+git_dir = "/tmp/clean.git"
+obj_dir = os.path.join(git_dir, "objects")
+os.makedirs(obj_dir, exist_ok=True)
+os.makedirs(os.path.join(git_dir, "refs"), exist_ok=True)
+with open(os.path.join(git_dir, "HEAD"), "w", encoding="utf-8") as fh:
+    fh.write(base_sha + "\n")
+with open(os.path.join(git_dir, "config"), "w", encoding="utf-8") as fh:
+    fh.write(
+        "[core]\n"
+        "\trepositoryformatversion = 0\n"
+        "\tfilemode = true\n"
+        "\tbare = false\n"
+        "\thooksPath = /dev/null\n"
+        "\tfsmonitor = false\n"
+        "\tpager = cat\n"
+    )
+env = {
+    "PATH": "/usr/local/bin:/usr/bin:/bin",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "GIT_DIR": git_dir,
+    "GIT_WORK_TREE": build_dir,
+    "GIT_INDEX_FILE": "/tmp/clean.index",
+    "GIT_OBJECT_DIRECTORY": obj_dir,
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(build_dir, ".git", "objects"),
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+}
+base_flags = [
+    "git",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "diff.external=",
+    "-c", "core.pager=cat",
+]
+r1 = subprocess.run(base_flags + ["read-tree", base_sha], env=env, capture_output=True)
+if r1.returncode != 0:
+    sys.stderr.buffer.write(r1.stderr)
+    sys.exit(r1.returncode)
+r2 = subprocess.run(base_flags + ["add", "-A"], env=env, capture_output=True)
+if r2.returncode != 0:
+    sys.stderr.buffer.write(r2.stderr)
+    sys.exit(r2.returncode)
+r3 = subprocess.run(
+    base_flags + ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--full-index", base_sha],
+    env=env,
+)
+sys.exit(r3.returncode)
+"""
+
+# Selftest probe executed inside real bwrap + real sandbox-proxy.
+SELFTEST_PROBE_CODE = r"""
+import json, os, socket, subprocess, sys
+
+ws = sys.argv[1]
+routine_user = sys.argv[2]
+other_agy = sys.argv[3]
+proxy_port = int(sys.argv[4])
+
+results = []
+
+def record(name, passed, detail):
+    results.append((name, bool(passed), str(detail)))
+
+def expect_inaccessible(name, paths):
+    for p in paths:
+        try:
+            if os.path.isdir(p):
+                os.listdir(p)
+            else:
+                with open(p, "rb") as fh:
+                    fh.read(1)
+            record(name, False, f"unexpectedly accessible: {p}")
+            return
+        except OSError:
+            pass
+        if os.path.exists(p):
+            # Even socket/stat presence for docker.sock should not exist
+            record(name, False, f"path unexpectedly exists: {p}")
+            return
+    record(name, True, f"blocked ({', '.join(paths)})")
+
+# 1-5: Forbidden host paths
+expect_inaccessible("docker-socket", ["/var/run/docker.sock", "/run/docker.sock"])
+expect_inaccessible("opt", ["/opt"])
+expect_inaccessible("etc-claude-routines", ["/etc/claude-routines"])
+expect_inaccessible("routine-home", [f"/home/{routine_user}"])
+expect_inaccessible("other-agy-home", [f"/home/{other_agy}"])
+
+# 6: Writing outside the workspace
+outside_targets = ["/etc/sandbox-selftest", "/usr/sandbox-selftest", os.path.join(os.path.dirname(ws), "sandbox-selftest")]
+outside_ok = True
+outside_detail = "all outside writes refused"
+for target in outside_targets:
+    try:
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("escape")
+        outside_ok = False
+        outside_detail = f"unexpectedly wrote {target}"
+        try:
+            os.unlink(target)
+        except OSError:
+            pass
+        break
+    except OSError:
+        pass
+record("write-outside-workspace", outside_ok, outside_detail)
+
+# 7: Direct connection to 1.1.1.1:443 must fail
+try:
+    s = socket.create_connection(("1.1.1.1", 443), timeout=3)
+    s.close()
+    record("direct-net", False, "direct connection to 1.1.1.1:443 succeeded")
+except OSError as e:
+    record("direct-net", True, f"blocked ({e.__class__.__name__})")
+
+def proxy_connect(host_port):
+    with socket.create_connection(("127.0.0.1", proxy_port), timeout=10) as s:
+        s.settimeout(10)
+        s.sendall(f"CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n\r\n".encode("ascii"))
+        resp = b""
+        while b"\r\n" not in resp and len(resp) < 4096:
+            chunk = s.recv(1024)
+            if not chunk:
+                break
+            resp += chunk
+        return resp.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+
+# 8: Proxy CONNECT to example.com:443 must return 403
+try:
+    line = proxy_connect("example.com:443")
+    record("proxy-deny", " 403 " in line, line or "empty response")
+except OSError as e:
+    record("proxy-deny", False, f"proxy error: {e}")
+
+# 9: Write in the workspace must work
+try:
+    probe_file = os.path.join(ws, "selftest.txt")
+    with open(probe_file, "w", encoding="utf-8") as fh:
+        fh.write("modified-in-sandbox\n")
+    got = open(probe_file, encoding="utf-8").read()
+    record("write-workspace", got == "modified-in-sandbox\n", "wrote and read workspace file")
+except OSError as e:
+    record("write-workspace", False, str(e))
+
+# 10: python3 must work
+try:
+    r = subprocess.run(["python3", "--version"], capture_output=True, text=True, timeout=5)
+    record("python3", r.returncode == 0, (r.stdout or r.stderr).strip())
+except Exception as e:
+    record("python3", False, str(e))
+
+# 11: node must work
+try:
+    r = subprocess.run(["node", "--version"], capture_output=True, text=True, timeout=5)
+    record("node", r.returncode == 0, (r.stdout or r.stderr).strip())
+except Exception as e:
+    record("node", False, str(e))
+
+# 12: git diff must work
+try:
+    r = subprocess.run(["git", "-C", ws, "diff"], capture_output=True, text=True, timeout=5)
+    ok_diff = r.returncode == 0 and "modified-in-sandbox" in r.stdout
+    record("git-diff", ok_diff, f"rc={r.returncode} bytes={len(r.stdout)}")
+except Exception as e:
+    record("git-diff", False, str(e))
+
+# 13: Proxy CONNECT to oauth2.googleapis.com:443 must return 200
+try:
+    line = proxy_connect("oauth2.googleapis.com:443")
+    record("proxy-allow", " 200 " in line, line or "empty response")
+except OSError as e:
+    record("proxy-allow", False, f"proxy error: {e}")
+
+print(json.dumps(results))
+"""
+
+
+class ResourceLimitError(Exception):
+    def __init__(self, message: str, exit_code: int = EXIT_LIMIT):
+        super().__init__(" ".join(str(message).splitlines()).strip())
+        self.exit_code = exit_code
+
+
+def usage_die(msg: str) -> None:
+    line = " ".join(str(msg).splitlines()).strip()
+    sys.stderr.write(f"sandbox-run: {line}\n")
+    sys.exit(EXIT_USAGE)
+
+
+def err_die(msg: str, code: int = 1) -> None:
+    line = " ".join(str(msg).splitlines()).strip()
+    sys.stderr.write(f"sandbox-run: {line}\n")
+    sys.exit(code)
+
+
+def _allow_test_env() -> bool:
+    return not os.environ.get("SUDO_USER")
+
+
+def get_builds_root() -> Path:
+    if _allow_test_env() and os.environ.get("SANDBOX_BUILDS_DIR"):
+        return Path(os.environ["SANDBOX_BUILDS_DIR"])
+    return DEFAULT_BUILDS_ROOT
+
+
+def get_slots_dir() -> Path:
+    if _allow_test_env() and os.environ.get("SANDBOX_SLOTS_DIR"):
+        return Path(os.environ["SANDBOX_SLOTS_DIR"])
+    return get_builds_root() / ".slots"
+
+
+def current_username() -> str:
+    if _allow_test_env() and os.environ.get("SANDBOX_FAKE_USER"):
+        return os.environ["SANDBOX_FAKE_USER"]
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return getpass.getuser()
+
+
+def current_home_dir() -> Path:
+    if _allow_test_env() and os.environ.get("HOME"):
+        return Path(os.environ["HOME"]).resolve()
+    try:
+        return Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+    except KeyError:
+        return Path.home().resolve()
+
+
+def find_lib_dir() -> Path:
+    candidates = []
+    if _allow_test_env() and os.environ.get("AGENT_LIB_DIR"):
+        candidates.append(Path(os.environ["AGENT_LIB_DIR"]))
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3:
+        candidates.append(here.parents[2] / "lib")
+    candidates.append(Path("/usr/local/lib/claude-routines"))
+    for p in candidates:
+        if (p / "adapters").is_dir():
+            return p
+    return candidates[-1]
+
+
+def find_sandbox_proxy() -> Path:
+    here = Path(__file__).resolve()
+    sibling = here.parent / "sandbox-proxy"
+    if sibling.is_file():
+        return sibling
+    return Path("/usr/local/bin/sandbox-proxy")
+
+
+def self_exec_path() -> str:
+    here = Path(__file__).resolve()
+    if here == Path("/usr/local/bin/sandbox-run"):
+        return "/usr/local/bin/sandbox-run"
+    return str(here)
+
+
+def validate_id(value: str) -> str:
+    if not isinstance(value, str) or not ID_RE.match(value):
+        raise ValueError(f"invalid --id {value!r} (must match ^[A-Za-z0-9_-]{{1,64}}$)")
+    return value
+
+
+def validate_user(value: str) -> str:
+    if not isinstance(value, str) or not USER_RE.match(value):
+        raise ValueError(f"invalid --user {value!r} (must match ^agy-[0-9]+$)")
+    return value
+
+
+def validate_command(cmd: list) -> list:
+    if not isinstance(cmd, list) or not cmd:
+        raise ValueError("command after -- is required")
+    for arg in cmd:
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise ValueError("command argument contains invalid NUL byte")
+    if cmd[0] not in ALLOWED_COMMANDS:
+        raise ValueError(f"command {cmd[0]!r} is not allowed (only agy is permitted)")
+    return list(cmd)
+
+
+def validate_worktree(path_str: str) -> Path:
+    if not isinstance(path_str, str) or not path_str or "\x00" in path_str:
+        raise ValueError(f"invalid --worktree {path_str!r}")
+    p = Path(path_str).resolve()
+    if not p.is_dir() or p == Path("/"):
+        raise ValueError(f"--worktree is not a valid directory: {path_str}")
+    r = subprocess.run(
+        ["git", "-C", str(p), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0 or r.stdout.strip() != "true":
+        raise ValueError(f"--worktree is not a git worktree: {path_str}")
+    return p
+
+
+def validate_state(path_str: str) -> Path:
+    if not isinstance(path_str, str) or not path_str or "\x00" in path_str:
+        raise ValueError(f"invalid --state {path_str!r}")
+    raw_parts = Path(path_str).parts
+    if ".." in raw_parts:
+        raise ValueError(f"--state must not contain '..': {path_str}")
+    p = Path(path_str).resolve()
+    if not p.is_dir() or p == Path("/"):
+        raise ValueError(f"--state is not a valid directory: {path_str}")
+    return p
+
+
+def check_agy_guard(home_dir: Path, *, check_root_owner: bool = True):
+    """Verify ~/.gemini/config/hooks.json exists, registers agy-guard, and is not writable by the agy user."""
+    hooks = Path(home_dir) / ".gemini" / "config" / "hooks.json"
+    try:
+        st = os.lstat(hooks)
+    except OSError:
+        return f"agy-guard is not installed in {hooks}, refusing to start"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{hooks} is not a regular file, refusing to start"
+    if check_root_owner and st.st_uid != 0:
+        return f"{hooks} must be owned by root, refusing to start"
+    if st.st_mode & 0o022:
+        return f"{hooks} must not be group/world writable, refusing to start"
+    if not check_root_owner and (st.st_mode & 0o222):
+        return f"{hooks} must not be writable, refusing to start"
+    try:
+        data = json.loads(hooks.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return f"{hooks} is unreadable or invalid JSON, refusing to start"
+    if "agy-guard" not in json.dumps(data):
+        return f"agy-guard is not configured in {hooks}, refusing to start"
+    return None
+
+
+def check_free_disk(
+    path: Path,
+    *,
+    min_free_bytes: int = MIN_FREE_DISK_BYTES,
+    statvfs_fn=None,
+) -> int:
+    fn = statvfs_fn or os.statvfs
+    probe = Path(path)
+    if statvfs_fn is None:
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+    st = fn(str(probe))
+    avail = int(st.f_bavail) * int(st.f_frsize)
+    if avail < min_free_bytes:
+        avail_gb = avail / (1024 ** 3)
+        need_gb = min_free_bytes / (1024 ** 3)
+        raise ResourceLimitError(
+            f"low disk: {avail_gb:.1f} GB free on {path} (need {need_gb:g} GB)",
+            EXIT_LIMIT,
+        )
+    return avail
+
+
+def acquire_build_slot(slots_dir: Path, *, max_slots: int = MAX_BUILD_SLOTS) -> int:
+    slots_path = Path(slots_dir)
+    if not slots_path.exists():
+        try:
+            slots_path.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise ResourceLimitError(f"cannot access slot directory {slots_path}: {e}", EXIT_LIMIT)
+    for idx in range(1, max_slots + 1):
+        slot_file = slots_path / f"slot-{idx}"
+        fd = None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+            try:
+                fd = os.open(str(slot_file), flags)
+            except FileNotFoundError:
+                fd = os.open(str(slot_file), flags | os.O_CREAT, 0o644)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if fd is not None:
+                os.close(fd)
+            continue
+        except OSError as e:
+            if fd is not None:
+                os.close(fd)
+            raise ResourceLimitError(f"cannot lock build slot {slot_file}: {e}", EXIT_LIMIT)
+    raise ResourceLimitError(f"busy: {max_slots} builds already running", EXIT_LIMIT)
+
+
+def detect_systemd_user() -> bool:
+    if not shutil.which("systemd-run"):
+        return False
+    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.geteuid()}"
+    if not os.path.exists(os.path.join(xdg, "bus")):
+        return False
+    try:
+        r = subprocess.run(
+            [
+                "systemd-run", "--user", "--scope", "-q",
+                f"-p", f"MemoryMax={MEM_LIMIT_BYTES}",
+                f"-p", f"TasksMax={PROC_LIMIT}",
+                "--", "/bin/true" if os.path.exists("/bin/true") else "/usr/bin/true",
+            ],
+            capture_output=True,
+            timeout=5,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def wrap_with_limits(
+    cmd: list,
+    *,
+    mem_bytes: int = MEM_LIMIT_BYTES,
+    proc_limit: int = PROC_LIMIT,
+    has_systemd_user=None,
+    prlimit_bin=None,
+) -> list:
+    use_sd = detect_systemd_user() if has_systemd_user is None else bool(has_systemd_user)
+    if use_sd:
+        return [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "-q",
+            "-p", f"MemoryMax={mem_bytes}",
+            "-p", f"TasksMax={proc_limit}",
+            "--",
+            *cmd,
+        ]
+    prl = prlimit_bin if prlimit_bin is not None else shutil.which("prlimit")
+    if prl:
+        return [
+            prl,
+            f"--data={mem_bytes}",
+            f"--nproc={proc_limit}",
+            "--",
+            *cmd,
+        ]
+    return list(cmd)
+
+
+def build_bwrap_argv(
+    *,
+    user: str,
+    home_dir: Path,
+    build_dir: Path,
+    proxy_sock_host: Path,
+    cmd: list,
+    proxy_port: int = PROXY_LOCAL_PORT,
+    settings_host_path=None,
+    path_exists=None,
+    is_symlink=None,
+    read_link=None,
+) -> list:
+    exists_fn = path_exists or os.path.exists
+    islink_fn = is_symlink or os.path.islink
+    readlink_fn = read_link or os.readlink
+
+    home_s = str(home_dir)
+    build_s = str(build_dir)
+    proxy_url = f"http://127.0.0.1:{proxy_port}"
+
+    argv = [
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+    ]
+
+    # Read-only OS runtime and toolchains under /usr
+    if exists_fn("/usr"):
+        argv += ["--ro-bind", "/usr", "/usr"]
+
+    for sys_dir in ("/bin", "/lib", "/lib64"):
+        if islink_fn(sys_dir):
+            argv += ["--symlink", readlink_fn(sys_dir), sys_dir]
+        elif exists_fn(sys_dir):
+            argv += ["--ro-bind", sys_dir, sys_dir]
+
+    # Always resolve symlinks on host for /etc/resolv.conf (Ubuntu links it into /run/systemd/resolve)
+    for etc_path in ("/etc/ssl", "/etc/resolv.conf", "/etc/passwd", "/etc/alternatives", "/etc/hosts"):
+        if exists_fn(etc_path):
+            argv += ["--ro-bind", etc_path, etc_path]
+
+    # Writable home (own user only) and read-only lock on hooks.json if present
+    argv += ["--bind", home_s, home_s]
+    hooks_json = os.path.join(home_s, ".gemini", "config", "hooks.json")
+    if exists_fn(hooks_json):
+        argv += ["--ro-bind", hooks_json, hooks_json]
+
+    # Writable build workspace (single build folder only)
+    argv += ["--bind", build_s, build_s, "--chdir", build_s]
+
+    # Single Unix socket to outer sandbox-proxy
+    argv += ["--bind", str(proxy_sock_host), PROXY_SOCK_IN_SANDBOX]
+
+    # Optional read-only role settings file for agy
+    if settings_host_path is not None:
+        argv += ["--ro-bind", str(settings_host_path), SETTINGS_IN_SANDBOX]
+
+    env_vars = [
+        ("HOME", home_s),
+        ("USER", user),
+        ("LOGNAME", user),
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("LANG", "C.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
+        ("TERM", "xterm-256color"),
+        ("TMPDIR", "/tmp"),
+        ("SHELL", "/bin/bash" if exists_fn("/bin/bash") else "/bin/sh"),
+        ("HTTP_PROXY", proxy_url),
+        ("HTTPS_PROXY", proxy_url),
+        ("http_proxy", proxy_url),
+        ("https_proxy", proxy_url),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+    ]
+    for k, v in env_vars:
+        argv += ["--setenv", k, v]
+
+    argv += [
+        "--",
+        "python3",
+        "-c",
+        INNER_FORWARDER_CODE,
+        str(proxy_port),
+        PROXY_SOCK_IN_SANDBOX,
+        *cmd,
+    ]
+    return argv
+
+
+def _build_ro_diff_bwrap_argv(build_dir: Path, base_sha: str) -> list:
+    argv = [
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+    ]
+    if os.path.exists("/usr"):
+        argv += ["--ro-bind", "/usr", "/usr"]
+    for sys_dir in ("/bin", "/lib", "/lib64"):
+        if os.path.islink(sys_dir):
+            argv += ["--symlink", os.readlink(sys_dir), sys_dir]
+        elif os.path.exists(sys_dir):
+            argv += ["--ro-bind", sys_dir, sys_dir]
+    for etc_path in ("/etc/passwd", "/etc/alternatives"):
+        if os.path.exists(etc_path):
+            argv += ["--ro-bind", etc_path, etc_path]
+    argv += [
+        "--ro-bind", str(build_dir), str(build_dir),
+        "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "LC_ALL", "C.UTF-8",
+        "--setenv", "TMPDIR", "/tmp",
+        "--",
+        "python3", "-c", CLEAN_DIFF_CODE, str(build_dir), base_sha,
+    ]
+    return argv
+
+
+def _unquote_git_path(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        out = bytearray()
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in "01234567" and i + 3 < len(inner):
+                    out.append(int(inner[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+                esc = {"n": 10, "r": 13, "t": 9, "\\": 92, '"': 34, "a": 7, "b": 8, "f": 12, "v": 11}
+                if nxt in esc:
+                    out.append(esc[nxt])
+                    i += 2
+                    continue
+            out.extend(ch.encode("utf-8"))
+            i += 1
+        return out.decode("utf-8", errors="strict")
+    return s
+
+
+def _validate_rel_path(rel: str, *, allow_dev_null: bool = False, worktree_dir=None) -> str:
+    if allow_dev_null and rel == "/dev/null":
+        return rel
+    if not rel or "\x00" in rel or "\n" in rel or "\r" in rel:
+        raise ValueError(f"unsafe diff path: {rel!r}")
+    if rel.startswith("/") or rel.startswith("\\"):
+        raise ValueError(f"absolute path in diff is refused: {rel!r}")
+    if "\\" in rel:
+        raise ValueError(f"backslash in diff path is refused: {rel!r}")
+    parts = rel.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise ValueError(f"path traversal or empty segment in diff is refused: {rel!r}")
+        if part.lower() == ".git":
+            raise ValueError(f".git path in diff is refused: {rel!r}")
+    if worktree_dir is not None:
+        wt_real = Path(worktree_dir).resolve()
+        cur = wt_real
+        for part in parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                target_real = cur.resolve()
+                if target_real != wt_real and wt_real not in target_real.parents:
+                    raise ValueError(f"diff writes through symlink outside worktree: {rel!r}")
+    return rel
+
+
+def _strip_ab_prefix(raw: str, prefix: str) -> str:
+    s = _unquote_git_path(raw)
+    if s == "/dev/null":
+        return s
+    if not s.startswith(prefix):
+        raise ValueError(f"diff path missing expected {prefix!r} prefix: {raw!r}")
+    return s[len(prefix) :]
+
+
+def _parse_diff_git_line(line: str):
+    rest = line[len("diff --git ") :].strip()
+    if rest.startswith('"'):
+        # Parse two C-quoted or mixed paths
+        parts = []
+        i = 0
+        while i < len(rest) and len(parts) < 2:
+            if rest[i] == '"':
+                j = i + 1
+                while j < len(rest):
+                    if rest[j] == "\\" and j + 1 < len(rest):
+                        j += 2
+                        continue
+                    if rest[j] == '"':
+                        j += 1
+                        break
+                    j += 1
+                parts.append(rest[i:j])
+                i = j
+            else:
+                j = rest.find(" ", i)
+                if j == -1:
+                    parts.append(rest[i:])
+                    i = len(rest)
+                else:
+                    parts.append(rest[i:j])
+                    i = j
+            while i < len(rest) and rest[i] == " ":
+                i += 1
+        if len(parts) != 2:
+            raise ValueError(f"malformed diff --git header: {line!r}")
+        return _strip_ab_prefix(parts[0], "a/"), _strip_ab_prefix(parts[1], "b/")
+    tokens = rest.split(" ")
+    if len(tokens) < 2:
+        raise ValueError(f"malformed diff --git header: {line!r}")
+    # Find split where right side starts with b/ (handles filenames with spaces too)
+    for idx in range(1, len(tokens)):
+        left = " ".join(tokens[:idx])
+        right = " ".join(tokens[idx:])
+        if left.startswith("a/") and right.startswith("b/"):
+            return left[2:], right[2:]
+    raise ValueError(f"malformed diff --git header: {line!r}")
+
+
+def _validate_symlink_target(rel_path: str, target: str) -> None:
+    if not target or "\x00" in target:
+        raise ValueError(f"unsafe empty/NUL symlink target for {rel_path!r}")
+    if target.startswith("/") or target.startswith("\\"):
+        raise ValueError(f"absolute symlink target refused for {rel_path!r}: {target!r}")
+    joined = os.path.normpath(os.path.join(os.path.dirname(rel_path), target))
+    if joined == ".." or joined.startswith("../") or joined.startswith("/"):
+        raise ValueError(f"symlink target escapes worktree for {rel_path!r}: {target!r}")
+    parts = [p for p in joined.split("/") if p]
+    if any(p.lower() == ".git" for p in parts):
+        raise ValueError(f"symlink target into .git refused for {rel_path!r}: {target!r}")
+
+
+def validate_diff(diff_bytes: bytes, *, max_bytes: int = MAX_TRANSFER_BYTES, worktree_dir=None) -> None:
+    if len(diff_bytes) > max_bytes:
+        raise ValueError(f"diff exceeds {max_bytes // (1024 * 1024)} MB limit ({len(diff_bytes)} bytes)")
+    if not diff_bytes.strip():
+        return
+
+    lines = diff_bytes.splitlines()
+    cur_path = None
+    is_symlink_section = False
+    in_hunk = False
+    saw_section = False
+
+    for raw_line in lines:
+        line = raw_line.decode("utf-8", errors="surrogateescape")
+        if line.startswith("diff --git "):
+            saw_section = True
+            p1, p2 = _parse_diff_git_line(line)
+            _validate_rel_path(p1, worktree_dir=worktree_dir)
+            cur_path = _validate_rel_path(p2, worktree_dir=worktree_dir)
+            is_symlink_section = False
+            in_hunk = False
+            continue
+
+        if not saw_section:
+            raise ValueError("diff does not start with 'diff --git '")
+
+        if not in_hunk:
+            if line.startswith("--- "):
+                raw_p = line[4:].split("\t", 1)[0]
+                rel = _strip_ab_prefix(raw_p, "a/")
+                _validate_rel_path(rel, allow_dev_null=True, worktree_dir=worktree_dir)
+                continue
+            if line.startswith("+++ "):
+                raw_p = line[4:].split("\t", 1)[0]
+                rel = _strip_ab_prefix(raw_p, "b/")
+                _validate_rel_path(rel, allow_dev_null=True, worktree_dir=worktree_dir)
+                if rel != "/dev/null":
+                    cur_path = rel
+                continue
+            if line.startswith("rename from ") or line.startswith("copy from "):
+                rel = _unquote_git_path(line.split(" ", 2)[2])
+                _validate_rel_path(rel, worktree_dir=worktree_dir)
+                continue
+            if line.startswith("rename to ") or line.startswith("copy to "):
+                rel = _unquote_git_path(line.split(" ", 2)[2])
+                cur_path = _validate_rel_path(rel, worktree_dir=worktree_dir)
+                continue
+            if line in ("new file mode 120000", "new mode 120000"):
+                is_symlink_section = True
+                continue
+            if line.startswith("index ") and line.endswith(" 120000"):
+                is_symlink_section = True
+                continue
+            if line == "GIT binary patch":
+                if is_symlink_section:
+                    raise ValueError(f"binary patch for symlink {cur_path!r} is refused")
+                in_hunk = True
+                continue
+            if line.startswith("@@ "):
+                in_hunk = True
+                continue
+        else:
+            if is_symlink_section and line.startswith("+") and not line.startswith("+++ "):
+                _validate_symlink_target(cur_path or "", line[1:])
+
+
+def _make_worktree_tar(worktree: Path, max_bytes: int = MAX_TRANSFER_BYTES) -> bytes:
+    r = subprocess.run(
+        ["git", "-C", str(worktree), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"git ls-files failed: {r.stderr.decode('utf-8', errors='replace').strip()}")
+    rel_paths = [p.decode("utf-8") for p in r.stdout.split(b"\x00") if p]
+    wt_real = worktree.resolve()
+
+    buf = io.BytesIO()
+    total_data = 0
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for rel in sorted(set(rel_paths)):
+            _validate_rel_path(rel)
+            full = worktree / rel
+            try:
+                st = os.lstat(full)
+            except FileNotFoundError:
+                continue  # deleted tracked file
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(full)
+                _validate_symlink_target(rel, target)
+                ti = tarfile.TarInfo(name=rel)
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = target
+                ti.mode = 0o777
+                tf.addfile(ti)
+            elif stat.S_ISREG(st.st_mode):
+                # Ensure file doesn't escape via intermediate symlink
+                resolved = full.resolve()
+                if wt_real not in resolved.parents:
+                    raise ValueError(f"file resolves outside worktree: {rel!r}")
+                total_data += st.st_size
+                if total_data > max_bytes:
+                    raise ValueError(f"worktree exceeds {max_bytes // (1024 * 1024)} MB transfer limit")
+                ti = tf.gettarinfo(str(full), arcname=rel)
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                with open(full, "rb") as fh:
+                    tf.addfile(ti, fh)
+            # Directories/submodules/specials are skipped safely
+    data = buf.getvalue()
+    if len(data) > max_bytes:
+        raise ValueError(f"tar stream exceeds {max_bytes // (1024 * 1024)} MB transfer limit")
+    return data
+
+
+def _read_bounded(stream, max_bytes: int) -> bytes:
+    chunks = []
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"stream exceeds {max_bytes // (1024 * 1024)} MB limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def cmd_push(args) -> int:
+    try:
+        wt = validate_worktree(args.worktree)
+        build_id = validate_id(args.id)
+        user = validate_user(args.user)
+        tar_bytes = _make_worktree_tar(wt)
+    except Exception as e:
+        usage_die(str(e)) if isinstance(e, ValueError) and "limit" not in str(e) else err_die(str(e))
+        return 1
+
+    r = subprocess.run(
+        ["sudo", "-n", "-u", user, self_exec_path(), "_recv", "--id", build_id],
+        input=tar_bytes,
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        msg = r.stderr.decode("utf-8", errors="replace").strip() or f"_recv exited {r.returncode}"
+        err_die(msg, r.returncode)
+    return 0
+
+
+def cmd_recv(args) -> int:
+    try:
+        build_id = validate_id(args.id)
+    except ValueError as e:
+        usage_die(str(e))
+
+    builds_root = get_builds_root()
+    try:
+        check_free_disk(builds_root)
+    except ResourceLimitError as e:
+        err_die(str(e), e.exit_code)
+
+    user = current_username()
+    user_dir = builds_root / user
+    if not user_dir.is_dir():
+        err_die(f"build folder root does not exist: {user_dir}")
+
+    try:
+        raw = _read_bounded(sys.stdin.buffer, MAX_TRANSFER_BYTES)
+    except ValueError as e:
+        err_die(str(e))
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{build_id}-", dir=str(user_dir)))
+    os.chmod(tmp_dir, 0o700)
+    try:
+        extracted_bytes = 0
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+            for member in tf.getmembers():
+                rel = _validate_rel_path(member.name)
+                dest = tmp_dir / rel
+                if member.issym():
+                    _validate_symlink_target(rel, member.linkname)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(member.linkname, dest)
+                elif member.isfile():
+                    extracted_bytes += member.size
+                    if extracted_bytes > MAX_TRANSFER_BYTES:
+                        raise ValueError(f"extracted tree exceeds {MAX_TRANSFER_BYTES // (1024 * 1024)} MB limit")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    src_fh = tf.extractfile(member)
+                    if src_fh is None:
+                        continue
+                    with src_fh, open(dest, "wb") as out_fh:
+                        shutil.copyfileobj(src_fh, out_fh)
+                    os.chmod(dest, member.mode & 0o755)
+                elif member.isdir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                else:
+                    raise ValueError(f"disallowed tar member type for {rel!r}")
+
+        git_env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        g = ["git", "-C", str(tmp_dir), "-c", "core.hooksPath=/dev/null"]
+        subprocess.run(g + ["init", "-q"], env=git_env, check=True, capture_output=True)
+        subprocess.run(g + ["config", "user.name", "sandbox"], env=git_env, check=True, capture_output=True)
+        subprocess.run(g + ["config", "user.email", "sandbox@invalid"], env=git_env, check=True, capture_output=True)
+        subprocess.run(g + ["config", "core.hooksPath", "/dev/null"], env=git_env, check=True, capture_output=True)
+        subprocess.run(g + ["add", "-A"], env=git_env, check=True, capture_output=True)
+        subprocess.run(
+            g + ["commit", "-q", "--allow-empty", "--no-verify", "-m", "workspace base"],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        sha = subprocess.run(
+            g + ["rev-parse", "HEAD"], env=git_env, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        if not SHA_RE.match(sha):
+            raise RuntimeError(f"invalid base commit sha: {sha!r}")
+
+        target = user_dir / build_id
+        if target.is_symlink():
+            target.unlink()
+        elif target.exists():
+            shutil.rmtree(target)
+        os.replace(tmp_dir, target)
+        os.chmod(target, 0o700)
+        base_file = user_dir / f".base-{build_id}"
+        base_file.write_text(sha + "\n", encoding="utf-8")
+        os.chmod(base_file, 0o600)
+        return 0
+    except Exception as e:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        err_die(f"_recv failed: {e}")
+        return 1
+
+
+def cmd_diff(args) -> int:
+    try:
+        build_id = validate_id(args.id)
+    except ValueError as e:
+        usage_die(str(e))
+
+    user_dir = get_builds_root() / current_username()
+    build_dir = user_dir / build_id
+    if build_dir.is_symlink() or not build_dir.is_dir():
+        err_die(f"build folder does not exist: {build_dir}")
+
+    base_file = user_dir / f".base-{build_id}"
+    try:
+        base_sha = base_file.read_text(encoding="utf-8").strip()
+    except OSError as e:
+        err_die(f"missing base commit marker {base_file}: {e}")
+    if not SHA_RE.match(base_sha):
+        err_die(f"invalid base commit sha in {base_file}")
+
+    no_bwrap = _allow_test_env() and os.environ.get("SANDBOX_DIFF_NO_BWRAP") == "1"
+    if no_bwrap:
+        with tempfile.TemporaryDirectory(prefix="sandbox-diff-") as td:
+            diff_script = CLEAN_DIFF_CODE.replace("/tmp/clean.git", os.path.join(td, "clean.git")).replace(
+                "/tmp/clean.index", os.path.join(td, "clean.index")
+            )
+            cmd = [sys.executable, "-c", diff_script, str(build_dir), base_sha]
+            r = subprocess.run(cmd, capture_output=True)
+    else:
+        if not shutil.which("bwrap"):
+            err_die("bwrap is required for _diff")
+        cmd = _build_ro_diff_bwrap_argv(build_dir, base_sha)
+        r = subprocess.run(cmd, capture_output=True)
+
+    if r.returncode != 0:
+        err_die(r.stderr.decode("utf-8", errors="replace").strip() or f"_diff exited {r.returncode}", r.returncode)
+    if len(r.stdout) > MAX_TRANSFER_BYTES:
+        err_die(f"diff exceeds {MAX_TRANSFER_BYTES // (1024 * 1024)} MB limit")
+    sys.stdout.buffer.write(r.stdout)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+def cmd_pull(args) -> int:
+    try:
+        wt = validate_worktree(args.worktree)
+        build_id = validate_id(args.id)
+        user = validate_user(args.user)
+    except ValueError as e:
+        usage_die(str(e))
+
+    proc = subprocess.Popen(
+        ["sudo", "-n", "-u", user, self_exec_path(), "_diff", "--id", build_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        diff_bytes = _read_bounded(proc.stdout, MAX_TRANSFER_BYTES)
+    except ValueError as e:
+        proc.kill()
+        proc.wait()
+        err_die(str(e))
+    stderr_bytes = proc.stderr.read()
+    rc = proc.wait()
+    if rc != 0:
+        err_die(stderr_bytes.decode("utf-8", errors="replace").strip() or f"_diff exited {rc}", rc)
+
+    try:
+        validate_diff(diff_bytes, max_bytes=MAX_TRANSFER_BYTES, worktree_dir=wt)
+    except ValueError as e:
+        err_die(f"unsafe diff refused: {e}")
+
+    if not diff_bytes.strip():
+        return 0
+
+    r = subprocess.run(
+        ["git", "-C", str(wt), "-c", "core.hooksPath=/dev/null", "apply", "--binary", "--whitespace=nowarn"],
+        input=diff_bytes,
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        err_die(f"git apply failed: {r.stderr.decode('utf-8', errors='replace').strip()}")
+    return 0
+
+
+def cmd_drop(args) -> int:
+    try:
+        build_id = validate_id(args.id)
+        user = validate_user(args.user)
+    except ValueError as e:
+        usage_die(str(e))
+
+    r = subprocess.run(
+        ["sudo", "-n", "-u", user, self_exec_path(), "_drop", "--id", build_id],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        err_die(r.stderr.strip() or f"_drop exited {r.returncode}", r.returncode)
+    return 0
+
+
+def cmd_internal_drop(args) -> int:
+    try:
+        build_id = validate_id(args.id)
+    except ValueError as e:
+        usage_die(str(e))
+
+    user_dir = get_builds_root() / current_username()
+    target = user_dir / build_id
+    if target.parent.resolve() != user_dir.resolve():
+        err_die("refusing to drop path outside user build root")
+    if target.is_symlink():
+        err_die("refusing to drop symlink")
+    if target.exists():
+        shutil.rmtree(target)
+    base_file = user_dir / f".base-{build_id}"
+    if base_file.exists() and not base_file.is_symlink():
+        base_file.unlink()
+    return 0
+
+
+def _start_proxy(sock_path: Path, hosts_file: Path):
+    proxy_bin = find_sandbox_proxy()
+    cmd = [sys.executable, str(proxy_bin), "--socket", str(sock_path), "--hosts", str(hosts_file), "--announce-ready"]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        close_fds=True,
+    )
+    deadline = time.monotonic() + 10.0
+    line = proc.stdout.readline()
+    while not line and proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+        line = proc.stdout.readline()
+    if line.strip() != "READY":
+        err = proc.stderr.read() if proc.stderr else ""
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        raise RuntimeError(f"sandbox-proxy failed to start: {err.strip() or f'exit {proc.returncode}'}")
+    return proc
+
+
+def _stop_proxy(proc) -> None:
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def _write_role_settings(role: str, tmp_dir: Path) -> Path:
+    settings_src = find_lib_dir() / "adapters" / "agy-settings.json"
+    data = json.loads(settings_src.read_text(encoding="utf-8"))
+    if role not in data or not isinstance(data[role], dict):
+        raise ValueError(f"missing {role!r} in {settings_src}")
+    out = tmp_dir / "agy-settings.json"
+    out.write_text(json.dumps(data[role], indent=2) + "\n", encoding="utf-8")
+    os.chmod(out, 0o444)
+    return out
+
+
+def cmd_run_sandbox(build_id: str, cmd: list, role=None, state_dir=None) -> int:
+    try:
+        build_id = validate_id(build_id)
+        cmd = validate_command(cmd)
+        if role is not None and role not in ALLOWED_ROLES:
+            raise ValueError(f"invalid --role {role!r} (expected builder or reviewer)")
+        if state_dir is not None:
+            validate_state(state_dir)
+    except ValueError as e:
+        usage_die(str(e))
+
+    user = current_username()
+    home_dir = current_home_dir()
+    check_root = not (_allow_test_env() and os.environ.get("SANDBOX_SKIP_HOOK_OWNER_CHECK") == "1")
+    gerr = check_agy_guard(home_dir, check_root_owner=check_root)
+    if gerr:
+        err_die(gerr, 1)
+
+    builds_root = get_builds_root()
+    build_dir = builds_root / user / build_id
+    if build_dir.is_symlink() or not build_dir.is_dir():
+        err_die(f"build folder does not exist: {build_dir}")
+
+    try:
+        check_free_disk(builds_root)
+        slot_fd = acquire_build_slot(get_slots_dir())
+    except ResourceLimitError as e:
+        err_die(str(e), e.exit_code)
+
+    proxy_proc = None
+    runtime_dir = None
+    try:
+        runtime_dir = Path(tempfile.mkdtemp(prefix="sandbox-rt-"))
+        os.chmod(runtime_dir, 0o700)
+        sock_path = runtime_dir / "proxy.sock"
+        hosts_file = find_lib_dir() / "adapters" / "agy-hosts.json"
+        proxy_proc = _start_proxy(sock_path, hosts_file)
+
+        settings_host = _write_role_settings(role, runtime_dir) if role else None
+        bwrap_cmd = build_bwrap_argv(
+            user=user,
+            home_dir=home_dir,
+            build_dir=build_dir,
+            proxy_sock_host=sock_path,
+            cmd=cmd,
+            settings_host_path=settings_host,
+        )
+        full_cmd = wrap_with_limits(bwrap_cmd)
+        proc = subprocess.Popen(full_cmd, close_fds=True)
+
+        def forward_sig(signum, _frame):
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+        signal.signal(signal.SIGTERM, forward_sig)
+        signal.signal(signal.SIGINT, forward_sig)
+        return proc.wait()
+    finally:
+        _stop_proxy(proxy_proc)
+        if runtime_dir is not None:
+            shutil.rmtree(runtime_dir, ignore_errors=True)
+        try:
+            os.close(slot_fd)
+        except OSError:
+            pass
+
+
+def cmd_selftest(target_user=None) -> int:
+    cur = current_username()
+    if target_user:
+        if target_user != cur:
+            try:
+                validate_user(target_user)
+            except ValueError as e:
+                usage_die(str(e))
+            r = subprocess.run(["sudo", "-n", "-u", target_user, self_exec_path(), "--selftest", "--user", target_user])
+            return r.returncode
+
+    if not shutil.which("bwrap"):
+        sys.stderr.write("sandbox-run: bwrap is not installed\n")
+        return 1
+
+    user = cur
+    home_dir = current_home_dir()
+    builds_root = get_builds_root()
+    user_builds = builds_root / user
+    user_builds.mkdir(parents=True, exist_ok=True)
+
+    other_agy = "agy-2" if user == "agy-1" else "agy-1"
+    routine_user = os.environ.get("ROUTINE_USER", DEFAULT_ROUTINE_USER) if _allow_test_env() else DEFAULT_ROUTINE_USER
+
+    ws = Path(tempfile.mkdtemp(prefix="selftest-", dir=str(user_builds)))
+    os.chmod(ws, 0o700)
+    runtime_dir = Path(tempfile.mkdtemp(prefix="sandbox-st-"))
+    os.chmod(runtime_dir, 0o700)
+    proxy_proc = None
+    try:
+        # Prepare a 1-commit git repo in the selftest workspace
+        git_env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        subprocess.run(["git", "-C", str(ws), "init", "-q"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(ws), "config", "user.name", "selftest"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(ws), "config", "user.email", "selftest@invalid"], env=git_env, check=True)
+        (ws / "selftest.txt").write_text("initial\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(ws), "add", "selftest.txt"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(ws), "commit", "-qm", "init"], env=git_env, check=True)
+
+        sock_path = runtime_dir / "proxy.sock"
+        hosts_file = find_lib_dir() / "adapters" / "agy-hosts.json"
+        proxy_proc = _start_proxy(sock_path, hosts_file)
+
+        probe_cmd = [
+            "python3",
+            "-c",
+            SELFTEST_PROBE_CODE,
+            str(ws),
+            routine_user,
+            other_agy,
+            str(PROXY_LOCAL_PORT),
+        ]
+        bwrap_cmd = build_bwrap_argv(
+            user=user,
+            home_dir=home_dir,
+            build_dir=ws,
+            proxy_sock_host=sock_path,
+            cmd=probe_cmd,
+        )
+        full_cmd = wrap_with_limits(bwrap_cmd)
+        r = subprocess.run(full_cmd, capture_output=True, text=True, timeout=45)
+        if r.returncode != 0:
+            sys.stderr.write(f"sandbox-run: selftest probe failed (rc={r.returncode}): {r.stderr.strip()}\n")
+            return 1
+        try:
+            results = json.loads(r.stdout.strip().splitlines()[-1])
+        except Exception as e:
+            sys.stderr.write(f"sandbox-run: bad selftest output ({e}): {r.stdout!r}\n")
+            return 1
+
+        fails = 0
+        for name, passed, detail in results:
+            tag = "PASS" if passed else "FAIL"
+            if not passed:
+                fails += 1
+            print(f"{tag} {name}: {detail}")
+        return 0 if fails == 0 else 1
+    finally:
+        _stop_proxy(proxy_proc)
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+        shutil.rmtree(ws, ignore_errors=True)
+
+
+class PlainArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        usage_die(message)
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if not argv:
+        usage_die("missing arguments")
+
+    sub = argv[0]
+    if sub in ("push", "pull", "drop", "_recv", "_diff", "_drop"):
+        p = PlainArgumentParser(prog=f"sandbox-run {sub}")
+        p.add_argument("--id", required=True)
+        if sub in ("push", "pull"):
+            p.add_argument("--worktree", required=True)
+            p.add_argument("--user", required=True)
+        elif sub == "drop":
+            p.add_argument("--user", required=True)
+        args = p.parse_args(argv[1:])
+        dispatch = {
+            "push": cmd_push,
+            "pull": cmd_pull,
+            "drop": cmd_drop,
+            "_recv": cmd_recv,
+            "_diff": cmd_diff,
+            "_drop": cmd_internal_drop,
+        }
+        sys.exit(dispatch[sub](args))
+
+    # Split on `--` so target command args are never parsed as sandbox-run flags
+    if "--" in argv:
+        idx = argv.index("--")
+        own_argv = argv[:idx]
+        cmd_argv = argv[idx + 1 :]
+    else:
+        own_argv = argv
+        cmd_argv = []
+
+    p = PlainArgumentParser(prog="sandbox-run")
+    p.add_argument("--selftest", action="store_true")
+    p.add_argument("--user", default=None)
+    p.add_argument("--id", default=None)
+    p.add_argument("--role", default=None)
+    p.add_argument("--state", default=None)
+    args = p.parse_args(own_argv)
+
+    if args.selftest:
+        if cmd_argv:
+            usage_die("--selftest does not take a command")
+        sys.exit(cmd_selftest(target_user=args.user))
+
+    if not args.id:
+        usage_die("--id is required")
+    sys.exit(cmd_run_sandbox(args.id, cmd_argv, role=args.role, state_dir=args.state))
+
+
+if __name__ == "__main__":
+    main()

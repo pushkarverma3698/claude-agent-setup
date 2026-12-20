@@ -15,9 +15,26 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+SANDBOX_USER_RE = re.compile(r"^agy-[0-9]+$")
+
+
+def find_sandbox_run() -> Path:
+    env_bin = os.environ.get("SANDBOX_RUN_BIN")
+    if env_bin:
+        return Path(env_bin)
+    sib = Path(__file__).resolve().parent / "sandbox-run"
+    if sib.is_file():
+        return sib
+    return Path("/usr/local/bin/sandbox-run")
+
+
+def sandbox_build_id(work_dir: Path) -> str:
+    return "wt-" + hashlib.sha256(str(work_dir.resolve()).encode("utf-8")).hexdigest()[:24]
 
 
 def usage_die(msg: str) -> None:
@@ -78,12 +95,15 @@ def main() -> None:
     p.add_argument("--brief", default=None)
     p.add_argument("--resume", default=None)
     p.add_argument("--timeout", default=None)
+    p.add_argument("--user", default=None)
+    p.add_argument("--drop", action="store_true")
     args = p.parse_args()
 
     lib_dir = find_lib_dir()
     if str(lib_dir) not in sys.path:
         sys.path.insert(0, str(lib_dir))
 
+    from adapters import make_result
     from adapters import agy as agy_adapter
     from adapters import claude as claude_adapter
 
@@ -104,6 +124,11 @@ def main() -> None:
         usage_die(f"--role must be builder or reviewer (got {args.role!r})")
     if args.harness not in ("agy", "claude"):
         usage_die(f"--harness must be agy or claude (got {args.harness!r})")
+    if args.user is not None:
+        if args.harness != "agy":
+            usage_die("--user is only supported with --harness agy")
+        if not SANDBOX_USER_RE.match(args.user):
+            usage_die(f"invalid --user {args.user!r} (expected agy-N)")
     if not args.model or not args.model.strip():
         usage_die("--model is required")
     if not args.work_dir:
@@ -135,15 +160,61 @@ def main() -> None:
     before_snap = worktree_snapshot(work_dir) if args.role == "reviewer" else None
 
     if args.harness == "agy":
-        result = agy_adapter.run(
-            args.role,
-            args.model,
-            args.effort,
-            work_dir,
-            brief_text,
-            resume=args.resume,
-            timeout=timeout_val,
-        )
+        if args.user:
+            sandbox_bin = find_sandbox_run()
+            build_id = sandbox_build_id(work_dir)
+            push_r = subprocess.run(
+                [str(sandbox_bin), "push", "--worktree", str(work_dir), "--id", build_id, "--user", args.user],
+                capture_output=True,
+                text=True,
+            )
+            if push_r.returncode != 0:
+                err = (push_r.stderr or push_r.stdout).strip() or f"exit {push_r.returncode}"
+                result = make_result("error", session_id=args.resume, model=args.model, error=f"sandbox push failed: {err}")
+            else:
+                try:
+                    result = agy_adapter.run(
+                        args.role,
+                        args.model,
+                        args.effort,
+                        work_dir,
+                        brief_text,
+                        resume=args.resume,
+                        timeout=timeout_val,
+                        sandbox_user=args.user,
+                        sandbox_id=build_id,
+                        sandbox_bin=sandbox_bin,
+                    )
+                    pull_r = subprocess.run(
+                        [str(sandbox_bin), "pull", "--worktree", str(work_dir), "--id", build_id, "--user", args.user],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if pull_r.returncode != 0:
+                        err = (pull_r.stderr or pull_r.stdout).strip() or f"exit {pull_r.returncode}"
+                        result["status"] = "error"
+                        result["error"] = f"sandbox pull failed: {err}"
+                finally:
+                    if args.drop:
+                        drop_r = subprocess.run(
+                            [str(sandbox_bin), "drop", "--id", build_id, "--user", args.user],
+                            capture_output=True,
+                            text=True,
+                        )
+                        if drop_r.returncode != 0 and result["status"] == "ok":
+                            err = (drop_r.stderr or drop_r.stdout).strip() or f"exit {drop_r.returncode}"
+                            result["status"] = "error"
+                            result["error"] = f"sandbox drop failed: {err}"
+        else:
+            result = agy_adapter.run(
+                args.role,
+                args.model,
+                args.effort,
+                work_dir,
+                brief_text,
+                resume=args.resume,
+                timeout=timeout_val,
+            )
     else:
         result = claude_adapter.run(
             args.role,

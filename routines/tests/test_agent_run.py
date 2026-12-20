@@ -528,6 +528,124 @@ class AgentRunTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertEqual(self.parse_one_json(p)["status"], "ok")
 
+    def test_agy_sandbox_user_push_run_pull_and_optional_drop(self):
+        calls_log = self.t / "sandbox_calls.jsonl"
+        fake_sr = write_exe(
+            self.bin / "sandbox-run",
+            textwrap.dedent(f"""\
+                #!/usr/bin/env python3
+                import json, os, sys
+                args = sys.argv[1:]
+                with open({str(calls_log)!r}, "a") as fh:
+                    fh.write(json.dumps(args) + "\\n")
+                if args and args[0] == "push":
+                    if os.environ.get("FAIL_PUSH") == "1":
+                        sys.stderr.write("push failed deliberately\\n")
+                        sys.exit(1)
+                    sys.exit(0)
+                if args and args[0] == "pull":
+                    if os.environ.get("FAIL_PULL") == "1":
+                        sys.stderr.write("pull failed deliberately\\n")
+                        sys.exit(1)
+                    sys.exit(0)
+                if args and args[0] == "drop":
+                    sys.exit(0)
+                # Invoked via sudo -n -u agy-1 sandbox-run --id ... --role ... -- agy ...
+                print(json.dumps({{
+                    "conversation_id": "conv-sb-1",
+                    "status": "SUCCESS",
+                    "response": "Sandboxed ok.",
+                    "error": None,
+                    "usage": {{"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 0}},
+                }}))
+            """),
+        )
+        write_exe(
+            self.bin / "sudo",
+            textwrap.dedent("""\
+                #!/usr/bin/env python3
+                import subprocess, sys
+                args = sys.argv[1:]
+                i = 0
+                while i < len(args):
+                    if args[i] == "-n":
+                        i += 1
+                    elif args[i] == "-u" and i + 1 < len(args):
+                        i += 2
+                    else:
+                        break
+                sys.exit(subprocess.call(args[i:]))
+            """),
+        )
+        self.make_fake_agy('sys.exit(99)')  # direct agy should only be called for --version
+        self.guarded = False  # local user has no hooks.json; sandbox-run enforces agy-N's hooks.json
+
+        # 1. Without --drop: push -> run -> pull, NO drop
+        p = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-low",
+            "--dir", str(self.repo), "--brief", str(self.brief), "--user", "agy-1",
+            env={"SANDBOX_RUN_BIN": str(fake_sr)},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        res = self.parse_one_json(p)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["text"], "Sandboxed ok.")
+        calls = [json.loads(l) for l in calls_log.read_text().splitlines()]
+        self.assertEqual([c[0] for c in calls], ["push", "--id", "pull"])
+        self.assertEqual(calls[0][calls[0].index("--user") + 1], "agy-1")
+        self.assertIn("--role", calls[1])
+        self.assertIn("--settings", calls[1])
+        self.assertEqual(calls[1][calls[1].index("--settings") + 1], "/tmp/.agy-settings.json")
+
+        # 2. With --drop: push -> run -> pull -> drop
+        calls_log.unlink()
+        p2 = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-low",
+            "--dir", str(self.repo), "--brief", str(self.brief), "--user", "agy-1", "--drop",
+            env={"SANDBOX_RUN_BIN": str(fake_sr)},
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+        calls2 = [json.loads(l) for l in calls_log.read_text().splitlines()]
+        self.assertEqual([c[0] for c in calls2], ["push", "--id", "pull", "drop"])
+
+        # 3. Failed push -> status error, never ok, agent does not run
+        calls_log.unlink()
+        p3 = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-low",
+            "--dir", str(self.repo), "--brief", str(self.brief), "--user", "agy-1",
+            env={"SANDBOX_RUN_BIN": str(fake_sr), "FAIL_PUSH": "1"},
+        )
+        self.assertEqual(p3.returncode, 1)
+        res3 = self.parse_one_json(p3)
+        self.assertEqual(res3["status"], "error")
+        self.assertIn("push", res3["error"].lower())
+        calls3 = [json.loads(l) for l in calls_log.read_text().splitlines()]
+        self.assertEqual([c[0] for c in calls3], ["push"])
+
+        # 4. Failed pull -> status error, never ok
+        calls_log.unlink()
+        p4 = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "gemini-helium-low",
+            "--dir", str(self.repo), "--brief", str(self.brief), "--user", "agy-1",
+            env={"SANDBOX_RUN_BIN": str(fake_sr), "FAIL_PULL": "1"},
+        )
+        self.assertEqual(p4.returncode, 1)
+        res4 = self.parse_one_json(p4)
+        self.assertEqual(res4["status"], "error")
+        self.assertIn("pull", res4["error"].lower())
+
+        # 5. Bad --user or --user with claude -> exit 2
+        p5 = self.run_agent(
+            "--role", "builder", "--harness", "claude", "--model", "sonnet",
+            "--dir", str(self.repo), "--brief", str(self.brief), "--user", "agy-1",
+        )
+        self.assertEqual(p5.returncode, 2)
+        p6 = self.run_agent(
+            "--role", "builder", "--harness", "agy", "--model", "m",
+            "--dir", str(self.repo), "--brief", str(self.brief), "--user", "root",
+        )
+        self.assertEqual(p6.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
