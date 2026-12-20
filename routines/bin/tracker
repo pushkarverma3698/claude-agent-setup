@@ -8,7 +8,10 @@
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
   tracker list [--open] [--type T] [--json]   every row: id | status | type | title | notes; read it before `add` so nothing is filed twice
-  tracker set T-NNN --field COL --value TXT   one cell (not the id, Status, Holder, Environment, Run or Updated); Type takes only TYPES
+  tracker set T-NNN --field COL --value TXT   one cell (not the id, Status, Holder, Environment, Run, Updated, Doc, Planned by, Agent, Reviewed by or Rounds); Type takes only TYPES
+  tracker doc T-NNN --path P --by A   record plan doc path (relative or https URL) and planner agent (<tool>/<model>@<place>)
+  tracker built T-NNN --agent A --round N   append builder agent (when not already last) and raise Rounds (1..99)
+  tracker reviewed T-NNN --agent A --verdict pass|fail --sha S   record "<agent> <verdict> <sha7>" in Reviewed by once
   tracker note T-NNN "<text>" [--label L]   append `L <date>: text` (default Note) to the row's notes; new evidence for a filed task.
       --label Answer on a Blocked row unblocks it in the same write
   tracker projects [--json]   every project conf with a tracker: name | code repo | base | tracker file (no --project)
@@ -54,6 +57,12 @@ PRIORITY_COL = "Priority"  # P0 (drop everything) .. P3 (someday); `next` picks 
 PRIORITIES = ("P0", "P1", "P2", "P3")
 DEFAULT_PRIORITY = "P2"
 AGENT_COL = "Agent"  # who built it: <tool>[/<model>]@<host>, written by claim and kept after done/release so the history stays (2026-12-04)
+DOC_COL, PLANNED_BY_COL, REVIEWED_BY_COL, ROUNDS_COL = "Doc", "Planned by", "Reviewed by", "Rounds"
+PROVENANCE_COLS = [DOC_COL, PLANNED_BY_COL, AGENT_COL, REVIEWED_BY_COL, ROUNDS_COL]  # added when doc/built/reviewed first writes
+SET_OWNED = {DOC_COL.lower(): "tracker doc", PLANNED_BY_COL.lower(): "tracker doc",
+             AGENT_COL.lower(): "tracker built (or claim)", ROUNDS_COL.lower(): "tracker built",
+             REVIEWED_BY_COL.lower(): "tracker reviewed"}
+AGENT_PART_RE = re.compile(r"^[A-Za-z0-9._\-\[\]]+$")
 FEED_STALE = 1800  # s; decision-bridge rewrites its feed every 10 min
 CARD_SLOTS = 5  # MAX_OPEN in agent-bot: it sends no further card while this many are open
 ASK_COLS = ["Asked", "Default", "Reversible", "Class", "Cause"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued or stopped
@@ -165,6 +174,36 @@ def agent_name(cfg):
             "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else "manual")
     model = e.get("TRACKER_MODEL") or (e.get("ANTHROPIC_MODEL", "") if tool == "claude" else "")
     return f"{tool}{'/' + model if model else ''}@{env}"
+
+
+def norm_agent(raw):
+    """Normalize <tool>[/<model>][@<place>] to <tool>/<model>@<place>, filling missing model/place with unknown."""
+    if not raw or re.search(r"[\s,\x00-\x1f\x7f]", raw):
+        raise Fail(2, f"invalid agent name {raw!r}: must be non-empty with no comma, spaces or control characters")
+    if raw.count("@") > 1:
+        raise Fail(2, f"invalid agent name {raw!r}: use <tool>/<model>@<place>")
+    left, place = raw.split("@", 1) if "@" in raw else (raw, "unknown")
+    if left.count("/") > 1:
+        raise Fail(2, f"invalid agent name {raw!r}: use <tool>/<model>@<place>")
+    tool, model = left.split("/", 1) if "/" in left else (left, "unknown")
+    if not all(AGENT_PART_RE.fullmatch(x) for x in (tool, model, place)):
+        raise Fail(2, f"invalid agent name {raw!r}: use <tool>/<model>@<place> with letters, digits, . _ - [ ]")
+    return f"{tool}/{model}@{place}"
+
+
+def check_doc_path(raw):
+    """A relative path or https URL, no '..', no spaces/control chars, at most 300 characters."""
+    if not raw or len(raw) > 300:
+        raise Fail(2, "--path must be 1 to 300 characters")
+    if re.search(r"[\s\x00-\x1f\x7f]", raw) or ".." in raw:
+        raise Fail(2, "--path must have no spaces, control characters or '..'")
+    if raw.startswith("https://"):
+        if not urllib.parse.urlparse(raw).netloc:
+            raise Fail(2, "--path https URL must include a host")
+        return raw
+    if raw.startswith("/") or "://" in raw or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw):
+        raise Fail(2, "--path must be a relative path or an https URL")
+    return raw
 
 
 def priority_of(t, rec):
@@ -873,7 +912,7 @@ def summary(t, rec):
     g = lambda c: t.get(rec, c)
     return {"task": g(t.cfg["ID_COL"]), "title": g(t.cfg["TITLE_COL"]), "status": t.status(rec), "holder": g("Holder"),
             "environment": g("Environment"), "run": g("Run"), "branch": g("Branch"), "pr": g("PR"), "next_step": g("Next step"),
-            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "agent": g(AGENT_COL), "updated": g("Updated"), "answered": g("Answered"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible"), "class": g("Class"), "cause": g("Cause")}
+            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "doc": g(DOC_COL), "planned_by": g(PLANNED_BY_COL), "agent": g(AGENT_COL), "reviewed_by": g(REVIEWED_BY_COL), "rounds": g(ROUNDS_COL), "updated": g("Updated"), "answered": g("Answered"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible"), "class": g("Class"), "cause": g("Cause")}
 
 
 def new_rec(t):
@@ -1862,6 +1901,9 @@ def cmd_set(cfg, a):
             if value not in PRIORITIES:
                 raise Fail(2, f"Priority is one of {', '.join(PRIORITIES)}, not '{a.value}'")
             t.add_cols([PRIORITY_COL])
+        owner_cmd = SET_OWNED.get(a.field.strip().lower())
+        if owner_cmd:
+            raise Fail(2, f"{a.field.strip()} changes through {owner_cmd}")
         i = t.index(a.field)
         if i < 0:
             raise Fail(2, f"the tracker has no '{a.field}' column (it has: {', '.join(h for h in t.head.cells if h)})")
@@ -1877,6 +1919,66 @@ def cmd_set(cfg, a):
         return True, (col, True)
     col, changed = mutate(cfg, f"tracker: set {a.task} {a.field} ({identity(cfg)[2]})", fn)[0]
     print(f"set {a.task} {col}" if changed else f"{a.task} {col} unchanged")
+
+
+def cmd_doc(cfg, a):
+    """Record the plan document path and planner agent on any open or closed row without touching Status, Holder or Updated."""
+    path = check_doc_path(a.path)
+    by = norm_agent(a.by)
+
+    def fn(t):
+        rec = need_row(t, a.task)
+        t.add_cols(PROVENANCE_COLS)
+        t.set(rec, DOC_COL, path)
+        t.set(rec, PLANNED_BY_COL, by)
+        return True, None
+    mutate(cfg, f"tracker: doc {a.task} ({identity(cfg)[2]})", fn)
+    print(f"doc {a.task}: {path} by {by}")
+
+
+def cmd_built(cfg, a):
+    """Record a builder agent and round count on any open or closed row without touching Status, Holder or Updated."""
+    agent = norm_agent(a.agent)
+    raw_round = a.round.strip()
+    if not re.fullmatch(r"\d+", raw_round) or not (1 <= int(raw_round) <= 99):
+        raise Fail(2, f"--round must be a whole number from 1 to 99, not {a.round!r}")
+    rnd = int(raw_round)
+
+    def fn(t):
+        rec = need_row(t, a.task)
+        t.add_cols(PROVENANCE_COLS)
+        entries = [x.strip() for x in t.get(rec, AGENT_COL).split(",") if x.strip()]
+        if not entries or entries[-1] != agent:
+            entries.append(agent)
+            t.set(rec, AGENT_COL, ", ".join(entries))
+        old = t.get(rec, ROUNDS_COL)
+        cur = int(old) if re.fullmatch(r"\d+", old) else 0
+        t.set(rec, ROUNDS_COL, str(max(cur, rnd)))
+        return True, None
+    mutate(cfg, f"tracker: built {a.task} ({identity(cfg)[2]})", fn)
+    print(f"built {a.task}: {agent} round {rnd}")
+
+
+def cmd_reviewed(cfg, a):
+    """Record a review verdict and 7-char sha on any open or closed row without touching Status, Holder or Updated."""
+    agent = norm_agent(a.agent)
+    verdict = a.verdict.strip().lower()
+    if verdict not in ("pass", "fail"):
+        raise Fail(2, f"--verdict must be pass or fail, not {a.verdict!r}")
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", a.sha):
+        raise Fail(2, f"--sha must be 7 to 40 hex characters, not {a.sha!r}")
+    entry = f"{agent} {verdict} {a.sha[:7].lower()}"
+
+    def fn(t):
+        rec = need_row(t, a.task)
+        t.add_cols(PROVENANCE_COLS)
+        entries = [x.strip() for x in t.get(rec, REVIEWED_BY_COL).split(",") if x.strip()]
+        if entry not in entries:
+            entries.append(entry)
+            t.set(rec, REVIEWED_BY_COL, ", ".join(entries))
+        return True, None
+    mutate(cfg, f"tracker: reviewed {a.task} ({identity(cfg)[2]})", fn)
+    print(f"reviewed {a.task}: {entry}")
 
 
 def cmd_note(cfg, a):
@@ -2022,6 +2124,16 @@ def main(argv=None):
     u.add_argument("task"), u.add_argument("--note"), u.add_argument("--take-default", action="store_true")
     s = add("set")
     s.add_argument("task"), s.add_argument("--field", required=True), s.add_argument("--value", required=True)
+    dc = sub.add_parser("doc", parents=[common], help="record plan doc path and planner agent")
+    dc.add_argument("task"), dc.add_argument("--path", required=True, help="relative path or https URL (no '..', no spaces, <=300 chars)")
+    dc.add_argument("--by", required=True, help="agent name: <tool>/<model>@<place>")
+    bt = sub.add_parser("built", parents=[common], help="record builder agent and round count")
+    bt.add_argument("task"), bt.add_argument("--agent", required=True, help="agent name: <tool>/<model>@<place>")
+    bt.add_argument("--round", required=True, help="round number (1-99); never lowers Rounds")
+    rv = sub.add_parser("reviewed", parents=[common], help="record reviewer verdict and commit sha")
+    rv.add_argument("task"), rv.add_argument("--agent", required=True, help="agent name: <tool>/<model>@<place>")
+    rv.add_argument("--verdict", required=True, help="pass or fail")
+    rv.add_argument("--sha", required=True, help="7 to 40 hex commit sha (stored as 7)")
     nt = add("note")
     nt.add_argument("task"), nt.add_argument("text"), nt.add_argument("--label")
     for name in ("park", "cancel"):
