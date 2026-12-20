@@ -6,6 +6,7 @@
   routine-switch pause | resume NAME [--by WHO]      one routine
   routine-switch focus TARGET [--for 8h] [--by WHO]  TARGET: routine, repo (CODE_REPO or REPO) or a routine-name prefix
   routine-switch unfocus             [--by WHO]
+  routine-switch runner NAME [build-task|claude] [--by WHO]  show or set a lane's runner (default: RUNNER= in conf, else claude)
   routine-switch is-off NAME         exit 0 and the reason when the switch holds NAME off, 1 when not (claude-routine,
                                      routine-sweep); any other exit = unreadable, callers run as before
   routine-switch paused              the names the switch holds off, one per line (routine-dispatch)
@@ -40,6 +41,7 @@ LIVE_MAX = 6 * 3600          # routine-dispatch's live-run window
 MAXLINE = 8192
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 OFF_STATES = ("off", "paused", "focus-paused")
+RUNNERS = ("claude", "build-task")
 
 
 class Refused(Exception):
@@ -79,7 +81,7 @@ def parse_for(s):
 # ── state ────────────────────────────────────────────────────────────────────────────────────
 
 def empty():
-    return {"off": None, "paused": {}, "focus": None}
+    return {"off": None, "paused": {}, "focus": None, "runners": {}}
 
 
 def load():
@@ -96,7 +98,25 @@ def load():
     out["paused"] = {k: v for k, v in (d.get("paused") or {}).items() if NAME_RE.match(k) and isinstance(v, dict)}
     f = d.get("focus")
     out["focus"] = f if isinstance(f, dict) and isinstance(f.get("routines"), list) else None
+    raw_runners = d.get("runners") or {}
+    if isinstance(raw_runners, dict):
+        for k, v in raw_runners.items():
+            if not NAME_RE.match(k):
+                continue
+            val = v.get("runner") if isinstance(v, dict) else v
+            if val in RUNNERS:
+                out["runners"][k] = val
     return out
+
+
+def runner_of(name, st, conf=None):
+    """Runner for a lane: stored state overrides RUNNER= in conf; default claude."""
+    v = (st.get("runners") or {}).get(name)
+    if v in RUNNERS:
+        return v
+    if conf and conf.get("RUNNER") in RUNNERS:
+        return conf["RUNNER"]
+    return "claude"
 
 
 def focus_live(st, at=None):
@@ -133,7 +153,7 @@ class Locked:
 
 # ── confs ────────────────────────────────────────────────────────────────────────────────────
 
-CONF_KEYS = ("REPO", "CODE_REPO", "TRACKER_REPO", "PAUSED", "DISPATCH", "PROFILE")
+CONF_KEYS = ("REPO", "CODE_REPO", "TRACKER_REPO", "PAUSED", "DISPATCH", "PROFILE", "RUNNER")
 
 
 def confs():
@@ -269,6 +289,7 @@ def listing(st, cs, keep, with_ready=True):
         lr = last.get(n) or {}
         dispatch = c.get("DISPATCH") in ("1", "arg")
         out.append({"name": n, "state": state, "why": why, "dispatch": dispatch,
+                    "runner": runner_of(n, st, c),
                     "next": None if dispatch else next_run(n), "running": n in live,
                     "last": {"result": lr.get("result"), "end": lr.get("end"), "why": (lr.get("why") or "")[:160]} if lr else None,
                     "ready": ready.get(n) if c.get("TRACKER_REPO") else None,
@@ -305,7 +326,9 @@ def change(op, by, name=None, target=None, seconds=None):
         if op == "off":
             st["off"] = stamp
         elif op == "on":
+            runners = dict(st.get("runners") or {})
             st = empty()
+            st["runners"] = runners
         elif op in ("pause", "resume"):
             if name not in cs:
                 raise Refused("unknown_routine", name=name)
@@ -333,6 +356,21 @@ def change(op, by, name=None, target=None, seconds=None):
     changed = [[n, before[n], after[n]] for n in cs if before[n] != after[n]]
     audit(by, op, changed, **({"name": name} if name else {}), **extra)
     return dict({"op": op, "changed": changed}, **extra)
+
+
+def set_runner(name, runner, by):
+    """Store the runner of one lane under the lock."""
+    cs = confs()
+    if name not in cs:
+        raise Refused("unknown_routine", name=name)
+    with Locked():
+        st = load()
+        before = runner_of(name, st, cs[name])
+        st.setdefault("runners", {})[name] = runner
+        save(st)
+    changed = [[name, before, runner]] if before != runner else []
+    audit(by, "runner", changed, name=name, runner=runner)
+    return {"op": "runner", "name": name, "runner": runner, "changed": changed}
 
 
 def expire():
@@ -425,8 +463,9 @@ def print_list(rows):
         nxt = "dispatch" if r["dispatch"] else (r["next"] or "-")
         last = r["last"]["result"] if r["last"] else "-"
         ready = "-" if r["ready"] is None else r["ready"]
-        print("%-22s %-13s next=%-22s last=%-18s %s ready=%s%s" % (r["name"], r["state"], nxt, last,
-              "RUNNING" if r["running"] else "idle", ready, ("  (" + r["why"] + ")") if r["why"] else ""))
+        runner = " runner=build-task" if r.get("runner") == "build-task" else ""
+        print("%-22s %-13s next=%-22s last=%-18s %s ready=%s%s%s" % (r["name"], r["state"], nxt, last,
+              "RUNNING" if r["running"] else "idle", ready, runner, ("  (" + r["why"] + ")") if r["why"] else ""))
 
 
 def main(argv):
@@ -481,7 +520,22 @@ def main(argv):
             else:
                 print_list(rows)
             return 0
-        if cmd in ("off", "on", "unfocus") and not args:
+        if cmd == "runner":
+            if len(args) == 1:
+                try:
+                    st = load()
+                except (OSError, ValueError):
+                    print("claude")
+                    return 0
+                cs = confs()
+                print(runner_of(args[0], st, cs.get(args[0])))
+                return 0
+            if len(args) == 2 and args[1] in RUNNERS:
+                r = set_runner(args[0], args[1], by)
+            else:
+                print("routine-switch: runner takes <name> [build-task|claude]", file=sys.stderr)
+                return 64
+        elif cmd in ("off", "on", "unfocus") and not args:
             r = change(cmd, by)
         elif cmd in ("pause", "resume") and len(args) == 1:
             r = change(cmd, by, name=args[0])

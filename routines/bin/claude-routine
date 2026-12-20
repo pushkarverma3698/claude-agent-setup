@@ -145,6 +145,7 @@ if [ $# -eq 1 ]; then
   [ -f "$D/$1.conf" ] || { echo "claude-routine: no routine $1 in $D" >&2; exit 64; }
   ARGS=(); PAUSED=; source "$D/$1.conf"
   exit_if_paused "$1"
+  [ "$("${ROUTINE_SWITCH:-routine-switch}" runner "$1" 2>/dev/null || echo claude)" != build-task ] || { echo "claude-routine: $1 skipped, runner is build-task" >&2; exit 0; }
   set -- "$PROFILE" "$REPO" "$1" "$D/$1.md" -- "${ARGS[@]}"
 fi
 [ $# -ge 4 ] || { echo "usage: claude-routine <profile>[,…] <repo> <name> <prompt-file> [-- claude flags]" >&2; exit 64; }
