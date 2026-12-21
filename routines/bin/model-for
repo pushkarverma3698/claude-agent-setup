@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""model-for --step S --risk R --size Z [--paths F...] [--after MODEL] [--built-by MODEL]
+"""model-for --step S --risk R --size Z [--paths F...] [--after MODEL] [--built-by MODEL[,MODEL...]]
 
 Picks the harness, model, effort and next fallback for one workflow step from lib/routing.json.
 Prints one JSON line {harness, model, effort, next} (plus any step extra fields, e.g. review).
@@ -131,6 +131,11 @@ def normalize_model(name: str) -> str:
 
 
 def matches_built_by(built_by: str, spec: dict) -> bool:
+    """built_by is one builder or a comma-separated list; true when any of them is this model or its family."""
+    return any(matches_one(b, spec) for b in built_by.split(","))
+
+
+def matches_one(built_by: str, spec: dict) -> bool:
     norm = normalize_model(built_by)
     if not norm:
         return False

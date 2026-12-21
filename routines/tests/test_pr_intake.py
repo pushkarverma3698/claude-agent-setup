@@ -184,7 +184,9 @@ class PrIntakeTests(unittest.TestCase):
         for part in ("--pr 7", "--repo acme/code", "--post", "--built-by", "--doc"):
             self.assertIn(part, rev[0])
         mf = self.calls("model-for")
-        self.assertTrue(all("--step review" in c and "--built-by claude/sonnet-5-5@vps" in c for c in mf), mf)
+        self.assertTrue(all("--step review" in c for c in mf), mf)
+        picks = [c for c in mf if "--built-by" in c]  # the others only ask whether the paths are risky
+        self.assertTrue(picks and all("--built-by claude/sonnet-5-5@vps" in c for c in picks), mf)
         self.assertTrue(any("--paths a.py" in c for c in mf), mf)
         self.assertEqual(self.calls("gh pr ready"), ["gh pr ready 7 -R acme/code"])
         self.assertEqual(self.calls("pr-watch"), ["pr-watch add 7 -R acme/code --then merge --task T-241 --project proj"])
@@ -354,8 +356,8 @@ class PrIntakeTests(unittest.TestCase):
         self.tick()
         rev = self.calls("review-pr")
         self.assertEqual(len(rev), 1)
-        # the last builder's own pick would be sonnet (a builder's family); the sonnet builder's pick is haiku, which opus allows too
-        self.assertIn("--built-by claude/sonnet-5-5 ", rev[0])
+        # review-pr gets every builder, so its own fallbacks avoid them all
+        self.assertIn("--built-by claude/sonnet-5-5,claude/opus-5-5 ", rev[0])
 
     # --- T-257: the reason is recorded and a stopped sha is retried
     def at(self, hours):
@@ -444,8 +446,8 @@ class PrIntakeTests(unittest.TestCase):
         self.one_pr(agent="claude/opus-5-5@vps")
         (self.fake / "commits-7.json").write_text(json.dumps([{"commit": {"message": "a\n\nCo-Authored-By: Claude Sonnet 5.5 <n@example.invalid>"}}]))
         self.at(0)
-        # opus alone would be reviewed by sonnet, which also built this PR: the pick must avoid both (the fake's haiku)
-        self.assertIn("--built-by claude/sonnet-5-5 ", self.calls("review-pr")[0])
+        # opus alone would be reviewed by sonnet, which also built this PR: review-pr is told of both
+        self.assertIn("--built-by claude/sonnet-5-5,claude/opus-5-5@vps ", self.calls("review-pr")[0])
 
     def test_real_model_for_opus_built_client_lane_is_reviewed(self):
         self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")
@@ -455,15 +457,41 @@ class PrIntakeTests(unittest.TestCase):
         self.assertIn("--built-by claude/opus-5-5@vps", self.calls("review-pr")[0])
         self.assertEqual(self.calls("tracker note"), [])
 
+    def test_real_model_for_fallbacks_stay_off_every_builders_family(self):
+        self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")
+        (self.fake / "runner").write_text("build-task")
+        self.one_pr(agent="claude/opus-5-5@vps, agy/gemini-4-neon-high@vps")
+        self.at(0)
+        a = self.calls("review-pr")[0].split()
+        mf = [str(BIN / "model-for"), "--step", "review", "--risk", "normal", "--size", "normal", "--built-by", a[a.index("--built-by") + 1]]
+        seen, r = [], subprocess.run(mf, capture_output=True, text=True)
+        while r.returncode == 0:  # walk the chain as review-pr does when a reviewer is out
+            seen.append(json.loads(r.stdout)["model"])
+            r = subprocess.run(mf + ["--after", seen[-1]], capture_output=True, text=True)
+        self.assertEqual(seen, ["gemini-4-hydrogen-high", "sonnet"])
+
+    def test_varying_numbers_in_stderr_do_not_make_a_new_reason(self):
+        self.one_pr()
+        for i, noise in enumerate(("12:34:56 took 9.8s pid 77 req_a8Fk2", "1:02:03 took 112.35s pid 4 req_zz9")):
+            self.broken(code=2, stderr="y" * 400 + f" review-pr: boom at {noise}: gave up\n")
+            for h in ((0, 0.5, 1) if i == 0 else (7,)):
+                self.at(h)
+        self.assertEqual(self.calls("tracker note"), [])
+        self.broken(code=2, stderr="review-pr: HTTP 401\n")
+        self.at(13)
+        self.broken(code=2, stderr="review-pr: HTTP 500\n")
+        self.at(19)
+        self.assertEqual(len(self.calls("tracker note")), 1, "another status code is another reason")
+
     def test_real_model_for_risky_paths_avoid_every_builder(self):
         self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")
         (self.fake / "runner").write_text("build-task")
         self.one_pr(agent="claude/opus-5-5@vps, agy/gemini-4-neon-high@vps")
         (self.fake / "files-7.json").write_text(json.dumps([{"filename": "src/auth/x.py"}]))
         self.at(0)
-        # built-by neon would give the risky chain's opus, a builder's family; built-by opus gives neon, also a builder's
-        self.assertEqual(self.calls("review-pr"), [])
-        self.assertEqual(len(self.calls("tracker note")), 1)
+        # the risky chain's opus and the fallback's neon are both builders' families: hydrogen reviews
+        self.assertIn("--risk risky", self.calls("review-pr")[0])
+        self.assertEqual(self.calls("tracker note"), [])
 
     def test_pr_intake_has_no_merge_call(self):
         src = PR_INTAKE.read_text()

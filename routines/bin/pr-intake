@@ -108,26 +108,12 @@ def runner_of(name, conf):
     return conf.get("RUNNER") if conf.get("RUNNER") in ("claude", "build-task") else "claude"
 
 
-def reviewer_for(mf, built_by, env):
-    """(model-for result, built-by that review-pr must be given) so that no builder shares the reviewer's family; (None, None) if none."""
-    def chain_has(b, model):  # is `model` a reviewer model-for allows against builder b?
-        r, after = run(mf + ["--built-by", b], env=env), None
-        for _ in range(10):
-            if r.returncode != 0:
-                return False
-            m = json.loads(r.stdout).get("model")
-            if m == model:
-                return True
-            r = run(mf + ["--built-by", b, "--after", m], env=env)
-        return False
-    for b in reversed(built_by):
-        r = run(mf + ["--built-by", b], env=env)
-        if r.returncode != 0:
-            continue
-        model = json.loads(r.stdout).get("model")
-        if all(chain_has(o, model) for o in built_by if o != b):
-            return r, b
-    return None, None
+def reviewer_for(mf, builders, env):
+    """(model-for result, the --built-by for review-pr); (None, None) if no reviewer is outside every builder's family.
+    review-pr gets all the builders, so its own --after fallbacks stay outside their families too."""
+    built_by = ",".join(builders)
+    r = run(mf + ["--built-by", built_by], env=env)
+    return (r, built_by) if r.returncode == 0 else (None, None)
 
 
 def agent_part(text):
@@ -178,7 +164,8 @@ def note_once(rec, key, project, task, text):
 
 def note_reason(rec, reason, project, task, text):
     """Note why a sha is stuck, again only when the reason changes (temp dir names, pids and times do not count)."""
-    sig = re.sub(r"(pr-intake-|review-pr-)\w+|\d{4,}", r"\1*", reason)
+    # any word holding a digit is noise (times, pids, request ids), except an exit or HTTP code; the tail keeps a shifted window equal
+    sig = re.sub(r"(pr-intake-|review-pr-)\w+|(?<!exit )(?<!HTTP )\b[\w-]*\d[\w-]*", r"\1*", reason)[-200:]
     if rec.get("noted_reason") == sig:
         return
     r = run(tracker("note", task, " ".join(text.split())[:1500], "--project", project, "--label", "Review"))
@@ -288,7 +275,8 @@ def review_one(conf_name, c, pr, st):
             risk, size = fm.get("risk") or "normal", fm.get("size") or "normal"
             mf = find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "review", "--risk", risk, "--size", size]
             # a diff on routing's risky_paths moves model-for to the risky chain, so the reviewer is picked on that chain
-            picked, built_by = reviewer_for(mf + (["--paths", *files] if files else []), builders, env)
+            with_paths = mf + (["--paths", *files] if files else [])
+            picked, built_by = reviewer_for(with_paths, builders, env)
             rec["no_reviewer"] = picked is None
             if picked is None:
                 rec["last_attempt"] = now
@@ -296,7 +284,8 @@ def review_one(conf_name, c, pr, st):
                 note_reason(rec, reason, project, task, f"pr-intake: PR {repo}#{n} not reviewed at {sha[:7]}: {reason}.")
                 return
             # review-pr only gets the risk, so pass it explicitly when the paths changed the pick
-            if files and run(mf + ["--built-by", built_by], env=env).stdout.strip() != picked.stdout.strip():
+            # (asked with no builder: with builders excluded, the normal and risky chains can give the same answer)
+            if files and run(with_paths, env=env).stdout != run(mf, env=env).stdout:
                 risk = "risky"
             rec["last_attempt"] = now
             st.save()  # a tick killed mid-review still counts as this window's attempt

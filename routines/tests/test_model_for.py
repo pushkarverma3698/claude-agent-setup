@@ -194,6 +194,16 @@ class ModelForTest(unittest.TestCase):
                 got = self.pick("--step", "review", "--risk", risk, "--size", "small", "--built-by", "claude/sonnet-5-5", env=env)
                 self.assertEqual((got["harness"], got["model"], got["next"]), ("claude", "opus", None))
 
+    def test_several_builders_are_all_excluded_along_the_whole_chain(self):
+        base = ("--step", "review", "--risk", "normal", "--size", "small")
+        two = base + ("--built-by", "agy/gemini-4-neon-high@vps,claude/opus-5-5@vps")
+        got = self.pick(*two)
+        self.assertEqual((got["model"], got["next"]), ("gemini-4-hydrogen-high", "sonnet"))
+        self.assertEqual(self.pick(*two, "--after", "gemini-4-hydrogen-high")["model"], "sonnet")  # never opus, a builder's
+        risky = self.pick("--step", "review", "--risk", "risky", "--size", "small", "--built-by", "gemini-4-neon-high,opus")
+        self.assertEqual((risky["model"], risky["next"]), ("gemini-4-hydrogen-high", "sonnet"))
+        self.assert_exit2_plain(self.run_mf(*base, "--built-by", "claude/sonnet-5-5,claude/opus-5-5", env={"MODEL_FOR_HARNESS": "claude"}))
+
     def test_unknown_inputs_exit_2_plain_line(self):
         bad_cases = [
             ("--step", "bogus", "--risk", "normal", "--size", "normal"),
