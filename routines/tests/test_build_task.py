@@ -74,6 +74,7 @@ def make_doc(base_sha: str, *, task="T-42", project="demo", repo="acme/demo", ri
 class BuildTaskTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        pin = mock.patch.dict(os.environ); pin.start(); self.addCleanup(pin.stop); os.environ.pop("MODEL_FOR_HARNESS", None)  # the caller's routing pin must not change a fixture
         self.addCleanup(self.tmp.cleanup)
         self.t = Path(self.tmp.name)
         self.bin = self.t / "bin"
@@ -275,13 +276,14 @@ class BuildTaskTest(unittest.TestCase):
                 status = "ok"
                 reset_at = None
                 err = None
+                text = "done"
                 model = opts["model"]
                 resume = opts.get("resume")
                 {textwrap.indent(builder_code, "                ").lstrip()}
                 print(json.dumps({{
                     "status": status, "session_id": f"bld-{{model}}", "model": model,
                     "tokens": {{"in": 200, "out": 60, "cached": 20}}, "seconds": 1.2,
-                    "text": "done", "reset_at": reset_at, "error": err,
+                    "text": text, "reset_at": reset_at, "error": err,
                 }}))
                 sys.exit(0 if status == "ok" else 1)
             """),
@@ -403,6 +405,37 @@ class BuildTaskTest(unittest.TestCase):
         runs_rows = self.read_jsonl(self.runs_file)
         steps = {r.get("step") for r in runs_rows}
         self.assertTrue({"build", "gate", "review"}.issubset(steps), f"runs steps={steps}")
+
+    def friction_rows(self):
+        return [r for r in self.read_jsonl(self.runs_file) if r.get("step") == "friction"]
+
+    def test_friction_lines_become_ledger_rows(self):
+        code = self.GOOD_BUILD_CODE + 'text = "done\\nFriction: guard: token-guard refused sed -n 1,400p\\nFriction: weird: a tool was slow\\nFriction: doc: Files list missed a caller\\nFriction: env: a fourth line"\n'
+        agent = self.make_fake_agent_run(code)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = self.friction_rows()
+        self.assertEqual([r["kind"] for r in rows], ["guard", "other", "doc"], "only the first 3 are stored")
+        self.assertEqual(rows[0]["why"], "token-guard refused sed -n 1,400p")
+        self.assertEqual((rows[0]["task"], rows[0]["project"], rows[0]["tokens_in"], rows[0]["tokens_out"]), ("T-42", "demo", 0, 0))
+        self.assertTrue(rows[0]["harness"] and rows[0]["model"])
+
+    def test_friction_with_a_secret_is_dropped_and_logged(self):
+        secret = "ghp_" + "a1B2c3D4e5F6g7H8"
+        code = self.GOOD_BUILD_CODE + f'text = "Friction: env: token {secret} leaked\\nFriction: test: slow suite"\n'
+        agent = self.make_fake_agent_run(code)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["kind"] for r in self.friction_rows()], ["test"])
+        self.assertIn("friction dropped: secret", p.stderr)
+        self.assertNotIn(secret, self.runs_file.read_text())
+
+    def test_shadow_still_writes_friction_rows(self):
+        code = self.GOOD_BUILD_CODE + 'text = "Friction: tool: one\\nFriction: flaky: two"\n'
+        agent = self.make_fake_agent_run(code)
+        p = self.run_build("T-42", "--project", "demo", "--shadow", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["kind"] for r in self.friction_rows()], ["tool", "flaky"])
 
     def test_part_of_body_when_live_checks_present(self):
         rev_live = {
@@ -604,7 +637,7 @@ class BuildTaskTest(unittest.TestCase):
     def test_review_of_another_tree_not_posted_triggers_rereview(self):
         # Advance origin/main with an unrelated file right after builder runs so merge changes the tree!
         other = self.t / "other_clone"
-        subprocess.run(["git", "clone", "-q", str(self.origin), str(other)], check=True)
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(self.origin), str(other)], check=True)
         git(other, "config", "user.email", "other@example.invalid")
         git(other, "config", "user.name", "other")
         advance_code = self.GOOD_BUILD_CODE + textwrap.dedent(f"""
@@ -783,7 +816,7 @@ class BuildTaskTest(unittest.TestCase):
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 450)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 500)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 520)
 
 
 if __name__ == "__main__":

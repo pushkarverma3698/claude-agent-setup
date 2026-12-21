@@ -1,0 +1,9 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+[Unit]
+Description=Every 30 min: review task PRs from any builder (T-241)
+
+[Timer]
+OnCalendar=*-*-* *:11/30:00
+
+[Install]
+WantedBy=timers.target

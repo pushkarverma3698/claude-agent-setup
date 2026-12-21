@@ -19,6 +19,9 @@ and a run that ends on a question for the founder (blocked:needs-you|approval; t
 text is an expired login (T-142). A question is free text, so the other classes are not tried on it.
 An organization that turned off subscription access is 'access' even on a blocked:login row: signing in again
 does not fix it.
+Friction (T-238): a line "<end> <project> friction:<kind>: <why>" is a builder's slowdown, not a failure. Its class is
+friction-<kind>, counted per project, with its own thresholds: 3rd event in 7 days one P2 card (raw lines in its notes),
+later events a note, the 6th raises it to P1 once. The failure thresholds above do not apply to it.
 Env (tests): FAILURE_STATE, FAILURE_TRACKER (tracker command), FAILURE_NOW (epoch).
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
@@ -45,6 +48,7 @@ CLASSES = [  # (class or template with \1, pattern)
     ("did-not-start", r"did not start|not started"),
     (r"run-\1", r"\bfailed:([a-z][a-z-]*)"),  # last resort: the run ledger's own class (T-142)
 ]
+FRICTION = re.compile(r"^\S+\s+(\S+)\s+friction:([a-z]+):")
 TS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
 WEEK, KEEP = 7 * 86400, 14 * 86400
 
@@ -54,6 +58,9 @@ def slug(s):
 
 
 def classify(line):
+    fm = FRICTION.match(line)
+    if fm:
+        return "friction-" + fm.group(2)
     if IGNORE.search(line):
         return None
     if ORG_OFF.search(line):
@@ -115,27 +122,32 @@ def main(argv):
         if h in st["seen"]:
             continue
         t = when(line, now)
-        c = st["classes"].setdefault(cls, {"task": None, "p0": False, "events": []})
+        fm = FRICTION.match(line)
+        key = f"{cls}@{fm.group(1)}" if fm else cls   # friction counts per project
+        card_n, top_n = (3, 6) if fm else (2, 5)
+        c = st["classes"].setdefault(key, {"task": None, "p0": False, "events": []})
         c["events"] = [e for e in c["events"] if now - e["t"] <= KEEP] + [{"t": t, "line": line[:300]}]
         n = sum(1 for e in c["events"] if now - e["t"] <= WEEK)
         day = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
         try:
-            if n >= 2 and not c["task"]:
+            if n >= card_n and not c["task"]:
                 raw = "\n".join(f"  {e['line']}" for e in c["events"][-5:])
-                notes = (f"Problem: run failure class '{cls}' repeated {n} times in 7 days; nothing fixes a repeat by itself.\n"
+                what = f"friction class '{cls}' in {fm.group(1)}" if fm else f"run failure class '{cls}'"
+                notes = (f"Problem: {what} repeated {n} times in 7 days; nothing fixes a repeat by itself.\n"
                          f"Raw lines:\n{raw}\n"
                          f"Done when: the cause is fixed and the class does not appear for 7 days.\n"
-                         f"Source: failure-classes (T-93); each further repeat adds a note here.")
-                out = run("add", "--type", "bug", "--priority", "P0" if n >= 5 else "P1", "--notes", notes,
-                          f"Repeated run failure: {cls}")
+                         f"Source: failure-classes ({'T-238' if fm else 'T-93'}); each further repeat adds a note here.")
+                prio = ("P1" if n >= top_n else "P2") if fm else ("P0" if n >= top_n else "P1")
+                out = run("add", "--type", "bug", "--priority", prio, "--notes", notes,
+                          f"Repeated friction: {cls[9:]} in {fm.group(1)}" if fm else f"Repeated run failure: {cls}")
                 m = re.search(r"T-\d+", out)
                 c["task"] = m.group(0) if m else ("T-dry" if dry else None)
-                c["p0"] = n >= 5
+                c["p0"] = n >= top_n
                 print(f"failure-classes: {cls}: {n} in 7 d, filed {c['task']}")
             elif c["task"]:
                 run("note", c["task"], f"repeat {day}: {n} in 7 d ({cls}): {line[:200]}")
-                if n >= 5 and not c["p0"]:
-                    run("set", c["task"], "--field", "Priority", "--value", "P0")
+                if n >= top_n and not c["p0"]:
+                    run("set", c["task"], "--field", "Priority", "--value", "P1" if fm else "P0")
                     c["p0"] = True
                 print(f"failure-classes: {cls}: {n} in 7 d, noted {c['task']}")
             else:

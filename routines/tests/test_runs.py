@@ -267,6 +267,16 @@ class Ledger(unittest.TestCase):
         self.assertIn("survived", p.stdout)
         self.assertIn("run ledger not written", p.stdout)
 
+    def test_friction_step_kind_and_why_cap(self):
+        self.runs("add", "--step", "friction", "--project", "repo-a", "--task", "T-9", "--harness", "agy", "--model", "m",
+                  "--kind", "guard", "--why", "x" * 400, "--tokens-in", "0", "--tokens-out", "0")
+        self.runs("add", "--step", "friction", "--project", "repo-a", "--kind", "nonsense", "--why", "y")
+        a, b = self.rows()
+        self.assertEqual((a["step"], a["kind"], len(a["why"])), ("friction", "guard", 300))
+        self.assertEqual(b["kind"], "other")
+        out = self.runs("score", "--json")
+        self.assertNotIn("friction", out)
+
     def test_add_step_fields_and_validation(self):
         self.runs("add", "--project", "repo-a", "--task", "T-220", "--harness", "claude", "--step", "build", "--model", "claude-sonnet-4-5",
                   "--effort", "high", "--round", "1", "--risk", "normal", "--size", "small", "--verdict", "pass",

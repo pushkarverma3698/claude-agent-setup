@@ -55,4 +55,15 @@ l 6 | python3 "$FC" >/dev/null; [ "$(grep -c '^set' "$CALLS")" = 1 ] && ok "6th:
 printf '2026-12-07T02:00:00 x commitlint failed\n' | FAILURE_TRACKER=false python3 "$FC" >/dev/null 2>&1; r=$?
 printf '2026-12-07T02:00:00 x commitlint failed\n' | python3 "$FC" >/dev/null
 [ $r = 1 ] && grep -q '^add' "$CALLS" && ok "tracker failure: exit 1, retried next time" || no "retry r=$r $(cat "$CALLS")"
+# friction (T-238): 3rd event in 7 days files one P2 card, 4th notes, 6th raises P1 once; failure thresholds untouched
+: >"$CALLS"; rm -f "$T/st.json"
+f() { printf '2026-12-0%sT0%s:00:00 agent-setup friction:guard: token-guard refused sed -n 1,400p (%s)\n' "$1" "$1" "$1"; }
+[ "$(cls "$(f 1)")" = friction-guard ] && ok "class friction-guard" || no "friction class"
+f 1 | python3 "$FC" >/dev/null; f 2 | python3 "$FC" >/dev/null; [ ! -s "$CALLS" ] && ok "friction 2nd: no card" || no "friction 2nd filed: $(cat "$CALLS")"
+f 3 | python3 "$FC" --dry-run | grep -q 'would run: .* add .*--priority P2' && ok "friction dry-run prints the card" || no "friction dry-run"
+f 3 | python3 "$FC" >/dev/null
+[ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q '^add .*--priority P2' "$CALLS" && grep -q 'friction:guard' "$CALLS" && ok "friction 3rd: one P2 card with raw lines" || no "friction 3rd: $(cat "$CALLS")"
+f 4 | python3 "$FC" >/dev/null; [ "$(grep -c '^note' "$CALLS")" = 1 ] && ok "friction 4th: note" || no "friction 4th"
+{ f 5; f 6; } | python3 "$FC" >/dev/null
+[ "$(grep -c '^set .*P1' "$CALLS")" = 1 ] && ! grep -q '^set .*P0' "$CALLS" && ok "friction 6th: P1 once" || no "friction 6th: $(cat "$CALLS")"
 exit $fail

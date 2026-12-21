@@ -859,7 +859,7 @@ class Table:
 
     def deps_unmet(self, rec):
         """The deps not Done yet: ids of this file, and `<project>:<id>` rows of another project's tracker."""
-        done = {self.get(r, self.cfg["ID_COL"]) for r in self.id_rows() if self.status(r) == "Done"}
+        done = met_ids(self)
         text = self.get(rec, self.cfg["DEPS_COL"])
         xrefs = XREF.findall(text)
         local = re.findall(self.cfg["ID_RE"], XREF.sub(" ", text))
@@ -1071,13 +1071,19 @@ def apply_defaults(t):
     return taken
 
 
+def met_ids(t):
+    """Ids a dependent may build on: Done, or Waiting after `tracker wait` (PR merged, only a prod check left; T-246)."""
+    return {t.get(r, t.cfg["ID_COL"]) for r in t.id_rows()
+            if t.status(r) == "Done" or (t.status(r) == "Waiting" and t.get(r, "Next step").startswith(VERIFY_NEXT))}
+
+
 def done_elsewhere(project):
     """Done ids of another project's tracker, fetched once per run. A project that cannot be read counts nothing Done, so the
     dependent row waits (and says which project) instead of being built early."""
     if project not in XDONE:
         try:
             t2 = fetch(load_conf(argparse.Namespace(conf=None, project=project)))[1]
-            XDONE[project] = {t2.get(r, t2.cfg["ID_COL"]) for r in t2.id_rows() if t2.status(r) == "Done"}
+            XDONE[project] = met_ids(t2)
         except Fail as e:  # allow-failopen: fails closed, the dependent row stays NOT READY
             log(f"dependency project {project} unreadable ({e}); rows depending on it wait")
             XDONE[project] = set()
