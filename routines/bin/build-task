@@ -339,8 +339,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
 
 def main() -> None:
     p = argparse.ArgumentParser(prog="build-task")
-    p.add_argument("task"); p.add_argument("--project", required=True)
-    p.add_argument("--shadow", action="store_true"); p.add_argument("--dry-run", action="store_true")
+    p.add_argument("task"); p.add_argument("--project", required=True); p.add_argument("--shadow", action="store_true"); p.add_argument("--dry-run", action="store_true")
     for fl in ("--repo-dir", "--doc", "--notes", "--user"):
         p.add_argument(fl, default=None)
     args = p.parse_args()
