@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""pr-intake — a task PR from any builder gets the same independent review and merge path (T-241).
+
+  pr-intake        (every 30 min, pr-intake.timer)
+
+Per conf in $PR_INTAKE_CONF_DIR (default /etc/claude-routines) with TRACKER_REPO and CODE_REPO, not PAUSED: every open PR of
+the same repo, into WORK_BASE, whose head branch fits BRANCH_FMT (default feat/t{num}-{slug}) and maps to a tracker row.
+A PR with no `routine/review` status on its head sha and no red check is reviewed once per sha:
+  review-pr --dir <checkout of the head> --base origin/<base> --doc <row's Doc> --built-by <row's Agent> --pr N --repo R --post
+  pass  a draft is marked ready, `pr-watch add --then merge`, `tracker reviewed`; pr-automerge merges as it does for build-task
+  fail  review-pr has posted the failing status; `tracker note` carries the findings (the red-check path requeues the row)
+A PR built outside build-task gets one ledger row (`runs add --step build`), harness and model from its commit trailers
+(Co-Authored-By, Claude-Session) or `external`. Skipped untouched: forks, `hold` / `do-not-merge` labels, chore/promote-*
+heads, branches with no tracker row. This script never merges: pr-automerge stays the only merge path.
+A lane whose conf RUNNER is not build-task is a client lane: model-for and review-pr run with MODEL_FOR_HARNESS=claude, so client code
+never goes to Google (founder rule, T-230), as build-dispatch does. A PR with several Co-Authored-By models (and no Agent column)
+is reviewed by a model every one of those builders allows; when no model suits them all (a reviewer's fix commit on a claude-only lane),
+the first builder alone decides. The lane's runner is `routine-switch runner <name>` (env ROUTINE_SWITCH_BIN), as in build-dispatch.
+Env (tests): PR_INTAKE_CONF_DIR, PR_INTAKE_STATE_DIR, GH_BIN, REVIEW_PR_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, TRACKER_BIN, RUNS_BIN, PR_WATCH_BIN.
+Written by setup-claude-routines; edit it in the repo.
+"""
+import fcntl, json, os, re, socket, subprocess, sys, tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve()
+MAX_ATTEMPTS = 3
+GREEN = {"success", "skipped", "neutral"}
+
+
+def say(msg):
+    print(f"pr-intake: {msg}")
+
+
+def find_bin(env_key, name):
+    val = os.environ.get(env_key)
+    p = Path(val) if val else (HERE.parent / name if (HERE.parent / name).is_file() else None)
+    if p is not None:
+        return [sys.executable, str(p)] if p.is_file() and not os.access(p, os.X_OK) else [str(p)]
+    return [name]
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kw)
+
+
+def gh_json(*args):
+    r = run(find_bin("GH_BIN", "gh") + ["api", *args])
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return None
+
+
+def read_conf(path):
+    keys = ("TRACKER_REPO", "CODE_REPO", "PAUSED", "WORK_BASE", "BRANCH_FMT", "REPO_DIR", "REPO", "RUNNER")
+    p = run(["bash", "-c", 'source "$1" >/dev/null 2>&1; for k in ' + " ".join(keys) + '; do printf "%s=%s\\n" "$k" "${!k:-}"; done', "_", str(path)])
+    return dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+
+
+def branch_task(fmt, branch):
+    rx = re.escape(fmt).replace(r"\{num\}", r"(\d+)").replace(r"\{slug\}", r".*")
+    m = re.fullmatch(rx, branch)
+    return f"T-{int(m.group(1))}" if m else None
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+
+
+def trailers(commits):
+    """(harness, model) from Co-Authored-By / Claude-Session trailers, else ('external', 'external')."""
+    harness = model = None
+    session = False
+    for c in commits or []:
+        msg = ((c or {}).get("commit") or {}).get("message") or ""
+        if re.search(r"(?mi)^Claude-Session:\s*\S", msg):
+            session = True
+        m = re.search(r"(?mi)^Co-Authored-By:\s*([^<\n]+?)\s*<", msg)
+        if m and not harness:
+            parts = m.group(1).split()
+            harness, model = slug(parts[0]), slug(" ".join(parts[1:])) or "unknown"
+    if harness:
+        return harness, model
+    return ("claude", "unknown") if session else ("external", "external")
+
+
+def trailer_builders(commits):
+    """Every distinct <harness>/<model> named by a Co-Authored-By trailer, in commit order (a PR can mix model families)."""
+    out = []
+    for c in commits or []:
+        for m in re.finditer(r"(?mi)^Co-Authored-By:\s*([^<\n]+?)\s*<", ((c or {}).get("commit") or {}).get("message") or ""):
+            parts = m.group(1).split()
+            b = f"{slug(parts[0])}/{slug(' '.join(parts[1:])) or 'unknown'}"
+            if b not in out:
+                out.append(b)
+    return out
+
+
+def runner_of(name, conf):
+    """The lane's runner as build-dispatch reads it: `routine-switch runner <name>` (stored state, else the conf's RUNNER), claude on error."""
+    r = run(find_bin("ROUTINE_SWITCH_BIN", "routine-switch") + ["runner", name])
+    v = r.stdout.strip()
+    if r.returncode == 0 and v in ("claude", "build-task"):
+        return v
+    return conf.get("RUNNER") if conf.get("RUNNER") in ("claude", "build-task") else "claude"
+
+
+def reviewer_for(mf, built_by, env):
+    """(model-for result, built-by that review-pr must be given) so that no builder shares the reviewer's family; (None, None) if none."""
+    def chain_has(b, model):  # is `model` a reviewer model-for allows against builder b?
+        r, after = run(mf + ["--built-by", b], env=env), None
+        for _ in range(10):
+            if r.returncode != 0:
+                return False
+            m = json.loads(r.stdout).get("model")
+            if m == model:
+                return True
+            r = run(mf + ["--built-by", b, "--after", m], env=env)
+        return False
+    for group in (built_by, built_by[:1]):  # every builder first; else the first (the original builder, not a later fix commit)
+        for b in reversed(group):
+            r = run(mf + ["--built-by", b], env=env)
+            if r.returncode != 0:
+                continue
+            model = json.loads(r.stdout).get("model")
+            if all(chain_has(o, model) for o in group if o != b):
+                return r, b
+    return None, None
+
+
+def agent_part(text):
+    return re.sub(r"[^A-Za-z0-9._\[\]-]+", "-", text or "unknown").strip("-") or "unknown"
+
+
+class State:
+    def __init__(self, path):
+        self.path = path
+        try:
+            self.d = json.loads(path.read_text())
+        except (OSError, ValueError):
+            self.d = {}
+
+    def save(self):
+        self.path.write_text(json.dumps(self.d))
+
+
+def checks_ok(repo, sha):
+    st = gh_json(f"repos/{repo}/commits/{sha}/status?per_page=100")
+    ck = gh_json(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
+    if st is None or ck is None:
+        return None, False
+    statuses = st.get("statuses") or []
+    has_review = any(s.get("context") == "routine/review" for s in statuses)
+    for s in statuses:
+        if s.get("context") != "routine/review" and s.get("state") in ("failure", "error"):
+            return has_review, False
+    for c in ck.get("check_runs") or []:
+        if c.get("status") == "completed" and c.get("conclusion") not in GREEN:
+            return has_review, False
+    return has_review, True
+
+
+def tracker(*args):
+    return find_bin("TRACKER_BIN", "tracker") + list(args)
+
+
+def note_once(rec, key, project, task, text):
+    if key in rec.setdefault("noted", []):
+        return
+    r = run(tracker("note", task, text, "--project", project, "--label", "Review"))
+    if r.returncode == 0:
+        rec["noted"].append(key)
+    else:
+        say(f"{task}: tracker note failed: {(r.stderr or r.stdout).strip()[:200]}")
+
+
+def finish(rec, sha, pr, project, task, repo, harness, model, draft):
+    """Follow-ups of a posted review, each once; one that fails is retried on the next tick."""
+    done = rec.setdefault("done", {})
+    res = rec["result"]
+    if res["verdict"] == "pass":
+        if draft and not done.get("ready"):
+            done["ready"] = run(find_bin("GH_BIN", "gh") + ["pr", "ready", str(pr), "-R", repo]).returncode == 0
+        if not done.get("watch"):
+            done["watch"] = run(find_bin("PR_WATCH_BIN", "pr-watch") + ["add", str(pr), "-R", repo, "--then", "merge", "--task", task, "--project", project]).returncode == 0
+        if not done.get("reviewed"):
+            agent = f"{agent_part(res.get('harness'))}/{agent_part(res.get('model'))}@{agent_part(os.environ.get('TRACKER_ENV') or socket.gethostname().split('.')[0])}"
+            done["reviewed"] = run(tracker("reviewed", task, "--project", project, "--agent", agent, "--verdict", "pass", "--sha", sha)).returncode == 0
+    elif not done.get("note"):
+        items = sorted(res.get("findings") or [], key=lambda f: f.get("severity") != "blocker")
+        bits = [f"[{f.get('severity')}] {f.get('file')}:{f.get('line')} {f.get('problem')}" for f in items[:5]]
+        if not bits:
+            bits = [f"{l.get('id')} {l.get('status')}: {l.get('evidence')}" for l in (res.get("lines") or []) if l.get("status") != "met"][:5]
+        text = f"pr-intake: review of PR {repo}#{pr} failed at {sha[:7]}: " + ("; ".join(bits) or "see the review comment")
+        done["note"] = run(tracker("note", task, " ".join(text.split())[:1500], "--project", project, "--label", "Review")).returncode == 0
+    if not rec.get("ledger_done") and not rec.get("_ledger_skip"):
+        r = run(find_bin("RUNS_BIN", "runs") + ["add", "--step", "build", "--task", task, "--project", project, "--harness", harness, "--model", model,
+                                                "--pr", str(pr), "--verdict", res["verdict"]])
+        rec["ledger_done"] = r.returncode == 0
+
+
+def review_one(conf_name, c, pr, st):
+    repo, base, project = c["CODE_REPO"], c.get("WORK_BASE") or "main", conf_name
+    n, sha, head = pr["number"], pr["head"]["sha"], pr["head"]["ref"]
+    if (pr.get("base") or {}).get("ref") != base or head.startswith("chore/promote-"):
+        return
+    if (pr["head"].get("repo") or {}).get("full_name") != repo:
+        return
+    if any((l.get("name") if isinstance(l, dict) else l) in ("hold", "do-not-merge") for l in pr.get("labels") or []):
+        return
+    task = branch_task(c.get("BRANCH_FMT") or "feat/t{num}-{slug}", head)
+    if not task:
+        return
+    sr = run(tracker("show", task, "--project", project, "--json"))
+    if sr.returncode != 0:
+        return
+    try:
+        cols = dict(tuple(x) for x in json.loads(sr.stdout).get("columns") or [])
+    except (ValueError, TypeError):
+        return
+    key = f"{repo}#{n}"
+    prs_state = st.d.setdefault(key, {})
+    rec = prs_state.setdefault(sha, {})
+    draft = bool(pr.get("draft"))
+    commits = gh_json(f"repos/{repo}/pulls/{n}/commits?per_page=100") or []
+    harness, model = trailers(commits)
+    if rec.get("result"):
+        finish(rec, sha, n, project, task, repo, harness, model, draft)
+        return
+    if rec.get("attempts", 0) >= MAX_ATTEMPTS:
+        return
+    has_review, ok = checks_ok(repo, sha)
+    if has_review or not ok:
+        return
+    files = [f.get("filename") for f in (gh_json(f"repos/{repo}/pulls/{n}/files?per_page=100") or []) if f.get("filename")]
+    agent = [x.strip() for x in (cols.get("Agent") or "").split(",") if x.strip()]
+    builders = [agent[-1]] if agent else (trailer_builders(commits) or ["external"])
+    built_by = builders[-1]
+    # client lanes (RUNNER is not build-task) never go to Google: model-for and review-pr (which asks model-for) stay on claude
+    env = dict(os.environ) if runner_of(project, c) == "build-task" else dict(os.environ, MODEL_FOR_HARNESS="claude")
+    # the conf's REPO is the clone's name under ~/work (as build-dispatch reads it); REPO_DIR overrides
+    repo_dir = c.get("REPO_DIR") or (str(Path.home() / "work" / c["REPO"]) if c.get("REPO") else "")
+    if not repo_dir or not Path(repo_dir).is_dir():
+        say(f"{key}: no checkout at {repo_dir or '(no REPO in conf)'}, skipped")
+        return
+    fetch = run(["git", "-C", repo_dir, "fetch", "-q", "origin", f"+refs/pull/{n}/head:refs/pr-intake/{n}", f"+refs/heads/{base}:refs/remotes/origin/{base}"])
+    if fetch.returncode != 0 or run(["git", "-C", repo_dir, "rev-parse", f"refs/pr-intake/{n}"]).stdout.strip() != sha:
+        say(f"{key}: head {sha[:7]} not fetched (moved?), next tick")
+        return
+    with tempfile.TemporaryDirectory(prefix="pr-intake-") as td:
+        wt = Path(td) / "wt"
+        if run(["git", "-C", repo_dir, "worktree", "add", "--detach", str(wt), sha]).returncode != 0:
+            say(f"{key}: git worktree add failed")
+            return
+        try:
+            # the row's Doc is a path in TRACKER_REPO, fetched as build-task's load_doc does
+            doc_rel = (cols.get("Doc") or "").strip()
+            doc = None
+            if doc_rel and not doc_rel.startswith(("http", "/")) and ".." not in doc_rel:
+                fr = run(find_bin("GH_BIN", "gh") + ["api", "-H", "Accept: application/vnd.github.raw", f"repos/{c['TRACKER_REPO']}/contents/{doc_rel}"])
+                if fr.returncode == 0 and fr.stdout.strip():
+                    doc = Path(td) / "doc.md"
+                    doc.write_text(fr.stdout, encoding="utf-8")
+            if not doc or not doc.is_file():
+                note_once(rec, "nodoc", project, task, f"pr-intake: PR {repo}#{n} not reviewed at {sha[:7]}: the row's Doc ({doc_rel or 'empty'}) is not readable in {c['TRACKER_REPO']}.")
+                return
+            dj = run(find_bin("TASK_DOC_BIN", "task-doc") + ["show", str(doc), "--json"])
+            try:
+                fm = json.loads(dj.stdout).get("front_matter") or {}
+            except ValueError:
+                fm = {}
+            risk, size = fm.get("risk") or "normal", fm.get("size") or "normal"
+            mf = find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "review", "--risk", risk, "--size", size]
+            plain, built_by = reviewer_for(mf, builders, env)
+            if plain is None:
+                note_once(rec, "noreviewer", project, task, f"pr-intake: PR {repo}#{n} not reviewed: no reviewer model distinct from the builder ({' + '.join(builders)}).")
+                return
+            # a diff on routing's risky_paths moves model-for to the risky chain; review-pr only gets the risk, so pass it explicitly
+            if files:
+                with_paths = run(mf + ["--built-by", built_by, "--paths", *files], env=env)
+                if with_paths.returncode != 0:
+                    note_once(rec, "noreviewer", project, task, f"pr-intake: PR {repo}#{n} not reviewed: no reviewer model distinct from the builder ({' + '.join(builders)}) on its risky paths.")
+                    return
+                if with_paths.stdout.strip() != plain.stdout.strip():
+                    risk = "risky"
+            rp = run(find_bin("REVIEW_PR_BIN", "review-pr") + ["--dir", str(wt), "--base", f"origin/{base}", "--doc", str(doc), "--built-by", built_by,
+                                                                "--risk", risk, "--pr", str(n), "--repo", repo, "--post"], env=env)
+            lines = [l for l in rp.stdout.splitlines() if l.strip()]
+            try:
+                res = json.loads(lines[-1]) if lines else {}
+            except ValueError:
+                res = {}
+            if rp.returncode in (0, 1) and res.get("verdict") in ("pass", "fail"):
+                rec["result"] = {k: res.get(k) for k in ("verdict", "model", "harness", "findings", "lines")}
+            else:
+                rec["attempts"] = rec.get("attempts", 0) + 1
+                say(f"{key}: review-pr exit {rp.returncode}: {(rp.stderr or '').strip()[:200]}")
+                if rec["attempts"] >= MAX_ATTEMPTS:
+                    note_once(rec, "unusable", project, task, f"pr-intake: review of PR {repo}#{n} at {sha[:7]} gave no verdict {MAX_ATTEMPTS} times; stopped until a new push.")
+                return
+        finally:
+            run(["git", "-C", repo_dir, "worktree", "remove", "--force", str(wt)])
+    # one ledger row per PR, whichever sha: later shas are re-reviews of the same build
+    rec["_ledger_skip"] = any(r.get("ledger_done") for s, r in prs_state.items() if s != sha and isinstance(r, dict))
+    finish(rec, sha, n, project, task, repo, harness, model, draft)
+    say(f"{key}: {res.get('verdict')} at {sha[:7]}")
+
+
+def main():
+    conf_dir = Path(os.environ.get("PR_INTAKE_CONF_DIR") or "/etc/claude-routines")
+    sdir = Path(os.environ.get("PR_INTAKE_STATE_DIR") or Path.home() / ".cache" / "pr-intake")
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock = open(sdir / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        say("another tick is running; skipping")
+        return 0
+    rc = 0
+    for conf in sorted(conf_dir.glob("*.conf")):
+        c = read_conf(conf)
+        if not c.get("TRACKER_REPO") or not c.get("CODE_REPO") or c.get("PAUSED") == "1":
+            continue
+        name = conf.stem
+        pulls = gh_json(f"repos/{c['CODE_REPO']}/pulls?state=open&per_page=100")
+        if pulls is None:
+            say(f"{name}: cannot list PRs of {c['CODE_REPO']}")
+            rc = 1
+            continue
+        st = State(sdir / f"{name}.json")
+        for pr in pulls:
+            try:
+                review_one(name, c, pr, st)
+            except Exception as e:  # one PR must not stop the others
+                say(f"{c['CODE_REPO']}#{pr.get('number')}: {type(e).__name__}: {e}")
+                rc = 1
+            st.save()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

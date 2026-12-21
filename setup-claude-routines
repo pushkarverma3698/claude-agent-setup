@@ -102,6 +102,7 @@
 #                                       one Telegram per dead run and a daily reminder per Blocked row (replaces claude-routine-resume)
 #     pr-automerge.timer                hourly at :47: routines/bin/pr-automerge merges non-draft PRs on all-green checks in the
 #                                       AUTOMERGE repos of routines.env (`owner/repo`, or `owner/repo:promote` to merge promotions too)
+#     pr-intake.timer                   every 30 min at :11/:41: routines/bin/pr-intake reviews open task PRs from any builder and registers them with pr-watch (T-241)
 #     pr-watch.timer                    every 5 min: routines/bin/pr-watch merges PRs sessions handed off (`pr-watch add`) on green through
 #                                       pr-automerge, reruns a red once, notes the tracker row and pings once on a second red (T-112)
 #     decision-worker.timer             every 3 min: routines/bin/decision-worker turns a ready promotion PR of a PROMOTE=tap repo
@@ -458,7 +459,7 @@ else
 fi
 # VPS housekeeping timers, moved into git 2026-11-02 (they were enabled on the VPS before; arm = enable, and start with the
 # stamp at now, so a re-install never fires a catch-up run). Their files come from routines/bin and routines/systemd above.
-for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge pr-watch decision-worker routine-autodeploy routine-dispatch build-dispatch account-check routine-weekly routine-daily tracker-audit; do arm "$t.timer"; done
+for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge pr-watch pr-intake decision-worker routine-autodeploy routine-dispatch build-dispatch account-check routine-weekly routine-daily tracker-audit; do arm "$t.timer"; done
 for t in ${OVERLAY_TIMERS:-}; do arm "$t"; echo "  $t (overlay) next: $(systemctl show -p NextElapseUSecRealtime --value "$t")"; done
 echo "  routine-sweep.timer next: $(systemctl show -p NextElapseUSecRealtime --value routine-sweep.timer)"
 settle() { # settle <timer unit> <paused 0|1> <routine name>: arm the timer, or with PAUSED=1 stop and disable it (the drop-in stays)

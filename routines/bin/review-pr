@@ -367,9 +367,10 @@ def main() -> None:
                 seconds += float(r1.get("seconds") or 0.0)
                 for k in tokens:
                     tokens[k] += int((r1.get("tokens") or {}).get(k) or 0)
-                if r1.get("status") not in ("limit", "auth") or not route.get("next"):
+                unstarted = r1.get("status") in ("limit", "auth") or (r1.get("status") == "error" and not r1.get("session_id"))
+                if not unstarted or not route.get("next"):
                     break
-                # this reviewer is out of quota or signed out: the next one in the chain reviews
+                # this reviewer is out of quota, signed out or cannot start: the next one in the chain reviews
                 mf_p = subprocess.run(mf_cmd + ["--after", rev_model], capture_output=True, text=True)
                 if mf_p.returncode != 0:
                     break
