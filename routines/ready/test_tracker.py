@@ -63,6 +63,7 @@ elif a[0] == "api" and "PUT" in a:
         if body["sha"] != sha(cur):
             sys.stderr.write("gh: sha does not match (HTTP 409)\n"); sys.exit(1)
         open(csvp, "wb").write(base64.b64decode(body["content"]))
+        open(D + "/put_messages.jsonl", "a").write(json.dumps({"message": body.get("message", "")}) + "\n")
         print(json.dumps({"content": {"sha": sha(open(csvp, "rb").read())}}))
 elif a[0] == "api" and "/contents/" in " ".join(a):
     target, is_proof = contents_target(a)
@@ -2263,21 +2264,34 @@ class Provenance(Sandbox):
             self.assertEqual(header.count(c), 1, (c, header))
         got = self.rows()["T-101"]
         self.assertEqual((got["Doc"], got["Planned by"]), ("docs/plans/t208.md", "agy/helium-high@server"))
-        self.assertEqual((got["Status"], got["Holder"], got["Updated"]), ("Claimed", held_holder, held_updated))
+        self.assertEqual((got["Status"], got["Holder"]), ("Claimed", held_holder))
+        self.assertRegex(got["Updated"], r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
         self.assertEqual(readf(cf, "rb"), claim_before)
 
-        # works on a closed row and accepts https URL
+        # works on a closed row, accepts https URL, and moves Updated when path or planner changes
         r = self.tracker("doc", "T-102", "--path", "https://example.com/plans/t102", "--by", "agy")
         self.assertEqual(r.returncode, 0, r.stderr)
         got2 = self.rows()["T-102"]
-        self.assertEqual((got2["Doc"], got2["Planned by"], got2["Status"], got2["Holder"], got2["Updated"]),
-                         ("https://example.com/plans/t102", "agy/unknown@unknown", "Done", "", "2026-12-02T10:00Z"))
+        self.assertEqual((got2["Doc"], got2["Planned by"], got2["Status"], got2["Holder"]),
+                         ("https://example.com/plans/t102", "agy/unknown@unknown", "Done", ""))
+        self.assertNotEqual(got2["Updated"], "2026-12-02T10:00Z")
 
-        # idempotent repeat does not PUT again
+        # idempotent repeat without --touch does not PUT again
         n = self.puts()
         r = self.tracker("doc", "T-102", "--path", "https://example.com/plans/t102", "--by", "agy/unknown@unknown")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.puts(), n)
+
+        # --touch stamps Updated even when path and planner are unchanged (Status and Holder untouched)
+        self.put([row("T-101", "Alpha", status="Claimed", Holder=held_holder, Updated="2026-12-01T10:00Z",
+                      Doc="docs/plans/t208.md", **{"Planned by": "agy/helium-high@server"})],
+                 header=HEADER + self.COLS)
+        r_touch = self.tracker("doc", "T-101", "--path", "docs/plans/t208.md", "--by", "agy/helium-high@server", "--touch")
+        self.assertEqual(r_touch.returncode, 0, r_touch.stderr)
+        got_t = self.rows()["T-101"]
+        self.assertEqual((got_t["Status"], got_t["Holder"]), ("Claimed", held_holder))
+        self.assertNotEqual(got_t["Updated"], "2026-12-01T10:00Z")
+        n = self.puts()
 
         # invalid paths and unknown task exit 2 without writing
         for bad in ("", "../secret.md", "docs/../a.md", "docs/a..b.md", "has space.md", "tab\there.md",
@@ -2972,6 +2986,47 @@ class DuplicateDetection(Sandbox):
                                       "--notes", fc_notes("guard-deny:alpha")).returncode, 0)
         self.assertEqual(self.tracker("add", "--type", "bug", "Repeated run failure: guard-deny:beta",
                                       "--notes", fc_notes("guard-deny:beta")).returncode, 0)
+
+
+class TestT210AndT212(Sandbox):
+    """T-210 commit JSON body + log + audit, and T-212 NEEDS_DOC=1 gate in Sandbox."""
+
+    def test_210_commit_json_body_and_log(self):
+        self.put([row("T-142", "History test")])
+        r = self.tracker("set", "T-142", "--field", "Priority", "--value", "P1",
+                         env={"TRACKER_AGENT": "claude/opus"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        msgs = [json.loads(l)["message"] for l in self.log("put_messages.jsonl").splitlines() if l.strip()]
+        self.assertEqual(len(msgs), 1)
+        subject, body = msgs[0].split("\n\n", 1)
+        self.assertIn("T-142", subject)
+        rec = json.loads(body.strip())
+        self.assertEqual(rec["task"], "T-142")
+        self.assertEqual(rec["actor"], "claude/opus@laptop")
+        self.assertEqual(rec["run"], "runA")
+        self.assertEqual(rec["fields"]["Priority"], {"from": "", "to": "P1"})
+
+    def test_212_needs_doc_opt_in_only(self):
+        hdr = HEADER + ["Risk", "Doc"]
+        self.put([
+            row("T-101", "Normal without doc", Risk="Normal", Doc=""),
+            row("T-102", "Small without doc", Risk="Small", Doc=""),
+        ], header=hdr)
+        # Without NEEDS_DOC=1: offers T-101, no needs_doc key in --json
+        j_off = json.loads(self.tracker("next", "--json").stdout)
+        self.assertEqual(j_off["next"]["task"], "T-101")
+        self.assertNotIn("needs_doc", j_off)
+
+        # With NEEDS_DOC=1: T-101 listed as needs a doc, T-102 (Small) offered
+        self.conf_extra = "NEEDS_DOC=1\n"
+        self.write_conf()
+        r_on = self.tracker("next")
+        self.assertEqual(r_on.returncode, 0, r_on.stderr)
+        self.assertIn("NEXT NEW T-102", r_on.stdout)
+        self.assertIn("needs a doc", r_on.stdout)
+        j_on = json.loads(self.tracker("next", "--json").stdout)
+        self.assertEqual(j_on["next"]["task"], "T-102")
+        self.assertEqual([x["task"] for x in j_on["needs_doc"]], ["T-101"])
 
 
 if __name__ == "__main__":

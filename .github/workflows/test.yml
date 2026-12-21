@@ -79,3 +79,4 @@ jobs:
       - run: python3 routines/tests/test_review_pr.py
       - run: python3 routines/tests/test_build_task.py
       - run: python3 routines/tests/test_build_dispatch.py
+      - run: python3 routines/tests/test_tracker_audit.py

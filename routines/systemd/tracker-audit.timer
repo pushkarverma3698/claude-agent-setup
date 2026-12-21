@@ -1,0 +1,10 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+[Unit]
+Description=Nightly audit of every project task tracker against GitHub (T-210)
+
+[Timer]
+OnCalendar=*-*-* 02:13:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -7,9 +7,11 @@
   tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--not-duplicate-of T-NNN WHY] [--dry-run]   queue a new task (a new row)
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
+  tracker log T-NNN [--json]   full change history of a task from the tracker git log: time, actor, change, newest last
+  tracker audit [--all] [--repair] [--file-cards] [--notify] [--json]   compare tracker rows and git history against GitHub in batches (0 model tokens)
   tracker list [--open] [--type T] [--json]   every row: id | status | type | title | notes; read it before `add` so nothing is filed twice
   tracker set T-NNN --field COL --value TXT   one cell (not the id, Status, Holder, Environment, Run, Updated, Doc, Planned by, Agent, Reviewed by or Rounds); Type takes only TYPES
-  tracker doc T-NNN --path P --by A   record plan doc path (relative or https URL) and planner agent (<tool>/<model>@<place>)
+  tracker doc T-NNN --path P --by A [--touch]   record plan doc path (relative or https URL) and planner agent (<tool>/<model>@<place>)
   tracker built T-NNN --agent A --round N   append builder agent (when not already last) and raise Rounds (1..99)
   tracker reviewed T-NNN --agent A --verdict pass|fail --sha S   record "<agent> <verdict> <sha7>" in Reviewed by once
   tracker note T-NNN "<text>" [--label L]   append `L <date>: text` (default Note) to the row's notes; new evidence for a filed task.
@@ -47,7 +49,7 @@ verify-after-deploy (In review, Next step `verify after deploy: ...`). `sync` an
 names only Done tasks (T-108).
 Exit codes: 0 ok, 2 usage/config/API error, 3 held by someone else, 4 leftover first, 5 not the holder, 6 at builder cap.
 """
-import argparse, base64, csv, datetime as dt, glob, io, json, math, os, random, re, secrets, shlex, shutil, signal, socket, subprocess, sys, tempfile, time
+import argparse, base64, concurrent.futures, contextlib, csv, datetime as dt, glob, io, json, math, os, random, re, secrets, shlex, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 import urllib.parse
 
 AGENT_COLS = ["Holder", "Environment", "Run", "Branch", "PR", "Blocker", "Next step", "Updated"]
@@ -108,9 +110,9 @@ def repo_of_url(url):
     return m.group(1) if m else ""
 
 
-KEYS = ["TRACKER_REPO", "TRACKER_PATH", "TRACKER_BRANCH", "CODE_REPO", "REPO_DIR", "WORK_BASE", "WORKTREE_ROOT", "BRANCH_FMT",
+KEYS = ["TRACKER_REPO", "TRACKER_PATH", "TRACKER_BRANCH", "TRACKER_GIT_URL", "CODE_REPO", "REPO_DIR", "WORK_BASE", "WORKTREE_ROOT", "BRANCH_FMT",
         "ID_COL", "ID_RE", "TITLE_COL", "STATUS_COL", "DEPS_COL", "ORDER_COLS", "ROW_FILTER", "BLOCK_COL", "BLOCK_RE", "ISSUE_IMPORT",
-        "NOTES_COL", "CRITERIA_COL", "LEASE_HOURS", "MAX_BUILDERS", "NOTIFY_CMD", "TRACKER_ENV", "TRACKER_RUN"] + ["COL_" + c.upper().replace(" ", "_") for c in AGENT_COLS]
+        "NOTES_COL", "CRITERIA_COL", "LEASE_HOURS", "MAX_BUILDERS", "NEEDS_DOC", "NOTIFY_CMD", "TRACKER_ENV", "TRACKER_RUN"] + ["COL_" + c.upper().replace(" ", "_") for c in AGENT_COLS]
 
 
 def load_conf(args, project_hint=""):
@@ -174,6 +176,26 @@ def agent_name(cfg):
             "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else "manual")
     model = e.get("TRACKER_MODEL") or (e.get("ANTHROPIC_MODEL", "") if tool == "claude" else "")
     return f"{tool}{'/' + model if model else ''}@{env}"
+
+
+def actor_name(cfg):
+    """<harness>/<model>@<host> for structured commit history."""
+    env = identity(cfg)[0]
+    raw = os.environ.get("TRACKER_AGENT", "").strip()
+    if raw:
+        left, host = raw.split("@", 1) if "@" in raw else (raw, env)
+        if "/" in left:
+            harness, model = left.split("/", 1)
+        else:
+            harness, model = left, os.environ.get("TRACKER_MODEL") or "unknown"
+        return f"{harness}/{model}@{host}"
+    e = os.environ
+    harness = ("claude" if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") else
+               "codex" if any(k.startswith("CODEX_") for k in e) else
+               "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else
+               "agy" if e.get("AGY_SESSION_ID") or e.get("ANTIGRAVITY_AGENT") else "manual")
+    model = e.get("TRACKER_MODEL") or (e.get("ANTHROPIC_MODEL", "") if harness == "claude" else "") or "unknown"
+    return f"{harness}/{model}@{env}"
 
 
 def norm_agent(raw):
@@ -431,7 +453,10 @@ def append_proof(cfg, task, entry):
     key = (cfg["TRACKER_REPO"], cfg["TRACKER_BRANCH"], cfg["PROJECT"], task)
     line = json.dumps(entry, ensure_ascii=False) + "\n"
     scale = float(os.environ.get("TRACKER_RETRY_SCALE", "1"))
-    msg = f"tracker: prove {task} {entry['id']} ({identity(cfg)[2]})"
+    _, run_id, holder_id = identity(cfg)
+    proof_meta = json.dumps({"task": task, "actor": actor_name(cfg), "run": run_id,
+                             "fields": {"Proof": {"from": "", "to": entry["id"]}}}, ensure_ascii=False)
+    msg = f"tracker: prove {task} {entry['id']} ({holder_id})\n\n{proof_meta}"
     for attempt in range(6):
         sha, raw, entries = fetch_proofs(cfg, task, fresh=True)
         new_raw = (raw if (not raw or raw.endswith("\n")) else raw + "\n") + line
@@ -1117,19 +1142,64 @@ def fetch(cfg):
     return out["sha"], Table(base64.b64decode(out["content"]).decode("utf-8"), cfg)
 
 
+def snapshot_rows(table):
+    """{task_id: {col: val}} for every id row in table."""
+    idc = table.cfg["ID_COL"]
+    cols = list(table.head.cells)
+    out = {}
+    for rec in table.id_rows():
+        tid = table.get(rec, idc)
+        if tid:
+            out[tid] = {c: (rec.cells[i].strip() if i < len(rec.cells) else "") for i, c in enumerate(cols) if c}
+    return out
+
+
+def diff_snapshots(before, after):
+    """[(task_id, {col: {'from': old, 'to': new}})] for every changed task."""
+    diffs = []
+    for tid in dict.fromkeys(list(after.keys()) + list(before.keys())):
+        old, new = before.get(tid, {}), after.get(tid, {})
+        fields = {}
+        for col in dict.fromkeys(list(old.keys()) + list(new.keys())):
+            fv, tv = old.get(col, ""), new.get(col, "")
+            if fv != tv:
+                fields[col] = {"from": fv, "to": tv}
+        if fields:
+            diffs.append((tid, fields))
+    return diffs
+
+
+def commit_body_lines(cfg, diffs, before_cols=None, after_cols=None):
+    """Structured JSON lines for every write's commit body: task, actor (harness/model@host), run, fields from and to."""
+    actor = actor_name(cfg)
+    run = identity(cfg)[1]
+    if diffs:
+        return [json.dumps({"task": tid, "actor": actor, "run": run, "fields": fields}, ensure_ascii=False)
+                for tid, fields in diffs]
+    fields = {}
+    if before_cols is not None and after_cols is not None and before_cols != after_cols:
+        fields["_columns"] = {"from": before_cols, "to": after_cols}
+    return [json.dumps({"task": None, "actor": actor, "run": run, "fields": fields}, ensure_ascii=False)]
+
+
 def mutate(cfg, msg, fn):
     """fn(table) -> (changed, payload) is re-run on a fresh table after every sha conflict. Returns (payload, table)."""
     scale = float(os.environ.get("TRACKER_RETRY_SCALE", "1"))
     for attempt in range(6):
         sha, table = fetch(cfg)
         before = table.dump().encode("utf-8")
+        before_rows = snapshot_rows(table)
+        before_cols = list(table.head.cells)
         changed, payload = fn(table)
         if not changed:
             return payload, table
         raw = table.dump().encode("utf-8")
         if raw == before:
             return payload, table
-        body = json.dumps({"message": msg, "content": base64.b64encode(raw).decode(), "sha": sha,
+        diffs = diff_snapshots(before_rows, snapshot_rows(table))
+        body_text = "\n".join(commit_body_lines(cfg, diffs, before_cols, list(table.head.cells)))
+        full_msg = f"{msg}\n\n{body_text}"
+        body = json.dumps({"message": full_msg, "content": base64.b64encode(raw).decode(), "sha": sha,
                            "branch": cfg["TRACKER_BRANCH"]})
         rc, out, err = gh("api", "-X", "PUT", f"repos/{cfg['TRACKER_REPO']}/contents/{urllib.parse.quote(cfg['TRACKER_PATH'])}", "--input", "-", stdin=body)
         if rc == 0:
@@ -1197,26 +1267,272 @@ def need_row(t, task):
 
 
 # ---------------------------------------------------------------- commands
-def tracker_history(cfg):
-    """[(commit time, Table or None)] of the tracker file, newest first, from a fresh clone of TRACKER_REPO (TRACKER_GIT_URL overrides
-    the source). None for a version that does not parse. Raises Fail when the history cannot be read."""
-    import tempfile
+LEGACY_TOOL_SUBJECT_RE = re.compile(
+    r"^tracker: (?:migrate|sync|next|claim|beat|done|block|release|free-run|add|unblock|reopen|park|cancel|wait|set|doc|built|reviewed|note|prove|audit)\b.*\([^)]+:[^)]+:[0-9a-f]{6}\)$"
+)
+SEED_SUBJECT_RE = re.compile(r"^chore: seed the task tracker \(routine-new\)$")
+
+
+def parse_commit_records(message):
+    """Return (subject, records) where records are valid tracker JSON dicts from the commit body."""
+    parts = (message or "").split("\n\n", 1)
+    subject = parts[0].strip().splitlines()[0] if parts[0].strip() else ""
+    body = parts[1] if len(parts) > 1 else ""
+    recs = []
+    for line in body.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and {"task", "actor", "run", "fields"} <= set(obj.keys()) and isinstance(obj["fields"], dict):
+            recs.append(obj)
+    return subject, recs
+
+
+@contextlib.contextmanager
+def open_tracker_git(cfg):
+    """Yield (git_dir, ref) for TRACKER_REPO. Uses local TRACKER_GIT_URL directly when a local repo, else a cached bare clone."""
+    branch = cfg["TRACKER_BRANCH"]
+    url = os.environ.get("TRACKER_GIT_URL") or cfg.get("TRACKER_GIT_URL") or ""
+    if url:
+        if os.path.isdir(url) and (os.path.isdir(os.path.join(url, ".git")) or os.path.isfile(os.path.join(url, "HEAD"))):
+            ref = f"refs/heads/{branch}"
+            if subprocess.run(["git", "-C", url, "rev-parse", "--verify", "-q", ref], capture_output=True).returncode != 0:
+                ref = "HEAD"
+            yield url, ref
+            return
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["git", "clone", "-q", url, d, "--single-branch", "--no-checkout", "--branch", branch],
+                               capture_output=True, text=True)
+            if r.returncode:
+                raise Fail(2, (r.stderr.strip().splitlines() or ["clone failed"])[-1])
+            yield d, "HEAD"
+            return
+    cache_root = os.path.join(os.environ.get("TRACKER_CACHE_DIR") or os.path.expanduser("~/.cache/tracker"), "repos")
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "__", cfg["TRACKER_REPO"])
+    cache_dir = os.path.join(cache_root, slug + ".git")
+    try:
+        os.makedirs(cache_root, exist_ok=True)
+        if os.path.isdir(cache_dir) and os.path.isfile(os.path.join(cache_dir, "HEAD")):
+            r = subprocess.run(["git", "-C", cache_dir, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/heads/{branch}"],
+                               capture_output=True, text=True)
+            if r.returncode == 0:
+                yield cache_dir, f"refs/heads/{branch}"
+                return
+        else:
+            r = subprocess.run(["gh", "repo", "clone", cfg["TRACKER_REPO"], cache_dir, "--", "-q", "--bare",
+                                "--single-branch", "--branch", branch], capture_output=True, text=True)
+            if r.returncode == 0:
+                yield cache_dir, f"refs/heads/{branch}"
+                return
+    except OSError:
+        pass
     with tempfile.TemporaryDirectory() as d:
-        url = os.environ.get("TRACKER_GIT_URL")
-        clone = ["git", "clone", "-q", url, d] if url else ["gh", "repo", "clone", cfg["TRACKER_REPO"], d, "--", "-q"]
-        r = subprocess.run(clone + ["--single-branch", "--no-checkout", "--branch", cfg["TRACKER_BRANCH"]], capture_output=True, text=True)
+        r = subprocess.run(["gh", "repo", "clone", cfg["TRACKER_REPO"], d, "--", "-q", "--single-branch", "--no-checkout",
+                            "--branch", branch], capture_output=True, text=True)
         if r.returncode:
             raise Fail(2, (r.stderr.strip().splitlines() or ["clone failed"])[-1])
-        log = subprocess.run(["git", "-C", d, "log", "--format=%H %cI", "--", cfg["TRACKER_PATH"]], capture_output=True, text=True).stdout.split("\n")
+        yield d, "HEAD"
+
+
+def tracker_history(cfg):
+    """[(commit time, Table or None)] of the tracker file, newest first, from a clone of TRACKER_REPO (TRACKER_GIT_URL overrides
+    the source). None for a version that does not parse. Raises Fail when the history cannot be read."""
+    with open_tracker_git(cfg) as (d, ref):
+        r = subprocess.run(["git", "-C", d, "log", "--format=%H %cI", ref, "--", cfg["TRACKER_PATH"]], capture_output=True, text=True)
+        if r.returncode != 0:
+            return []
+        lines = [ln for ln in r.stdout.split("\n") if ln]
+        specs = [f"{ln.split(' ', 1)[0]}:{cfg['TRACKER_PATH']}" for ln in lines]
+        blobs = git_cat_blobs(d, specs)
         out = []
-        for line in filter(None, log):
-            sha, at = line.split(" ", 1)
-            text = subprocess.run(["git", "-C", d, "show", f"{sha}:{cfg['TRACKER_PATH']}"], capture_output=True, text=True).stdout
+        for ln, spec in zip(lines, specs):
+            _sha, at = ln.split(" ", 1)
+            text = blobs.get(spec, "")
             try:
                 out.append((dt.datetime.fromisoformat(at).astimezone(dt.timezone.utc), Table(text, cfg)))
             except Fail:
                 out.append((None, None))
         return out
+
+
+def git_cat_blobs(git_repo, specs):
+    """Fetch {spec: utf8_text} for a list of git object specs in a single `git cat-file --batch` call."""
+    unique = list(dict.fromkeys(s for s in specs if s))
+    if not unique:
+        return {}
+    p = subprocess.run(["git", "-C", git_repo, "cat-file", "--batch"],
+                       input=("\n".join(unique) + "\n").encode("utf-8"), capture_output=True)
+    if p.returncode != 0:
+        return {}
+    buf = p.stdout
+    pos, n, out = 0, len(buf), {}
+    for spec in unique:
+        nl = buf.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = buf[pos:nl].decode("utf-8", errors="replace")
+        pos = nl + 1
+        if header.endswith(" missing") or header.endswith(" ambiguous"):
+            continue
+        parts = header.rsplit(" ", 2)
+        if len(parts) < 3 or not parts[2].isdigit():
+            break
+        size = int(parts[2])
+        raw = buf[pos:pos + size]
+        pos += size + 1  # trailing newline
+        out[spec] = raw.decode("utf-8", errors="replace")
+        if pos > n:
+            break
+    return out
+
+
+def row_dict_from_csv(text, cfg, task):
+    """Extract {col: val} for `task` from raw CSV text, or {} if absent/unparseable."""
+    if not text:
+        return {}
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        rd = csv.reader(io.StringIO(text))
+        head = next(rd, None)
+        if not head:
+            return {}
+        low = [h.lower() for h in head]
+        idc = cfg["ID_COL"]
+        idx = head.index(idc) if idc in head else (low.index(idc.lower()) if idc.lower() in low else -1)
+        if idx < 0:
+            return {}
+        target = task.lower()
+        for cells in rd:
+            if idx < len(cells) and cells[idx].strip().lower() == target:
+                return {c: (cells[i].strip() if i < len(cells) else "") for i, c in enumerate(head) if c}
+    except csv.Error:
+        return {}
+    return {}
+
+
+def _fmt_val(v):
+    s = " ".join((v or "").split())
+    if not s:
+        return "(empty)"
+    return s if len(s) <= 80 else s[:77].rstrip() + "..."
+
+
+def _legacy_actor(subject, author):
+    m = re.search(r"\(([^():]+):([^():]+):[0-9a-f]{6}\)$", subject or "")
+    if m:
+        return f"tracker/legacy@{m.group(1)}", m.group(2)
+    if SEED_SUBJECT_RE.match(subject or ""):
+        return "routine-new/seed@local", ""
+    return f"manual/{author or 'unknown'}", ""
+
+
+def task_log_entries(cfg, task):
+    """Return chronological (newest last) history entries for `task` from the tracker repo's git log."""
+    path = cfg["TRACKER_PATH"]
+    id_rx = re.compile(r'^[+-]"?(?:' + cfg["ID_RE"] + r')(?:"?,|$)')
+    task_rx = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(task) + r"(?![A-Za-z0-9_-])", re.I)
+    with open_tracker_git(cfg) as (gd, ref):
+        r = subprocess.run(
+            ["git", "-C", gd, "log", "--reverse", "--no-renames", "-p", "-U0",
+             "--format=%x1e%H%x1f%P%x1f%cI%x1f%an%x1f%B%x1f", ref, "--", path],
+            capture_output=True, text=True, errors="replace",
+        )
+        if r.returncode != 0:
+            return []
+        chunks = [c for c in r.stdout.split("\x1e") if c.strip()]
+        ordered = []
+        need_diff = []
+        for idx, chunk in enumerate(chunks):
+            parts = chunk.split("\x1f", 5)
+            if len(parts) < 5:
+                continue
+            sha = parts[0].strip()
+            parents = parts[1].strip().split()
+            parent = parents[0] if parents else ""
+            committed_at = parts[2].strip()
+            author = parts[3].strip()
+            message = parts[4]
+            patch = parts[5] if len(parts) > 5 else ""
+            ts_obj = parse_ts(committed_at)
+            ts_str = ts_obj.strftime("%Y-%m-%dT%H:%M:%SZ") if ts_obj else committed_at
+            subject, recs = parse_commit_records(message)
+            if recs:
+                matched = [rec for rec in recs if (rec.get("task") or "").lower() == task.lower()]
+                for rec in matched:
+                    ordered.append((idx, {
+                        "time": ts_str,
+                        "sha": sha[:7],
+                        "task": rec.get("task") or task,
+                        "actor": rec.get("actor") or "unknown/unknown@unknown",
+                        "run": rec.get("run") or "",
+                        "by_tool": subject.startswith("tracker:"),
+                        "subject": subject,
+                        "fields": rec.get("fields") or {},
+                    }))
+                continue
+            # Legacy or hand-edited commit: inspect only if task appears in message/patch, initial commit, or continuation line changed
+            cand = (not parent) or bool(task_rx.search(message)) or bool(task_rx.search(patch))
+            if not cand and patch:
+                for pl in patch.splitlines():
+                    if len(pl) > 1 and pl[0] in ("+", "-") and not pl.startswith(("+++", "---")):
+                        if not id_rx.match(pl) and cfg["ID_COL"] not in pl:
+                            cand = True
+                            break
+            if cand:
+                by_tool = bool(LEGACY_TOOL_SUBJECT_RE.match(subject) or SEED_SUBJECT_RE.match(subject))
+                need_diff.append((idx, sha, parent, ts_str, author, subject, by_tool))
+
+        if need_diff:
+            specs = []
+            for _idx, sha, parent, *_rest in need_diff:
+                specs.append(f"{sha}:{path}")
+                if parent:
+                    specs.append(f"{parent}:{path}")
+            blobs = git_cat_blobs(gd, specs)
+            for idx, sha, parent, ts_str, author, subject, by_tool in need_diff:
+                old = row_dict_from_csv(blobs.get(f"{parent}:{path}", ""), cfg, task) if parent else {}
+                new = row_dict_from_csv(blobs.get(f"{sha}:{path}", ""), cfg, task)
+                fields = {}
+                for col in dict.fromkeys(list(old.keys()) + list(new.keys())):
+                    fv, tv = old.get(col, ""), new.get(col, "")
+                    if fv != tv:
+                        fields[col] = {"from": fv, "to": tv}
+                if fields:
+                    actor, run_id = _legacy_actor(subject, author)
+                    ordered.append((idx, {
+                        "time": ts_str,
+                        "sha": sha[:7],
+                        "task": task,
+                        "actor": actor,
+                        "run": run_id,
+                        "by_tool": by_tool,
+                        "subject": subject,
+                        "fields": fields,
+                    }))
+        ordered.sort(key=lambda x: x[0])
+        return [entry for _, entry in ordered]
+
+
+def cmd_log(cfg, a):
+    """Print full change history of one task from the tracker git log: time, actor, change, newest last."""
+    entries = task_log_entries(cfg, a.task)
+    if a.json:
+        print(json.dumps(entries, indent=1))
+        return 0
+    if not entries:
+        print(f"no history for {a.task}")
+        return 0
+    for e in entries:
+        parts = [f"{k}: {_fmt_val(v.get('from', ''))} -> {_fmt_val(v.get('to', ''))}" for k, v in e["fields"].items()]
+        change = "; ".join(parts) if parts else e["subject"]
+        tag = "" if e["by_tool"] else " [not tracker]"
+        print(f"{e['time']} | {e['actor']} | {change}{tag}")
+    return 0
 
 
 def blocked_since(history, task):
@@ -1475,6 +1791,139 @@ def hold_leftovers(t, cfg, groups, holds):
     groups["leftover"] = keep
 
 
+_TASK_DOC_MOD = None
+DOCS_CACHE = {}
+DOCS_CACHE_LOCK = threading.Lock()
+DOC_NOT_FOUND_RE = re.compile(r"\bHTTP 404\b|\"status\":\s*\"?404\b|\bNot Found\b", re.I)
+
+
+def load_task_doc():
+    """Load routines/bin/task-doc once in-process so NEEDS_DOC=1 checks reuse task-doc with no subprocess overhead."""
+    global _TASK_DOC_MOD
+    if _TASK_DOC_MOD is not None:
+        return _TASK_DOC_MOD
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "task-doc")
+    if not os.path.exists(path):
+        path = shutil.which("task-doc") or ""
+    if not path or not os.path.exists(path):
+        raise Fail(2, "task-doc not found")
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader("task_doc_mod", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    _TASK_DOC_MOD = mod
+    return mod
+
+
+def row_risk(t, rec):
+    """Risk of a task row: small, normal (default), or risky."""
+    v = t.get(rec, "Risk").strip().lower()
+    if v in ("small", "normal", "risky"):
+        return v
+    for col in (t.criteria_col(), notes_col(t, "", "")):
+        if col:
+            m = re.search(r"(?im)^\s*Risk:\s*(small|normal|risky)\b", t.get(rec, col))
+            if m:
+                return m.group(1).lower()
+    return "normal"
+
+
+def resolve_tracker_doc_rel(cfg, doc):
+    """Resolve a Doc cell to ('rel', rel_path), ('empty', ''), ('external', doc), or ('invalid', doc)."""
+    s = (doc or "").strip()
+    if not s:
+        return "empty", ""
+    if s.startswith("https://github.com/"):
+        m = re.match(r"^https://github\.com/([^/]+/[^/]+)/blob/[^/]+/(.+)$", s)
+        if not m or m.group(1) != cfg["TRACKER_REPO"]:
+            return "external", s
+        rel = m.group(2).lstrip("./")
+    elif s.startswith("https://"):
+        return "external", s
+    else:
+        rel = s.lstrip("./")
+    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+        return "invalid", s
+    return "rel", rel
+
+
+def fetch_tracker_doc(cfg, rel):
+    """Read `rel` from TRACKER_REPO at TRACKER_BRANCH via `gh`, cached per run.
+    Returns ('ok', text), ('missing', rel), or ('error', reason)."""
+    key = (cfg["TRACKER_REPO"], cfg["TRACKER_BRANCH"], rel)
+    with DOCS_CACHE_LOCK:
+        if key in DOCS_CACHE:
+            return DOCS_CACHE[key]
+    try:
+        rc, out, err = gh("api", f"repos/{cfg['TRACKER_REPO']}/contents/{urllib.parse.quote(rel)}?ref={cfg['TRACKER_BRANCH']}")
+    except Fail as e:
+        res = ("error", str(e)[:200])
+    else:
+        if rc == 0:
+            try:
+                data = json.loads(out)
+                if data.get("encoding") != "base64":
+                    res = ("error", f"{rel} too large for contents API")
+                else:
+                    res = ("ok", base64.b64decode(data["content"]).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, KeyError) as e:
+                res = ("error", str(e)[:200])
+        else:
+            msg = (err or out).strip()
+            res = ("missing", rel) if DOC_NOT_FOUND_RE.search(msg) else ("error", msg[:200] or f"gh exit {rc}")
+    with DOCS_CACHE_LOCK:
+        DOCS_CACHE[key] = res
+    return res
+
+
+def prefetch_tracker_docs(cfg, t, recs):
+    """Prefetch unique Doc paths for Normal/Risky candidate rows in up to 8 concurrent threads."""
+    rels = []
+    seen = set()
+    for r in recs:
+        if row_risk(t, r) == "small":
+            continue
+        kind, rel = resolve_tracker_doc_rel(cfg, t.get(r, DOC_COL))
+        if kind != "rel" or rel in seen:
+            continue
+        key = (cfg["TRACKER_REPO"], cfg["TRACKER_BRANCH"], rel)
+        with DOCS_CACHE_LOCK:
+            already = key in DOCS_CACHE
+        if not already:
+            seen.add(rel)
+            rels.append(rel)
+    if not rels:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(rels))) as pool:
+        list(pool.map(lambda p: fetch_tracker_doc(cfg, p), rels))
+
+
+def check_row_doc(cfg, t, rec):
+    """For NEEDS_DOC=1: return ('', []) if Small or doc in TRACKER_REPO passes task-doc check, else ('needs a doc (...)', gaps)."""
+    if row_risk(t, rec) == "small":
+        return "", []
+    kind, rel = resolve_tracker_doc_rel(cfg, t.get(rec, DOC_COL))
+    if kind == "empty":
+        return "needs a doc (no Doc set)", ["Doc: missing"]
+    if kind == "external":
+        return "needs a doc (external Doc URL cannot be checked)", ["Doc: external URL"]
+    if kind == "invalid":
+        return "needs a doc (invalid Doc path)", ["Doc: invalid path"]
+    status, payload = fetch_tracker_doc(cfg, rel)
+    if status == "missing":
+        return f"needs a doc (missing {rel})", [f"Doc: {rel} not found"]
+    if status == "error":
+        return f"needs a doc (doc not read: {payload})", [f"Doc: doc not read: {payload}"]
+    repo_dir = cfg.get("REPO_DIR", "")
+    if not repo_dir or not os.path.isdir(repo_dir):
+        return "needs a doc (REPO_DIR not set)", ["Doc: REPO_DIR not set"]
+    td = load_task_doc()
+    gaps, _fm, _sections = td.check_doc(payload, repo_dir)
+    if gaps:
+        return f"needs a doc ({gaps[0]})", gaps
+    return "", []
+
+
 def cmd_next(cfg, a):
     prs = merged_prs(cfg)
     heads = {p["headRefName"] for p in prs}
@@ -1504,6 +1953,20 @@ def cmd_next(cfg, a):
     groups["leftover"].sort(key=lambda r: parse_ts(t.get(r, "Updated")) or old)
     groups["held_wt"] = []
     hold_leftovers(t, cfg, groups, worktree_held(cfg.get("REPO_DIR")))
+    needs_doc_opt = cfg.get("NEEDS_DOC") == "1"
+    needs_doc_items = []
+    if needs_doc_opt:
+        prefetch_tracker_docs(cfg, t, groups["new"][:30])
+        kept_new = []
+        for r in groups["new"]:
+            if len(kept_new) >= 10 and len(needs_doc_items) >= 20:
+                break
+            why_doc, gaps = check_row_doc(cfg, t, r)
+            if why_doc:
+                needs_doc_items.append((r, why_doc, gaps))
+            else:
+                kept_new.append(r)
+        groups["new"] = kept_new
     groups["new"], groups["notready"] = groups["new"][:10], groups["notready"][:20]
     pick = (("LEFTOVER", groups["leftover"]) if groups["leftover"] else ("NEW", groups["new"]))
     first = pick[1][0] if pick[1] else None
@@ -1517,6 +1980,8 @@ def cmd_next(cfg, a):
     for x in d["blocked"]:
         x["digest"] = digest_note(x)
     d["held"] += [dict(summary(t, r), holder="worktree", reason=why) for r, why in wt]
+    if needs_doc_opt:
+        d["needs_doc"] = [dict(summary(t, r), risk=row_risk(t, r), reason=why, gaps=gaps) for r, why, gaps in needs_doc_items[:20]]
     if a.json:
         print(json.dumps({"next": nxt, "changes": changes, **d}, indent=1))
         return
@@ -1540,6 +2005,9 @@ def cmd_next(cfg, a):
               + (f" | default: {x['default']}" + (" (taken 72h after it was asked)" if x["reversible"].lower() == "yes" else "") if x["default"] else ""))
     for x in d["new"]:
         print(f"NEW {x['task']} | {x['title']}")
+    if needs_doc_opt:
+        for x in d["needs_doc"]:
+            print(f"NEEDS DOC {x['task']} | {x['title']} | {x['reason']}")
     for x in d["notready"]:
         print(f"NOT READY {x['task']} | {x['reason']}")
 
@@ -2702,15 +3170,19 @@ def cmd_set(cfg, a):
 
 
 def cmd_doc(cfg, a):
-    """Record the plan document path and planner agent on any open or closed row without touching Status, Holder or Updated."""
+    """Record the plan document path and planner agent on any open or closed row without touching Status or Holder.
+    Updates Updated when path or planner changes or --touch is given."""
     path = check_doc_path(a.path)
     by = norm_agent(a.by)
 
     def fn(t):
         rec = need_row(t, a.task)
         t.add_cols(PROVENANCE_COLS)
+        changed = (t.get(rec, DOC_COL) != path) or (t.get(rec, PLANNED_BY_COL) != by)
         t.set(rec, DOC_COL, path)
         t.set(rec, PLANNED_BY_COL, by)
+        if (changed or getattr(a, "touch", False)) and t.index("Updated") >= 0:
+            t.set(rec, "Updated", stamp())
         return True, None
     mutate(cfg, f"tracker: doc {a.task} ({identity(cfg)[2]})", fn)
     print(f"doc {a.task}: {path} by {by}")
@@ -2877,6 +3349,444 @@ def cmd_needs(a):
             print(f"not notified: {why}", file=sys.stderr)
 
 
+# ---------------------------------------------------------------- audit (T-210)
+def read_live_runs():
+    """Return open routine runs from runs.jsonl (end is None and result is None)."""
+    path = os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl"
+    live = []
+    if not os.path.isfile(path):
+        return live
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("step") or obj.get("found_after"):
+                    continue
+                if obj.get("end") is None and obj.get("result") is None:
+                    live.append(obj)
+    except OSError:
+        pass
+    return live
+
+
+def row_has_live_run(t, rec, live_runs, wt_holds):
+    """True when `rec` belongs to an active run in runs.jsonl or has unpushed worktree work."""
+    task = t.get(rec, t.cfg["ID_COL"])
+    run_id = t.get(rec, "Run")
+    branch = t.get(rec, "Branch")
+    for r in live_runs:
+        rid = str(r.get("run") or "")
+        if rid and run_id and (run_id == rid or run_id.startswith(rid)):
+            return True
+        if task and task in (r.get("tasks") or []) and (not run_id or not rid or run_id.startswith(rid)):
+            return True
+    if branch and any(b == branch or task_in_branch(task, b) for b in wt_holds):
+        return True
+    return False
+
+
+def all_prs_batch(repo, cache):
+    """Fetch up to 500 PRs (all states) for `repo` in one gh call, cached per audit run."""
+    if repo not in cache:
+        raw = gh_out("pr", "list", "-R", repo, "--state", "all", "--limit", "500",
+                     "--json", "number,state,mergedAt,headRefName,headRefOid,body,mergeCommit")
+        prs = json.loads(raw or "[]")
+        by_num = {str(p["number"]): p for p in prs if "number" in p}
+        complete = len(prs) < 500
+        min_num = min((int(p["number"]) for p in prs if "number" in p), default=0)
+        cache[repo] = (by_num, complete, min_num)
+    return cache[repo]
+
+
+def all_branches_batch(repo, cache):
+    """Fetch all remote branches for `repo` in one paginated gh api call, cached per audit run."""
+    if repo not in cache:
+        refs = json_stream(gh_out("api", "--paginate", f"repos/{repo}/git/matching-refs/heads/"))
+        cache[repo] = {r["ref"][len("refs/heads/"):]: r["object"]["sha"]
+                       for r in refs if r.get("ref", "").startswith("refs/heads/")}
+    return cache[repo]
+
+
+def parse_pr_cell(cfg, raw):
+    """Parse PR cell '#N' or 'owner/repo#N' into (repo, num) or (None, None)."""
+    s = (raw or "").strip()
+    if not s or s.lower() == "none":
+        return None, None
+    m = re.fullmatch(r"(?:([\w.-]+/[\w.-]+)#|#)?(\d+)", s)
+    if not m:
+        return None, None
+    return m.group(1) or cfg["CODE_REPO"], m.group(2)
+
+
+def latest_review_sha(reviewed_by):
+    """Extract the 7-40 hex sha from the latest entry in Reviewed by, or ''."""
+    entries = [x.strip() for x in (reviewed_by or "").split(",") if x.strip()]
+    for entry in reversed(entries):
+        m = re.search(r"\b([0-9a-fA-F]{7,40})\s*$", entry)
+        if m:
+            return m.group(1).lower()
+    return ""
+
+
+AUDIT_CLOSED_DAYS = 14
+
+
+def lease_expired(t, rec):
+    """True when the row's lease (cfg['lease'], from Updated) has passed, matching Table.state."""
+    ts = parse_ts(t.get(rec, "Updated"))
+    return ts is None or (now() - ts) >= t.cfg["lease"]
+
+
+def is_historical_closed(t, rec):
+    """True for Done/Cancelled rows last updated more than AUDIT_CLOSED_DAYS ago."""
+    if t.status(rec) not in ("Done", "Cancelled"):
+        return False
+    ts = row_closed_ts(t, rec)
+    return ts is not None and (now() - ts) > dt.timedelta(days=AUDIT_CLOSED_DAYS)
+
+
+def audit_doc_exists(cfg, doc_val, tracker_files):
+    """Check whether `doc_val` exists in the tracker repo's file list (no per-row GitHub calls)."""
+    s = (doc_val or "").strip()
+    if not s:
+        return True
+    if s.startswith("https://github.com/"):
+        m = re.match(r"^https://github\.com/([^/]+/[^/]+)/blob/[^/]+/(.+)$", s)
+        if not m:
+            return True
+        repo, rel = m.group(1), m.group(2).lstrip("./")
+        if repo == cfg["TRACKER_REPO"]:
+            return rel in tracker_files
+        return True
+    if s.startswith("https://"):
+        return True
+    rel = s.lstrip("./")
+    return rel in tracker_files
+
+
+def audit_git_commits(cfg):
+    """Return (untracked_commit_findings, tracker_file_set) from one git log and ls-tree of TRACKER_REPO."""
+    findings = []
+    files = set()
+    try:
+        with open_tracker_git(cfg) as (gd, ref):
+            tr = subprocess.run(["git", "-C", gd, "ls-tree", "-r", "--name-only", ref],
+                                capture_output=True, text=True, errors="replace")
+            if tr.returncode == 0:
+                files = {ln.strip() for ln in tr.stdout.splitlines() if ln.strip()}
+            r = subprocess.run(
+                ["git", "-C", gd, "log", "--reverse", "--format=%x1e%H%x1f%cI%x1f%an%x1f%B", ref, "--", cfg["TRACKER_PATH"]],
+                capture_output=True, text=True, errors="replace",
+            )
+            if r.returncode != 0:
+                return findings, files
+            seen_json = False
+            for chunk in r.stdout.split("\x1e"):
+                if not chunk.strip():
+                    continue
+                parts = chunk.split("\x1f", 3)
+                if len(parts) < 4:
+                    continue
+                sha, at, author, message = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3]
+                subject, recs = parse_commit_records(message)
+                if recs and subject.startswith("tracker:"):
+                    seen_json = True
+                    continue
+                if not seen_json and (LEGACY_TOOL_SUBJECT_RE.match(subject) or SEED_SUBJECT_RE.match(subject)):
+                    continue
+                findings.append({
+                    "project": cfg["PROJECT"],
+                    "kind": "untracked-commit",
+                    "task": "",
+                    "sha": sha[:7],
+                    "detail": f"commit {sha[:7]} ({at[:16]} by {author}): {subject[:80]}",
+                    "repairable": False,
+                    "repaired": False,
+                    "historical": False,
+                })
+    except Fail as e:
+        log(f"{cfg['PROJECT']}: tracker history not read during audit: {e}")
+    return findings, files
+
+
+def audit_project(cfg, live_runs, pr_cache, branch_cache, do_repair=False):
+    """Audit one project in batches; return (findings, repaired_actions)."""
+    t = fetch(cfg)[1]
+    proj = cfg["PROJECT"]
+    branches = all_branches_batch(cfg["CODE_REPO"], branch_cache)
+    # Prime CODE_REPO PR batch once
+    all_prs_batch(cfg["CODE_REPO"], pr_cache)
+    wt_holds = worktree_held(cfg.get("REPO_DIR"))
+    commit_findings, tracker_files = audit_git_commits(cfg)
+    findings = []
+    repair_tasks = []
+
+    for rec in t.rows():
+        tid = t.get(rec, cfg["ID_COL"])
+        st = t.status(rec)
+        hist = is_historical_closed(t, rec)
+        branch = t.get(rec, "Branch")
+        holder = t.get(rec, "Holder")
+        doc_val = t.get(rec, DOC_COL)
+        reviewed_by = t.get(rec, REVIEWED_BY_COL)
+        pr_repo, pr_num = parse_pr_cell(cfg, t.get(rec, "PR"))
+        pr_obj, pr_in_window = None, True
+        if pr_repo and pr_num:
+            by_num, complete, min_num = all_prs_batch(pr_repo, pr_cache)
+            pr_obj = by_num.get(pr_num)
+            if pr_obj is None and not complete and int(pr_num) < min_num:
+                pr_in_window = False
+
+        # 1. Done with an unmerged PR
+        if st == "Done" and pr_num and pr_in_window:
+            if pr_obj is None or not is_pr_merged(pr_obj):
+                pstate = (pr_obj or {}).get("state") or "missing"
+                findings.append({"project": proj, "kind": "done-unmerged-pr", "task": tid,
+                                 "detail": f"Done with unmerged PR #{pr_num} ({pstate})",
+                                 "repairable": False, "repaired": False, "historical": hist})
+
+        # 2. In review with a closed or merged PR
+        if st == "In review" and pr_num and pr_obj is not None:
+            if is_pr_merged(pr_obj):
+                findings.append({"project": proj, "kind": "in-review-merged-pr", "task": tid,
+                                 "detail": f"In review with merged PR #{pr_num}",
+                                 "repairable": False, "repaired": False, "historical": hist})
+            elif (pr_obj.get("state") or "").upper() == "CLOSED":
+                findings.append({"project": proj, "kind": "in-review-closed-pr", "task": tid,
+                                 "detail": f"In review with closed PR #{pr_num}",
+                                 "repairable": False, "repaired": False, "historical": hist})
+
+        # 3a. Missing branch
+        if st not in ("Done", "Cancelled", "Waiting") and branch:
+            if not (pr_obj and is_pr_merged(pr_obj)) and branch not in branches:
+                findings.append({"project": proj, "kind": "missing-branch", "task": tid,
+                                 "detail": f"branch {branch} not found on {cfg['CODE_REPO']}",
+                                 "repairable": False, "repaired": False, "historical": hist})
+
+        # 3b. Missing doc (relative paths must exist in the tracker repo)
+        if doc_val and not audit_doc_exists(cfg, doc_val, tracker_files):
+            findings.append({"project": proj, "kind": "missing-doc", "task": tid,
+                             "detail": f"doc {doc_val} not found",
+                             "repairable": False, "repaired": False, "historical": hist})
+
+        # 4. Review older than PR head
+        if st not in ("Done", "Cancelled", "Parked") and reviewed_by and pr_num and pr_obj is not None and not is_pr_merged(pr_obj):
+            rev_sha = latest_review_sha(reviewed_by)
+            head_oid = (pr_obj.get("headRefOid") or branches.get(pr_obj.get("headRefName") or branch) or "").strip()
+            if rev_sha and head_oid and not head_oid.lower().startswith(rev_sha):
+                findings.append({"project": proj, "kind": "stale-review", "task": tid,
+                                 "detail": f"review sha {rev_sha[:7]} is older than PR #{pr_num} head {head_oid[:7]}",
+                                 "repairable": False, "repaired": False, "historical": hist})
+
+        # 5. Held with no live run (only after the row's lease has also passed, so remote sessions stay protected)
+        if st in ACTIVE and holder and lease_expired(t, rec) and not row_has_live_run(t, rec, live_runs, wt_holds):
+            findings.append({"project": proj, "kind": "held-no-live-run", "task": tid,
+                             "detail": f"held by {holder} with no live run (lease expired)",
+                             "repairable": True, "repaired": False, "historical": hist})
+            repair_tasks.append(tid)
+
+    findings.extend(commit_findings)
+    repaired = []
+    if do_repair and repair_tasks:
+        # Repair ONLY what has one right answer: clear expired dead holders; NEVER mark Done; NEVER touch a live run or active lease.
+        def fn(t2):
+            done_here = []
+            for tid in repair_tasks:
+                r2 = t2.find(tid)
+                if r2 is None:
+                    continue
+                if t2.status(r2) not in ACTIVE or not t2.get(r2, "Holder"):
+                    continue
+                if not lease_expired(t2, r2) or row_has_live_run(t2, r2, live_runs, wt_holds):
+                    continue
+                old_holder = t2.get(r2, "Holder")
+                if t2.status(r2) == "Claimed" and not t2.get(r2, "Branch") and not t2.get(r2, "PR"):
+                    t2.setmany(r2, Status="Not started", Holder="", Environment="", Run="", Updated="")
+                    act = f"cleared dead holder {old_holder} and reset Claimed -> Not started"
+                else:
+                    t2.setmany(r2, Holder="", Environment="", Run="", Updated="")
+                    act = f"cleared dead holder {old_holder}"
+                done_here.append({"project": proj, "kind": "held-no-live-run", "task": tid, "action": act})
+            return bool(done_here), done_here
+
+        done_here, _ = mutate(cfg, f"tracker: audit repair ({identity(cfg)[2]})", fn)
+        repaired_ids = {x["task"] for x in done_here}
+        for f in findings:
+            if f["kind"] == "held-no-live-run" and f["task"] in repaired_ids:
+                f["repaired"] = True
+        repaired.extend(done_here)
+
+    return findings, repaired
+
+
+def file_audit_card(remaining, conf_map, card_project, state_path):
+    """File at most one card for unresolved audit findings, deduped via state_path (failure-classes pattern)."""
+    if not remaining:
+        return None
+    if card_project:
+        card_cfg = load_conf(argparse.Namespace(conf=None, project=card_project))
+    elif "agent-setup" in conf_map:
+        card_cfg = load_conf(argparse.Namespace(conf=conf_map["agent-setup"], project="agent-setup"))
+    else:
+        first_name, first_path = next(iter(conf_map.items()))
+        card_cfg = load_conf(argparse.Namespace(conf=first_path, project=first_name))
+
+    try:
+        with open(state_path) as fh:
+            st = json.load(fh)
+        if not isinstance(st, dict):
+            st = {}
+    except (OSError, ValueError):
+        st = {}
+    st.setdefault("seen", {})
+
+    def fkey(f):
+        return f"{f['project']}|{f['kind']}|{f['task']}|{f.get('sha', '')}"
+
+    now_ts = time.time()
+    for k, ts in list(st["seen"].items()):
+        if now_ts - float(ts or 0) > 14 * 86400:
+            del st["seen"][k]
+
+    card_ref = st.get("card")
+    existing_task = None
+    if isinstance(card_ref, dict) and card_ref.get("project") == card_cfg["PROJECT"] and card_ref.get("task"):
+        t_chk = fetch(card_cfg)[1]
+        rec_chk = t_chk.find(card_ref["task"])
+        if rec_chk is not None and t_chk.status(rec_chk) not in ("Done", "Cancelled"):
+            existing_task = card_ref["task"]
+
+    def fmt_finding(f):
+        who = f" {f['task']}" if f.get("task") else ""
+        return f"  - [{f['project']}] {f['kind']}{who}: {f['detail']}"
+
+    if existing_task:
+        new_items = [f for f in remaining if fkey(f) not in st["seen"]]
+        action = "existing"
+        if new_items:
+            summary_note = f"tracker audit: {len(new_items)} new finding(s): " + "; ".join(
+                f"{f['project']} {f['kind']}" + (f" {f['task']}" if f.get("task") else "") for f in new_items[:10]
+            )
+            def fn_note(t):
+                r = t.find(existing_task)
+                if r is None:
+                    return False, False
+                if not notes_col(t, "", ""):
+                    t.add_cols(["Notes"])
+                append_note(t, r, "Note", summary_note)
+                return True, True
+            mutate(card_cfg, f"tracker: audit note {existing_task} ({identity(card_cfg)[2]})", fn_note)
+            action = "noted"
+        for f in remaining:
+            st["seen"][fkey(f)] = now_ts
+        info = {"project": card_cfg["PROJECT"], "task": existing_task, "action": action}
+    else:
+        kinds = sorted({f["kind"] for f in remaining})
+        title = f"Tracker audit drift: {', '.join(kinds[:3])}" + ("..." if len(kinds) > 3 else "")
+        body_lines = "\n".join(fmt_finding(f) for f in remaining[:25])
+        notes = (
+            f"Problem: tracker audit found {len(remaining)} unresolved drift finding(s) across {len(kinds)} class(es).\n"
+            f"Findings:\n{body_lines}\n"
+            f"Done when: every listed finding is resolved and `tracker audit --all` reports 0 findings.\n"
+            f"Source: tracker audit (T-210)."
+        )
+        def fn_add(t):
+            if not notes_col(t, "", ""):
+                t.add_cols(["Notes"])
+            tid, _rec = add_row(t, title, notes, "bug", "P1")
+            return True, tid
+        tid, _ = mutate(card_cfg, f"tracker: audit file ({identity(card_cfg)[2]})", fn_add)
+        st["card"] = {"project": card_cfg["PROJECT"], "task": tid}
+        for f in remaining:
+            st["seen"][fkey(f)] = now_ts
+        info = {"project": card_cfg["PROJECT"], "task": tid, "action": "filed"}
+
+    os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
+    tmp = state_path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(st, fh)
+    os.replace(tmp, state_path)
+    return info
+
+
+def cmd_audit(a):
+    """Compare tracker rows and git history against GitHub in batches. 0 model tokens; never marks Done; never touches live runs."""
+    if getattr(a, "nightly", False):
+        a.all = a.repair = a.file_cards = a.notify = True
+    confs = project_confs(argparse.Namespace(conf=None, project=None)) if a.all else project_confs(a)
+    conf_map = dict(confs)
+    live_runs = read_live_runs()
+    pr_cache, branch_cache = {}, {}
+    all_findings, all_repaired, audited, notify_cfg = [], [], [], None
+    rc = 0
+    for name, path in confs:
+        try:
+            cfg = load_conf(argparse.Namespace(conf=path, project=name))
+            notify_cfg = notify_cfg or cfg
+            findings, repaired = audit_project(cfg, live_runs, pr_cache, branch_cache, do_repair=a.repair)
+            all_findings.extend(findings)
+            all_repaired.extend(repaired)
+            audited.append(name)
+        except Fail as e:
+            log(f"{name}: audit failed: {e}")
+            rc = 1
+
+    active_findings = [f for f in all_findings if not f.get("historical")]
+    historical_findings = [f for f in all_findings if f.get("historical")]
+    remaining = [f for f in active_findings if not f.get("repaired")]
+    card_info = None
+    if a.file_cards and remaining and conf_map:
+        state_path = a.state or os.environ.get("TRACKER_AUDIT_STATE") or os.path.expanduser("~/.cache/tracker-audit/state.json")
+        try:
+            card_info = file_audit_card(remaining, conf_map, a.card_project, state_path)
+        except Fail as e:
+            log(f"audit card not filed: {e}")
+            rc = 1
+
+    if a.notify and remaining and notify_cfg:
+        by_kind = {}
+        for f in remaining:
+            by_kind[f["kind"]] = by_kind.get(f["kind"], 0) + 1
+        summary_parts = [f"{k}: {v}" for k, v in sorted(by_kind.items())]
+        lines = [f"TRACKER AUDIT: {len(remaining)} finding(s) ({', '.join(summary_parts)})"]
+        for f in remaining[:10]:
+            who = f" {f['task']}" if f.get("task") else ""
+            lines.append(f"- {f['project']}{who} [{f['kind']}]: {f['detail']}")
+        if card_info:
+            lines.append(f"Card: {card_info['project']} {card_info['task']} ({card_info['action']})")
+        why = run_notify(notify_cfg, "\n".join(lines), kind="log")
+        if why:
+            print(f"not notified: {why}", file=sys.stderr)
+
+    if a.json:
+        print(json.dumps({"findings": active_findings, "repaired": all_repaired, "remaining": remaining,
+                          "historical_count": len(historical_findings), "historical": historical_findings,
+                          "card": card_info, "projects": audited}, indent=1))
+        return rc
+    for r in all_repaired:
+        print(f"REPAIRED {r['project']} | {r['kind']} | {r['task']} | {r['action']}")
+    for f in remaining:
+        print(f"FINDING {f['project']} | {f['kind']} | {f['task'] or '-'} | {f['detail']}")
+    if historical_findings:
+        h_by_kind = {}
+        for f in historical_findings:
+            h_by_kind[f["kind"]] = h_by_kind.get(f["kind"], 0) + 1
+        h_detail = ", ".join(f"{k}={v}" for k, v in sorted(h_by_kind.items()))
+        print(f"HISTORICAL {len(historical_findings)} finding(s) on Done/Cancelled rows updated >{AUDIT_CLOSED_DAYS}d ago (not filed: {h_detail})")
+    if card_info:
+        print(f"CARD {card_info['project']} {card_info['task']} ({card_info['action']})")
+    if not remaining and not all_repaired:
+        print("0 findings")
+    elif not remaining:
+        print(f"0 findings remaining ({len(all_repaired)} repaired)")
+    else:
+        print(f"{len(remaining)} findings" + (f" ({len(all_repaired)} repaired)" if all_repaired else ""))
+    return rc
+
+
 def main(argv=None):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--project")
@@ -2930,6 +3840,7 @@ def main(argv=None):
     dc = sub.add_parser("doc", parents=[common], help="record plan doc path and planner agent")
     dc.add_argument("task"), dc.add_argument("--path", required=True, help="relative path or https URL (no '..', no spaces, <=300 chars)")
     dc.add_argument("--by", required=True, help="agent name: <tool>/<model>@<place>")
+    dc.add_argument("--touch", action="store_true", help="stamp Updated even when path and planner are unchanged")
     bt = sub.add_parser("built", parents=[common], help="record builder agent and round count")
     bt.add_argument("task"), bt.add_argument("--agent", required=True, help="agent name: <tool>/<model>@<place>")
     bt.add_argument("--round", required=True, help="round number (1-99); never lowers Rounds")
@@ -2951,6 +3862,17 @@ def main(argv=None):
     wg.add_argument("--json", action="store_true"), wg.add_argument("--due", action="store_true", help="only rows whose date has come")
     o = add("reopen")
     o.add_argument("task"), o.add_argument("--note")
+    lg = add("log")
+    lg.add_argument("task"), lg.add_argument("--json", action="store_true")
+    au = add("audit")
+    au.add_argument("--all", action="store_true", help="audit every project conf")
+    au.add_argument("--repair", action="store_true", help="repair unambiguous drift (never Done, never live runs)")
+    au.add_argument("--file-cards", action="store_true", help="file at most one card for remaining findings")
+    au.add_argument("--notify", action="store_true", help="send Telegram alert when findings remain (silent when clean)")
+    au.add_argument("--nightly", action="store_true", help="shorthand for --all --repair --file-cards --notify")
+    au.add_argument("--json", action="store_true")
+    au.add_argument("--state", help="state JSON file for card deduplication")
+    au.add_argument("--card-project", help="tracker project where the audit card is filed (default agent-setup)")
     add("projects").add_argument("--json", action="store_true")
     try:
         raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -2966,6 +3888,8 @@ def main(argv=None):
             return cmd_check(args)
         if args.cmd == "projects":
             return cmd_projects(args)
+        if args.cmd == "audit":
+            return cmd_audit(args)
         if args.cmd in ("needs", "waiting"):
             globals()["cmd_" + args.cmd](args)
             return 0

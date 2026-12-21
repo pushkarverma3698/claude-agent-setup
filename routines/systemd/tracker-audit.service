@@ -1,0 +1,14 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# Nightly tracker audit against GitHub: repairs unambiguous drift, files at most one card for the rest, silent when clean (routines/bin/tracker, T-210).
+[Unit]
+Description=Nightly audit of every project task tracker against GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/tracker audit --all --repair --file-cards --notify
+TimeoutStartSec=15min
