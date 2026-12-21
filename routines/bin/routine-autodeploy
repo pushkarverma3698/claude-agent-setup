@@ -20,7 +20,7 @@
 # Env (tests set these): AUTODEPLOY_DIR (state + checkouts), AUTODEPLOY_SETUP_URL, AUTODEPLOY_SCRIPTS_URL,
 # AUTODEPLOY_BRANCH, AUTODEPLOY_OVERLAY_SUBDIR, AUTODEPLOY_CRED_USER (user whose gh login fetches; empty = plain git), AUTODEPLOY_NOTIFY,
 # AUTODEPLOY_SKILLS_DEST, AUTODEPLOY_SKILLS_OWNER (owner of the copied skills; empty = leave as written),
-# AUTODEPLOY_HOOKS_DEST, AUTODEPLOY_GLOBAL_SKILLS_DEST.
+# AUTODEPLOY_HOOKS_DEST, AUTODEPLOY_GLOBAL_SKILLS_DEST, AUTODEPLOY_ROUTINES_ENV, AUTODEPLOY_RUNUSER, AUTODEPLOY_HOME_ROOT.
 set -euo pipefail
 
 DRY=0
@@ -37,6 +37,9 @@ OVERLAY_SUB="${AUTODEPLOY_OVERLAY_SUBDIR-ai-tools/agent-overlay}"
 SKILLS_DEST="${AUTODEPLOY_SKILLS_DEST:-/opt/agent-rules/skills-routines}"
 SKILLS_OWNER="${AUTODEPLOY_SKILLS_OWNER-founderos}"
 HOOKS_DEST="${AUTODEPLOY_HOOKS_DEST:-/opt/agent-rules/hooks}"
+ROUTINES_ENV="${AUTODEPLOY_ROUTINES_ENV:-/etc/claude-routines/routines.env}"
+RUNUSER="${AUTODEPLOY_RUNUSER:-runuser}"
+HOME_ROOT="${AUTODEPLOY_HOME_ROOT:-/home}"
 GLOBAL_SKILLS_DEST="${AUTODEPLOY_GLOBAL_SKILLS_DEST:-/opt/agent-rules/skills}"   # sync-agent-rules writes /opt/agent-rules as founderos over ssh
 
 mkdir -p "$DIR"
@@ -107,12 +110,40 @@ sync_hooks() {
   local src="$DIR/claude-agent-setup/claude-remote-hooks" f
   mkdir -p "$HOOKS_DEST" "$HOOKS_DEST/token_guard"
   "${RS[@]}" --delete "$src/token_guard/" "$HOOKS_DEST/token_guard/" || return 1
-  for f in "$src/token-guard.py" "$src/verdict-stop.py" "$src/wip-save.py" "$src/guard-bash.sh" "$DIR/claude-agent-setup/session-brief"; do
+  for f in "$src/token-guard.py" "$src/verdict-stop.py" "$src/wip-save.py" "$src/guard-bash.sh" \
+           "$src/agy-guard" "$src/agy-guard.json" "$DIR/claude-agent-setup/session-brief"; do
     [ -f "$f" ] || { echo "routine-autodeploy: no $f"; return 1; }
     "${RS[@]}" --chmod=Fugo+x "$f" "$HOOKS_DEST/" || return 1
   done
   [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$HOOKS_DEST/token_guard" \
-    "$HOOKS_DEST"/{token-guard.py,verdict-stop.py,wip-save.py,guard-bash.sh,session-brief}
+    "$HOOKS_DEST"/{token-guard.py,verdict-stop.py,wip-save.py,guard-bash.sh,agy-guard,agy-guard.json,session-brief}
+}
+# T-256: agy refuses to run for a user whose hooks.json has no agy-guard, and only the Mac installer wrote one.
+# Written as that user, never as root: their home is theirs, and a symlink there must not aim a root write.
+sync_agy_hooks() {
+  local u users
+  users=$(CLAUDE_PROFILES=; [ ! -r "$ROUTINES_ENV" ] || . "$ROUTINES_ENV"
+          for u in $CLAUDE_PROFILES; do case "$u" in *:agy) echo "${u%:agy}" ;; esac; done) || return 1
+  [ -n "$users" ] || return 0
+  for u in $users $CRED_USER; do   # $CRED_USER runs agy too: review-pr has no sandbox user
+    echo "== agy-guard hook -> $u"
+    "$RUNUSER" -u "$u" -- env HOME="$HOME_ROOT/$u" python3 -I - "$HOOKS_DEST/agy-guard" <<'PY' || return 1
+import json, os, sys
+path = os.path.join(os.environ["HOME"], ".gemini", "config", "hooks.json")
+try:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+except FileNotFoundError:
+    data = {}
+want = {"PreToolUse": [{"hooks": [{"type": "command", "command": sys.argv[1], "timeout": 10}]}]}
+if data.get("agy-guard") != want:
+    data["agy-guard"] = want
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(path + ".new", path)
+PY
+  done
 }
 sync_global_skills() {
   echo "== skills -> $GLOBAL_SKILLS_DEST"
@@ -128,7 +159,7 @@ sync_global_skills() {
 # stays as it is, and this script never reads /opt/founderos/.env.
 if AGENT_RULES_HOST=local AGENT_OVERLAY_DIR="$OVERLAY" NOTIFY_ENV_SRC= AGENT_SETUP_ENV=/dev/null \
      "$DIR/claude-agent-setup/setup-claude-routines" >"$log" 2>&1 && sync_skills >>"$log" 2>&1 \
-     && sync_hooks >>"$log" 2>&1 && sync_global_skills >>"$log" 2>&1; then
+     && sync_hooks >>"$log" 2>&1 && sync_agy_hooks >>"$log" 2>&1 && sync_global_skills >>"$log" 2>&1; then
   printf '%s\n' "$pair" >"$DIR/last.new" && mv "$DIR/last.new" "$DIR/last"
   printf '%s\n' "$self" >"$DIR/last-script"
   rm -f "$DIR/notified"
