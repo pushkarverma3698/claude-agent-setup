@@ -515,7 +515,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertIn("AssertionError", neon_calls[0]["brief_tail"], "the next model must be told what failed")
         self.assertGreater(neon_calls[0]["brief_len"], helium_calls[0]["brief_len"], "and get the whole task")
         writes = [c[0] for c in self.read_jsonl(self.tracker_log) if c[0] in ("built", "reviewed", "note", "beat")]
-        self.assertEqual(writes, ["built", "reviewed"], "the tracker gets the outcome once, not every round")
+        self.assertEqual(writes, ["built", "reviewed", "beat"], "the tracker gets the outcome once, not every round, then the hand-over beat")
 
     def test_all_models_exhausted_goes_back_to_planner(self):
         bad_code = textwrap.dedent("""\
@@ -714,6 +714,18 @@ class BuildTaskTest(unittest.TestCase):
         joined = " ".join(beat_calls[-1])
         self.assertIn("In review", joined)
         self.assertIn("waits for the Opus review", joined)
+
+    def test_handover_moves_the_row_to_in_review_with_the_pr(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.read_jsonl(self.pr_watch_log)), 1)
+        beats = [c for c in self.read_jsonl(self.tracker_log) if c and c[0] == "beat"]
+        self.assertTrue(beats, "non-risky hand-over must call tracker beat")
+        b = beats[-1]
+        self.assertEqual(b[b.index("--status") + 1], "In review")
+        self.assertEqual(b[b.index("--pr") + 1], "10")
+        self.assertEqual(b[b.index("--next") + 1], "handed to pr-watch #10")
 
     def test_dry_run_and_claim_passthrough(self):
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
