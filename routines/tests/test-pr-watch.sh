@@ -18,6 +18,7 @@ cat >"$T/bin/gh" <<'EOS'
 case "$1 $2" in
   "pr view") f="$FAKE/pr-$3.json"; [ -f "$f" ] || exit 1
     if [[ "$*" == *--jq* ]]; then jq -r .headRefOid "$f"; else cat "$f"; fi ;;
+  "run view") f="$FAKE/runnotes-$3"; [[ "$*" != *--log-failed* ]] || f="$FAKE/runlog-$3"; [ -f "$f" ] || exit 1; cat "$f" ;;
   "run rerun") [ ! -f "$FAKE/rerun-fail" ] || exit 1; echo "$3 $*" >>"$FAKE/reruns" ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
 esac
@@ -31,6 +32,10 @@ EOS
 cat >"$T/bin/tracker" <<'EOS'
 #!/bin/bash
 echo "$*" >>"$FAKE/tracker"
+[ "${1:-}" = requeue ] && [ -f "$FAKE/requeue-rc" ] && exit "$(cat "$FAKE/requeue-rc")"
+# block-rc: block always exits that code. The real tracker's refusals are in test_tracker_requeue.py
+[ "${1:-}" = block ] && [ -f "$FAKE/block-rc" ] && exit "$(cat "$FAKE/block-rc")"
+exit 0
 EOS
 cat >"$T/bin/claude-notify" <<'EOS'
 #!/bin/bash
@@ -94,6 +99,80 @@ tick; tick; [ "$(lines notify)" = 1 ] && [ "$(lines reruns)" = 1 ] && ok "noted 
 rm -f "$FAKE/tracker"; setpr 5 OPEN $SHA "$pend"; bash "$PW" add 5 -R acme/app --then merge >/dev/null 2>&1
 setpr 5 OPEN $SHA "$red"; tick; tick
 [ "$(st 5)" = noted ] && [ ! -f "$FAKE/tracker" ] && ok "no task: pinged, tracker untouched" || bad "no-task red: state $(st 5) $(cat "$T/out")"
+
+# --- T-239: a red after the rerun goes back to its builder (tracker requeue), once per head sha
+printf '%s\n' "test	Run tests	2026-12-19T10:00:00.0000000Z ##[group]Run pytest" \
+  "test	Run tests	2026-12-19T10:00:01.0000000Z FAILED tests/test_x.py::test_y - assert 1 == 2" >"$FAKE/runlog-77"
+reds() { # reds <n> <task>: add a watched PR with a task, red, rerun, red again
+  setpr "$1" OPEN $SHA "$pend"; bash "$PW" add "$1" -R acme/app --then merge --task "$2" --project agent-setup >/dev/null 2>&1
+  setpr "$1" OPEN $SHA "$red"; tick; tick; }
+rm -f "$FAKE/tracker" "$FAKE/notify" "$FAKE/requeue-rc"
+reds 30 T-300
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 1 ] && grep -q "^requeue --project agent-setup T-300 --note Fix red check test on 0123456: FAILED tests/test_x.py::test_y" "$FAKE/tracker" \
+  && ok "red after rerun: one tracker requeue with check, sha7 and first failing line" || bad "requeue: $(cat "$FAKE/tracker" 2>&1) $(cat "$T/out")"
+[ "$(jq -r .requeued_sha "$T/state/acme_app-30.json")" = $SHA ] && ok "requeued_sha recorded" || bad "requeued_sha missing"
+! grep -q '^block ' "$FAKE/tracker" && ok "normal red: no block" || bad "normal red blocked"
+tick; tick; [ "$(grep -c '^requeue ' "$FAKE/tracker")" = 1 ] && ok "noted entry: no second requeue" || bad "requeued again"
+# the same sha seen again (state reset by hand) is not requeued twice
+jq -c '.state = "pending" | .reruns = 1 | .rerun_at = 0' "$T/state/acme_app-30.json" >"$T/s.json" && mv "$T/s.json" "$T/state/acme_app-30.json"; tick
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 1 ] && [ "$(st 30)" = noted ] && ok "same head sha: no second requeue, entry stays noted" || bad "second requeue on same sha: $(cat "$FAKE/tracker")"
+
+# a refused requeue (row done, parked, blocked or held: exit 2) leaves the note and the ping only
+rm -f "$FAKE/tracker" "$FAKE/notify"; echo 2 >"$FAKE/requeue-rc"
+reds 31 T-301
+[ "$(st 31)" = noted ] && [ "$(lines notify)" = 1 ] && grep -q '^note ' "$FAKE/tracker" && [ -z "$(jq -r '.requeued_sha // ""' "$T/state/acme_app-31.json")" ] \
+  && ok "requeue refused (exit 2): note and ping only, state noted" || bad "refused requeue: $(cat "$FAKE/tracker") $(cat "$T/out")"
+# the refusal is usually the builder's claim still inside its lease: retried after PR_WATCH_HANDBACK_RETRY while the head stays red
+[ "$(jq -r '.handback_at // 0' "$T/state/acme_app-31.json")" -gt 0 ] && ok "refused requeue: retry time recorded" || bad "no handback_at after a refused requeue"
+rm -f "$FAKE/requeue-rc"; tick
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 1 ] && ok "retry not due: no second requeue yet" || bad "retried before due: $(cat "$FAKE/tracker")"
+PR_WATCH_NOW=$(( $(date +%s) + 4000 )) bash "$PW" tick >"$T/out" 2>&1
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 2 ] && [ "$(jq -r .requeued_sha "$T/state/acme_app-31.json")" = $SHA ] \
+  && [ "$(jq -r '.handback_at // "none"' "$T/state/acme_app-31.json")" = none ] && [ "$(lines notify)" = 1 ] \
+  && ok "retry due and the lease is over: requeued once, requeued_sha set, no second ping" || bad "retry: $(cat "$FAKE/tracker") $(cat "$T/out")"
+PR_WATCH_NOW=$(( $(date +%s) + 9000 )) bash "$PW" tick >"$T/out" 2>&1
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 2 ] && ok "after a successful retry: no further requeue" || bad "requeued again after retry"
+# a refused requeue whose PR then goes green drops the retry
+rm -f "$FAKE/tracker" "$FAKE/notify"; echo 2 >"$FAKE/requeue-rc"
+reds 34 T-304
+rm -f "$FAKE/requeue-rc"; setpr 34 OPEN $SHA "$green"
+PR_WATCH_NOW=$(( $(date +%s) + 4000 )) bash "$PW" tick >"$T/out" 2>&1
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 1 ] && [ "$(jq -r '.handback_at // "none"' "$T/state/acme_app-34.json")" = none ] \
+  && ok "no longer red: the retry is dropped, no requeue" || bad "green after refusal: $(cat "$FAKE/tracker") $(cat "$T/out")"
+
+# a failing test that prints the billing words in its log is a normal red
+rm -f "$FAKE/tracker" "$FAKE/notify"
+echo "FAILED tests/test_pay.py::test_cap - spending limit exceeded, the job was not started because payments failed" >"$FAKE/runlog-77"
+echo "X test: Process completed with exit code 1." >"$FAKE/runnotes-77"
+reds 37 T-307
+[ "$(grep -c '^requeue .*Fix red check' "$FAKE/tracker")" = 1 ] && ! grep -q '^block ' "$FAKE/tracker" && ok "billing words in a test log: handed back, not an outage" || bad "log words: $(cat "$FAKE/tracker")"
+
+# billing outage: the row is freed (requeue), then one block with the shared cause
+rm -f "$FAKE/tracker" "$FAKE/notify" "$FAKE/runlog-77"
+echo "X The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings" >"$FAKE/runnotes-77"
+reds 32 T-302
+[ "$(grep -c '^block ' "$FAKE/tracker")" = 1 ] && grep '^block ' "$FAKE/tracker" | grep -q -- "--needs founder" \
+  && grep '^block ' "$FAKE/tracker" | grep -q -- "--class money" && grep '^block ' "$FAKE/tracker" | grep -q -- "--cause app-ci-billing" \
+  && ! grep -q 'Fix red check' "$FAKE/tracker" && [ "$(lines notify)" = 0 ] && ok "billing red: one block --needs founder --class money --cause app-ci-billing, no hand-back" || bad "billing: $(cat "$FAKE/tracker")"
+tick; tick; [ "$(grep -c '^block ' "$FAKE/tracker")" = 1 ] && ok "billing red: blocked once" || bad "blocked twice"
+# a held or closed row: the requeue is refused, so no block at all; retried after HANDBACK_RETRY, then it lands
+rm -f "$FAKE/tracker" "$FAKE/notify"; echo 2 >"$FAKE/requeue-rc"
+reds 36 T-306
+! grep -q '^block ' "$FAKE/tracker" && grep -q '^note ' "$FAKE/tracker" && [ "$(jq -r '.requeued_sha // "none"' "$T/state/acme_app-36.json")" = none ] && [ "$(jq -r '.handback_at // 0' "$T/state/acme_app-36.json")" -gt 0 ] \
+  && ok "billing red on a row requeue refuses: note only, no block, retry set" || bad "refused block: $(cat "$FAKE/tracker") $(cat "$T/state/acme_app-36.json")"
+rm -f "$FAKE/requeue-rc"
+PR_WATCH_NOW=$(( $(date +%s) + 4000 )) bash "$PW" tick >"$T/out" 2>&1
+[ "$(jq -r .requeued_sha "$T/state/acme_app-36.json")" = $SHA ] && [ "$(grep -c '^block ' "$FAKE/tracker")" = 1 ] \
+  && ok "billing block retried once due: lands" || bad "block retry: $(cat "$FAKE/tracker") $(cat "$T/out")"
+# a repo name the old slug broke on: digits first, '_.' runs
+grep -q -- '--cause app-ci-billing' <<<"$(grep '^block ' "$FAKE/tracker")" && ok "cause slug unchanged for a plain repo" || bad "slug: $(cat "$FAKE/tracker")"
+rm -f "$FAKE/runnotes-77"
+printf '%s\n' "FAILED tests/test_x.py::test_y" >"$FAKE/runlog-77"
+
+# no --task: today's ping, tracker untouched
+rm -f "$FAKE/tracker" "$FAKE/notify"; setpr 33 OPEN $SHA "$pend"; bash "$PW" add 33 -R acme/app --then merge >/dev/null 2>&1
+setpr 33 OPEN $SHA "$red"; tick; tick
+[ "$(st 33)" = noted ] && [ ! -f "$FAKE/tracker" ] && [ "$(lines notify)" = 1 ] && ok "no task: ping only, no requeue or block" || bad "no-task: $(cat "$FAKE/tracker" 2>&1)"
 
 # --- rerun grace: a red seen right after a rerun may still be the old run
 export PR_WATCH_RERUN_GRACE=3600
