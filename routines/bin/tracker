@@ -6,6 +6,7 @@
   tracker needs [--send] [--all]   the Blocked rows the digest shows (--all: every one) of every project (or --project), oldest first, with its age and default | done T-NNN --pr N [--proof ID] [--cwd DIR] [--check TXT] | prove T-NNN [--cwd DIR] [--timeout S] -- CMD... | release T-NNN | check [T-NNN] | migrate
   tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--not-duplicate-of T-NNN WHY] [--dry-run]   queue a new task (a new row)
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
+  tracker requeue T-NNN --note TXT   a row with no live holder (leftover, or In review past its lease) back in the queue on its branch; exit 2 for Done, Cancelled, Parked, Blocked or held
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
   tracker log T-NNN [--json]   full change history of a task from the tracker git log: time, actor, change, newest last
   tracker audit [--all] [--repair] [--file-cards] [--notify] [--json]   compare tracker rows and git history against GitHub in batches (0 model tokens)
@@ -1268,7 +1269,7 @@ def need_row(t, task):
 
 # ---------------------------------------------------------------- commands
 LEGACY_TOOL_SUBJECT_RE = re.compile(
-    r"^tracker: (?:migrate|sync|next|claim|beat|done|block|release|free-run|add|unblock|reopen|park|cancel|wait|set|doc|built|reviewed|note|prove|audit)\b.*\([^)]+:[^)]+:[0-9a-f]{6}\)$"
+    r"^tracker: (?:migrate|sync|next|claim|beat|done|block|release|free-run|add|unblock|requeue|reopen|park|cancel|wait|set|doc|built|reviewed|note|prove|audit)\b.*\([^)]+:[^)]+:[0-9a-f]{6}\)$"
 )
 SEED_SUBJECT_RE = re.compile(r"^chore: seed the task tracker \(routine-new\)$")
 
@@ -2979,6 +2980,23 @@ def cmd_unblock(cfg, a):
     print(requeued("unblocked", a.task, *mutate(cfg, f"tracker: unblock {a.task} ({identity(cfg)[2]})", fn)[0]))
 
 
+def cmd_requeue(cfg, a):
+    """T-239: pr-watch hands a red PR back to its builder. No holder can run `release`, so this applies requeue() to a row nobody holds:
+    a leftover on its branch, `next` resumes it first. A held, Blocked, Done, Parked or Cancelled row is refused (exit 2)."""
+    note = " ".join((a.note or "").split())
+    if not note:
+        raise Fail(2, "tracker requeue needs --note TEXT")
+
+    def fn(t):
+        rec = need_row(t, a.task)
+        st, state = t.status(rec), t.state(rec)
+        if st not in ACTIVE or state != "leftover":
+            raise Fail(2, f"{a.task} is {st or 'empty'}" + (" and held" if state == "held" else "") + ": only an active row with no live holder can be requeued")
+        append_note(t, rec, "Requeued", note)
+        return True, requeue(t, rec)
+    print(requeued("requeued", a.task, *mutate(cfg, f"tracker: requeue {a.task} ({identity(cfg)[2]})", fn)[0]))
+
+
 def cmd_reopen(cfg, a):
     """A Done, Parked, Cancelled or waiting row back in the queue. A Done or waiting row's branch is merged, so it starts over on a new
     one; a stopped row with a branch is resumed from it."""
@@ -3860,6 +3878,8 @@ def main(argv=None):
     wt.add_argument("--from", dest="date", help="YYYY-MM-DD: the first day the check can pass (default today)")
     wg = add("waiting")
     wg.add_argument("--json", action="store_true"), wg.add_argument("--due", action="store_true", help="only rows whose date has come")
+    rq = add("requeue")
+    rq.add_argument("task"), rq.add_argument("--note", required=True)
     o = add("reopen")
     o.add_argument("task"), o.add_argument("--note")
     lg = add("log")
