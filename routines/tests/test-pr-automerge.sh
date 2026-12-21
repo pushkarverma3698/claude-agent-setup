@@ -15,12 +15,24 @@ mkdir -p "$T/bin"
 cat >"$T/bin/gh" <<'EOS'
 #!/bin/bash
 case "$1 $2" in
+  "api repos/"*/commits/*/statuses*) echo "statuses" >>"$FAKE/apicalls"; [ ! -f "$FAKE/statuses-fail" ] || exit 1
+    cat "$FAKE/statuses.json" 2>/dev/null || echo '[{"id":1,"context":"routine/review","state":"success","description":"review-pr: pass (opus; built by sonnet)","created_at":"2026-12-20T10:00:00Z","creator":{"login":"bot"}}]' ;;
+  "api repos/"*/actions/runs*) echo "runs $2" >>"$FAKE/apicalls"; [ ! -f "$FAKE/runs-fail" ] || exit 1
+    b=${2#*branch=}; b=${b%%&*}; cat "$FAKE/runs-$b.json" 2>/dev/null || echo '{"workflow_runs":[]}' ;;
+  "api repos/"*/pulls/*/files*) [ ! -f "$FAKE/files-fail" ] || exit 1
+    n=${2#*/pulls/}; n=${n%%/*}; cat "$FAKE/files/$n" 2>/dev/null || echo README.md ;;
+  "api repos/"*/issues/*/comments*) [ ! -f "$FAKE/comments-fail" ] || exit 1
+    n=${2#*/issues/}; n=${n%%/*}; [ ! -f "$FAKE/comments/$n.json" ] || jq -c '.[]' "$FAKE/comments/$n.json" ;;
   "api repos/"*) cat "$FAKE/squash" 2>/dev/null || echo 1 ;;
   "pr list") ls "$FAKE/prs" | sed 's/\.json$//' | jq -R '{number: tonumber}' | jq -s . ;;
   "pr view") cat "$FAKE/prs/$3.json" ;;
   "pr merge") shift 2; echo "$*" >>"$FAKE/merged" ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
 esac
+EOS
+cat >"$T/bin/tracker" <<'EOS'
+#!/bin/bash
+printf '%s\n' "$*" >>"$FAKE/tracker"; [ ! -f "$FAKE/tracker-fail" ] || { echo "tracker: no such task" >&2; exit 1; }
 EOS
 cat >"$T/bin/claude-notify" <<'EOS'
 #!/bin/bash
@@ -35,6 +47,12 @@ if sys.argv[1] == "--check-body" and "What changed" not in sys.stdin.read():
     print(f"token-guard: merge refused: PR {sys.argv[3]} body lacks: What changed."); sys.exit(1)
 EOS
 chmod +x "$T/bin/"*
+cat >"$T/routing.json" <<'EOS'
+{"risky_paths": ["payment", "^db/migrations/"],
+ "models": {"opus": {"harness": "claude", "model": "opus", "family": "opus"}, "sonnet": {"harness": "claude", "model": "sonnet", "family": "sonnet"},
+            "neon-high": {"harness": "agy", "model": "gemini-4-neon-high", "family": "neon"}, "agy-opus": {"harness": "agy", "model": "claude-opus-5-5-high", "family": "opus"}}}
+EOS
+mkdir -p "$T/confs"; printf 'TRACKER_REPO=acme/tracker\nCODE_REPO=acme/app\n' >"$T/confs/acme-app.conf"
 cat >"$T/policy.json" <<'EOS'
 {"repos": {"acme/app": {"bases": ["beta", "main"]}, "acme/ci": {"bases": ["dev"], "status": "local-ci"},
            "acme/web": {"bases": ["dev"], "optional": ["Vercel", "Vercel Preview Comments"]},
@@ -54,7 +72,7 @@ pr() {
 }
 run() { # run <AUTOMERGE> [args]: output in $FAKE/out, exit code in $RC
   PATH="$T/bin:$PATH" AUTOMERGE_NO_SUDO=1 AUTOMERGE="$1" AUTOMERGE_POLICY="$T/policy.json" AUTOMERGE_GUARD="$T/guard.py" \
-    AUTOMERGE_STATE_DIR="$FAKE/state" AUTOMERGE_UNKNOWN_WAIT=0 bash "$AM" "${@:2}" >"$FAKE/out" 2>&1; RC=$?
+    AUTOMERGE_STATE_DIR="$FAKE/state" AUTOMERGE_UNKNOWN_WAIT=0 AUTOMERGE_ROUTING="$T/routing.json" AUTOMERGE_CONF_DIR="$T/confs" bash "$AM" "${@:2}" >"$FAKE/out" 2>&1; RC=$?
 }
 merged() { grep -c "^$1 " "$FAKE/merged" 2>/dev/null || echo 0; }
 
@@ -232,5 +250,105 @@ AUTOMERGE_TAPS="$FAKE/taps.jsonl" AUTOMERGE_FOUNDER_TAP=k9 run "" 65 -R acme/tap
 [ $RC = 0 ] && [ "$(merged 65)" = 1 ] && ok "PROMOTE=tap: a verified founder tap merges" || bad "pa_tap_ok: $RC $(cat "$FAKE/out")"
 fresh pa_feat; pr 66; run acme/tap
 [ "$(merged 66)" = 1 ] && ok "PROMOTE=tap: work PRs into the first base still merge" || bad "pa_feat: $(cat "$FAKE/out")"
+
+# T-259: the review status must be review-pr's own pass (commit statuses API), and not by the builder's own family.
+st() { jq -n --arg d "$2" --arg c "${3:-routine/review}" --arg t "${4:-2026-12-20T10:00:00Z}" --argjson i "${5:-1}" '{id: $i, context: $c, state: "success", description: $d, created_at: $t, creator: {login: "bot"}}'; }
+fresh hand; pr 70; echo "[$(st x 'looks fine, merged by hand')]" >"$FAKE/statuses.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "acme/app#70: review on $SHA was posted by hand; run: review-pr --pr 70 --repo acme/app --task T-NNN --project acme-app --post" "$FAKE/out" \
+  && ok "hand-posted success: skipped with the review-pr command" || bad "hand: $(cat "$FAKE/merged" 2>/dev/null) | $(cat "$FAKE/out")"
+fresh ownfam; pr 71; echo "[$(st x 'review-pr: pass (sonnet; built by claude/sonnet@x)')]" >"$FAKE/statuses.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "by the builder's own family (sonnet)" "$FAKE/out" && ok "reviewer of the builder's own family: refused" || bad "ownfam: $(cat "$FAKE/out")"
+fresh agyfam; pr 72; echo "[$(st x 'review-pr: pass (opus; built by agy/gemini-4-neon-high)')]" >"$FAKE/statuses.json"; run acme/app
+[ "$(merged 72)" = 1 ] && ok "other family: merges" || bad "agyfam: $(cat "$FAKE/out")"
+fresh agyopus; pr 73; echo "[$(st x 'review-pr: pass (opus; built by agy/claude-opus-5-5-high)')]" >"$FAKE/statuses.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "own family (opus)" "$FAKE/out" && ok "same family on another harness: refused" || bad "agyopus: $(cat "$FAKE/out")"
+fresh legacy; pr 74; echo "[$(st x 'review-pr: pass (opus)')]" >"$FAKE/statuses.json"; run acme/app
+[ "$(merged 74)" = 1 ] && ok "older description without built by: merges" || bad "legacy: $(cat "$FAKE/out")"
+fresh revfail; pr 75; echo "[$(st x 'review-pr: fail (opus; built by neon)')]" >"$FAKE/statuses.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "is not a review-pr pass" "$FAKE/out" && ok "review-pr fail under a green rollup: refused" || bad "revfail: $(cat "$FAKE/out")"
+fresh handoverfail; pr 76; echo "[$(st x 'by hand' routine/review 2026-12-20T11:00:00Z 2),$(st x 'review-pr: fail (opus)' routine/review 2026-12-20T10:00:00Z 1)]" >"$FAKE/statuses.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "hand success over a review-pr fail: refused" || bad "handoverfail merged"
+fresh newestwins; pr 77; echo "[$(st x 'review-pr: fail (opus)' routine/review 2026-12-20T10:00:00Z 1),$(st x 'review-pr: pass (opus)' routine/review 2026-12-20T11:00:00Z 3)]" >"$FAKE/statuses.json"; run acme/app
+[ "$(merged 77)" = 1 ] && ok "newest review-pr status counts (pass after fail): merges" || bad "newestwins: $(cat "$FAKE/out")"
+fresh stfail; pr 78; touch "$FAKE/statuses-fail"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "cannot read the commit statuses" "$FAKE/out" && ok "statuses API failure: skipped, never merged" || bad "stfail: $(cat "$FAKE/out")"
+fresh stpromo; pr 79 '.baseRefName = "main" | .headRefName = "chore/promote-x"'; touch "$FAKE/statuses-fail"; run acme/app:promote
+[ "$(merged 79)" = 1 ] && ok "promotion reads no statuses: exempt" || bad "stpromo: $(cat "$FAKE/out")"
+
+# T-252: a PR on a risky path needs a Probe: block in the review-pr comment of the status poster, or a Verify after deploy: line.
+risky() { mkdir -p "$FAKE/files" "$FAKE/comments"; echo "src/payment/charge.py" >"$FAKE/files/$1"; }
+cmt() { mkdir -p "$FAKE/comments"; jq -n --arg u "$2" --arg b "$3" '[{user: {login: $u}, body: $b}]' >"$FAKE/comments/$1.json"; }
+PROBE=$'Review: APPROVE '"$SHA"$'\n\nProbe: curl -s localhost/health\n```\n{"ok":true}\n```'
+fresh rk_none; pr 80; risky 80; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "src/payment/charge.py is a risky path" "$FAKE/out" && ok "risky path, no evidence: refused" || bad "rk_none: $(cat "$FAKE/out")"
+fresh rk_probe; pr 81; risky 81; cmt 81 bot "$PROBE"; run acme/app
+[ "$(merged 81)" = 1 ] && [ ! -f "$FAKE/tracker" ] && ok "risky path with a Probe: command and output from the status poster: merges, no tracker wait" || bad "rk_probe: $(cat "$FAKE/out")"
+fresh rk_indent; pr 82; risky 82; cmt 82 bot $'Review: APPROVE '"$SHA"$'\nProbe: ls\n    a.txt'; run acme/app
+[ "$(merged 82)" = 1 ] && ok "Probe: with an indented output excerpt counts" || bad "rk_indent: $(cat "$FAKE/out")"
+fresh rk_other; pr 83; risky 83; cmt 83 mallory "$PROBE"; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "Probe comment by another account: refused" || bad "rk_other merged"
+fresh rk_sha; pr 84; risky 84; cmt 84 bot "${PROBE//$SHA/ffffffffffffffffffffffffffffffffffffffff}"; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "Probe comment for another sha: refused" || bad "rk_sha merged"
+fresh rk_bare; pr 85; risky 85; cmt 85 bot $'Review: APPROVE '"$SHA"$'\nProbe: ls\n\nall good'; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "Probe: line with no output: refused" || bad "rk_bare merged"
+fresh rk_changes; pr 86; risky 86; cmt 86 bot "${PROBE/APPROVE/CHANGES}"; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "Probe inside a CHANGES comment: refused" || bad "rk_changes merged"
+VBODY=$'Closes T-5\n\n## What changed\nx\n\nVerify after deploy: charges table has rows'
+vb() { pr "$1" ".body = $(jq -Rn --arg b "$VBODY" '$b')"; }
+TOM=$(date -d tomorrow +%F 2>/dev/null || date -v+1d +%F)
+fresh rk_verify; vb 87; risky 87; run acme/app
+[ "$(merged 87)" = 1 ] && grep -qx "wait T-5 --project acme-app --pr 87 --check Verify after deploy: charges table has rows --from $TOM" "$FAKE/tracker" \
+  && ok "risky path with a Verify after deploy: line: merges, tracker wait queued for tomorrow" || bad "rk_verify: $(cat "$FAKE/tracker" 2>/dev/null) | $(cat "$FAKE/out")"
+fresh rk_vfail; vb 88; risky 88; touch "$FAKE/tracker-fail"; run acme/app
+[ "$(merged 88)" = 1 ] && [ $RC = 0 ] && grep -q "tracker wait failed" "$FAKE/out" && ok "tracker wait failure is printed and the merge stands" || bad "rk_vfail: $RC $(cat "$FAKE/out")"
+fresh rk_vnotask; pr 89 '.body = "## What changed\nx\nVerify after deploy: rows"'; risky 89; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "Verify line without a Closes|Part of first line: refused" || bad "rk_vnotask merged"
+fresh rk_dry; vb 90; risky 90; run acme/app --dry-run
+[ ! -f "$FAKE/merged" ] && [ ! -f "$FAKE/tracker" ] && grep -q "would tracker wait T-5 | acme-app" "$FAKE/out" && ok "--dry-run: names the tracker wait, runs nothing" || bad "rk_dry: $(cat "$FAKE/out")"
+fresh rk_plain; pr 91; mkdir -p "$FAKE/files"; echo "docs/readme.md" >"$FAKE/files/91"; run acme/app
+[ "$(merged 91)" = 1 ] && ok "non-risky PR needs no evidence" || bad "rk_plain: $(cat "$FAKE/out")"
+fresh rk_filefail; pr 92; touch "$FAKE/files-fail"; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "files API failure: skipped (fail closed)" || bad "rk_filefail merged"
+
+# T-260: a red deploy workflow on the base holds work merges.
+runs() { jq -n --argjson r "$1" '{workflow_runs: $r}' >"$FAKE/runs-${2:-beta}.json"; }
+RED='{"id":9,"workflow_id":1,"name":"Deploy beta","path":".github/workflows/deploy.yml","conclusion":"failure","html_url":"https://ci/9","created_at":"2026-12-20T10:00:00Z"}'
+GRN='{"id":10,"workflow_id":1,"name":"Deploy beta","path":".github/workflows/deploy.yml","conclusion":"success","html_url":"https://ci/10","created_at":"2026-12-20T11:00:00Z"}'
+TMO='{"id":11,"workflow_id":1,"name":"Deploy beta","path":".github/workflows/deploy.yml","conclusion":"timed_out","html_url":"https://ci/11","created_at":"2026-12-20T12:00:00Z"}'
+CIRED='{"id":12,"workflow_id":2,"name":"CI","path":".github/workflows/ci.yml","conclusion":"failure","created_at":"2026-12-20T12:00:00Z"}'
+fresh dr_red; pr 100; pr 101; runs "[$RED]"; run acme/app
+[ ! -f "$FAKE/merged" ] && [ "$(grep -c 'base beta deploy is red: Deploy beta https://ci/9' "$FAKE/out")" = 2 ] && ok "red deploy on the base: both work PRs held, reason printed" || bad "dr_red: $(cat "$FAKE/out")"
+[ "$(grep -c 'Deploy of acme/app is red' "$FAKE/notify" 2>/dev/null)" = 1 ] && ok "one claude-notify for the workflow, not one per PR" || bad "dr_red notify: $(cat "$FAKE/notify" 2>/dev/null)"
+[ "$(grep -c '^runs ' "$FAKE/apicalls")" = 1 ] && ok "runs read once per repo and base" || bad "runs reads: $(cat "$FAKE/apicalls")"
+run acme/app
+[ "$(grep -c 'Deploy of acme/app is red' "$FAKE/notify")" = 1 ] && ok "still red on the next run: no second notify" || bad "dr_red renotify: $(cat "$FAKE/notify")"
+runs "[$RED,$GRN]"; run acme/app
+[ "$(merged 100)" = 1 ] && [ ! -e "$FAKE/state/deploy-red-acme_app-Deploy_beta" ] && ok "latest run green: merges, marker reset" || bad "dr_green: $(cat "$FAKE/out") $(ls "$FAKE/state")"
+rm -f "$FAKE/merged"; pr 103; runs "[$RED,$GRN,$TMO]"; run acme/app
+[ "$(grep -c 'Deploy of acme/app is red' "$FAKE/notify")" = 2 ] && grep -q "103: base beta deploy is red: Deploy beta https://ci/11" "$FAKE/out" && ok "green then red again: timed_out holds and notifies again" || bad "dr_red2: $(cat "$FAKE/notify") $(cat "$FAKE/out")"
+fresh dr_label; pr 104 '.labels = [{"name": "fixes-deploy"}]'; runs "[$RED]"; run acme/app
+[ "$(merged 104)" = 1 ] && ok "fixes-deploy label merges through a red deploy" || bad "dr_label: $(cat "$FAKE/out")"
+fresh dr_wf; pr 105; mkdir -p "$FAKE/files"; printf 'src/a.py\n.github/workflows/deploy.yml\n' >"$FAKE/files/105"; runs "[$RED]"; run acme/app
+[ "$(merged 105)" = 1 ] && ok "a PR touching .github/workflows/ merges through a red deploy" || bad "dr_wf: $(cat "$FAKE/out")"
+fresh dr_two; pr 106; runs "[$RED,$CIRED]"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "Deploy beta" "$FAKE/out" && ok "red deploy plus a red non-deploy workflow: held for the deploy" || bad "dr_two: $(cat "$FAKE/out")"
+fresh dr_ci; pr 107; runs "[$CIRED]"; run acme/app
+[ "$(merged 107)" = 1 ] && ok "only a non-deploy workflow red: merges" || bad "dr_ci: $(cat "$FAKE/out")"
+fresh dr_each; pr 108
+runs "[$RED,$GRN,{\"id\":13,\"workflow_id\":3,\"name\":\"deploy-prod\",\"path\":\".github/workflows/x.yml\",\"conclusion\":\"startup_failure\",\"html_url\":\"https://ci/13\",\"created_at\":\"2026-12-20T09:00:00Z\"}]"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "deploy-prod https://ci/13" "$FAKE/out" && ok "each deploy workflow judged by its own latest run (one green, one red: held)" || bad "dr_each: $(cat "$FAKE/out")"
+fresh dr_api; pr 109; touch "$FAKE/runs-fail"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "cannot read the deploy runs" "$FAKE/out" && ok "runs API failure: skip this tick" || bad "dr_api: $(cat "$FAKE/out")"
+fresh dr_promo; pr 110 '.baseRefName = "main" | .headRefName = "chore/promote-x"'; runs "[$RED]" beta; run acme/app:promote
+[ "$(merged 110)" = 1 ] && ok "promotion into main is not held by a red beta" || bad "dr_promo: $(cat "$FAKE/out")"
+fresh dr_promo2; pr 111 '.baseRefName = "main" | .headRefName = "chore/promote-x"'; runs "[$RED]" main; run acme/app:promote
+[ ! -f "$FAKE/merged" ] && grep -q "base main deploy is red" "$FAKE/out" && ok "promotion into a red main is held" || bad "dr_promo2: $(cat "$FAKE/out")"
+fresh dr_sync; pr 112 '.headRefName = "main"'; runs "[$RED]"; run acme/app
+[ "$(merged 112)" = 1 ] && ok "main -> beta sync is not held" || bad "dr_sync: $(cat "$FAKE/out")"
+fresh dr_dry; pr 113; runs "[$RED]"; run acme/app --dry-run
+[ ! -f "$FAKE/merged" ] && [ ! -d "$FAKE/state" ] && [ ! -f "$FAKE/kinds" ] && grep -q "would notify (deploy-red-acme_app-Deploy_beta)" "$FAKE/out" && ok "--dry-run: red deploy notifies nothing, writes nothing" || bad "dr_dry: $(cat "$FAKE/out")"
+fresh dr_none; pr 114; run acme/app
+[ "$(merged 114)" = 1 ] && ok "repo with no deploy workflow merges as before" || bad "dr_none: $(cat "$FAKE/out")"
+
 
 echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }

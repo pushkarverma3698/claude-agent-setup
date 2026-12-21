@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -33,13 +34,15 @@ class Dispatch(unittest.TestCase):
         (t / "canary").write_text('#!/bin/bash\necho "$*" >>"$FAKE_NEXT/canary.log"; w=$(cat "$FAKE_NEXT/canary" 2>/dev/null || echo ok)\n'
                                   'echo "$w"; [ "$w" = ok ]  || exit 2\n')
         (t / "gh").write_text('#!/bin/bash\necho "$*" >>"$FAKE_NEXT/gh.log"; cat "$FAKE_NEXT/pr.json" 2>/dev/null || exit 1\n')
-        for f in ("tracker", "start", "notify", "canary", "gh"):
+        # lane-gate: logs its arguments, exits with the number in $FAKE_NEXT/gate (default 0 = run, 10 = skip)
+        (t / "gate").write_text('#!/bin/bash\necho "$*" >>"$FAKE_NEXT/gate.log"; echo "gate says skip"; exit "$(cat "$FAKE_NEXT/gate" 2>/dev/null || echo 0)"\n')
+        for f in ("tracker", "start", "notify", "canary", "gh", "gate"):
             (t / f).chmod(0o755)
         self.env = dict(os.environ, DISPATCH_CONF_DIR=str(t / "conf"), RUNS_FILE=str(t / "runs.jsonl"),
                         DISPATCH_HOME=str(t / "home"), DISPATCH_TRACKER=str(t / "tracker"),
-                        DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", DISPATCH_RUNS="true", DISPATCH_STATE=str(t / "state"), DISPATCH_NOTIFY=str(t / "notify"), FAKE_NEXT=str(t / "next"),
+                        DISPATCH_START=str(t / "start"), DISPATCH_SLOTS="2", DISPATCH_RUNS="true", DISPATCH_STATE=str(t / "state"), BUILD_TASK_STATE_DIR=str(t / "build"), DISPATCH_NOTIFY=str(t / "notify"), FAKE_NEXT=str(t / "next"),
                         FAKE_STARTS=str(t / "starts"), FAKE_SENT=str(t / "sent"), DISPATCH_PROC=str(t / "proc"),
-                        DISPATCH_CANARY=str(t / "canary"), DISPATCH_GH=str(t / "gh"),
+                        DISPATCH_CANARY=str(t / "canary"), DISPATCH_GH=str(t / "gh"), DISPATCH_LANE_GATE=str(t / "gate"),
                         DISPATCH_SWITCH=str(DISPATCH.parent / "routine-switch"), SWITCH_FILE=str(t / "switch.json"),
                         SWITCH_CONF_DIR=str(t / "conf"), SWITCH_NOTIFY=str(t / "notify"))
 
@@ -71,6 +74,26 @@ class Dispatch(unittest.TestCase):
         starts, out = self.run_dispatch()
         self.assertEqual(starts, ["top main", "mid alt"], out)
         self.assertIn("low: T-low P2 waits, no free slot", out)
+
+    def test_lane_gate_skip_starts_nothing_and_run_starts(self):
+        self.routine("a", "P0")
+        self.routine("b", "P1")
+        (self.t / "next" / "gate").write_text("10")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        self.assertIn("a: T-a P0 waits, lane-gate skips it (gate says skip)", out)
+        (self.t / "next" / "gate").write_text("0")
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main", "b alt"], out)
+        self.assertEqual((self.t / "next" / "gate.log").read_text().split(), ["a", "b", "a", "b"])   # asked once per lane about to start, each tick
+
+    def test_lane_gate_failing_or_missing_starts_the_lane(self):
+        self.routine("a", "P0")
+        (self.t / "next" / "gate").write_text("3")   # any exit but 10 = run
+        self.assertEqual(self.run_dispatch()[0], ["a main"])
+        (self.t / "starts").unlink()
+        self.env["DISPATCH_LANE_GATE"] = str(self.t / "no-such-gate")
+        self.assertEqual(self.run_dispatch()[0], ["a main"])
 
     def test_limit_skipped_until_reset(self):
         self.routine("a", "P1")
@@ -288,6 +311,18 @@ class Dispatch(unittest.TestCase):
         self.ledger(self.plan_row(26 * 60, arg="other"))   # another project's plan run does not count for a
         self.assertEqual(self.plans()[0], ["project-plan alt a"])
 
+    def test_a_card_sent_back_is_repaired_before_the_three_days(self):
+        self.plan_setup()
+        mk = self.t / "build" / "planner" / "a.T-9"; mk.parent.mkdir(parents=True); mk.write_text("back")
+        self.ledger(self.plan_row(26 * 60))
+        plans, out = self.plans()
+        self.assertEqual(plans, ["project-plan alt a"], out)
+        self.ledger(self.plan_row(26 * 60), self.plan_row(60, run="p2"))   # just tried: not again within 20 h
+        self.assertEqual(self.plans()[0], [])
+        os.utime(mk, (time.time() - 30 * 3600,) * 2)   # sent back before the last plan run: that run has seen it
+        self.ledger(self.plan_row(26 * 60))
+        self.assertEqual(self.plans()[0], [])
+
     def test_plan_only_when_the_tracker_changed(self):
         self.plan_setup()
         self.ledger(self.plan_row(4 * 1440))   # ended 4 days ago: the first tick records the tracker as it is now
@@ -299,6 +334,43 @@ class Dispatch(unittest.TestCase):
         nxt["new"].append({"task": "T-new", "status": "Not started", "priority": "P2"})   # a card was added
         (self.t / "next" / "a.json").write_text(json.dumps(nxt))
         self.assertEqual(self.plans()[0], ["project-plan alt a"])
+
+    def build_lane(self, name, ready, updated="2026-12-01T00:00Z"):
+        """A build-task lane (RUNNER=build-task) with `ready` ready rows."""
+        (self.t / "conf" / f"{name}.conf").write_text(f"PROFILE=main,alt,alt2\nREPO={name}\nTRACKER_REPO=o/t\nDISPATCH=1\nRUNNER=build-task\n")
+        rows = [{"task": f"T-n{i}", "priority": "P1", "updated": updated, "doc": ""} for i in range(ready)]
+        (self.t / "next" / f"{name}.json").write_text(json.dumps(
+            {"next": {"kind": "NEW", "task": rows[0]["task"]} if rows else {"kind": "NONE"}, "new": rows, "leftover": []}))
+
+    def test_build_task_lane_is_planned_for_but_never_built_by_dispatch(self):
+        self.plan_setup_conf()
+        self.build_lane("a", 2)
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["project-plan main a"], out)   # a plan run, and no build start for the lane
+        self.assertIn("a: skipped, runner is build-task", out)
+
+    def test_build_task_lane_counts_every_ready_row(self):
+        self.plan_setup_conf()
+        self.build_lane("a", 3)
+        self.assertEqual(self.run_dispatch()[0], [])
+        self.build_lane("a", 0)
+        self.assertEqual(self.run_dispatch()[0], ["project-plan main a"])
+
+    def test_build_task_lane_switched_off_or_paused_is_not_planned(self):
+        self.plan_setup_conf()
+        self.build_lane("a", 2)
+        (self.t / "conf" / "a.conf").write_text((self.t / "conf" / "a.conf").read_text() + "PAUSED=1\n")
+        self.assertEqual(self.run_dispatch()[0], [])
+
+    def plan_setup_conf(self):
+        (self.t / "conf" / "project-plan.conf").write_text("PROFILE=main,alt,alt2\nREPO=x\nDISPATCH=arg\n")
+
+    def test_other_lanes_keep_the_three_day_rule(self):
+        self.plan_setup()
+        self.ledger(self.plan_row(7 * 60))
+        plans, out = self.plans()
+        self.assertEqual(plans, [], out)
+        self.assertIn("next after 3 days", out)
 
     def test_dead_plan_start_does_not_use_the_slot(self):
         """2026-12-16: the plan marker was written on exit 0 even when the run died at once on a disabled account."""

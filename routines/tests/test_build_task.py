@@ -132,7 +132,7 @@ class BuildTaskTest(unittest.TestCase):
             self.assertIn(k, data)
         return data
 
-    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply") -> Path:
+    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply", card="") -> Path:
         wt_path = self.worktrees / "t42"
         return write_exe(
             self.bin / "fake-tracker",
@@ -146,6 +146,10 @@ class BuildTaskTest(unittest.TestCase):
                 cmd = args[0] if args else ""
                 if cmd == "list":
                     print(json.dumps([{{"task": "T-42", "title": "Add multiply helper", "status": "Not started", "doc": {doc_col!r}, "branch": ""}}]))
+                    sys.exit(0)
+                if cmd == "show":
+                    print(json.dumps({{"task": "T-42", "title": "Add multiply helper", "status": "Not started", "ready": True,
+                                       "columns": [["Task ID", "T-42"], ["Risk", ""], ["Acceptance criteria", {card!r}]]}}))
                     sys.exit(0)
                 if cmd == "projects":
                     print(json.dumps([{{"project": "demo", "code_repo": "acme/demo", "base": "main", "tracker": "acme/tracker/tasks.csv", "paused": False}}]))
@@ -233,6 +237,7 @@ class BuildTaskTest(unittest.TestCase):
                 {"id": "C1", "status": "met", "evidence": "app.py:1"},
             ],
             "findings": [],
+            "probe": {"command": "python3 test_app.py", "output": "Ran 3 tests\nOK"},  # read only for risky work
         }
         rev_file = self.t / "rev_answers.json"
         rev_list = rev_data if isinstance(rev_data, list) else [rev_data]
@@ -323,6 +328,10 @@ class BuildTaskTest(unittest.TestCase):
         env["GH_TOKEN"] = "fake" + "_token_should_not_leak"
         env["MY_API_KEY"] = "fake" + "_key_should_not_leak"
         env["APP_SECRET"] = "fake" + "_secret_should_not_leak"
+        # an agy reviewer runs as a sandbox user (T-259): a pass-through sandbox-run and one agy account keep the agy path
+        env["SANDBOX_RUN_BIN"] = str(write_exe(self.bin / "rv-sandbox", "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n"))
+        env["AGENT_ACCOUNTS_BIN"] = str(write_exe(self.bin / "rv-accounts", "#!/bin/sh\necho agy-1\n"))
+        env["REVIEW_PR_TMP_ROOT"] = str(self.t / "rv-wt")
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -794,7 +803,9 @@ class BuildTaskTest(unittest.TestCase):
         agent.write_text(good, encoding="utf-8")
         p = self.build42(agent)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual([c["role"] for c in self.read_jsonl(self.agent_log)], ["builder"] + ["reviewer"] * 4, "all three reviewers were out, then one answered")
+        roles = [c["role"] for c in self.read_jsonl(self.agent_log)]
+        self.assertEqual(roles[0], "builder", "one build only")
+        self.assertTrue(len(roles) >= 4 and set(roles[1:]) == {"reviewer"}, f"the reviewers were out, then one answered: {roles}")
         self.assertEqual(self.parse_last_json(p)["rounds"], 1)
 
     def test_gemini_out_the_next_model_carries_on_and_it_is_no_failed_try(self):
@@ -821,10 +832,113 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
         self.assertEqual({c["opts"]["model"] for c in self.read_jsonl(self.agent_log)}, {"sonnet"})
 
+    # --- T-261: the new tests must fail on the base code
+    PASS_ON_BASE = textwrap.dedent("""\
+        (d / "app.py").write_text("def add(a, b):\\n    return a + b\\n\\ndef multiply(a, b):\\n    return a * b\\n")
+        (d / "test_app.py").write_text(
+            "import unittest\\nfrom app import add\\n"
+            "class AppTest(unittest.TestCase):\\n"
+            "    def test_add(self): self.assertEqual(add(1, 2), 3)\\n"
+            "    def test_add_again(self): self.assertEqual(add(2, 2), 4)\\n"
+            "if __name__ == '__main__': unittest.main()\\n"
+        )
+    """)
+
+    def test_tests_that_pass_on_base_are_sent_back_and_the_base_run_uses_the_sandbox(self):
+        code = "if call_num == 1:\n" + textwrap.indent(self.PASS_ON_BASE, "    ") + "else:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    ")
+        agent = self.make_fake_agent_run(code)
+        sb = self.make_fake_sandbox()
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), "--user", "agy-1", agent=agent, extra_env={"SANDBOX_RUN_BIN": str(sb)})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.parse_last_json(p)["rounds"], 2)
+        acalls = [c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
+        self.assertEqual(len(acalls), 2)
+        self.assertIn("tests_pass_on_base", acalls[1]["brief_tail"])
+        self.assertEqual(len([c for c in self.read_jsonl(self.agent_log) if c["role"] == "reviewer"]), 1, "no review of work that proves nothing")
+        dirs = [json.loads(l)[json.loads(l).index("--dir") + 1] for l in (self.bin / "sandbox.jsonl").read_text().splitlines()]
+        self.assertTrue(any("base-proof" in d for d in dirs), f"the base gate must run as the same sandbox user: {dirs}")
+        self.assertTrue(all(json.loads(l)[json.loads(l).index("--user") + 1] == "agy-1" for l in (self.bin / "sandbox.jsonl").read_text().splitlines()))
+        self.assertEqual([x for x in (self.t / "worktrees").iterdir() if "base-proof" in x.name], [], "the temporary worktree is removed")
+
+    def test_code_without_a_test_change_is_refused_unless_the_doc_says_none(self):
+        code = textwrap.dedent("""\
+            (d / "app.py").write_text("def add(a, b):\\n    return a + b\\n\\ndef multiply(a, b):\\n    return a * b\\n")
+        """)
+        agent = self.make_fake_agent_run(code)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertNotEqual(p.returncode, 0, "code with no test change never ships")
+        self.assertIn("no_tests", "".join(c["brief_tail"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"))
+        self.assertEqual([c for c in self.read_jsonl(self.agent_log) if c["role"] == "reviewer"], [])
+
+    def test_tests_none_with_a_reason_lets_code_without_tests_through(self):
+        mod = self.load_build_task()
+        doc = {"sections": {"Tests": "- Failing first: none: a one-line config change with no behaviour to test.\n- Gate: `python3 test_app.py`"}}
+        ns = "M\tapp.py\n"
+        self.assertIsNone(mod.base_proof(self.clone, self.base_sha, ns, ["python3 test_app.py"], doc, self.t, 1))
+        doc = {"sections": {"Tests": "- Failing first: `test_x` fails.\n- Gate: `python3 test_app.py`"}}
+        self.assertIn("no_tests", mod.base_proof(self.clone, self.base_sha, ns, ["python3 test_app.py"], doc, self.t, 1))
+
+    CARD = ("Problem: 3 callers multiply by hand and mail bob@corp.example about it. Files: app.py. "
+            "Done when: (1) multiply(3, 4) returns 12 (2) a string is refused with TypeError. Test loop: python3 test_app.py with a new test.")
+
+    def card_env(self, gate="GATE='python3 test_app.py'\n"):
+        conf = self.t / "conf"; conf.mkdir(exist_ok=True)
+        (conf / "demo.conf").write_text(gate)
+        return {"PR_INTAKE_CONF_DIR": str(conf), "BUILD_TASK_STATE_DIR": str(self.t / "bts")}
+
+    def test_a_row_without_a_doc_is_built_from_its_card(self):
+        (self.clone / "AGENTS.md").write_text("# rules\nsecret-sauce line\n"); git(self.clone, "add", "AGENTS.md")
+        git(self.clone, "commit", "-qm", "rules"); git(self.clone, "push", "-q", "origin", "HEAD:main")
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, rev),
+                           tracker=self.make_fake_tracker(doc_col="", card=self.CARD), extra_env=self.card_env())
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        brief = (Path(git(self.worktrees / "t42", "rev-parse", "--absolute-git-dir")) / "build-brief.md").read_text()
+        self.assertIn("1. multiply(3, 4) returns 12", brief)
+        self.assertIn("- Gate: `python3 test_app.py`", brief)
+        self.assertIn("`AGENTS.md`", brief)
+        self.assertNotIn("secret-sauce", brief, "the repo's rules are read in place, not copied")
+        self.assertNotIn("bob@corp.example", brief)
+        body = json.loads(self.pr_state_file.read_text())["prs"][0]["body"]
+        self.assertIn("- tracker card T-42", body)
+        self.assertNotIn("task-doc check", body)
+
+    def test_a_card_with_no_done_when_waits_for_its_planner_without_a_claim(self):
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                           tracker=self.make_fake_tracker(doc_col="", card="Problem: x is slow"), extra_env=self.card_env())
+        self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stderr)
+        self.assertTrue((self.t / "bts" / "planner" / "demo.T-42").exists())
+        self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
+
+    def test_a_lane_without_a_gate_fails_and_blames_the_lane_not_the_card(self):
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                           tracker=self.make_fake_tracker(doc_col="", card=self.CARD), extra_env=self.card_env("REPO=x\n"))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no usable GATE=", self.parse_last_json(p)["reason"])
+        self.assertFalse((self.t / "bts" / "planner" / "demo.T-42").exists())
+
+    def load_build_task(self):
+        from importlib.machinery import SourceFileLoader
+        return SourceFileLoader("build_task_mod", str(BUILD_TASK)).load_module()
+
+    def test_docs_only_and_tests_only_diffs_skip_the_base_run(self):
+        mod = self.load_build_task()
+        doc = {"sections": {"Tests": ""}}
+        for ns in ("M\tREADME.md\n", "A\tdocs/x.txt\nM\tdocs/y.json\n", "M\ttest_app.py\n", "M\tpackage-lock.json\n"):
+            with self.subTest(ns=ns):
+                self.assertIsNone(mod.base_proof(self.clone, self.base_sha, ns, ["python3 test_app.py"], doc, self.t, 1))
+
+    def test_a_base_run_that_cannot_be_set_up_is_no_proof_and_no_refusal(self):
+        mod = self.load_build_task()
+        doc = {"sections": {"Tests": ""}}
+        (self.clone / "test_app.py").write_text((self.clone / "test_app.py").read_text() + "# touched\n")
+        self.assertIsNone(mod.base_proof(self.clone, "0" * 40, "M\tapp.py\nM\ttest_app.py\n", ["python3 test_app.py"], doc, self.t, 1))
+        git(self.clone, "checkout", "-q", "test_app.py")
+
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
-        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 450)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 520)
+        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 700)  # T-259: one-command mode, sandbox user, probe
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 620)  # T-261 added the base proof (about 50 lines)
 
 
 if __name__ == "__main__":

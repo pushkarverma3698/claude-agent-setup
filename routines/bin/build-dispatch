@@ -14,10 +14,13 @@ Each tick:
   4. For each `build-task` lane that is switched on:
      (a) Resumes a dead build up to twice; after 2 resumes stops, files `tracker note` and
          `claude-notify --kind log` (never calls `tracker block`).
-     (b) Otherwise calls `tracker next --json --project P`; requires a Doc column value.
+     (b) Otherwise calls `tracker next --json --project P`; the card is the spec (T-259).
      (c) Checks `merge-path-check` (NEW tasks) and `gh-push-canary` as routine-dispatch does.
      (d) Picks an eligible `agy` account (lane's own account from `AGY_LANES` first, default `*`).
      (e) Enforces at most 1 live build per repo, 2 per machine, and >= 5 GB free disk.
+     Just before a start, `lane-gate <lane>` (T-248) may say exit 10: the lane's last run ended on an outside blocker that
+     is still there, so nothing starts. Any other answer, or no lane-gate, starts the lane. When no `agy` account is
+     listed and the build falls back to Claude, it prints `no agy accounts listed` once per UTC day (T-247).
   5. Starts `build-task T-n --project P --user U` detached via `setsid` (`start_new_session=True`)
      with stdout/stderr redirected to a log file in `BUILD_DISPATCH_LOG_DIR`, writes the ledger
      start line with `harness: "agy"`, and returns immediately.
@@ -26,7 +29,7 @@ Each tick:
 Env (tests/overrides): BUILD_DISPATCH_CONF_DIR, BUILD_DISPATCH_STATE, BUILD_DISPATCH_LOG_DIR,
 BUILD_DISPATCH_LOCK, BUILD_DISPATCH_TRACKER, BUILD_DISPATCH_MERGE_PATH, BUILD_DISPATCH_CANARY,
 BUILD_DISPATCH_QUOTA, BUILD_DISPATCH_BUILD_TASK, BUILD_DISPATCH_NOTIFY, BUILD_DISPATCH_RUNS,
-BUILD_DISPATCH_GH, BUILD_DISPATCH_SWITCH, BUILD_DISPATCH_FREE_GB, BUILD_DISPATCH_DISK_PATH,
+BUILD_DISPATCH_GH, BUILD_DISPATCH_LANE_GATE, BUILD_DISPATCH_SWITCH, BUILD_DISPATCH_FREE_GB, BUILD_DISPATCH_DISK_PATH,
 BUILD_DISPATCH_MIN_FREE_GB, BUILD_DISPATCH_MAX_MACHINE, BUILD_DISPATCH_NOW, RUNS_FILE,
 AGENT_ACCOUNTS_BIN, AGENT_ACCOUNTS_ENV.
 Python standard library only.
@@ -57,6 +60,7 @@ BUILD_TASK = os.environ.get("BUILD_DISPATCH_BUILD_TASK") or "build-task"
 NOTIFY = os.environ.get("BUILD_DISPATCH_NOTIFY") or os.environ.get("DISPATCH_NOTIFY") or "claude-notify"
 RUNS = os.environ.get("BUILD_DISPATCH_RUNS") or str(HERE / "runs")
 GH = os.environ.get("BUILD_DISPATCH_GH") or os.environ.get("DISPATCH_GH") or "gh"
+LANE_GATE = os.environ.get("BUILD_DISPATCH_LANE_GATE") or "lane-gate"
 SWITCH = os.environ.get("BUILD_DISPATCH_SWITCH") or os.environ.get("DISPATCH_SWITCH") or str(HERE / "routine-switch")
 MIN_FREE_GB = float(os.environ.get("BUILD_DISPATCH_MIN_FREE_GB") or 5)
 MAX_MACHINE = int(os.environ.get("BUILD_DISPATCH_MAX_MACHINE") or 2)
@@ -95,7 +99,7 @@ p = subprocess.Popen(cmd)
 update({"child_pid": p.pid})
 rc = p.wait()
 now_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-# build-task: 0 shipped, 5 back to the planner, 3/4 somebody holds it: finished. 6 with limit/auth: wait, not a crash.
+# build-task: 0 shipped, 5 back to the planner (a failure, never idle), 3/4 somebody holds it: finished. 6 with limit/auth: wait, not a crash.
 last = {}
 try:
     with open(sf, encoding="utf-8") as f:
@@ -120,7 +124,7 @@ else:
     status, result = "dead", "failed:died"
 update({
     "status": status,
-    "state": "done" if status == "done" else "failed",
+    "state": "done" if status == "done" and rc != 5 else "failed",   # 5 = no PR and no work: `runs close` would call a done state with no PR idle
     "result": result,
     "exit_code": rc,
     "ended_at": now_s,
@@ -616,17 +620,14 @@ def waits_for_planner(project, row):
     return updated is None or updated.timestamp() <= sent_back
 
 
-def first_buildable(td, nxt, lane, repo, stopped, now, dry, rows):
-    """tracker next's own pick, else the next row in its order that has a doc and was not given up on."""
+def first_buildable(td, nxt, lane, stopped):
+    """tracker next's own pick, else the next row in its order that was not given up on."""
     order = [("LEFTOVER", r) for r in td.get("leftover") or []] + [("NEW", r) for r in td.get("new") or []]
     order.sort(key=lambda kr: kr[1].get("task") != nxt.get("task"))
     for kind, r in order:
         task = r.get("task") or ""
         if task == stopped:
             print(f"{lane}: {task} stopped after dying; skipping")
-        elif not str(r.get("doc") or r.get("Doc") or "").strip():
-            print(f"{lane}: {task} needs a doc")
-            record_blocked(lane, repo, "blocked:no-doc", f"{task} needs a doc", now, dry, rows)
         elif waits_for_planner(lane, r):
             print(f"{lane}: {task} waits for its planner")
         else:
@@ -818,6 +819,32 @@ def pick_claude(renv, rows, busy_accounts, now):
     out = {a: cd for a in names if (cd := ledger_cooldown(a, rows, now))}
     free = sorted((a for a in names if a not in out), key=lambda a: a in busy_accounts)
     return (free[0] if free else None), "; ".join(f"{a}: {cd[2]}" for a, cd in out.items())
+
+
+def lane_gate_skips(lane, dry):
+    """lane-gate's reason (exit 10) when the lane's last run ended on an outside blocker that is still there, else "".
+    Any other answer, or no lane-gate installed, starts the lane."""
+    try:
+        p = subprocess.run(cmd_argv(LANE_GATE, *(["--dry-run"] if dry else []), lane), capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: the gate only saves tokens
+        return ""
+    return (p.stdout.strip().split("\n")[-1] or "skip") if p.returncode == 10 else ""
+
+
+def say_once_a_day(key, text, now, dry):
+    """Print text unless the same key was printed on this UTC day."""
+    marker = STATE / f"said-{safe_slug(key)}-{now.date().isoformat()}"
+    if marker.exists():
+        return
+    print(text)
+    if not dry:
+        try:
+            STATE.mkdir(parents=True, exist_ok=True)
+            for old in STATE.glob(f"said-{safe_slug(key)}-*"):
+                old.unlink()
+            marker.touch()
+        except OSError:   # allow-failopen: at worst the line prints again next tick
+            pass
 
 
 def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now, harness="agy"):
@@ -1024,7 +1051,7 @@ def main(argv):
                 continue
             nxt = td.get("next") or {}
             if nxt.get("kind") in ("LEFTOVER", "NEW"):
-                nxt = first_buildable(td, nxt, name, repo, stopped_tasks.get(name), now, dry, rows) or {"kind": "NONE"}
+                nxt = first_buildable(td, nxt, name, stopped_tasks.get(name)) or {"kind": "NONE"}
             kind = nxt.get("kind")
             if kind not in ("LEFTOVER", "NEW"):
                 print(f"{name}: no ready row")
@@ -1077,6 +1104,8 @@ def main(argv):
             if not acct:
                 acct, claude_detail = pick_claude(renv, rows, busy_accounts, now)
                 harness = "claude"
+                if not accounts:
+                    say_once_a_day("no-agy-listed", "build-dispatch: no agy accounts listed; builds fall back to Claude accounts", now, dry)
             if not acct:
                 reasons = [acct_info.get(a, {}).get("reason") for a in eligible]
                 if eligible and all(r == "expired" for r in reasons):
@@ -1092,6 +1121,11 @@ def main(argv):
                 print(f"{name}: {task} {prio} waits, no usable agy account ({detail})")
                 record_blocked(name, repo, block_key, detail, now, dry, rows)
                 waiting_for_account.append(f"{name} {task}")
+                continue
+
+            gated = lane_gate_skips(name, dry)   # just before a model starts
+            if gated:
+                print(f"{name}: {task} {prio} waits, lane-gate skips it ({gated})")
                 continue
 
             if dry:

@@ -221,6 +221,13 @@ class BuildDispatchTests(unittest.TestCase):
             'if [ -f "$FAKE/gh.json" ]; then cat "$FAKE/gh.json"; exit 0; fi\n'
             'exit 1\n'
         )
+        # fake lane-gate: logs the lane, exits with the number in $FAKE/gate (default 0 = run, 10 = skip)
+        (t / "bin" / "lane-gate").write_text(
+            "#!/bin/bash\n"
+            'echo "$*" >> "$FAKE/gate.log"\n'
+            'echo "still blocked"\n'
+            'exit "$(cat "$FAKE/gate" 2>/dev/null || echo 0)"\n'
+        )
         # fake claude-routine (for routine-dispatch comparison)
         (t / "bin" / "claude-routine").write_text(
             "#!/bin/bash\n"
@@ -242,6 +249,7 @@ class BuildDispatchTests(unittest.TestCase):
             BUILD_DISPATCH_CANARY=str(t / "bin" / "gh-push-canary"),
             BUILD_DISPATCH_QUOTA=str(AGENT_QUOTA),
             BUILD_DISPATCH_BUILD_TASK=str(t / "bin" / "build-task"),
+            BUILD_DISPATCH_LANE_GATE=str(t / "bin" / "lane-gate"),
             BUILD_DISPATCH_NOTIFY=str(t / "bin" / "claude-notify"),
             BUILD_DISPATCH_RUNS=str(RUNS),
             BUILD_DISPATCH_GH=str(t / "bin" / "gh"),
@@ -405,15 +413,10 @@ class BuildDispatchTests(unittest.TestCase):
         self.assertEqual(self.builds(), [])
 
     def test_failed_checks_write_one_zero_token_blocked_row_per_lane_reason_day(self):
-        # 1. Missing doc -> needs a doc + blocked:no-doc (0 tokens), deduped same day
+        # 1. A row without a doc is built: the card is the spec
         self.add_lane("nodoc", runner="build-task", task="T-5", doc="")
-        out = self.run_build()
-        self.assertIn("nodoc: T-5 needs a doc", out)
-        self.assertEqual(self.builds(), [])
-        self.run_build()  # second tick same day -> still only 1 row
-        rows = [r for r in self.ledger_rows() if r.get("routine") == "nodoc" and r.get("result") == "blocked:no-doc"]
-        self.assertEqual(len(rows), 1, rows)
-        self.assertEqual((rows[0].get("tokens_in"), rows[0].get("tokens_out")), (0, 0))
+        self.assertIn("would start nodoc (T-5)", self.run_build("--dry-run"))
+        (self.t / "next" / "nodoc.json").unlink()
 
         # 2. merge-path-check blocks NEW
         self.add_lane("mp", runner="build-task", task="T-6", doc="docs/t6.md")
@@ -583,6 +586,43 @@ class BuildDispatchTests(unittest.TestCase):
         f.write_text("#!/bin/bash\necho \"$*\" >> \"$FAKE/builds.log\"\necho '" + json.dumps(result) + "'\nexit " + str(rc) + "\n")
         f.chmod(0o755)
 
+    def test_lane_gate_skip_starts_no_build_and_run_starts_it(self):
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        (self.t / "gate").write_text("10")
+        out = self.run_build()
+        self.assertEqual(self.builds(), [], out)
+        self.assertIn("lane-gate skips it", out)
+        self.assertEqual((self.t / "gate.log").read_text().split(), ["alpha"])
+        (self.t / "gate").write_text("0")
+        self.run_build(now="2026-12-20T10:10:00Z")
+        self.assertEqual(self.builds(), ["T-42 --project alpha --user g1"])
+        (self.t / "gate").write_text("3")   # a gate that fails is no reason to hold a lane
+        (self.t / "bin" / "lane-gate").unlink()   # missing gate: start as before
+        self.run_build(now="2026-12-20T10:20:00Z")
+
+    def test_no_agy_accounts_listed_is_said_once_a_day(self):
+        (self.t / "conf" / "routines.env").write_text('CLAUDE_PROFILES="main alt"\nCLAUDE_BUILDERS="main alt"\n')
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        out = self.run_build(now="2026-12-20T10:00:00Z")
+        self.assertEqual(out.count("no agy accounts listed"), 1, out)
+        self.assertIn("start alpha", out)
+        out = self.run_build(now="2026-12-20T20:00:00Z")
+        self.assertNotIn("no agy accounts listed", out)   # same UTC day
+        out = self.run_build(now="2026-12-21T09:00:00Z")
+        self.assertEqual(out.count("no agy accounts listed"), 1, out)
+
+    def test_exit_5_back_to_planner_is_a_failure_in_the_ledger_never_idle(self):
+        self.set_quota("g1", 80, 80); self.set_quota("g2", 80, 80)
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        self.fake_build(5, status="planner", step="doc", reason="back to the planner: all models exhausted")
+        self.run_build()   # waits for the wrapper
+        sf = self.t / "state" / "builds" / "alpha.json"
+        self.assertEqual(json.loads(sf.read_text())["state"], "failed")   # runs close reads this: "done" with no PR is `idle`
+        p = subprocess.run([sys.executable, str(RUNS), "close", "--final"], env=self.env, capture_output=True, text=True)
+        rows = [r for r in self.ledger_rows() if r.get("tasks") == ["T-42"] or r.get("routine") == "alpha"]
+        res = [r.get("result") for r in rows if r.get("end")]
+        self.assertTrue(res and all(x and x.startswith("failed:") for x in res), (res, p.stdout, p.stderr))
+
     def test_account_limit_is_not_a_crash_and_the_other_account_goes_on(self):
         self.set_quota("g1", 80, 80); self.set_quota("g2", 80, 80)
         self.add_lane("alpha", runner="build-task", task="T-42")
@@ -601,19 +641,20 @@ class BuildDispatchTests(unittest.TestCase):
         self.assertFalse(any(c.startswith("note ") for c in self.tracker_calls()))
 
     def test_planner_task_is_skipped_until_its_card_changes_and_does_not_block_the_lane(self):
-        rows = [{"task": "T-1", "priority": "P0", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": ""},
+        rows = [{"task": "T-1", "priority": "P0", "type": "feature", "updated": "2026-12-20T09:00:00Z"},
                 {"task": "T-2", "priority": "P1", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": "docs/T-2.md"},
                 {"task": "T-3", "priority": "P2", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": "docs/T-3.md"}]
         self.add_lane("alpha", runner="build-task", task="T-1")
         def write():
             (self.t / "next" / "alpha.json").write_text(json.dumps({"next": {"kind": "NEW", "task": "T-1"}, "new": rows, "leftover": []}))
         write()
-        mk = self.t / "bt" / "planner" / "alpha.T-2"
-        mk.parent.mkdir(parents=True); mk.write_text("x")
-        os.utime(mk, (1797760800, 1797760800))  # 2026-12-20T10:00Z
+        (self.t / "bt" / "planner").mkdir(parents=True)
+        for t in ("T-1", "T-2"):
+            mk = self.t / "bt" / "planner" / f"alpha.{t}"; mk.write_text("x")
+            os.utime(mk, (1797760800, 1797760800))  # 2026-12-20T10:00Z
         extra = {"BUILD_TASK_STATE_DIR": str(self.t / "bt")}
         out = self.run_build("--dry-run", now="2026-12-20T10:10:00Z", env_extra=extra)
-        self.assertIn("T-1 needs a doc", out); self.assertIn("T-2 waits for its planner", out); self.assertIn("would start alpha (T-3)", out)
+        self.assertIn("T-1 waits for its planner", out); self.assertIn("T-2 waits for its planner", out); self.assertIn("would start alpha (T-3)", out)
         rows[1]["updated"] = "2026-12-20T23:00:00Z"; write()
         self.assertIn("would start alpha (T-2)", self.run_build("--dry-run", now="2026-12-20T23:10:00Z", env_extra=extra))
 

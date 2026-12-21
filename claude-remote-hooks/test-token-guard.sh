@@ -134,7 +134,37 @@ run deny  "$(b "curl -X POST -H 'Authorization: token x' -d '{\"state\":\"succes
 run allow "$(b "gh api repos/$BH/statuses/abc --jq '.[] | select(.context==\"local-ci\")'")" "read of local-ci statuses with jq select (2026-10-30 false positive)"
 run allow "$(b "gh api repos/$BH/statuses/abc --jq '.[] | select(.context == \"local-ci\") | .state'")" "read with spaced jq select"
 run allow "$(b "gh api -X GET repos/$BH/statuses/abc -f per_page=5 --jq '.[]|select(.context==\"local-ci\")'")" "explicit GET read"
-run allow "$(b "gh api repos/$BH/statuses/abc -f state=success -f context=routine/review -f description=ok")" "routine/review status post untouched"
+# T-259: only `review-pr ... --post` posts routine/review; every other way to write that status is refused, success or failure
+rv() { # rv <expect: deny|allow> <command> <label>: a deny must name the one-command review
+  out=$(printf '%s' "$(b "$2")" | python3 "$H" 2>&1); rc=$?
+  case "$1" in deny) [ $rc -eq 2 ] && grep -q 'review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post' <<<"$out" ;; allow) [ $rc -eq 0 ] ;; esac \
+    && echo "ok   $1  $3" || { echo "FAIL $1  $3 (rc=$rc) $out"; fail=1; }
+}
+rv deny  "gh api repos/$BH/statuses/abc -f state=success -f context=routine/review -f description=ok" "routine/review success post refused"
+rv deny  "gh api repos/$BH/statuses/abc -f state=failure -f context=routine/review" "routine/review failure post refused"
+rv deny  "gh api repos/$BH/statuses/abc -f context=routine/review -f state=success" "routine/review post, flags in the other order"
+rv deny  "gh api -X POST repos/$BH/statuses/abc -F context=routine/review -F state=success" "routine/review post with -X POST and -F"
+rv deny  "gh api repos/$BH/statuses/abc --field state=success --raw-field context=routine/review" "routine/review post with --field and --raw-field"
+rv deny  "gh api repos/$BH/statuses/abc -f 'context=routine/review' -f state=success" "routine/review post with a quoted field"
+rv deny  "gh api repos/$BH/statuses/abc -f state=success -f context=\"routine/review\" --jq '.a | .b'" "routine/review post with a jq pipe"
+rv deny  "echo go && gh api repos/$BH/statuses/abc -f context=routine/review -f state=success" "routine/review post after &&"
+rv deny  "bash -c 'gh api repos/$BH/statuses/abc -f context=routine/review -f state=success'" "routine/review post inside bash -c"
+rv deny  "gh api repos/$BH/statuses/abc -f state=success -f context=\$CTX" "status post whose context is a variable"
+printf '{"state":"success","context":"routine/review"}' >"$T/st-bad.json"; printf '{"state":"success","context":"build"}' >"$T/st-ok.json"
+rv deny  "gh api repos/$BH/statuses/abc --input $T/st-bad.json" "--input file naming routine/review refused"
+rv deny  "gh api repos/$BH/statuses/abc --input $T/no-such-file.json" "--input file that cannot be read refused"
+rv deny  "cat $T/st-ok.json | gh api repos/$BH/statuses/abc --input -" "--input from a pipe cannot be read, refused"
+rv deny  "gh api repos/$BH/statuses/abc --input - <<EOF
+{\"state\":\"success\",\"context\":\"routine/review\"}
+EOF" "--input - heredoc naming routine/review refused"
+rv allow "gh api repos/$BH/statuses/abc --input $T/st-ok.json" "--input file for another context allowed"
+rv deny  "curl -X POST -H 'Authorization: token x' -d '{\"state\":\"success\",\"context\":\"routine/review\"}' https://api.github.com/repos/$BH/statuses/abc" "curl POST of routine/review refused"
+rv deny  "curl -s --data '{\"context\":\"routine/review\",\"state\":\"failure\"}' https://api.github.com/repos/$BH/statuses/abc" "curl --data of routine/review refused"
+rv allow "gh api repos/$BH/statuses/abc -f state=success -f context=build -f description=ok" "another context allowed"
+rv allow "gh api repos/$BH/statuses/abc --jq '.[] | select(.context==\"routine/review\") | .description'" "read of routine/review with jq select allowed"
+rv allow "gh api -X GET repos/$BH/statuses/abc -f per_page=5 --jq '.[]|select(.context==\"routine/review\")'" "explicit GET read allowed"
+rv allow "review-pr --pr 5 --repo $BH --task T-259 --project p --post" "review-pr --post itself allowed"
+rv allow "git commit -m 'docs: gh api statuses context=routine/review is refused'" "commit message naming it allowed"
 run allow "$(b "curl -s https://api.github.com/repos/$BH/statuses/abc | grep local-ci")" "curl read untouched"
 run allow "$(b "ci-run 77")" "ci-run itself untouched (it posts from its own script, outside the hook)"
 run allow "$(b "ci-run 84 > /tmp/ci-run-84.log 2>&1")" "ci-run itself runs"
@@ -578,6 +608,43 @@ run allow "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"
 export TOKEN_GUARD_ROUTINE_ROOT="$T/wt"
 rt deny "bash -c '$m 5 -R solo-co/solo'" "routine: merge inside bash -c refused"
 rt deny "x=\$($m 5 -R solo-co/solo)" "routine: merge in a command substitution refused"
+unset TOKEN_GUARD_ROUTINE_ROOT
+# T-249: a routine session never waits in its own turn: sleep above 60 s, gh run watch and gh pr checks --watch are refused
+# there and point at pr-watch; an interactive session (cwd outside the routine root) is untouched.
+export TOKEN_GUARD_ROUTINE_ROOT="$T/wt"
+rw() { # rw <expect: deny|pass> <command> <label> [cwd]
+  out=$(printf '%s' "$(bc "${4:-$T/wt/r}" "$2")" | python3 "$H" 2>&1); rc=$?
+  case "$1" in deny) [ $rc -eq 2 ] && grep -q 'pr-watch add <n> -R <repo> --then merge|promote' <<<"$out" ;; pass) [ $rc -eq 0 ] ;; esac \
+    && echo "ok   $1  $3" || { echo "FAIL $1  $3 (rc=$rc) $out"; fail=1; }
+}
+rw deny "sleep 120" "routine: sleep 120 refused"
+rw deny "sleep 61" "routine: sleep 61 refused"
+rw deny "sleep 2m" "routine: sleep 2m refused"
+rw deny "sleep 1h" "routine: sleep 1h refused"
+rw deny "sleep 30 30 30" "routine: summed sleeps above 60 refused"
+rw deny "sleep infinity" "routine: sleep infinity refused"
+rw deny "gh pr checks 5 -R solo-co/solo && sleep 300; gh pr checks 5" "routine: sleep after && refused"
+rw deny "while true; do gh pr checks 5 | grep -q pending || break; sleep 90; done" "routine: sleep inside a loop refused"
+rw deny "until [ -f done ]; do sleep 100; done" "routine: sleep in an until loop refused"
+rw deny "timeout 900 sleep 600" "routine: sleep behind timeout refused"
+rw deny "bash -c 'sleep 200'" "routine: sleep inside bash -c refused"
+rw deny "gh run watch 123 -R solo-co/solo" "routine: gh run watch refused"
+rw deny "gh run watch 123 --exit-status && echo ok" "routine: gh run watch after flags refused"
+rw deny "gh pr checks 5 -R solo-co/solo --watch" "routine: gh pr checks --watch refused"
+rw deny "gh pr checks --watch 5" "routine: gh pr checks --watch before the number refused"
+rw pass "sleep 60" "routine: sleep 60 passes"
+rw pass "sleep 5" "routine: sleep 5 passes"
+rw pass "sleep 1.5; sleep 30" "routine: short sleeps pass"
+rw pass "sleep 0.5m" "routine: sleep 0.5m passes"
+rw pass "gh run list -R solo-co/solo" "routine: gh run list passes"
+rw pass "gh pr checks 5 -R solo-co/solo" "routine: gh pr checks without --watch passes"
+rw pass "pr-watch add 5 -R solo-co/solo --then merge" "routine: pr-watch add passes"
+rw pass "git commit -m 'docs: sleep 300 and gh run watch are refused'" "routine: text naming them passes"
+rw pass "grep -n 'sleep 300' notes.md" "routine: grep for sleep passes"
+rw pass "echo sleep 300" "routine: echo of sleep passes"
+rw pass "sleep 600" "interactive: sleep 600 untouched" "$T"
+rw pass "gh run watch 123" "interactive: gh run watch untouched" "$T"
+rw pass "gh pr checks 5 --watch" "interactive: gh pr checks --watch untouched" "$T"
 unset TOKEN_GUARD_ROUTINE_ROOT
 # T-154: `tracker block --needs founder` for a key that ~/.config/<project>/*.env already holds is refused
 mkdir -p "$T/cfg/bachelorhouse"; : >"$T/cfg/bachelorhouse/razorpay-test.env"

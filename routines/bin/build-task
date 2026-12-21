@@ -2,11 +2,16 @@
 """build-task — build, gate, check, review, push, PR and hand over one task (T-219).
   build-task T-n --project P [--user agy-N] [--shadow] [--dry-run] [--repo-dir DIR] [--doc FILE] [--notes FILE]
 Steps: doc -> claim -> brief -> build -> gate -> review -> commit -> push -> pr -> handover.
+After the gate passes (T-261), the new or changed tests must FAIL on the base: the base code plus the PR's test files, in a temporary
+worktree beside the build one, run through the same gate (same sandbox user). They still pass = refused like a failed gate, the reason
+goes to the builder in the normal fix round. A diff with code but no test change is refused too, unless the card's Test loop says
+`none: <reason>`. Skipped for a diff with no non-test code (docs only, tests only). A base run that cannot be set up (worktree error,
+timeout) is logged and the build carries on: that is not proof.
 State: <git dir of worktree>/build-task.json. Last stdout line: {task, status, step, pr, sha, rounds, model, reason}.
 Exit codes: 0 ok, 1 failed/stopped, 2 usage, 3/4/6 claim passthrough, 5 back to planner, 6 limit/auth/timeout.
 Env: SANDBOX_RUN_BIN, AGENT_RUN_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, REVIEW_PR_BIN, RUNS_BIN, TRACKER_BIN, GH_BIN, PR_WATCH_BIN.
 """
-import argparse, json, os, re, signal, socket, subprocess, sys, tempfile, time
+import argparse, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
@@ -161,7 +166,7 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
     # T-254 outcome mode: doc Files is where to start, not a fence; only risky paths (routing.json) outside it stop the build
     risky = re.compile("|".join(json.loads(find_lib("routing.json").read_text()).get("risky_paths") or ["$^"]), re.I)
     out = [p for p in outside if risky.search(p)]
-    return ("outside_files", f"risky changes outside doc Files: {', '.join(out)}") if out else (None, "")
+    return ("outside_files", f"risky changes outside the card's Files: {', '.join(out)}") if out else (None, "")
 
 SANDBOX_USER = None  # --user agy-N: the agent and every gate go through sandbox-run as that user (T-223)
 def sandboxed(cmd: list[str], wt: Path, timeout: float) -> list[str]:
@@ -189,6 +194,51 @@ def run_gates(wt: Path, gates: list[str], log_path: Path) -> tuple[bool, list[tu
                 all_ok = False; break
     return all_ok, results, round(time.monotonic() - t0, 3)
 
+DOC_EXTS = {".md", ".mdx", ".rst", ".txt", ".adoc"}
+TESTS_NONE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:failing first:\s*)?none:\s*(\S.{14,})$", re.I | re.M)
+
+def base_proof(wt: Path, base_ref: str, name_status: str, gates: list[str], doc_json: dict, gd: Path, rnd: int) -> str | None:
+    """T-261: None when the proof holds, was skipped or could not be run; else the reason to hand the builder."""
+    changed = [(l.split("\t")[0], l.split("\t")[-1]) for l in name_status.splitlines() if "\t" in l]
+    code = [p for st, p in changed if not is_test_file(p) and Path(p).suffix.lower() not in DOC_EXTS and not p.startswith("docs/") and Path(p).name not in LOCKS]
+    if not code or not gates:
+        return None
+    tests = [p for st, p in changed if not st.startswith("D") and is_test_file(p) and (wt / p).is_file()]
+    if not tests:
+        if TESTS_NONE_RE.search((doc_json.get("sections") or {}).get("Tests", "")):
+            return None
+        return ("Own check failed (no_tests): the diff changes code (" + ", ".join(code[:5]) + ") but no test file. Add or change a test that fails on the base code "
+                "and passes with your change, or, if the task truly needs no test, the card's Test loop must say `none: <reason>`.")
+    bwt = wt.parent / f".{wt.name}-base-proof"
+    try:
+        shutil.rmtree(bwt, ignore_errors=True)
+        add = git(wt, "worktree", "add", "--detach", "--force", str(bwt), base_ref)
+        if add.returncode != 0:
+            print(f"build-task: base proof not run (worktree: {add.stderr.strip()[:200]})", file=sys.stderr)
+            return None
+        for rel in tests:  # the PR's tests on the base's code
+            (bwt / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(wt / rel, bwt / rel)
+        # untracked installs the gate needs: link, never copy. Not in the sandbox, where the link points outside and every gate would fail
+        for dep in () if SANDBOX_USER else ("node_modules", ".venv", "venv"):
+            if (wt / dep).is_dir() and not (bwt / dep).exists():
+                (bwt / dep).symlink_to(wt / dep)
+        ok, res, _ = run_gates(bwt, gates, gd / f"gate-base-round-{rnd}.log")
+        if not ok and any(rc == 124 for _, rc in res):
+            print("build-task: base proof not run (gate timed out on base)", file=sys.stderr)
+            return None
+        if not ok:
+            return None
+        return ("Own check failed (tests_pass_on_base): the gate also passes on the base code with your test files (" + ", ".join(tests[:5]) +
+                "), so they do not prove your change. Make a test fail on the base code for the behaviour you add or fix.")
+    except OSError as e:
+        print(f"build-task: base proof not run ({e})", file=sys.stderr)
+        return None
+    finally:
+        git(wt, "worktree", "remove", "--force", str(bwt))
+        shutil.rmtree(bwt, ignore_errors=True)
+        git(wt, "worktree", "prune")
+
 def call_model_for(risk: str, size: str, paths: list[str], after=None) -> tuple[int, dict, str]:
     cmd = find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "build", "--risk", risk, "--size", size] + (["--paths", *paths] if paths else []) + (["--after", after] if after else [])
     r = run_cmd(cmd)
@@ -202,9 +252,9 @@ def build_pr_body(task: str, doc_json: dict, doc_ref: str, rev: dict, gate_res: 
     nv = [f"- {x}" for x in live] if live else ["- None — all criteria verified locally."]
     return "\n".join([
         head, "", "## What changed", diff_stat.strip() or f"Implemented {task}.", "", "## Criteria", *crits, "",
-        "## Spec refs", f"- `{doc_ref}` (sha256: `{(doc_json.get('sha256') or '')[:12]}`)", "",
+        "## Spec refs", f"- {doc_ref}" if doc_ref.startswith(CARD_REF) else f"- `{doc_ref}` (sha256: `{(doc_json.get('sha256') or '')[:12]}`)", "",
         "## Risk", f"{fm.get('risk', 'normal')} (size: {fm.get('size', 'normal')})", "",
-        "## Checked first", f"- `task-doc check` passed at base `{(fm.get('base') or '')[:7]}`", "- Diff checks passed", "",
+        "## Checked first", f"- The card and the code at base `{(fm.get('base') or '')[:7]}`", "- Diff checks passed", "",
         "## How it was verified", *glines, "", "## NOT VERIFIED", *nv, "", f"Verify after deploy: {'; '.join(live) if live else 'none'}",
     ])
 
@@ -261,17 +311,24 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
     save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None})  # a revised doc starts over
     finish(task, "planner", "doc", st, note, 5)
 
-def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: Path) -> tuple[Path, str]:
+CARD_REF = "tracker card "
+
+def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: Path, repo: Path, base: str) -> tuple[Path, str]:
     doc_ref = args.doc or st.get("doc_path") or ""
     if doc_ref and Path(doc_ref).is_file():
         return Path(doc_ref), doc_ref
     lr = must(run_cmd(find_bin("TRACKER_BIN", "tracker") + ["list", "--json", "--project", project]), task, "doc", st, "doc incomplete: tracker list failed")
     doc_ref = (next((r for r in json.loads(lr.stdout) if r.get("task") == task), None) or {}).get("doc", "").strip()
-    if not doc_ref:
-        finish(task, "fail", "doc", st, "doc incomplete: missing Doc in tracker", 1)
+    dp = tmp_dir / "doc.md"
+    if not doc_ref:  # the card is the spec
+        cr = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["card", task, "--project", project, "--repo", str(repo)] + (["--base", base] if base else []))
+        if cr.returncode == 1 and "no `Done when:`" in cr.stderr:
+            back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no `Done when:` (add it: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
+        dp.write_text(must(cr, task, "doc", st, "card not usable").stdout, encoding="utf-8")
+        return dp, f"{CARD_REF}{task}"
     t_repo = "/".join((proj_meta.get("tracker") or "").split("/")[:2])
     fr = must(run_cmd(find_bin("GH_BIN", "gh") + ["api", "-H", "Accept: application/vnd.github.raw", f"repos/{t_repo}/contents/{doc_ref}"]), task, "doc", st, f"doc incomplete: fetch {doc_ref} failed")
-    dp = tmp_dir / "doc.md"; dp.write_text(fr.stdout, encoding="utf-8")
+    dp.write_text(fr.stdout, encoding="utf-8")
     return dp, doc_ref
 
 def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path, doc_path: Path, doc_json: dict,
@@ -360,10 +417,11 @@ def main() -> None:
             state, state_path = found_st, found_sp
 
     tmp_doc = tempfile.TemporaryDirectory(prefix="bt-doc-")
-    doc_path, doc_ref = load_doc(args, task, project, proj_meta, state, Path(tmp_doc.name))
     check_repo = repo_dir or (Path(state["worktree"]) if state.get("worktree") else Path.cwd())
-    chk = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)])
-    if chk.returncode != 0:
+    base_tip = git(check_repo, "rev-parse", "--verify", "-q", f"origin/{proj_meta.get('base') or 'main'}").stdout.strip()
+    doc_path, doc_ref = load_doc(args, task, project, proj_meta, state, Path(tmp_doc.name), check_repo, base_tip)
+    chk = None if doc_ref.startswith(CARD_REF) else run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)])
+    if chk and chk.returncode != 0:
         gaps = " | ".join(l.strip() for l in (chk.stdout + "\n" + chk.stderr).splitlines() if l.strip())
         print(f"build-task: doc incomplete: {gaps}", file=sys.stderr); finish(task, "fail", "doc", state, f"doc incomplete: {gaps}", 1)
     doc_json = json.loads(must(run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["show", str(doc_path), "--json"]), task, "doc", state, "doc incomplete").stdout)
@@ -409,8 +467,8 @@ def main() -> None:
     try:
         brief_path = gd / "build-brief.md"
         if not step_done(state, "brief"):
-            facts = next(("\n".join((wt / f).read_text(encoding="utf-8", errors="replace").splitlines()[:60]) for f in ("AGENTS.md", "CLAUDE.md") if (wt / f).is_file()), "")
-            parts = [find_lib("builder-rules.md").read_text(encoding="utf-8"), "## Task Doc\n" + doc_path.read_text(encoding="utf-8")] + (["## Repo Facts\n" + facts] if facts else []) + (["## Notes\n" + Path(args.notes).read_text(encoding="utf-8")] if args.notes else [])
+            facts = " and ".join(f"`{f}`" for f in ("AGENTS.md", "CLAUDE.md") if (wt / f).is_file())  # read in place, not copied
+            parts = [find_lib("builder-rules.md").read_text(encoding="utf-8"), "## The task\n" + doc_path.read_text(encoding="utf-8")] + ([f"## This repo\nIts own rules, commands and limits are in {facts}. Read them before you edit; they win over the general rules above."] if facts else []) + (["## Notes\n" + Path(args.notes).read_text(encoding="utf-8")] if args.notes else [])
             brief_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8"); state["step"] = "brief"; save_state(state_path, state)
         base_ref, gate_log = state["shas"].get("base") or fm["base"], gd / "gate.log"
         if not step_done(state, "review"):
@@ -463,15 +521,18 @@ def main() -> None:
                     idx_env, tree_sha, cand_sha = temp_snapshot(wt)
                     try:
                         cname, creason = check_diff(wt, base_ref, files, idx_env)
+                        name_status = git(wt, "diff", "--cached", "--name-status", base_ref, env=idx_env).stdout
                     finally:
                         Path(idx_env["GIT_INDEX_FILE"]).unlink(missing_ok=True)
                     if cname and cname != "no_change":
                         if cname == "outside_files" and not out_retried:
-                            out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert the risky files outside doc Files, or leave them and stop so the planner adds them to the doc."
+                            out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert the risky files outside the card's Files, or leave them and stop so the planner adds them to the card."
                             continue
                         print(f"build-task: stopped ({cname}: {creason})", file=sys.stderr); back_to_planner(args.shadow, task, project, f"{cname}: {creason}", gate_log, state, state_path)
                     if cname == "no_change":
                         fail_msg = "You stopped without changing any file. Do the whole task now; a message without a tool call ends your run."
+                    elif proof_msg := base_proof(wt, base_ref, name_status, gates, doc_json, gd, state["round"]):
+                        fail_msg = proof_msg
                     else:
                         state["step"] = "gate"; save_state(state_path, state)
                         rev_rc, rev = run_review(wt, base_ref, doc_path, mn, eff_risk, gate_log, not git(wt, "status", "--porcelain").stdout.strip(), cand_sha)

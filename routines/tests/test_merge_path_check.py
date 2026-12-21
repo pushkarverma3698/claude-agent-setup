@@ -51,8 +51,8 @@ class MergePathCheck(unittest.TestCase):
             FAKE_RUNS_LOG=str(t / "runs.log"),
         )
 
-    def set_open(self, *branches):
-        prs = [{"number": i + 1, "headRefName": b} for i, b in enumerate(branches)]
+    def set_open(self, *branches, drafts=()):
+        prs = [{"number": i + 1, "headRefName": b, "isDraft": b in drafts} for i, b in enumerate(branches)]
         (self.t / "open.json").write_text(json.dumps(prs))
 
     def set_merged(self, *times):
@@ -99,6 +99,16 @@ class MergePathCheck(unittest.TestCase):
         p3 = self.run_check("--project", "bh", env={"MERGE_PATH_NOW": "2026-12-16T11:00:00Z"})
         self.assertEqual(p3.returncode, 2)
         self.assertEqual(len(self.runs_log()), 2)
+
+    def test_draft_prs_not_counted_toward_cap(self):
+        branches = ["feat/t1-a", "fix/t2-b", "chore/t3-c", "refactor/t4-d", "feat/t5-e"]
+        self.set_open(*branches, drafts=("refactor/t4-d", "feat/t5-e"))  # 3 ready + 2 drafts: under the cap of 5
+        p = self.run_check()
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.set_open(*branches, "feat/t6-f", "feat/t7-g", drafts=("refactor/t4-d", "feat/t5-e"))  # 5 ready: refused
+        p = self.run_check(env={"MERGE_PATH_MAX": "5"})
+        self.assertEqual(p.returncode, 2, p.stderr + p.stdout)
+        self.assertIn("5 open PRs wait", p.stdout)
 
     def test_dry_run_writes_no_ledger_row_or_marker(self):
         self.set_open("feat/t1-a", "feat/t2-b", "feat/t3-c", "feat/t4-d", "feat/t5-e")

@@ -112,6 +112,7 @@
 #
 #     routine-dispatch.timer            every 10 min: routines/bin/routine-dispatch starts DISPATCH=1 routines with ready rows
 #     build-dispatch.timer              every 10 min: routines/bin/build-dispatch starts build-task lanes on agy accounts (T-225)
+#                                       both call routines/bin/lane-gate just before a model starts (T-248): no tokens spent on a blocker that is still there
 #     account-check.timer               daily 01:07 UTC: routines/bin/account-check, one line per account into the journal and ledger
 #     routine-weekly.timer              Mondays 01:23 UTC (07:00 IST): routines/bin/routine-weekly, one review Telegram (T-64)
 #     routine-daily.timer               daily 19:00 IST: routines/bin/routine-daily, a PDF of the day's finished work in plain words for the

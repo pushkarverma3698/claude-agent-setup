@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""lane-gate [--dry-run] <lane>   (routine-dispatch and build-dispatch, just before they start a model; T-248)
+
+Spends no tokens. A lane whose last ended run was blocked by something outside the lane (blocked:needs-you, access,
+approval, login or any other blocked:<class> except limit, merge-path, github, no-doc) keeps being started every 10 min,
+and each run ends at the same blocker. This re-tests that blocker cheaply, from the lane's last ended run in the ledger.
+Exit 0 = start the lane, 10 = skip it (prints one line with the reason).
+The test, by what the run's `why` says (all that apply; the blocker still holds only when every one says so):
+  billing / spending limit / payment : the newest GitHub Actions run on the lane's CODE_REPO died at once (no steps) with a
+                                       billing annotation
+  a path in `why` (/..., ~/...) or the conf's GATE_FILES (space list) : every file is present and not empty
+  login / sign-in / oauth / disabled : the lane's PROFILE accounts (default main,alt,alt2): the newest account-check row
+                                       of each says failed:auth or failed:billing (any account that passes clears it)
+  staging in `why` and the conf's STAGING_HOURS ("Mon-Fri 09:00-18:00 Asia/Kolkata") : now is outside those hours
+  no cheap test applies : skip only while nothing changed since the run ended (tracker rows, the lane's conf)
+Always runs (fails open, because a skip only saves tokens): no ended blocked run, a blocker that cleared or that no test can
+read, any error, new input since that run ended (a tracker row added, changed or unblocked, or the set of ready rows
+changed), and at least once every 24 h since the last run or the last let-through, so a wrong check cannot stop a lane.
+A skip writes one ledger row per lane, blocker and UTC day (result skipped:gate, no tokens; the last-run lookups ignore
+it) and sends no Telegram message.
+Env (tests): LANE_GATE_CONF_DIR, LANE_GATE_STATE, LANE_GATE_TRACKER, LANE_GATE_GH, LANE_GATE_RUNS, LANE_GATE_HOME,
+LANE_GATE_NOW (ISO UTC), RUNS_FILE.
+Written by setup-claude-routines on the founder's laptop; edit it there.
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+CONF_DIR = Path(os.environ.get("LANE_GATE_CONF_DIR") or "/etc/claude-routines")
+STATE = Path(os.environ.get("LANE_GATE_STATE") or (Path.home() / ".cache" / "claude-routine" / "lane-gate"))
+LEDGER = Path(os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl")
+TRACKER = os.environ.get("LANE_GATE_TRACKER") or "tracker"
+GH = os.environ.get("LANE_GATE_GH") or "gh"
+RUNS = os.environ.get("LANE_GATE_RUNS") or "runs"
+HOME = Path(os.environ.get("LANE_GATE_HOME") or Path.home())
+LET_THROUGH = 24 * 3600
+# Rows that are not a lane's own run: other gates' rows and this gate's own.
+IGNORE = {"blocked:merge-path", "blocked:github", "blocked:no-doc", "skipped:gate"}
+NOT_OUTSIDE = {"limit", "merge-path", "github", "no-doc"}
+BILLING = re.compile(r"billing|spending limit|payment|payments have failed|actions minutes", re.I)
+LOGIN = re.compile(r"/login|sign.?in|oauth|login (?:has )?(?:reached|expired|ended)|organization has disabled|signed out", re.I)
+PATH = re.compile(r"(?<![\w.])(~/[\w./-]+|/[\w.-]+(?:/[\w.-]+)+)")
+HOURS = re.compile(r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:-(Mon|Tue|Wed|Thu|Fri|Sat|Sun))?\s+(\d{2}):(\d{2})-(\d{2}):(\d{2})\s+(\S+)$", re.I)
+DAYS = {d: i for i, d in enumerate(("mon", "tue", "wed", "thu", "fri", "sat", "sun"))}
+STILL, CLEAR, UNKNOWN = "still", "clear", "unknown"
+
+
+def now():
+    raw = os.environ.get("LANE_GATE_NOW")
+    t = parse(raw) if raw else None
+    return t or datetime.datetime.now(datetime.timezone.utc)
+
+
+def parse(s):
+    try:
+        t = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def conf(lane):
+    out = {}
+    try:
+        text = (CONF_DIR / f"{lane}.conf").read_text(errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        m = re.match(r"^\s*([A-Z_][A-Z0-9_]*)=(.*?)\s*$", line)
+        if m:
+            v = re.sub(r"\s+#.*$", "", m.group(2)).strip()
+            out[m.group(1)] = v[1:-1] if len(v) > 1 and v[0] == v[-1] and v[0] in "\"'" else v
+    return out
+
+
+def ledger_rows():
+    try:
+        lines = LEDGER.read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    out = []
+    for ln in lines:
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            out.append(r)
+    return out
+
+
+def last_ended(rows, routine):
+    best = bt = None
+    for r in rows:
+        if r.get("routine") != routine or r.get("step") or r.get("found_after") or not r.get("result") or not r.get("end"):
+            continue
+        if r["result"] in IGNORE:
+            continue
+        t = parse(r["end"])
+        if t is not None and (bt is None or t >= bt):
+            best, bt = r, t
+    return (best, bt) if best else (None, None)
+
+
+def run_json(cmd, timeout=60):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} exited {p.returncode}")
+    return json.loads(p.stdout)
+
+
+# ── the cheap tests: each returns (STILL | CLEAR | UNKNOWN, short reason) ──────────────────────
+
+def check_billing(code_repo):
+    if not code_repo:
+        return UNKNOWN, "no CODE_REPO"
+    runs = run_json([GH, "run", "list", "--repo", code_repo, "--limit", "1", "--json", "databaseId,conclusion,status"])
+    if not runs:
+        return UNKNOWN, "no Actions run"
+    rid = runs[0].get("databaseId")
+    if runs[0].get("status") == "in_progress" or runs[0].get("conclusion") == "success":
+        return CLEAR, "newest Actions run is running or passed"
+    jobs = (run_json([GH, "run", "view", str(rid), "--repo", code_repo, "--json", "jobs"]) or {}).get("jobs") or []
+    if not jobs:
+        return UNKNOWN, "newest run has no jobs"
+    if any(j.get("steps") for j in jobs):
+        return CLEAR, "newest Actions run started its steps"
+    for j in jobs:
+        ann = run_json([GH, "api", f"repos/{code_repo}/check-runs/{j.get('databaseId')}/annotations"])
+        if any(BILLING.search(str(a.get("message") or "")) for a in ann or [] if isinstance(a, dict)):
+            return STILL, f"newest Actions run on {code_repo} died with no steps (billing)"
+    return UNKNOWN, "newest run died with no steps but no billing annotation"
+
+
+def check_files(paths):
+    missing = []
+    for p in paths:
+        f = HOME / p[2:] if p.startswith("~/") else Path(p)
+        try:
+            if not (f.is_file() and f.stat().st_size > 0):
+                missing.append(p)
+        except OSError:
+            missing.append(p)
+    return (STILL, f"missing: {', '.join(missing)}") if missing else (CLEAR, "required files present")
+
+
+def check_accounts(profiles, rows):
+    seen = []
+    for a in profiles:
+        newest = None
+        for r in rows:
+            if r.get("routine") == "account-check" and r.get("account") == a and r.get("end") and r.get("result"):
+                if newest is None or str(r["end"]) >= str(newest["end"]):
+                    newest = r
+        if newest is not None:
+            seen.append((a, newest["result"]))
+    if not seen:
+        return UNKNOWN, "no account-check rows"
+    if any(res == "done" for _, res in seen):
+        return CLEAR, "an account signs in again"
+    if all(res in ("failed:auth", "failed:billing") for _, res in seen):
+        return STILL, "account-check: " + ", ".join(f"{a} {res}" for a, res in seen)
+    return UNKNOWN, "account-check has no clear answer"
+
+
+def check_hours(spec, at):
+    m = HOURS.fullmatch(spec.strip())
+    if not m:
+        return UNKNOWN, "bad STAGING_HOURS"
+    try:
+        tz = ZoneInfo(m.group(7))
+    except ZoneInfoNotFoundError:
+        return UNKNOWN, "bad STAGING_HOURS timezone"
+    d1 = DAYS[m.group(1).lower()]
+    d2 = DAYS[m.group(2).lower()] if m.group(2) else d1
+    days = set(range(d1, d2 + 1)) if d1 <= d2 else set(range(d1, 7)) | set(range(0, d2 + 1))
+    start, end = int(m.group(3)) * 60 + int(m.group(4)), int(m.group(5)) * 60 + int(m.group(6))
+    local = at.astimezone(tz)
+    inside = local.weekday() in days and start <= local.hour * 60 + local.minute < end
+    return (CLEAR, "inside staging hours") if inside else (STILL, f"outside staging hours ({spec})")
+
+
+# ── input since the run ended ─────────────────────────────────────────────────────────────────
+
+def tracker_input(lane, since, prev_ready):
+    """(new_input: bool, ready: [task ids]). Raises when tracker next cannot be read."""
+    d = run_json([TRACKER, "next", "--json", "--project", lane], timeout=120)
+    ready = sorted(str(r.get("task")) for k in ("new", "leftover") for r in d.get(k) or [] if isinstance(r, dict))
+    for k in ("new", "leftover", "blocked", "held", "notready", "waiting"):
+        for r in d.get(k) or []:
+            t = parse(r.get("updated")) if isinstance(r, dict) and r.get("updated") else None
+            if t is not None and t > since:
+                return True, ready
+    return (prev_ready is not None and ready != prev_ready), ready
+
+
+def load_state(lane):
+    try:
+        d = json.loads((STATE / f"{lane}.json").read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(lane, d):
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        tmp = STATE / f"{lane}.json.new-{os.getpid()}"
+        tmp.write_text(json.dumps(d))
+        os.replace(tmp, STATE / f"{lane}.json")
+    except OSError as e:   # allow-failopen: no state = the gate lets the lane through more often, never less
+        print(f"lane-gate: state not written: {e}", file=sys.stderr)
+
+
+def skip(lane, why, sig, st, dry, at):
+    print(f"{lane}: skipped by lane-gate ({why})")
+    key = f"{at.strftime('%Y-%m-%d')}|{sig}"
+    if not dry and st.get("logged") != key:
+        try:
+            subprocess.run([RUNS, "add", "--routine", lane, "--project", lane, "--result", "skipped:gate", "--why", f"lane-gate: {why}"[:200]],
+                           capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            print("lane-gate: ledger not written", file=sys.stderr)
+        st["logged"] = key
+    return 10
+
+
+def decide(lane, dry):
+    at = now()
+    rows = ledger_rows()
+    last, ended = last_ended(rows, lane)
+    if last is None:
+        return 0
+    res = str(last["result"])
+    if not res.startswith("blocked:") or res.split(":", 1)[1] in NOT_OUTSIDE:
+        return 0
+    st = load_state(lane)
+    text = " ".join(str(last.get("why") or "").split())
+    cf = conf(lane)
+    try:
+        new_input, ready = tracker_input(lane, ended, st.get("ready"))
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:   # allow-failopen: an unreadable tracker = run
+        print(f"lane-gate: {lane}: tracker unreadable ({e}); running", file=sys.stderr)
+        return 0
+    st["ready"] = ready
+    if new_input:
+        save_state(lane, st)
+        return 0
+    ref = max([ended] + ([parse(st["last_pass"])] if parse(st.get("last_pass")) else []))
+    if (at - ref).total_seconds() >= LET_THROUGH:
+        st["last_pass"] = iso(at)
+        if not dry:
+            save_state(lane, st)
+        return 0
+    answers = []
+    try:
+        if BILLING.search(text):
+            answers.append(check_billing(cf.get("CODE_REPO")))
+        paths = PATH.findall(text) + (cf.get("GATE_FILES") or "").split()
+        if paths:
+            answers.append(check_files(paths))
+        if LOGIN.search(text) or res == "blocked:login":
+            profiles = [p for p in (cf.get("PROFILE") or "main,alt,alt2").replace(" ", ",").split(",") if p]
+            answers.append(check_accounts(profiles, rows))
+        if "staging" in text.lower() and cf.get("STAGING_HOURS"):
+            answers.append(check_hours(cf["STAGING_HOURS"], at))
+    except Exception as e:   # allow-failopen: a check that cannot answer must not hold the lane back
+        print(f"lane-gate: {lane}: check failed ({e}); running", file=sys.stderr)
+        return 0
+    if answers:
+        if all(a == STILL for a, _ in answers):
+            code = skip(lane, f"{res} since {iso(ended)}, still: " + "; ".join(r for _, r in answers), res + "|" + "|".join(r for _, r in answers), st, dry, at)
+            if not dry:
+                save_state(lane, st)
+            return code
+        return 0
+    try:
+        changed = (CONF_DIR / f"{lane}.conf").stat().st_mtime > ended.timestamp()
+    except OSError:
+        changed = False
+    if changed:
+        return 0
+    code = skip(lane, f"{res} since {iso(ended)}, no cheap test, tracker and lane unchanged", res + "|nocheck", st, dry, at)
+    if not dry:
+        save_state(lane, st)
+    return code
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--dry-run"]
+    dry = len(args) != len(sys.argv) - 1
+    if len(args) != 1 or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args[0]):
+        print("usage: lane-gate [--dry-run] <lane>", file=sys.stderr)
+        return 64
+    try:
+        return decide(args[0], dry)
+    except Exception as e:   # allow-failopen: any error = run the lane, as before the gate existed
+        print(f"lane-gate: {args[0]}: {e!r}; running", file=sys.stderr)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
