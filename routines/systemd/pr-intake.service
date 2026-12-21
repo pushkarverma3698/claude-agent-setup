@@ -1,0 +1,13 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# Reviews open task PRs from any builder and hands them to pr-watch / pr-automerge (routines/bin/pr-intake, T-241).
+[Unit]
+Description=Review task PRs from any builder (pr-intake)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/pr-intake
+TimeoutStartSec=25min
