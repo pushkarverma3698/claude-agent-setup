@@ -13,7 +13,7 @@ mkdir -p "$T/bin"
 # tracker: prints $FAKE/next.json (exit $FAKE/tracker_rc). claude-routine and claude-notify only log what they got.
 cat >"$T/bin/tracker" <<'EOS'
 #!/bin/bash
-echo "$*" >>"$FAKE/tracker.log"; cat "$FAKE/next.json"; exit "$(cat "$FAKE/tracker_rc" 2>/dev/null || echo 0)"
+echo "$*" >>"$FAKE/tracker.log"; [ "$1" = list ] && [ -f "$FAKE/list.json" ] && { cat "$FAKE/list.json"; exit 0; }; cat "$FAKE/next.json"; exit "$(cat "$FAKE/tracker_rc" 2>/dev/null || echo 0)"
 EOS
 cat >"$T/bin/claude-routine" <<'EOS'
 #!/bin/bash
@@ -30,6 +30,12 @@ EOS
 cat >"$T/bin/runs" <<'EOS'
 #!/bin/bash
 echo "$*" >>"$FAKE/runs.log"; exit "$(cat "$FAKE/runs_rc" 2>/dev/null || echo 0)"
+EOS
+cat >"$T/bin/fake-switch" <<'EOS'
+#!/bin/bash
+# is-off NAME: exit 0 + reason while held off, 1 when it may run (like routine-switch); $FAKE/switch holds "off", "paused" or "on"
+[ "$1" = is-off ] || exit 9
+case "$(cat "$FAKE/switch")" in off) echo "all routines switched off by x at 2026-12-19T00:00:00Z"; exit 0;; paused) echo "paused by x"; exit 0;; *) exit 1;; esac
 EOS
 command -v timeout >/dev/null || printf '#!/bin/bash\nshift; exec "$@"\n' >"$T/bin/timeout"   # macOS has none
 printf '#!/bin/bash\ncat >>"${FC_IN:-/dev/null}"\n' >"$T/bin/failure-classes"; printf '#!/bin/bash\nexit 0\n' >"$T/bin/journalctl"
@@ -143,5 +149,35 @@ fresh h; blocked_json "2026-01-01T00:00Z" >"$FAKE/next.json"; sweep
 fresh j; echo "$LEFT" >"$FAKE/next.json"; dead_agent >"$FAKE/agents.json"; sweep --dry-run
 [ "$RC" = 0 ] && [ ! -e "$FAKE/started" ] && [ ! -e "$FAKE/notify" ] && [ ! -e "$FAKE/flush" ] && [ ! -e "$FAKE/state" ] && grep -q 'would start proj' "$FAKE/out" && grep -q 'would notify' "$FAKE/out" \
   && ok "--dry-run: decisions printed, no side effects (no --flush)" || bad "dry-run: rc=$RC flush=$(cat "$FAKE/flush" 2>/dev/null) out=$(cat "$FAKE/out")"
+
+# 8. lane watchdog (T-240)
+sw_json() { echo "$2" >"$FAKE/switch"; }   # sw_json <ignored> <off|paused|on>
+READY='{"next":{"kind":"NEW","task":"T-5","type":"bug"},"leftover":[],"held":[],"blocked":[],"new":[],"notready":[]}'
+lrow() { printf '{"run":"r%s","routine":"proj","project":"demo","start":"%s","end":"%s","result":"%s","why":"%s"}\n' "$RANDOM" "$(date -u -d "-$1 min" +%FT%TZ)" "$(date -u -d "-$1 min" +%FT%TZ)" "$2" "$3"; }
+wsweep() { ROUTINE_SWITCH="$T/bin/fake-switch" sweep "$@"; }
+adds() { lines tracker.log '^add '; }
+fresh w; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 300 failed:stalled "no progress"; lrow 200 blocked:needs-you "waits on you"; } >"$FAKE/runs.jsonl"
+wsweep
+[ "$(adds)" = 1 ] && grep -q -- '--priority P1' "$FAKE/tracker.log" && grep -q 'Lane proj finished nothing in 24 h' "$FAKE/tracker.log" && grep -q 'failed:stalled: no progress' "$FAKE/tracker.log" && grep -q 'blocked:needs-you: waits on you' "$FAKE/tracker.log" \
+  && ok "stalled on-lane: one P1 card with its last results" || bad "stalled lane: rc=$RC $(cat "$FAKE/tracker.log") out=$(cat "$FAKE/out")"
+wsweep
+[ "$(adds)" = 1 ] && ok "same UTC day: no second card" || bad "second card: $(cat "$FAKE/tracker.log")"
+[ ! -e "$FAKE/notify" ] && [ ! -e "$FAKE/kinds" ] && ok "watchdog sends no Telegram" || bad "watchdog notified: $(cat "$FAKE/notify")"
+fresh w2; echo "$READY" >"$FAKE/next.json"; sw_json x off; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 0 ] && grep -q 'lane watchdog: proj: all routines switched off' "$FAKE/out" && ok "all routines off: no card" || bad "off lane: $(cat "$FAKE/tracker.log")"
+fresh w3; echo "$READY" >"$FAKE/next.json"; sw_json x paused; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 0 ] && ok "paused lane: no card" || bad "paused lane: $(cat "$FAKE/tracker.log")"
+fresh w4; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; lrow 180 merged "T-4"; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 0 ] && ok "merge 3 h ago: no card" || bad "merged lane: $(cat "$FAKE/tracker.log")"
+fresh w5; sw_json x on; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 0 ] && ok "no ready card: no card" || bad "no ready card: $(cat "$FAKE/tracker.log")"
+fresh w6; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 300 blocked:github "email_unverified"; lrow 100 blocked:github "email_unverified"; } >"$FAKE/runs.jsonl"
+echo '[{"task":"T-77","title":"GitHub refuses pushes from the VPS","status":"Not started"}]' >"$FAKE/list.json"; wsweep
+[ "$(adds)" = 0 ] && grep -q '^note T-77 ' "$FAKE/tracker.log" && ok "known cause with an open card: a note, no new card" || bad "known cause: $(cat "$FAKE/tracker.log")"
+fresh w7; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 300 blocked:limit "limit" >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 1 ] && ok "known cause with no open card: the lane card" || bad "known cause, no card: $(cat "$FAKE/tracker.log")"
+fresh w8; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep --dry-run
+[ "$(adds)" = 0 ] && [ ! -e "$FAKE/state" ] && grep -q 'would file a card: Lane proj finished nothing' "$FAKE/out" && ok "--dry-run: says it would file, writes nothing" || bad "watchdog dry-run: $(cat "$FAKE/out")"
+
 
 [ "$fails" = 0 ] && { echo "all passed"; exit 0; } || { echo "$fails failed"; exit 1; }
