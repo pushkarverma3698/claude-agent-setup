@@ -17,6 +17,8 @@
 #                                  still in its lease) leaves the note and is retried every PR_WATCH_HANDBACK_RETRY s (handback_at) while the head stays red.
 #                                  A red whose run says the job was not started for failed payments or a spending limit is an outage:
 #                                  no requeue, `tracker block --needs founder --class money --cause <repo>-ci-billing` once, no Telegram.
+#                                  A row still held refuses the block: a requeue (lease over) frees it and the block follows; inside the lease
+#                                  both are retried with the hand-back retry.
 #   head sha moved                 the new commit gets a fresh look: reruns and ns_period reset, state back to pending
 #   --then promote, repo lacks :promote   one Telegram "not promotable", state=noted
 #   older than 48 h                one Telegram, state=expired (counts only CI on-seconds for repos with CI_HOURS in $PR_WATCH_CONF_DIR/*.conf).
@@ -233,6 +235,12 @@ first_failing_line() {
   printf '%s\n' "${l:-no failing line found}"
 }
 
+block_outage() { # block_outage <project> <task> <repo> <cause>: the row joins the shared outage card (T-179)
+  tracker block --project "$1" "$2" \
+    "GitHub Actions refuses to start jobs for ${3#*/}: the account payment failed or the spending limit is reached. Fix the billing in GitHub." \
+    --needs founder --class money --why money --default "Leave the checks red and keep the work on its branch." --cause "$4" >/dev/null 2>&1
+}
+
 # T-239: a red that stays red goes back to its builder; an outage red joins the cause card instead. Sets $handoff (requeued|blocked|"").
 hand_back() { # hand_back <f> <repo> <n> <head> <task> <project> <rollup> <has_hours>
   local f=$1 repo=$2 n=$3 head=$4 task=$5 project=$6 rollup=$7 hh=$8 ids names text line cause
@@ -242,15 +250,20 @@ hand_back() { # hand_back <f> <repo> <n> <head> <task> <project> <rollup> <has_h
   # shellcheck disable=SC2086 # ids are numeric, split on purpose
   text=$(run_text "$repo" $ids)
   if grep -qiE 'payments? (have )?failed|spending limit' <<<"$text"; then
-    cause="$(tr 'A-Z_.' 'a-z--' <<<"${repo#*/}")-ci-billing"
-    if tracker block --project "$project" "$task" \
-         "GitHub Actions refuses to start jobs for ${repo#*/}: the account payment failed or the spending limit is reached. Fix the billing in GitHub." \
-         --needs founder --class money --why money --default "Leave the checks red and keep the work on its branch." --cause "$cause" >/dev/null 2>&1; then
-      handoff=blocked
+    # a cause tracker's CAUSE_RE accepts: lowercase, runs of other characters to one '-', starting with a letter
+    cause=$(tr 'A-Z' 'a-z' <<<"${repo#*/}" | sed -E 's/[^a-z0-9]+/-/g; s/^[^a-z]+//; s/-+$//')
+    cause="${cause:-repo}-ci-billing"
+    # block refuses a row that still has a Holder (build-task keeps it after hand-over): once the lease is over, requeue clears
+    # the holder and the block follows at once; inside the lease, retry like a refused requeue
+    if block_outage "$project" "$task" "$repo" "$cause" \
+       || { tracker requeue --project "$project" "$task" --note "GitHub Actions billing outage on ${repo#*/}; blocking on cause $cause" >/dev/null 2>&1 \
+            && block_outage "$project" "$task" "$repo" "$cause"; }; then
+      handoff=blocked; setf "$f" '.requeued_sha = $h | del(.handback_at)' --arg h "$head"
     else
-      say "$repo#$n: tracker block failed or refused" >&2
+      setf "$f" '.handback_at = $t' --argjson t "$(( $(now) + HANDBACK_RETRY ))"
+      say "$repo#$n: tracker block refused or failed (row still held?); retry after ${HANDBACK_RETRY}s" >&2
     fi
-    setf "$f" '.requeued_sha = $h' --arg h "$head"; return 0
+    return 0
   fi
   line=$(first_failing_line "$text")
   if tracker requeue --project "$project" "$task" --note "Fix red check ${names:-checks} on ${head:0:7}: $line" >/dev/null 2>&1; then
