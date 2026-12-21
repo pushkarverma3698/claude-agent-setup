@@ -1779,7 +1779,7 @@ class HandedOver(Sandbox):
         bd = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(bd)
         with contextlib.redirect_stdout(io.StringIO()):
-            pick = bd.first_buildable(d, d["next"], "proj-a", "acme/app", "", dt.datetime.now(dt.timezone.utc), True, [])
+            pick = bd.first_buildable(d, d["next"], "proj-a", "")
         self.assertEqual(pick, {"kind": "NEW", "task": "T-102"})
         c = self.tracker("claim", pick["task"])
         self.assertEqual(c.returncode, 0, c.stderr)

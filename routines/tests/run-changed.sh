@@ -22,8 +22,8 @@ while read -r c; do
   is_test "$c" && [ -z "${want[$c]:-}" ] || continue
   case "$c" in *.py) want[$c]="python3 $c" ;; *) want[$c]="bash $c" ;; esac
 done <<<"$changed"
-# These install files or need a host without our tools; the build sandbox cannot (no tar openat2, a real gh-push-canary on PATH).
-ci_only=" routines/tests/test-vps-scripts.sh routines/tests/test-routine-gates.sh "
+# These need what the build sandbox refuses (chown, tar openat2) or a host without our tools (gh-push-canary on PATH).
+ci_only=" routines/ready/test_decision_bridge.py routines/tests/test-vps-scripts.sh routines/tests/test-routine-gates.sh "
 fail=0
 while read -r c; do
   case "$c" in *.py) python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$c" || fail=1 ;; *.sh) bash -n "$c" || fail=1 ;; esac
