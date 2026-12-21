@@ -1,7 +1,0 @@
-# Install as /etc/sudoers.d/agent-sandbox (0440 root:root), validated with `visudo -c`.
-# Routine user may invoke only /usr/local/bin/sandbox-run as the agy-* users.
-# The agy-* users receive no sudo privileges.
-Cmnd_Alias AGENT_SANDBOX_RUN = /usr/local/bin/sandbox-run *
-Runas_Alias AGY_USERS = agy-1, agy-2
-Defaults!AGENT_SANDBOX_RUN !use_pty
-claude-agent ALL=(AGY_USERS) NOPASSWD: AGENT_SANDBOX_RUN
