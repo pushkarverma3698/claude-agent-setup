@@ -10,9 +10,10 @@
 #     less than 12 h ago and the card has not changed since (`routine-dispatch --cooling`, the same rule as dispatch).
 #   - run ledger: `runs close` once per sweep writes the end state of finished runs (`runs --help`).
 #   - lane watchdog (T-240): a lane the switch leaves on, whose tracker offers a ready card, with no ledger row ended merged,
-#     pr-open or done in 24 h gets ONE agent-setup card per UTC day (P1, its last 5 ledger results). A lane whose blocked rows
-#     all share blocked:github|merge-path|limit adds a note to that cause's open card instead. No card while all routines
-#     are off; no Telegram (the 19:00 digest carries cards).
+#     pr-open or done in 24 h gets ONE agent-setup card (P1, its last 5 ledger results), acted on once per UTC day. While that
+#     card is open, each further day adds a note to it. A lane whose blocked rows all share blocked:github|merge-path|limit adds
+#     a note to that cause's open card instead: a card that names the ledger word in its title, or a bug that names it in its
+#     notes. No card while all routines are off; no Telegram (the 19:00 digest carries cards).
 #   - hook drift (T-39): harness-selftest check 7 on this host; one Telegram per claude-agent-setup origin/main sha.
 #   - Blocked rows: not sent here. `tracker block` sends the first notice and routine-verdict lists them daily under
 #     "Needs you" (2026-11-07: the daily re-send here was 66 messages a week, the same row reaching him up to 4 ways a day).
@@ -100,9 +101,22 @@ failures() {
   journalctl -t claude-routine --since "-2h" --no-pager -o short-iso 2>/dev/null | grep -E 'did not start|not started|failed|skip.*account|BLOCKED by' || true
 }
 if [ $dry = 1 ]; then failures | failure-classes --dry-run; else failures | timeout 300 failure-classes || { say "failure-classes failed (exit $?)" >&2; rc=1; }; fi
+# lane_card <title> <notes>: file the card. `tracker add` refuses a title like another lane's card or one closed in the last 30 days
+# (exit 5, names the row): this stall is a new one, so say so and try again. Any other failure is a failure.
+lane_card() {
+  local title=$1 notes=$2 err rc i id last=; local -a nd=()
+  for i in {1..40}; do
+    err=$(tracker add --project agent-setup --type bug --priority P1 --notes "$notes" ${nd[@]+"${nd[@]}"} "$title" 2>&1 >/dev/null); rc=$?
+    [ $rc = 5 ] || { [ $rc = 0 ] || echo "$err" >&2; return $rc; }
+    id=$(grep -oE 'possible duplicate of [A-Za-z]+-[0-9]+' <<<"$err" | head -1 | grep -oE '[A-Za-z]+-[0-9]+$')
+    [ -n "$id" ] && [ "$id" != "$last" ] || { echo "$err" >&2; return 5; }
+    last=$id; nd+=(--not-duplicate-of "$id" "a different lane or a new stall")
+  done
+  return 5
+}
 # Lane watchdog (T-240): see the header. Cards only, once per lane per UTC day (marker); nothing while the switch holds the lane off (all off, paused).
 lane_watchdog() {
-  local R=${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl} SW=${ROUTINE_SWITCH:-routine-switch} c n off orc json since day notes cause card
+  local R=${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl} SW=${ROUTINE_SWITCH:-routine-switch} c n off orc json since day notes cause card title cards why
   since=$(date -u -d '-24 hour' +%FT%TZ 2>/dev/null || date -u -v-24H +%FT%TZ); day=$(date -u +%F)
   for c in "$D"/*.conf; do
     n=$(basename "$c" .conf)
@@ -118,19 +132,25 @@ lane_watchdog() {
     notes=$(jq -r --arg n "$n" 'select(.routine == $n and (.result // "") != "") | "\(.end // .start) \(.result): \(.why // "")"' "$R" 2>/dev/null | tail -5)
     cause=$(jq -r --arg n "$n" --arg s "$since" 'select(.routine == $n and (.end // "") >= $s and (.result // "") != "") | .result' "$R" 2>/dev/null | sort -u)
     case "$cause" in blocked:github|blocked:merge-path|blocked:limit) ;; *) cause= ;; esac
-    card=
-    [ -z "$cause" ] || card=$(tracker list --json --open --project agent-setup 2>/dev/null | jq -r --arg c "${cause#blocked:}" 'if type == "array" then [.[] | select((.title // "") | test($c; "i"))][0].task // empty else empty end' 2>/dev/null)
-    if [ $dry = 1 ]; then say "would ${card:+note $card for $cause, lane $n}${card:-file a card}: Lane $n finished nothing in 24 h"; continue; fi
+    title="Lane $n finished nothing in 24 h"; why="last results"
+    cards=$(tracker list --json --open --project agent-setup 2>/dev/null)
+    card=$(jq -r --arg t "$title" 'if type == "array" then [.[] | select(.title == $t)][0].task // empty else empty end' <<<"$cards" 2>/dev/null)
+    if [ -n "$cause" ]; then
+      local cc; cc=$(jq -r --arg c "$cause" 'if type == "array" then [.[] | select((.title // "") | test("^Lane .* finished nothing in 24 h$") | not)
+        | select(((.title // "") | contains($c)) or (.type == "bug" and .status != "Waiting" and ((.notes // "") | contains($c))))][0].task // empty else empty end' <<<"$cards" 2>/dev/null)
+      [ -z "$cc" ] || { card=$cc; why="all blocked rows: $cause; last results"; }
+    fi
+    if [ $dry = 1 ]; then if [ -n "$card" ]; then say "would note $card: $title"; else say "would file a card: $title"; fi; continue; fi
     if [ -n "$card" ]; then
-      tracker note "$card" --project agent-setup "lane $n finished nothing in 24 h ($day), all blocked rows: $cause" >/dev/null 2>&1 || { say "lane watchdog: note on $card failed" >&2; rc=1; continue; }
+      tracker note "$card" --project agent-setup "lane $n finished nothing in 24 h ($day), $why: $(tr '\n' ';' <<<"${notes:-no ledger rows}" | cut -c1-600)" >/dev/null 2>&1 || { say "lane watchdog: note on $card failed" >&2; rc=1; continue; }
     else
-      tracker add --project agent-setup --type bug --priority P1 --notes "Problem: lane $n has a ready card and finished nothing in 24 h.
+      lane_card "$title" "Problem: lane $n has a ready card and finished nothing in 24 h.
 Last results:
 ${notes:-  (no ledger rows)}
 Done when: the lane merges, opens a PR or finishes a card, or is switched off on purpose.
-Source: routine-sweep lane watchdog (T-240); filed once per lane per UTC day." "Lane $n finished nothing in 24 h" >/dev/null 2>&1 || { say "lane watchdog: card for $n failed" >&2; rc=1; continue; }
+Source: routine-sweep lane watchdog (T-240), $day." || { say "lane watchdog: card for $n failed" >&2; rc=1; continue; }
     fi
-    : >"$S/lane-stalled-$n-$day"; say "lane watchdog: $n finished nothing in 24 h, ${card:+noted $card}${card:-card filed}"
+    : >"$S/lane-stalled-$n-$day"; [ -z "$card" ] && card="card filed" || card="noted $card"; say "lane watchdog: $n finished nothing in 24 h, $card"
   done
 }
 shopt -s nullglob; lane_watchdog

@@ -172,12 +172,14 @@ fresh w4; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stal
 fresh w5; sw_json x on; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep
 [ "$(adds)" = 0 ] && ok "no ready card: no card" || bad "no ready card: $(cat "$FAKE/tracker.log")"
 fresh w6; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 300 blocked:github "email_unverified"; lrow 100 blocked:github "email_unverified"; } >"$FAKE/runs.jsonl"
-echo '[{"task":"T-77","title":"GitHub refuses pushes from the VPS","status":"Not started"}]' >"$FAKE/list.json"; wsweep
+echo '[{"task":"T-70","title":"Token limit and github labels on the digest","status":"Not started","type":"bug","notes":""},{"task":"T-77","title":"GitHub refuses pushes from the VPS","status":"Not started","type":"bug","notes":"runs end blocked:github"}]' >"$FAKE/list.json"; wsweep
 [ "$(adds)" = 0 ] && grep -q '^note T-77 ' "$FAKE/tracker.log" && ok "known cause with an open card: a note, no new card" || bad "known cause: $(cat "$FAKE/tracker.log")"
 fresh w7; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 300 blocked:limit "limit" >"$FAKE/runs.jsonl"; wsweep
 [ "$(adds)" = 1 ] && ok "known cause with no open card: the lane card" || bad "known cause, no card: $(cat "$FAKE/tracker.log")"
+fresh w9; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 300 blocked:limit "limit" >"$FAKE/runs.jsonl"
+echo '[{"task":"T-70","title":"Raise token limit on the digest","status":"Not started","type":"feature","notes":"x"}]' >"$FAKE/list.json"; wsweep
+[ "$(adds)" = 1 ] && ! grep -q '^note ' "$FAKE/tracker.log" && ok "a card that only shares the word limit is not the cause card" || bad "loose cause match: $(cat "$FAKE/tracker.log")"
 fresh w8; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep --dry-run
 [ "$(adds)" = 0 ] && [ ! -e "$FAKE/state" ] && grep -q 'would file a card: Lane proj finished nothing' "$FAKE/out" && ok "--dry-run: says it would file, writes nothing" || bad "watchdog dry-run: $(cat "$FAKE/out")"
-
 
 [ "$fails" = 0 ] && { echo "all passed"; exit 0; } || { echo "$fails failed"; exit 1; }
