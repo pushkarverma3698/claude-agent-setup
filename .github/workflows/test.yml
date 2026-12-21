@@ -81,4 +81,5 @@ jobs:
       - run: python3 routines/tests/test_build_task.py
       - run: python3 routines/tests/test_build_dispatch.py
       - run: python3 routines/tests/test_tracker_audit.py
+      - run: python3 routines/tests/test_tracker_requeue.py
       - run: python3 -m unittest routines/tests/test_pr_intake.py
