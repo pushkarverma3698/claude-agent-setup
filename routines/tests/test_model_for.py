@@ -135,7 +135,7 @@ class ModelForTest(unittest.TestCase):
                 self.assertEqual(got_build["model"], "sonnet")
                 self.assertEqual(got_build["review"], "opus")
                 got_rev = self.pick("--step", "review", "--risk", "small", "--size", "small", "--paths", path)
-                self.assertEqual(got_rev, {"harness": "claude", "model": "opus", "effort": "high", "next": None})
+                self.assertEqual(got_rev, {"harness": "claude", "model": "opus", "effort": "high", "next": "claude-opus-5-5-high"})
 
         # Non-risky path does not escalate; explicit --risk risky still wins over safe path
         safe = self.pick("--step", "build", "--risk", "small", "--size", "small", "--paths", "README.md", "docs/guide.md")
@@ -160,17 +160,17 @@ class ModelForTest(unittest.TestCase):
             with self.subTest(built_by=neon):
                 self.assertEqual(
                     self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", neon),
-                    {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": None},
+                    {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": "opus"},
                 )
         # Built by Hydrogen -> Neon reviews, next is null (never Hydrogen)
         self.assertEqual(
             self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "gemini-4-hydrogen-high"),
-            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": None},
+            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "opus"},
         )
         # Risky review -> opus
         self.assertEqual(
             self.pick("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "sonnet"),
-            {"harness": "claude", "model": "opus", "effort": "high", "next": None},
+            {"harness": "claude", "model": "opus", "effort": "high", "next": "claude-opus-5-5-high"},
         )
         # Risky review when built by opus -> never returns opus
         alt = self.pick("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "opus")
@@ -179,7 +179,7 @@ class ModelForTest(unittest.TestCase):
         # Review --after fallback
         self.assertEqual(
             self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--after", "gemini-4-neon-high"),
-            {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": None},
+            {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": "opus"},
         )
 
     def test_unknown_inputs_exit_2_plain_line(self):

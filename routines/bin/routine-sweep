@@ -59,6 +59,7 @@ sweep_one() { # sweep_one <conf>
   ( set +u; TRACKER_REPO=; PAUSED=; PROFILE=; source "$c" >/dev/null 2>&1
     [ -n "$TRACKER_REPO" ] || { say "skip $n: no TRACKER_REPO"; exit 0; }
     [ "$PAUSED" != 1 ] || { say "skip $n: paused (PAUSED=1)"; exit 0; }
+    [ "$("${ROUTINE_SWITCH:-routine-switch}" runner "$n" 2>/dev/null || echo claude)" != build-task ] || { say "skip $n: runner is build-task"; exit 0; }
     json=$(tracker next --json --conf "$c") || { say "skip $n: tracker next failed (exit $?)" >&2; exit 1; }
     jq -e . >/dev/null 2>&1 <<<"$json" || { say "skip $n: tracker next printed no JSON" >&2; exit 1; }
     dead_runs "$n" "${PROFILE:-main}" "$json"

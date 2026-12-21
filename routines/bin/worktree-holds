@@ -28,6 +28,7 @@ import tempfile
 
 HOLD_HOURS = 72   # unpushed work in a worktree holds its task; an abandoned worktree stops holding after this
 FEAT_RE = r"^(?:origin/)?feat/t\d"
+LIVE_HOURS = float(os.environ.get("LIVE_HOURS") or 2)   # quiet this long and saved to GitHub: the session is gone
 ROUTINE_WT_RE = r"/work/wt/"   # routine-owned worktrees (claude-routine); phone and laptop ones live elsewhere
 
 
@@ -90,9 +91,29 @@ def contains(path, inner):
     return inner == path or inner.startswith(path.rstrip("/") + "/")
 
 
-def worktree_holds(repo_dir, entries=None, state=worktree_state, pr_heads=None, exclude=None):
+def saved_on_github(path, branch, since):
+    """True when origin holds a wip-save snapshot of the branch (refs/wip/<branch>) taken at or after `since` (epoch):
+    the worktree's work is then on GitHub, and `tracker claim` lays it back (wip-save.py --restore)."""
+    url = (git(path, "remote", "get-url", "origin") or "").strip()
+    if not url:
+        return False
+    with tempfile.TemporaryDirectory() as s:
+        try:
+            subprocess.run(["git", "init", "-q", "--bare", s], check=True, capture_output=True)
+            if subprocess.run(["git", "-C", s, "fetch", "-q", "--depth=1", url, f"refs/wip/{branch}"],
+                              capture_output=True, timeout=40).returncode:
+                return False
+            ct = subprocess.run(["git", "-C", s, "log", "-1", "--format=%ct", "FETCH_HEAD"], capture_output=True, text=True).stdout.strip()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return False
+    return ct.isdigit() and int(ct) >= since - 60
+
+
+def worktree_holds(repo_dir, entries=None, state=worktree_state, pr_heads=None, exclude=None, saved=saved_on_github):
     """Local branch -> [reason], for each feat/t* worktree with unpushed commits or uncommitted changes whose
-    last change is under HOLD_HOURS old. That work exists only on this disk; rebuilding the task duplicates it."""
+    last change is under HOLD_HOURS old. That work exists only on this disk; rebuilding the task duplicates it.
+    T-235 (2026-12-21): a worktree quiet for LIVE_HOURS whose last state wip-save already put on GitHub holds nothing:
+    a stalled oplify-admin run's worktrees kept T-14/T-30/T-38 out of `tracker next` for 15 h while nobody worked."""
     holds = {}
     for path, branch in (worktree_branches(repo_dir) if entries is None else entries):
         if not re.match(FEAT_RE, branch) or re.search(ROUTINE_WT_RE, path) or (exclude and contains(path, exclude)):
@@ -101,7 +122,8 @@ def worktree_holds(repo_dir, entries=None, state=worktree_state, pr_heads=None, 
         if not st:
             continue
         dirty, ahead, hours = st
-        if (dirty or ahead) and hours < HOLD_HOURS:
+        now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        if (dirty or ahead) and hours < HOLD_HOURS and not (hours >= LIVE_HOURS and saved(path, branch, now - hours * 3600)):
             holds.setdefault(branch, []).append(
                 f"unpushed work in worktree {path}: {ahead} commit(s) ahead, "
                 f"{dirty} uncommitted file(s), last change {hours:.1f}h ago (held < {HOLD_HOURS}h)")

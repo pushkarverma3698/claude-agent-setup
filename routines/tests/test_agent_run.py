@@ -381,21 +381,20 @@ class AgentRunTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(self.parse_one_json(p)["status"], "ok")
 
-        # 2) Reviewer creates an untracked file -> error "reviewer changed files"
-        self.make_fake_claude("""
-            sys.stdin.read()
-            open("sneaky.txt", "w").write("oops")
-            print(json.dumps({"session_id": "r1", "result": "LGTM", "is_error": False, "usage": {}}))
-        """)
-        p2 = self.run_agent(
-            "--role", "reviewer", "--harness", "claude", "--model", "opus",
-            "--dir", str(self.repo), "--brief", str(self.brief),
-        )
-        self.assertEqual(p2.returncode, 1)
-        res2 = self.parse_one_json(p2)
-        self.assertEqual(res2["status"], "error")
-        self.assertEqual(res2["error"], "reviewer changed files")
-        (self.repo / "sneaky.txt").unlink()
+        # 2) An untracked leftover (a test cache) is fine, a changed tracked file is not
+        for name, want in (("leftover.pyc", "ok"), ("file.txt", "error")):
+            before = (self.repo / "file.txt").read_text()
+            self.make_fake_claude(f"""
+                sys.stdin.read()
+                open({name!r}, "w").write("oops")
+                print(json.dumps({{"session_id": "r1", "result": "LGTM", "is_error": False, "usage": {{}}}}))
+            """)
+            res2 = self.parse_one_json(self.run_agent(
+                "--role", "reviewer", "--harness", "claude", "--model", "opus",
+                "--dir", str(self.repo), "--brief", str(self.brief)))
+            self.assertEqual(res2["status"], want, res2)
+            (self.repo / "leftover.pyc").unlink(missing_ok=True)
+            (self.repo / "file.txt").write_text(before)
 
         # 3) Reviewer edits an ALREADY-dirty tracked file (same git status --porcelain, different diff hash!)
         (self.repo / "file.txt").write_text("dirty-before\n")
@@ -428,6 +427,15 @@ class AgentRunTest(unittest.TestCase):
             for kind in ("allow", "deny"):
                 for rule in data[role]["permissions"][kind]:  # Claude's Bash(...) syntax does nothing in agy
                     self.assertRegex(rule, r"^(command|read_file|write_file|read_url)\(.+\)$")
+
+    def test_reset_time_is_read_from_agys_own_words(self):
+        sys.path.insert(0, str(ADAPTERS_DIR.parent))
+        import datetime
+        from adapters import extract_reset_at
+        got = datetime.datetime.fromisoformat(extract_reset_at("Individual quota reached. Resets in 3h35m49s.").replace("Z", "+00:00"))
+        left = (got - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        self.assertAlmostEqual(left, 3 * 3600 + 35 * 60 + 49, delta=5)
+        self.assertIsNone(extract_reset_at("no reset named"))
 
     def test_no_guard_no_run(self):
         self.guarded = False
@@ -527,6 +535,38 @@ class AgentRunTest(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertEqual(self.parse_one_json(p)["status"], "ok")
+
+    def test_claude_accounts_builders_fail_over_and_never_use_the_planner(self):
+        env_f, conf, log = self.t / "profile-env", self.t / "routines.env", self.t / "acct.log"
+        conf.write_text('CLAUDE_PLANNER="main"\nCLAUDE_BUILDERS="main alt alt2"\n')
+        claude = self.make_fake_claude(f"""
+            import json, os, sys
+            a = os.environ["CLAUDE_CONFIG_DIR"]
+            open({str(log)!r}, "a").write(a + " " + " ".join(sys.argv[1:]) + "\\n")
+            if a in open({str(self.t / "out")!r}).read().split():
+                print("You've hit your limit", file=sys.stderr); sys.exit(1)
+            print(json.dumps({{"session_id": "s1", "result": "done", "usage": {{}}}}))
+        """)
+        env_f.write_text(f'export CLAUDE_CONFIG_DIR="$1"\nclaude={self.bin / "claude"}\n')
+        brief = self.t / "b.md"; brief.write_text("hi")
+        wd = self.t / "wd"; wd.mkdir()
+        def run(out, *extra):
+            (self.t / "out").write_text(out); log.unlink(missing_ok=True)
+            p = subprocess.run([sys.executable, str(AGENT_RUN), "--role", "builder", "--harness", "claude", "--model", "sonnet",
+                                "--dir", str(wd), "--brief", str(brief), *extra], capture_output=True, text=True,
+                               env=dict(os.environ, AGENT_PROFILE_ENV=str(env_f), AGENT_ACCOUNTS_ENV=str(conf)))
+            return json.loads(p.stdout.splitlines()[-1]), [ln.split()[0] for ln in log.read_text().splitlines()]
+        d, used = run("")
+        self.assertEqual((d["status"], d["session_id"], used), ("ok", "alt:s1", ["alt"]))
+        d, used = run("alt")
+        self.assertEqual((d["session_id"], used), ("alt2:s1", ["alt", "alt2"]))
+        d, used = run("alt alt2")
+        self.assertEqual((d["status"], used), ("limit", ["alt", "alt2"]), "never the planner's account")
+        d, used = run("", "--resume", "alt2:s1")
+        self.assertEqual(used, ["alt2"])
+        self.assertIn("--resume s1", log.read_text())
+        self.assertEqual(run("", "--pool", "planner")[1], ["main"])
+        self.assertEqual(run("main", "--pool", "planner")[1], ["main", "alt"])
 
 
 if __name__ == "__main__":

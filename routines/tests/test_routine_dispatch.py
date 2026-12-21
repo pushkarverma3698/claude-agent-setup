@@ -490,6 +490,15 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn("All 3", sent)
         self.assertEqual((self.t / "sent.kinds").read_text().strip(), "log")
 
+    def test_build_task_runner_is_skipped_while_claude_runs(self):
+        self.routine("a", "P0")
+        self.routine("b", "P1")
+        subprocess.run([str(DISPATCH.parent / "routine-switch"), "runner", "a", "build-task"],
+                       env=self.env, check=True, capture_output=True)
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["b main"], out)
+        self.assertIn("a: skipped, runner is build-task", out)
+
 
 if __name__ == "__main__":
     unittest.main()

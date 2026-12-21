@@ -354,6 +354,18 @@ class WorktreeHolds(unittest.TestCase):
         self.assertNotIn("feat/t145-x", holds)
         self.assertIn("feat/t146-y", holds)
 
+    def test_a_quiet_worktree_saved_to_github_holds_nothing(self):
+        # T-235: a stalled run's worktrees, already snapshotted by wip-save, kept three tasks out of `next` for 15 h
+        mod = load_holds()
+        ent, calls = [("/w/a", "feat/t14-x")], []
+        def saved(path, branch, since):
+            calls.append(branch); return True
+        held = lambda hours, sv: mod.worktree_holds("/r", entries=ent, state=lambda p, h: (3, 1, hours), saved=sv)
+        self.assertEqual(held(5.0, saved), {})                                   # quiet 5 h and saved: free
+        self.assertIn("feat/t14-x", held(5.0, lambda *a: False))                 # quiet but only on this disk: held
+        self.assertIn("feat/t14-x", held(0.5, saved))                            # changed 30 min ago: a live session
+        self.assertEqual(calls, ["feat/t14-x"])                                   # no network call for a live one
+
 
 @unittest.skipUnless(gnu_bash() and shutil.which("jq"), "needs bash 4+, GNU date and jq (the VPS, CI)")
 class VerdictThreeFacts(unittest.TestCase):

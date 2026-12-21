@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""agent-quota --user U [--json]
+
+Reads `agy usage` for one account user and returns weekly / five-hour remaining percent,
+their reset timestamps, and state (ok | auth | unknown). Cached 10 minutes per user.
+unknown never counts as having quota.
+
+On the server: runs `sudo -n /usr/local/bin/sandbox-run --user U --timeout 60 -- agy usage` (T-223).
+Env (tests/overrides): AGENT_QUOTA_CMD, AGENT_QUOTA_CACHE_DIR, AGENT_QUOTA_TTL, AGENT_QUOTA_NOW.
+Python standard library only.
+Written by setup-claude-routines on the founder's laptop; edit it there.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+USER_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+PCT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*%?\s*$")
+AUTH_RE = re.compile(
+    r"not\s+signed\s+in|signed\s+out|unauthenticated|\blogin\b|log\s+in|sign\s+in|"
+    r"invalid\s+api\s+key|oauth|auth(?:entication)?\s+(?:expired|failed|required)|please\s+authenticate",
+    re.IGNORECASE,
+)
+DEFAULT_TTL = 600
+
+
+def die(msg, code=2):
+    print(f"agent-quota: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+class PlainArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        die(message, 2)
+
+
+def parse_iso(stamp):
+    if not stamp:
+        return None
+    s = str(stamp).strip()
+    if not s or s == "-":
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t.astimezone(datetime.timezone.utc) if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def now_utc():
+    raw = os.environ.get("AGENT_QUOTA_NOW")
+    if raw:
+        if re.fullmatch(r"\d+(?:\.\d+)?", raw.strip()):
+            return datetime.datetime.fromtimestamp(float(raw), tz=datetime.timezone.utc)
+        t = parse_iso(raw)
+        if t is not None:
+            return t
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(dt_obj):
+    return dt_obj.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def cache_dir():
+    env_dir = os.environ.get("AGENT_QUOTA_CACHE_DIR")
+    if env_dir:
+        return Path(env_dir)
+    return Path.home() / ".cache" / "claude-routine" / "quota"
+
+
+def ttl_seconds():
+    raw = os.environ.get("AGENT_QUOTA_TTL")
+    if raw is None or raw == "":
+        return DEFAULT_TTL
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_TTL
+
+
+def parse_pct(raw):
+    m = PCT_RE.fullmatch(str(raw or ""))
+    if not m:
+        return None
+    val = float(m.group(1))
+    if val < 0 or val > 100:
+        return None
+    return int(val) if val.is_integer() else round(val, 2)
+
+
+def parse_usage(stdout, stderr, rc):
+    """Parse tab-separated `agy usage` output into {state, weekly, weekly_reset, five_hour, five_hour_reset}."""
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    if AUTH_RE.search(combined):
+        return {
+            "state": "auth",
+            "weekly": None,
+            "weekly_reset": None,
+            "five_hour": None,
+            "five_hour_reset": None,
+        }
+
+    if rc != 0:
+        return {
+            "state": "unknown",
+            "weekly": None,
+            "weekly_reset": None,
+            "five_hour": None,
+            "five_hour_reset": None,
+        }
+
+    # Prefer "Gemini Models" rows if present, else fall back to any matching row.
+    gemini = {}
+    fallback = {}
+    for line in (stdout or "").splitlines():
+        if "\t" not in line:
+            continue
+        parts = [p.strip() for p in line.split("\t")]
+        if len(parts) < 3:
+            continue
+        group, label, raw_pct = parts[0], parts[1].lower(), parts[2]
+        raw_reset = parts[3] if len(parts) >= 4 else ""
+        pct = parse_pct(raw_pct)
+        if pct is None:
+            continue
+        reset_dt = parse_iso(raw_reset)
+        reset_s = iso(reset_dt) if reset_dt else None
+
+        if "weekly" in label:
+            key = "weekly"
+        elif "five hour" in label or "5 hour" in label or "5-hour" in label:
+            key = "five_hour"
+        else:
+            continue
+
+        target = gemini if "gemini" in group.lower() else fallback
+        prev = target.get(key)
+        if prev is None or pct < prev[0]:
+            target[key] = (pct, reset_s)
+
+    w = gemini.get("weekly") or fallback.get("weekly")
+    f = gemini.get("five_hour") or fallback.get("five_hour")
+    if w is None or f is None:
+        return {
+            "state": "unknown",
+            "weekly": None,
+            "weekly_reset": None,
+            "five_hour": None,
+            "five_hour_reset": None,
+        }
+
+    return {
+        "state": "ok",
+        "weekly": w[0],
+        "weekly_reset": w[1],
+        "five_hour": f[0],
+        "five_hour_reset": f[1],
+    }
+
+
+def cache_valid(cached, now, ttl):
+    if not isinstance(cached, dict):
+        return False
+    checked = parse_iso(cached.get("checked_at"))
+    if checked is None:
+        return False
+    age_s = (now - checked).total_seconds()
+    if age_s < 0 or age_s >= ttl:
+        return False
+    # If a depleted window's reset time has already passed, refresh immediately.
+    if cached.get("state") == "ok":
+        for val_key, reset_key in (("five_hour", "five_hour_reset"), ("weekly", "weekly_reset")):
+            val = cached.get(val_key)
+            rt = parse_iso(cached.get(reset_key))
+            if val is not None and val < 10 and rt is not None and now >= rt:
+                return False
+    return True
+
+
+def run_usage(user):
+    custom = os.environ.get("AGENT_QUOTA_CMD", "").strip()
+    env = dict(os.environ, AGENT_QUOTA_USER=user)
+    if custom:
+        parts = shlex.split(custom)
+        if any("{user}" in p for p in parts):
+            cmd = [p.replace("{user}", user) for p in parts]
+        else:
+            cmd = [*parts, user]
+    else:
+        cmd = ["sudo", "-n", "/usr/local/bin/sandbox-run", "--user", user, "--timeout", "60", "--", "agy", "usage"]
+    try:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        return p.stdout, p.stderr, p.returncode
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "", str(e), 1
+
+
+def load_cache(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def save_cache(path, data):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.new-{os.getpid()}")
+        tmp.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def main(argv):
+    ap = PlainArgumentParser(prog="agent-quota", add_help=True)
+    ap.add_argument("--user", required=True)
+    ap.add_argument("--json", dest="as_json", action="store_true")
+    args = ap.parse_args(argv)
+
+    user = args.user.strip()
+    if not USER_RE.fullmatch(user):
+        die(f"invalid user {args.user!r}", 2)
+
+    now = now_utc()
+    ttl = ttl_seconds()
+    cpath = cache_dir() / f"quota-{user}.json"
+
+    result = None
+    if ttl > 0:
+        cached = load_cache(cpath)
+        if cache_valid(cached, now, ttl):
+            result = cached
+
+    if result is None:
+        out, err, rc = run_usage(user)
+        parsed = parse_usage(out, err, rc)
+        result = {"user": user, "checked_at": iso(now), **parsed}
+        if ttl > 0:
+            save_cache(cpath, result)
+
+    if args.as_json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        if result["state"] == "ok":
+            wr = f" (reset {result['weekly_reset']})" if result.get("weekly_reset") else ""
+            fr = f" (reset {result['five_hour_reset']})" if result.get("five_hour_reset") else ""
+            print(f"user={user} state=ok weekly={result['weekly']}%{wr} five_hour={result['five_hour']}%{fr}")
+        else:
+            print(f"user={user} state={result['state']} weekly=- five_hour=-")
+    return 0 if result["state"] == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

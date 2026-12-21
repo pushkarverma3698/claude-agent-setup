@@ -196,6 +196,36 @@ class Switch(unittest.TestCase):
         env["ROUTINE_SWITCH"] = "/nonexistent/routine-switch"
         self.assertIn("RAN", run().stdout)
 
+    def test_runner_get_set_default_rollback_list_and_unreadable(self):
+        # No entry and no RUNNER= in conf -> claude
+        self.assertEqual(self.sw("runner", "agent-setup").strip(), "claude")
+        # RUNNER=build-task in conf is default under stored value
+        (self.t / "conf" / "agent-setup.conf").write_text(CONFS["agent-setup"] + "RUNNER=build-task\n")
+        self.assertEqual(self.sw("runner", "agent-setup").strip(), "build-task")
+        # list shows runner when it is build-task, omits for claude
+        txt = self.sw("list")
+        line_as = next(l for l in txt.splitlines() if l.startswith("agent-setup "))
+        line_fj = next(l for l in txt.splitlines() if l.startswith("founderos-jobs "))
+        self.assertIn("build-task", line_as)
+        self.assertNotIn("build-task", line_fj)
+        # Stored value overrides RUNNER= in conf (rollback to claude)
+        self.sw("runner", "agent-setup", "claude")
+        self.assertEqual(self.sw("runner", "agent-setup").strip(), "claude")
+        # Store build-task on a conf without RUNNER=
+        self.sw("runner", "founderos-jobs", "build-task")
+        self.assertEqual(self.sw("runner", "founderos-jobs").strip(), "build-task")
+        # routine-switch off then on preserves stored runners
+        self.sw("off")
+        self.sw("on")
+        self.assertEqual(self.sw("runner", "founderos-jobs").strip(), "build-task")
+        # Bad runner value or unknown routine is refused
+        self.sw("runner", "founderos-jobs", "bogus", rc=64)
+        self.sw("runner", "nope", "build-task", rc=3)
+        # Unreadable state file means claude
+        (self.t / "state" / "switch.json").write_text("{broken")
+        self.assertEqual(self.sw("runner", "agent-setup").strip(), "claude")
+        self.assertEqual(self.sw("runner", "founderos-jobs").strip(), "claude")
+
 
 if __name__ == "__main__":
     unittest.main()

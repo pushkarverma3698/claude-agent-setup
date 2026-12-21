@@ -110,6 +110,7 @@
 #     claude-routine@<name>.service     oneshot: claude-routine <name>
 #
 #     routine-dispatch.timer            every 10 min: routines/bin/routine-dispatch starts DISPATCH=1 routines with ready rows
+#     build-dispatch.timer              every 10 min: routines/bin/build-dispatch starts build-task lanes on agy accounts (T-225)
 #     account-check.timer               daily 01:07 UTC: routines/bin/account-check, one line per account into the journal and ledger
 #     routine-weekly.timer              Mondays 01:23 UTC (07:00 IST): routines/bin/routine-weekly, one review Telegram (T-64)
 #     routine-daily.timer               daily 19:00 IST: routines/bin/routine-daily, a PDF of the day's finished work in plain words for the
@@ -232,8 +233,8 @@ echo "== routines: scripts, units and job files (real files in this folder and t
 # Everything below is copied from files next to this script, then from $AGENT_OVERLAY_DIR/routines (same layout,
 # your own jobs, ready-set scripts and extra bins). No script text lives in this one.
 #   claude-notify, routine-verdict   -> /usr/local/bin
-#   routines/bin/*                   -> /usr/local/bin (claude-profile-env is sourced, so 644)
-#   lib/*                            -> /usr/local/lib/claude-routines (routing.json, adapters/*)
+#   routines/bin/*                   -> /usr/local/bin (claude-profile-env is sourced, so 644; includes build-task, review-pr)
+#   lib/*                            -> /usr/local/lib/claude-routines (routing.json, adapters/*, review-prompt.md, builder-rules.md)
 #   routines/systemd/*               -> /etc/systemd/system
 #   routines/needrestart/claude.conf -> /etc/needrestart/conf.d (needrestart leaves claude-* units alone)
 #   routines/jobs/*.md               -> /home/claude-agent/agent-jobs (claude-agent owns them; founder-actions.md
@@ -285,6 +286,9 @@ for f in "$r"/bin/*; do
   n=$(basename "$f"); m=755; [ "$n" = claude-profile-env ] && m=644
   put "$m" "/usr/local/bin/$n" "$f"
 done
+# sandbox-run (T-223): root-owned like every file above; claude-agent may run only it as root, to start isolated builds.
+sbx=$(mktemp); echo 'claude-agent ALL=(root) NOPASSWD: /usr/local/bin/sandbox-run' >"$sbx"
+if visudo -cqf "$sbx"; then put 440 /etc/sudoers.d/claude-sandbox-run "$sbx"; else echo "  WARN: sudoers line for sandbox-run refused by visudo"; fi; rm -f "$sbx"
 while IFS= read -r f; do
   rel="${f#$STAGE/lib/}"
   put 644 "/usr/local/lib/claude-routines/$rel" "$f"
@@ -454,7 +458,7 @@ else
 fi
 # VPS housekeeping timers, moved into git 2026-11-02 (they were enabled on the VPS before; arm = enable, and start with the
 # stamp at now, so a re-install never fires a catch-up run). Their files come from routines/bin and routines/systemd above.
-for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge pr-watch decision-worker routine-autodeploy routine-dispatch account-check routine-weekly routine-daily tracker-audit; do arm "$t.timer"; done
+for t in claude-agent-fetch claude-auth-check claude-clutter-clean claude-disk-guard claude-remote-update claude-session-reaper claude-wip-sweep pr-automerge pr-watch decision-worker routine-autodeploy routine-dispatch build-dispatch account-check routine-weekly routine-daily tracker-audit; do arm "$t.timer"; done
 for t in ${OVERLAY_TIMERS:-}; do arm "$t"; echo "  $t (overlay) next: $(systemctl show -p NextElapseUSecRealtime --value "$t")"; done
 echo "  routine-sweep.timer next: $(systemctl show -p NextElapseUSecRealtime --value routine-sweep.timer)"
 settle() { # settle <timer unit> <paused 0|1> <routine name>: arm the timer, or with PAUSED=1 stop and disable it (the drop-in stays)

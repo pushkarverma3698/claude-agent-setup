@@ -1,0 +1,14 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# Starts build-task lanes when they have ready, documented rows and an agy account with quota (routines/bin/build-dispatch, T-225).
+[Unit]
+Description=Dispatch ready build-task lanes to agy accounts
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+KillMode=process
+ExecStart=/usr/local/bin/build-dispatch
+TimeoutStartSec=10min

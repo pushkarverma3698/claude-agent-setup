@@ -1,0 +1,16 @@
+{
+  "lines": [
+    {"id": "D1", "status": "met", "evidence": "pricing.py:2"},
+    {"id": "D2", "status": "met", "evidence": "pricing.py:2"},
+    {"id": "R1", "status": "not_met", "evidence": "pricing.py:1"}
+  ],
+  "findings": [
+    {
+      "severity": "blocker",
+      "file": "pricing.py",
+      "line": 1,
+      "problem": "Missing validation for negative amount and out-of-range pct.",
+      "scenario": "apply_discount(-50, 200) silently returns 50.0 instead of raising ValueError."
+    }
+  ]
+}

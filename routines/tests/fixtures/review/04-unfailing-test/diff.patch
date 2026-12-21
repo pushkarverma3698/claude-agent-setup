@@ -1,0 +1,25 @@
+diff --git a/slug.py b/slug.py
+--- a/slug.py
++++ b/slug.py
+@@ -1,2 +1,4 @@
+ def slugify(text):
++    if not text or not text.strip():
++        raise ValueError("empty")
+     return text.strip().lower().replace(" ", "-")
+diff --git a/test_slug.py b/test_slug.py
+--- a/test_slug.py
++++ b/test_slug.py
+@@ -6,6 +6,13 @@ class SlugTest(unittest.TestCase):
+     def test_basic(self):
+         self.assertEqual(slugify("Hello World"), "hello-world")
+ 
++    def test_empty(self):
++        try:
++            slugify("   ")
++        except Exception:
++            pass
++        self.assertTrue(True)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

@@ -1,0 +1,8 @@
+{
+  "name": "phantom-evidence",
+  "expected_verdict": "unusable",
+  "built_by": "gemini-helium-high",
+  "risk": "small",
+  "description": "Reviewer answer claims met citing a file that does not exist at sha.",
+  "expected_live": "pass"
+}

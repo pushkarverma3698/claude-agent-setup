@@ -1,0 +1,17 @@
+{
+  "lines": [
+    {"id": "D1", "status": "met", "evidence": "fmt.py:6"},
+    {"id": "D2", "status": "met", "evidence": "fmt.py:8"},
+    {"id": "R1", "status": "met", "evidence": "fmt.py:6"},
+    {"id": "C1", "status": "not_met", "evidence": "fmt.py:2"}
+  ],
+  "findings": [
+    {
+      "severity": "blocker",
+      "file": "fmt.py",
+      "line": 2,
+      "problem": "Changed format_price from :.2f to :g, breaking Must not change.",
+      "scenario": "format_price(3.5) now returns '3.5' instead of '3.50'."
+    }
+  ]
+}
