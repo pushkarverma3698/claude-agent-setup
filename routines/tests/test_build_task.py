@@ -330,6 +330,42 @@ class BuildTaskTest(unittest.TestCase):
             text=True,
         )
 
+    def make_fake_sandbox(self, refuse=False) -> Path:
+        """Records each call's options, then runs the command after -- (or refuses like sandbox-run does)."""
+        log = self.bin / "sandbox.jsonl"
+        body = (
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"log = {str(log)!r}\n"
+            "a = sys.argv[1:]; i = a.index('--')\n"
+            "open(log, 'a').write(json.dumps(a[:i]) + '\\n')\n"
+            + ("sys.stderr.write('sandbox-run: cannot grant agy-1 access\\n'); sys.exit(64)\n" if refuse else
+               "os.execvp(a[i + 1], a[i + 1:])\n"))
+        return write_exe(self.bin / "fake-sandbox", body)
+
+    def test_user_runs_agent_and_every_gate_through_sandbox(self):
+        sb = self.make_fake_sandbox()
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), "--user", "agy-1",
+                           agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE), extra_env={"SANDBOX_RUN_BIN": str(sb)})
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        calls = self.read_jsonl(self.bin / "sandbox.jsonl")
+        self.assertGreaterEqual(len(calls), 2)  # the builder and at least one gate
+        for c in calls:
+            self.assertEqual(c[:2], ["--user", "agy-1"])
+            self.assertEqual(Path(c[c.index("--dir") + 1]).name, Path(self.parse_last_json(p).get("worktree", c[c.index("--dir") + 1])).name)
+
+    def test_sandbox_refusal_means_the_build_does_not_start(self):
+        sb = self.make_fake_sandbox(refuse=True)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), "--user", "agy-1",
+                           agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE), extra_env={"SANDBOX_RUN_BIN": str(sb)})
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("sandbox refused", self.parse_last_json(p)["reason"])
+        self.assertEqual(json.loads((self.bin / "fake-gh-state.json").read_text())["prs"] if (self.bin / "fake-gh-state.json").exists() else [], [])
+
+    def test_user_must_be_a_builder_account(self):
+        p = self.run_build("T-42", "--project", "demo", "--user", "root", agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE))
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--user must be agy-N", p.stderr)
+
     def test_straight_pass_and_body_missing_and_gate_env(self):
         # Gate also checks that secrets are stripped from env
         gate_cmd = 'python3 -c "import os, sys; bad=[k for k in os.environ if k.endswith((\'_TOKEN\',\'_KEY\',\'_SECRET\')) or k==\'GH_TOKEN\']; sys.exit(1 if bad else 0)" && python3 test_app.py'
