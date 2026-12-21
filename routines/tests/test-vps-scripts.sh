@@ -11,6 +11,7 @@ fails=0
 ok()  { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fails=$((fails+1)); }
 R="$T/root"; mkdir -p "$T/bin" "$T/defs" "$R" "$R/var/lib/systemd/timers" "$R/etc/needrestart/conf.d"
+printf '#!/bin/sh\n[ "$1" = -cqf ] && grep -q NOPASSWD "$2"\n' >"$T/bin/visudo"; chmod +x "$T/bin/visudo"   # syntax check stand-in
 : >"$T/calls.log"
 printf 'PROFILE=main\nREPO=acme\nSCHEDULE="03:04"\n' >"$T/defs/demo.conf"; echo demo >"$T/defs/demo.md"
 
@@ -24,7 +25,7 @@ case "$cmd" in
   "sudo -n env STAGE="*)
     sed -e "s#/usr/local/bin#$ROOT/usr/local/bin#g" -e "s#/usr/local/lib/claude-routines#$ROOT/usr/local/lib/claude-routines#g" -e "s#/etc/systemd/system#$ROOT/etc/systemd/system#g" \
         -e "s#/etc/claude-routines#$ROOT/etc/claude-routines#g" -e "s#/etc/claude-tokens#$ROOT/etc/claude-tokens#g" -e "s#/home/claude-agent#$ROOT/home/claude-agent#g" \
-        -e "s#/var/lib/systemd#$ROOT/var/lib/systemd#g" -e "s#/etc/needrestart#$ROOT/etc/needrestart#g" \
+        -e "s#/var/lib/systemd#$ROOT/var/lib/systemd#g" -e "s#/etc/needrestart#$ROOT/etc/needrestart#g" -e "s#/etc/sudoers.d#$ROOT/etc/sudoers.d#g" \
         -e "s#/var/log/telegram#$ROOT/var/log/telegram#g" \
         -e "s#/var/lib/claude-routines#$ROOT/var/lib/claude-routines#g" \
         -e "s#/proc/#$ROOT/proc/#g" \
@@ -94,6 +95,8 @@ for f in $units; do
   d="$R/etc/systemd/system/$f"
   if cmp -s "$REPO/routines/systemd/$f" "$d" && [ "$(mode "$d")" = 644 ]; then ok "$f installed, 644, same bytes"; else bad "$f missing, differs or wrong mode"; fi
 done
+d="$R/etc/sudoers.d/claude-sandbox-run"   # T-223: claude-agent may run only sandbox-run as root
+grep -qx 'claude-agent ALL=(root) NOPASSWD: .*/usr/local/bin/sandbox-run' "$d" 2>/dev/null && [ "$(wc -l <"$d")" = 1 ] && [ "$(mode "$d")" = 440 ] && ok "sandbox-run sudoers line installed, 440" || bad "sandbox-run sudoers line missing, wrong or not 440"
 d="$R/etc/needrestart/conf.d/claude.conf"
 cmp -s "$REPO/routines/needrestart/claude.conf" "$d" && [ "$(mode "$d")" = 644 ] && ok "needrestart claude.conf installed, 644" || bad "needrestart claude.conf missing or differs"
 # root:root on the VPS: put() must pass no owner for these
