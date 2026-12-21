@@ -26,16 +26,16 @@ export TG_REAL_HOOK="$HOOK" TG_GOLDEN_LOG="$W/log"
 bash "$W/run/test-token-guard.sh" >"$W/suite.out" 2>&1; rc=$?
 [ $rc -eq 0 ] || { cat "$W/suite.out"; echo "FAIL test-token-guard.sh exited $rc under the shim"; exit 1; }
 # direct calls test-token-guard.sh does not make
-S="$W/run/token-guard.py"; F="$W/direct"; mkdir -p "$F"; seq 1 1000 >"$F/big.txt"
+S="$W/run/token-guard.py"; F="$W/direct"; mkdir -p "$F"; seq 1 2000 >"$F/big.txt"
 export TOKEN_GUARD_DEFAULTS="$W/run/none.json" TOKEN_GUARD_POLICY="$W/run/none.json"
 printf '{"repos": {"acme/task-api": {"bases": ["chore/integration"], "task": "T-NNN", "format": "task-contract.md step 7"}}}' >"$W/run/none.json"
 call() { printf '%s' "$1" | python3 "$S" "${@:2}" >/dev/null 2>&1; }
-call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$F\",\"tool_input\":{\"file_path\":\"$F/big.txt\",\"limit\":601}}"
-call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$F\",\"tool_input\":{\"file_path\":\"$F/big.txt\",\"limit\":600}}"
+call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$F\",\"tool_input\":{\"file_path\":\"$F/big.txt\",\"limit\":1601}}"
+call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$F\",\"tool_input\":{\"file_path\":\"$F/big.txt\",\"limit\":1600}}"
 call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$F\",\"tool_input\":{\"file_path\":\"$F/big.txt\"}}" --pr-only
 call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"mcp__x__send\",\"tool_input\":{\"t\":\"$(head -c 6000 /dev/zero | tr '\0' a)\"}}" --pr-only
 call '{"hook_event_name":"SessionStart","source":"compact"}' --pr-only
-call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"$F\",\"tool_input\":{\"command\":\"tail -n 400 big.txt\"}}"
+call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"$F\",\"tool_input\":{\"command\":\"tail -n 900 big.txt\"}}"
 call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"$F\",\"tool_input\":{\"command\":\"while read f; do cat \$f; done < list\"}}"
 call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"$F\",\"tool_input\":{\"command\":\"cat 'unclosed\"}}"
 call '{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/x","content":"y"}}'

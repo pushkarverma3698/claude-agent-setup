@@ -17,7 +17,7 @@ cat >"$T/defaults.json" <<'JSON'
 JSON
 export TOKEN_GUARD_DEFAULTS="$T/defaults.json" TOKEN_GUARD_POLICY="$T/no-policy.json"
 export CRED_ROOT="$T/cfg"   # T-154: saved founder credentials, written by the cases that need them
-seq 1 1000 >"$T/big.txt"; seq 1 20 >"$T/small.txt"; seq 1 20 >"$T/small2.txt"
+seq 1 1000 >"$T/big.txt"; seq 1 2000 >"$T/huge.txt"; seq 1 20 >"$T/small.txt"; seq 1 20 >"$T/small2.txt"
 fail=0
 run() { # run <expect: deny|allow|wrap|ctx> <json>
   out=$(printf '%s' "$2" | python3 "$H" 2>/dev/null); rc=$?
@@ -43,6 +43,8 @@ run allow "$(b 'cat > out.txt <<EOF
 x
 EOF')" "heredoc write"
 run allow "$(b "sed -n '10,80p' big.txt")" "sed small range"
+run allow "$(b "sed -n '1,700p' big.txt")" "sed 700-line range (T-131)"
+run allow "$(b 'tail -n 600 big.txt')" "tail 600 (T-131)"
 run allow "$(b 'git log | head -n 500 > log.txt')" "head to file"
 run allow "$(b 'git status')" "plain command"
 run heavy "$(b 'npm run verify')" "npm run verify takes a slot"
@@ -56,7 +58,8 @@ run heavy "$(b 'pnpm --filter api i --frozen-lockfile')" "pnpm --filter api i ta
 run allow "$(b 'npm view left-pad version')" "npm view not queued"
 run deny  "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"mcp__claude_ai_Google_Drive__create_file\",\"tool_input\":{\"content\":\"$(head -c 6000 /dev/zero | tr '\0' a)\"}}" "Drive create_file 6K"
 run allow '{"hook_event_name":"PreToolUse","tool_name":"mcp__claude_ai_Gmail__create_draft","tool_input":{"body":"short email with a link"}}' "short email"
-run deny  "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$T\",\"tool_input\":{\"file_path\":\"$T/big.txt\"}}" "Read whole 1000-line file"
+run deny  "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$T\",\"tool_input\":{\"file_path\":\"$T/huge.txt\"}}" "Read whole 2000-line file"
+run allow  "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$T\",\"tool_input\":{\"file_path\":\"$T/big.txt\"}}" "Read whole 1000-line file (T-131)"
 run allow "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$T\",\"tool_input\":{\"file_path\":\"$T/big.txt\",\"offset\":1,\"limit\":200}}" "Read with limit"
 run allow "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$T\",\"tool_input\":{\"file_path\":\"$T/small.txt\"}}" "Read small file"
 run ctx   '{"hook_event_name":"SessionStart","source":"compact"}' "after compaction"
