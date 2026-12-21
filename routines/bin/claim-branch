@@ -9,6 +9,7 @@
 # --resume also refuses while another local worktree of the repo on <branch> has uncommitted files or unpushed commits
 # (worktree-holds, the same check the ready scripts use): a session stopped on the usage limit with its work unpushed,
 # and while refs/wip/<branch> (wip-save) is under LIVE_HOURS old: a session on another machine is still working.
+# A tip commit with the line `Handoff: free` (work saved from a dead session) skips both windows; worktree-holds still applies.
 # claim-branch --release <owner/repo> <branch> [<own claim sha>]   (with a sha: only while that claim is the tip) give a claim back: delete the branch, only while its tip is still a claim
 #   commit and no PR (any state) has it as head. 2026-10-30: the T-138 and T-144 builders found their work depends on unbuilt
 #   tasks, pushed nothing, and their claim-only branches kept the ready script SKIPping both for 12 h instead of listing them BLOCKED.
@@ -94,15 +95,18 @@ if [ $resume = 1 ]; then
       rc=$?; [ $rc = 3 ] && held "$(echo "$out" | paste -sd ';' -)"
       echo "claim-branch: worktree-holds failed (exit $rc)" >&2; exit 2; }
   fi
-  read -r subj when < <(api "git/commits/$tip" --jq '(.message|split("\n")[0]|gsub(" ";"_")) + " " + .committer.date')
+  read -r subj when handoff < <(api "git/commits/$tip" --jq '(.message|split("\n")[0]|gsub(" ";"_")) + " " + .committer.date + " " + (if (.message|test("(?m)^Handoff: free$")) then "free" else "-" end)')
   age=$(hours_since "$when")
-  if [[ $subj == chore\(claim\):* ]]; then [ "$age" -lt "$CLAIM_HOURS" ] && held "$branch was claimed ${age}h ago"
+  # `Handoff: free` in the tip's message: its last session is gone (work saved from a dead worktree, or released), so no live window (T-236)
+  if [ "$handoff" = free ]; then :
+  elif [[ $subj == chore\(claim\):* ]]; then [ "$age" -lt "$CLAIM_HOURS" ] && held "$branch was claimed ${age}h ago"
   else [ "$age" -lt "$LIVE_HOURS" ] && held "$branch was pushed ${age}h ago"; fi
   # a session on another machine pushes its unpushed work to refs/wip/<branch> after every turn (wip-save, 2026-11-06):
   # a fresh snapshot means it is still working. `tracker claim` restores an older one into the new worktree.
   if wip=$(api "git/ref/wip/$branch" --jq .object.sha 2>/dev/null); then
     wage=$(hours_since "$(api "git/commits/$wip" --jq .committer.date)")
-    [ "$wage" -lt "$LIVE_HOURS" ] && held "a WIP snapshot of $branch was pushed ${wage}h ago"
+    # a handed-off tip frees only snapshots no newer than itself
+    { [ "$handoff" = free ] && [ "$wage" -ge "$age" ]; } || { [ "$wage" -lt "$LIVE_HOURS" ] && held "a WIP snapshot of $branch was pushed ${wage}h ago"; }
   fi
   tree=$(api "git/commits/$tip" --jq .tree.sha)
   claim=$(api git/commits -f "message=$msg" -f "tree=$tree" -f "parents[]=$tip" --jq .sha)
