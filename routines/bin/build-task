@@ -281,8 +281,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         git(wt, "fetch", "-q", "origin", base_branch)
         if git(wt, "status", "--porcelain").stdout.strip():
             git(wt, "add", "-A"); must(git(wt, "commit", "-m", h1), task, "commit", state, "git commit failed")
-        ob = f"origin/{base_branch}"
-        has_ob = git(wt, "rev-parse", "--verify", ob).returncode == 0
+        ob = f"origin/{base_branch}"; has_ob = git(wt, "rev-parse", "--verify", ob).returncode == 0
         if has_ob and git(wt, "merge-base", "--is-ancestor", ob, "HEAD").returncode != 0:
             if git(wt, "merge", "--no-edit", ob).returncode != 0:
                 git(wt, "merge", "--abort"); finish(task, "fail", "commit", state, f"merge conflict with {ob}", 1)
@@ -339,7 +338,8 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
 
 def main() -> None:
     p = argparse.ArgumentParser(prog="build-task")
-    p.add_argument("task"); p.add_argument("--project", required=True); p.add_argument("--shadow", action="store_true"); p.add_argument("--dry-run", action="store_true")
+    p.add_argument("task"); p.add_argument("--project", required=True)
+    p.add_argument("--shadow", action="store_true"); p.add_argument("--dry-run", action="store_true")
     for fl in ("--repo-dir", "--doc", "--notes", "--user"):
         p.add_argument(fl, default=None)
     args = p.parse_args()
