@@ -918,6 +918,7 @@ ASKS = re.compile(r"\b(?:founder|pushkar|stakeholder)\b[^.\n]{0,40}?(?<![/\w])(?
                   r"|^\s*Decisions:[^\n]*(?:\?|\b(?:should|whether|which)\b)", re.I | re.M)
 NEGATED = re.compile(r"\b(?:nothing|no|not|never|none)\b[^.\n]*$", re.I)
 ANSWER = re.compile(r"^\s*Answer \d{4}-\d\d-\d\d:", re.M)
+ANSWER_LINE = re.compile(r"(?:(?<=\n)|^|(?<=\. ))[ \t]*Answer \d{4}-\d\d-\d\d:[^\n]*")
 # text that only mentions a phrase never gates: backticks, double and single quotes (not an apostrophe: founder's), the rest of a
 # sentence after "reads/says/labelled/titled:", and a Done when clause (up to the next label). T-108: a card quoting
 # 'needs stakeholder: ...' was filed Blocked by its own quote.
@@ -932,6 +933,7 @@ def unready_reason(text):
     if not text or text == "Added with `tracker add`.":
         return "no acceptance criteria"
     scan = QUOTED.sub(lambda m: " " * len(m.group(0)), text)
+    scan = ANSWER_LINE.sub(lambda m: " " * len(m.group(0)), scan)  # T-119: an Answer settles a gate, it is never one
     gates = sorted(list(GATE.finditer(scan)) + [m for m in ASKS.finditer(scan) if not NEGATED.search(scan[:m.start()].rpartition("\n")[2])], key=lambda m: m.end())
     if gates and not ANSWER.search(text, gates[-1].end()):
         return f"waits on a decision ({gates[-1].group(0)!r})"

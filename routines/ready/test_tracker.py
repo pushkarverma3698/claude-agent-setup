@@ -1273,6 +1273,26 @@ class TaskContext(Sandbox):
         for i in range(len(ready) + 1, len(ready) + len(gated) + 1):
             self.assertTrue(any(l.startswith(f"NOT READY T-{i} | waits on a decision") for l in out), (i, out))
 
+    def test_62c_gate_phrase_inside_answer_line_does_not_gate(self):
+        """T-119: the Answer line that settles a decision must not re-gate its own card."""
+        ready = ["Problem: x. Answer 2026-12-21: stays a founder decision.",
+                 "Problem: x.\nAnswer 2026-12-09: this stays a founder decision",
+                 "Problem: the founder decides the fee.\nAnswer 2026-12-09: flat 2%\nNote: done",
+                 "Problem: x.\nAnswer 2026-12-17: the founder answers by tapping decision cards\nDone when: it works"]
+        gated = ["Problem: the founder decides the fee.",
+                 "Problem: x. Answer: stays a founder decision.",
+                 "Problem: x.\nMy Answer 2026-12-09: needs the founder's ok",
+                 "Answer 2026-12-09: flat 2%\nProblem: later the founder decides the fee."]
+        self.put([row(f"T-{i}", **{"Acceptance criteria": t}) for i, t in enumerate(ready + gated, 1)], header=self.AC)
+        out = self.tracker("next").stdout.splitlines()
+        for i in range(1, len(ready) + 1):
+            self.assertIn(f"NEW T-{i} | ", " ".join(l for l in out if l.startswith(f"NEW T-{i} ")) or "", (i, out))
+            self.assertFalse(any(l.startswith(f"NOT READY T-{i} ") for l in out), (i, out))
+        for i in range(len(ready) + 1, len(ready) + len(gated) + 1):
+            self.assertTrue(any(l.startswith(f"NOT READY T-{i} | waits on a decision") for l in out), (i, out))
+        r = self.tracker("claim", f"T-{len(ready) + 1}")
+        self.assertEqual(r.returncode, 2)
+
     def test_63_claim_prints_the_card_after_the_claimed_line_and_show_reprints_it(self):
         self.put([row("T-100", status="Done"), row("T-101", **{"Acceptance criteria": "returns 200\nwrites an audit row", "Tables": "users",
                                                                 "Depends on": "T-100"})], header=self.AC)
