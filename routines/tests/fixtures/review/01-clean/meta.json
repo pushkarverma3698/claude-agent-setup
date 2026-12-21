@@ -1,0 +1,7 @@
+{
+  "name": "clean",
+  "expected_verdict": "pass",
+  "built_by": "gemini-helium-high",
+  "risk": "normal",
+  "description": "Clean change meeting every criterion with real tests."
+}

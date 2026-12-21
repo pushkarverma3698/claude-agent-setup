@@ -1,0 +1,7 @@
+{
+  "lines": [
+    {"id": "D1", "status": "met", "evidence": "src/does_not_exist.py:12"},
+    {"id": "D2", "status": "met", "evidence": "greet.py:2"}
+  ],
+  "findings": []
+}

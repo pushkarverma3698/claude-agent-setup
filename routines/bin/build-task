@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""build-task — build, gate, check, review, push, PR and hand over one task (T-219).
+  build-task T-n --project P [--shadow] [--dry-run] [--repo-dir DIR] [--doc FILE] [--notes FILE]
+Steps: doc -> claim -> brief -> build -> gate -> review -> commit -> push -> pr -> handover.
+State: <git dir of worktree>/build-task.json. Last stdout line: {task, status, step, pr, sha, rounds, model, reason}.
+Exit codes: 0 ok, 1 failed/stopped, 2 usage, 3/4/6 claim passthrough, 5 back to planner, 6 limit/auth/timeout.
+Env: AGENT_RUN_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, REVIEW_PR_BIN, RUNS_BIN, TRACKER_BIN, GH_BIN, PR_WATCH_BIN.
+"""
+import argparse, json, os, re, signal, socket, subprocess, sys, tempfile, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve()
+STEPS = ("doc", "claim", "brief", "build", "gate", "review", "commit", "push", "pr", "handover")
+LOCKS = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Pipfile.lock",
+         "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock", "uv.lock", "bun.lockb", "bun.lock"}
+TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
+TEST_NAME_RE = re.compile(r"^(?:test[_-].*|.*_test\.[^.]+|.*\.(?:test|spec)\.[jt]sx?|.*_spec\.rb|.*Test\.java)$")
+TEST_FUNC_RE = re.compile(r"^\s*(?:(?:async\s+)?def\s+test_\w+\s*\(|(?:it|test)\s*\(|func\s+Test\w+\s*\(|test_\w+\s*\(\))", re.M)
+ASSERT_RE = re.compile(r"\b(?:assert|assert[A-Z]\w*|expect)\b|\b(?:ok|bad)\s+\"")
+TEST_SKIP_RE = re.compile(r"@pytest\.mark\.(?:skip|xfail)|@unittest\.skip|pytest\.(?:skip|xfail)\s*\(|\b(?:it|test|describe)\.(?:skip|only)\s*\(|\bx(?:it|test|describe)\s*\(|\.skipTest\s*\(|t\.Skip\s*\(")
+SUPPRESS_RE = re.compile(r"eslint-disable|@ts-ignore")
+SECRET_RES = tuple(re.compile(p) for p in (
+    r"ghp_[A-Za-z0-9_]{10,}", r"github_pat_[A-Za-z0-9_]{10,}", r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{10,}",
+    r"\bAKIA[0-9A-Z]{16}\b", r"\bAIza[0-9A-Za-z_-]{20,}", r"\bxox[A-Za-z0-9-]{10,}", r"-{5}BEGIN (?:[A-Z ]* )?PRIVATE KEY-{5}",
+))
+CLAIMED_RE = re.compile(r"^CLAIMED\s+\S+\s+branch\s+(\S+)\s+claim\s+([0-9a-fA-F]{7,40})\s+worktree=(\S+)")
+ENV_SECRET_RE = re.compile(r"(?:^GH_TOKEN$|^GITHUB_TOKEN$|_TOKEN$|_KEY$|_SECRET$)", re.I)
+
+def find_bin(env_key: str, name: str) -> list[str]:
+    val = os.environ.get(env_key)
+    p = Path(val) if val else (HERE.parent / name if (HERE.parent / name).is_file() else None)
+    return ([sys.executable, str(p)] if p.is_file() and not os.access(p, os.X_OK) else [str(p)]) if p else [name]
+
+def find_lib(rel: str) -> Path:
+    cands = ([Path(os.environ["AGENT_LIB_DIR"]) / rel] if os.environ.get("AGENT_LIB_DIR") else []) + [
+        *([] if len(HERE.parents) < 3 else [HERE.parents[2] / "lib" / rel]),
+        *([] if len(HERE.parents) < 2 else [HERE.parents[1] / "lib" / "claude-routines" / rel]),
+        Path("/usr/local/lib/claude-routines") / rel]
+    for p in cands:
+        if p.is_file():
+            return p
+    raise SystemExit(f"build-task: cannot find lib/{rel}")
+
+def run_cmd(cmd: list[str], cwd=None, env=None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True, errors="replace")
+
+def git(cwd: Path, *args: str, env=None) -> subprocess.CompletedProcess:
+    return run_cmd(["git", "-C", str(cwd), *args], env=env)
+
+def git_dir_of(wt: Path) -> Path:
+    p = Path(git(wt, "rev-parse", "--git-dir").stdout.strip())
+    return p if p.is_absolute() else (wt / p).resolve()
+
+def step_done(st: dict, name: str) -> bool:
+    return st.get("step") in STEPS and STEPS.index(st["step"]) >= STEPS.index(name)
+
+def save_state(sp: Path | None, st: dict) -> None:
+    if sp is not None:
+        tmp = sp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, indent=2), encoding="utf-8")
+        os.replace(tmp, sp)
+
+def finish(task: str, status: str, step: str, st: dict, reason: str = "", code: int = 0) -> None:
+    shas = st.get("shas") or {}
+    sha = shas.get("pushed") or shas.get("committed") or shas.get("reviewed")
+    print(json.dumps({"task": task, "status": status, "step": step, "pr": st.get("pr"), "sha": sha,
+                      "rounds": int(st.get("round") or 0), "model": st.get("model"), "reason": reason}, ensure_ascii=False))
+    sys.exit(code)
+
+def must(r: subprocess.CompletedProcess, task: str, step: str, st: dict, label: str, code: int = 1) -> subprocess.CompletedProcess:
+    if r.returncode != 0:
+        finish(task, "fail", step, st, f"{label}: {(r.stderr or r.stdout).strip()}", code)
+    return r
+
+def agent_tag(harness: str, model: str) -> str:
+    m = (model or "unknown").strip()
+    m = m[9:] if m.startswith("gemini-4-") else (m[7:] if m.startswith("gemini-") else m)
+    return f"{harness or 'agent'}/{m}@{os.environ.get('TRACKER_ENV') or socket.gethostname().split('.')[0]}"
+
+def warn_call(label: str, cmd: list[str]) -> None:
+    try:
+        r = run_cmd(cmd)
+        if r.returncode != 0:
+            print(f"build-task: warn: {label} failed: {(r.stderr or r.stdout).strip()[:200]}", file=sys.stderr)
+    except OSError as e:
+        print(f"build-task: warn: {label} error: {e}", file=sys.stderr)
+
+def record_run(shadow: bool, project: str, task: str, step: str, *, harness: str, model: str, rnd: int,
+               risk: str, size: str, verdict: str, seconds: float, tokens=None, effort=None, sha=None) -> None:
+    if shadow:
+        return
+    cmd = find_bin("RUNS_BIN", "runs") + [
+        "add", "--step", step, "--project", project, "--task", task, "--harness", harness, "--model", model,
+        "--round", str(max(1, min(99, rnd))), "--risk", risk, "--size", size, "--verdict", verdict, "--seconds", f"{max(0.0, seconds):.2f}",
+    ] + (["--effort", str(effort)] if effort else []) + (["--sha", sha] if sha else [])
+    if tokens:
+        cmd += ["--tokens-in", str(int(tokens.get("in") or 0)), "--tokens-out", str(int(tokens.get("out") or 0)), "--tokens-cached", str(int(tokens.get("cached") or 0))]
+    warn_call(f"runs add {step}", cmd)
+
+def is_test_file(rel: str) -> bool:
+    p = Path(rel)
+    return bool(set(p.parts[:-1]) & TEST_DIRS or TEST_NAME_RE.match(p.name))
+
+def parse_doc_paths(files_list: list[str]) -> list[str]:
+    return [s for e in (files_list or []) for s in [re.sub(r"\s*\(new\)\s*$", "", e, flags=re.I).strip().split(":", 1)[0].strip()] if s]
+
+def temp_snapshot(wt: Path) -> tuple[dict, str, str]:
+    tf = tempfile.NamedTemporaryFile(prefix="bt-idx-", delete=False)
+    tf.close()
+    os.unlink(tf.name)
+    env = {**os.environ, "GIT_INDEX_FILE": tf.name}
+    git(wt, "add", "-A", env=env)
+    tree, head = git(wt, "write-tree", env=env).stdout.strip(), git(wt, "rev-parse", "HEAD").stdout.strip()
+    c_env = {**env, "GIT_AUTHOR_NAME": "snap", "GIT_AUTHOR_EMAIL": "snap@example.invalid", "GIT_COMMITTER_NAME": "snap", "GIT_COMMITTER_EMAIL": "snap@example.invalid"}
+    return env, tree, git(wt, "commit-tree", tree, "-p", head, "-m", "review snapshot", env=c_env).stdout.strip()
+
+def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict) -> tuple[str | None, str]:
+    ns = [l for l in git(wt, "diff", "--cached", "--name-status", base_ref, env=idx_env).stdout.splitlines() if l.strip()]
+    if not ns:
+        return "no_change", "no change at all"
+    cur_file = ""
+    for ln in git(wt, "diff", "--cached", base_ref, env=idx_env).stdout.splitlines():
+        if ln.startswith("+++ b/"):
+            cur_file = ln[6:]
+        elif ln.startswith("+") and not ln.startswith("+++"):
+            if any(rx.search(ln[1:]) for rx in SECRET_RES):
+                return "secret", f"secret-looking string in {cur_file}"
+            if SUPPRESS_RE.search(ln[1:]) or (is_test_file(cur_file) and TEST_SKIP_RE.search(ln[1:])):
+                return "weakened_test", f"new skip or suppression in {cur_file}"
+    outside = []
+    for ln in ns:
+        st, path = ln.split("\t")[0], ln.split("\t")[-1]
+        if st.startswith("D") and is_test_file(path):
+            return "deleted_test", f"deleted test file: {path}"
+        if st.startswith("M") and is_test_file(path):
+            br = git(wt, "show", f"{base_ref}:{path}")
+            if br.returncode == 0 and (wt / path).is_file():
+                btxt, ntxt = br.stdout, (wt / path).read_text(encoding="utf-8", errors="replace")
+                if len(TEST_FUNC_RE.findall(ntxt)) < len(TEST_FUNC_RE.findall(btxt)) or len(ASSERT_RE.findall(ntxt)) < len(ASSERT_RE.findall(btxt)):
+                    return "weakened_test", f"fewer tests or assertions in {path}"
+        if not (path in allowed_files or any(a.endswith("/") and path.startswith(a) for a in allowed_files) or is_test_file(path) or Path(path).name in LOCKS):
+            outside.append(path)
+    total = sum(int(c[0]) + int(c[1]) for l in git(wt, "diff", "--cached", "--numstat", base_ref, env=idx_env).stdout.splitlines()
+                for c in [l.split("\t")] if len(c) >= 2 and c[0].isdigit() and c[1].isdigit())
+    if total > 800:
+        return "diff_too_large", f"{total} changed lines exceeds 800"
+    return ("outside_files", f"changes outside doc Files: {', '.join(outside)}") if outside else (None, "")
+
+def run_gates(wt: Path, gates: list[str], log_path: Path) -> tuple[bool, list[tuple[str, int]], float]:
+    clean_env = {**{k: v for k, v in os.environ.items() if not ENV_SECRET_RE.search(k)}, "PYTHONDONTWRITEBYTECODE": "1"}
+    timeout, t0, results, all_ok = float(os.environ.get("BUILD_TASK_GATE_TIMEOUT") or 1800), time.monotonic(), [], True
+    with open(log_path, "w", encoding="utf-8") as lf:
+        for cmd in gates:
+            lf.write(f"$ {cmd}\n"); lf.flush()
+            proc = subprocess.Popen(cmd, shell=True, cwd=str(wt), env=clean_env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                rc = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                rc = 124; lf.write(f"\n[TIMEOUT after {timeout}s]\n")
+            finally:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(proc.pid, sig); proc.wait(timeout=2); break
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        pass
+            results.append((cmd, rc))
+            if rc != 0:
+                all_ok = False; break
+    return all_ok, results, round(time.monotonic() - t0, 3)
+
+def call_model_for(risk: str, size: str, paths: list[str], after=None) -> tuple[int, dict, str]:
+    cmd = find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "build", "--risk", risk, "--size", size] + (["--paths", *paths] if paths else []) + (["--after", after] if after else [])
+    r = run_cmd(cmd)
+    return (0, json.loads(r.stdout), "") if r.returncode == 0 else (r.returncode, {}, (r.stderr or r.stdout).strip())
+
+def build_pr_body(task: str, doc_json: dict, doc_ref: str, rev: dict, gate_res: list, diff_stat: str) -> str:
+    live, fm = rev.get("live_checks") or [], doc_json.get("front_matter") or {}
+    head = f"Part of {task}\nLeft: {'; '.join(live)}" if live else f"Closes {task}"
+    crits = [f"- [{'x' if l['status'] == 'met' else ' '}] {l['id']} ({l['status']}): {l['evidence']}" for l in rev.get("lines") or []] or ["- [x] Criteria verified"]
+    glines = [f"- `{c}` (exit `{rc}`)" for c, rc in (gate_res or [])] + [f"- `review-pr` by `{rev.get('model')}` at `{(rev.get('sha') or '')[:7]}` (`{rev.get('verdict')}`)"]
+    nv = [f"- {x}" for x in live] if live else ["- None — all criteria verified locally."]
+    return "\n".join([
+        head, "", "## What changed", diff_stat.strip() or f"Implemented {task}.", "", "## Criteria", *crits, "",
+        "## Spec refs", f"- `{doc_ref}` (sha256: `{(doc_json.get('sha256') or '')[:12]}`)", "",
+        "## Risk", f"{fm.get('risk', 'normal')} (size: {fm.get('size', 'normal')})", "",
+        "## Checked first", f"- `task-doc check` passed at base `{(fm.get('base') or '')[:7]}`", "- Diff checks passed", "",
+        "## How it was verified", *glines, "", "## NOT VERIFIED", *nv, "", f"Verify after deploy: {'; '.join(live) if live else 'none'}",
+    ])
+
+def find_existing_state(repo_dir: Path | None, task: str, project: str):
+    if not repo_dir or not repo_dir.is_dir():
+        return None, None
+    for ln in git(repo_dir, "worktree", "list", "--porcelain").stdout.splitlines():
+        if ln.startswith("worktree "):
+            wp = Path(ln[9:].strip())
+            sp = git_dir_of(wp) / "build-task.json" if wp.is_dir() else None
+            if sp and sp.is_file():
+                try:
+                    st = json.loads(sp.read_text(encoding="utf-8"))
+                    if st.get("task") == task and st.get("project") == project:
+                        return st, sp
+                except ValueError:
+                    pass
+    return None, None
+
+def run_review(wt: Path, base_ref: str, doc_path: Path, built_by: str, risk: str, gate_log: Path, clean_tree: bool, cand_sha: str) -> tuple[int, dict]:
+    cmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by, "--risk", risk] + (["--gate-log", str(gate_log)] if gate_log.is_file() else [])
+    if clean_tree:
+        r = run_cmd(cmd + ["--dir", str(wt)])
+    else:
+        with tempfile.TemporaryDirectory(prefix="bt-rev-") as td:
+            snap_wt = Path(td) / "wt"
+            git(wt, "worktree", "add", "--detach", str(snap_wt), cand_sha)
+            try:
+                r = run_cmd(cmd + ["--dir", str(snap_wt)])
+            finally:
+                git(wt, "worktree", "remove", "--force", str(snap_wt))
+    lines = [l for l in r.stdout.splitlines() if l.strip()]
+    return r.returncode, (json.loads(lines[-1]) if lines else {"verdict": "unusable", "lines": [], "findings": [], "live_checks": [], "error": r.stderr.strip()[-200:]})
+
+def stop_without_review(task: str, state: dict, state_path, rev: dict) -> None:
+    """No verdict came back (limit, sign-in, bad answer). The build is not at fault: keep it, and the next run only reviews."""
+    why = rev["status"] if rev.get("status") in ("limit", "auth") else "error"
+    save_state(state_path, state)
+    finish(task, why, "review", state, f"reviewer gave no verdict ({why}): {rev.get('error') or ''}" + (f" reset_at={rev['reset_at']}" if rev.get("reset_at") else ""), 6)
+
+def planner_marker(project: str, task: str) -> Path:
+    """Exists while a task waits for its planner. build-dispatch skips the task until its card is newer than this file."""
+    d = os.environ.get("BUILD_TASK_STATE_DIR") or str(Path.home() / ".local" / "state" / "build-task")
+    return Path(d) / "planner" / f"{project}.{task}"
+
+def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path: Path, st: dict, sp) -> None:
+    note = f"back to the planner: {reason}, log {log_path}"
+    if not shadow:
+        mk = planner_marker(project, task); mk.parent.mkdir(parents=True, exist_ok=True)
+        warn_call("tracker note", find_bin("TRACKER_BIN", "tracker") + ["note", task, note, "--project", project])
+        warn_call("tracker release", find_bin("TRACKER_BIN", "tracker") + ["release", task, "--project", project])
+        mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
+    st["step"] = "doc"
+    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None})  # a revised doc starts over
+    finish(task, "planner", "doc", st, note, 5)
+
+def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: Path) -> tuple[Path, str]:
+    doc_ref = args.doc or st.get("doc_path") or ""
+    if doc_ref and Path(doc_ref).is_file():
+        return Path(doc_ref), doc_ref
+    lr = must(run_cmd(find_bin("TRACKER_BIN", "tracker") + ["list", "--json", "--project", project]), task, "doc", st, "doc incomplete: tracker list failed")
+    doc_ref = (next((r for r in json.loads(lr.stdout) if r.get("task") == task), None) or {}).get("doc", "").strip()
+    if not doc_ref:
+        finish(task, "fail", "doc", st, "doc incomplete: missing Doc in tracker", 1)
+    t_repo = "/".join((proj_meta.get("tracker") or "").split("/")[:2])
+    fr = must(run_cmd(find_bin("GH_BIN", "gh") + ["api", "-H", "Accept: application/vnd.github.raw", f"repos/{t_repo}/contents/{doc_ref}"]), task, "doc", st, f"doc incomplete: fetch {doc_ref} failed")
+    dp = tmp_dir / "doc.md"; dp.write_text(fr.stdout, encoding="utf-8")
+    return dp, doc_ref
+
+def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path, doc_path: Path, doc_json: dict,
+            doc_ref: str, base_ref: str, base_branch: str, code_repo: str, gates: list[str], eff_risk: str) -> None:
+    h1 = next((l[2:].strip() for l in doc_path.read_text(encoding="utf-8").splitlines() if l.startswith("# ")), task)
+    if not step_done(state, "commit"):
+        git(wt, "fetch", "-q", "origin", base_branch)
+        if git(wt, "status", "--porcelain").stdout.strip():
+            git(wt, "add", "-A"); must(git(wt, "commit", "-m", h1), task, "commit", state, "git commit failed")
+        ob = f"origin/{base_branch}"
+        has_ob = git(wt, "rev-parse", "--verify", ob).returncode == 0
+        if has_ob and git(wt, "merge-base", "--is-ancestor", ob, "HEAD").returncode != 0:
+            if git(wt, "merge", "--no-edit", ob).returncode != 0:
+                git(wt, "merge", "--abort"); finish(task, "fail", "commit", state, f"merge conflict with {ob}", 1)
+            g_ok, state["gate_results"], _ = run_gates(wt, gates, gd / "gate-post-merge.log")
+            if not g_ok:
+                finish(task, "fail", "commit", state, "gate failed after merge", 1)
+        c_sha, c_tree = git(wt, "rev-parse", "HEAD").stdout.strip(), git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
+        if c_tree != state["shas"].get("reviewed_tree"):
+            rev_rc, rev2 = run_review(wt, ob if has_ob else base_ref, doc_path, state["model"], eff_risk, gd / "gate-post-merge.log", True, c_sha)
+            if rev_rc != 2 and rev2.get("verdict") not in ("pass", "fail"):
+                stop_without_review(task, state, state_path, rev2)
+            if rev_rc != 0 or rev2.get("verdict") != "pass":
+                finish(task, "fail", "review", state, f"re-review after merge failed ({rev2.get('verdict')})", 1)
+            state["review_result"], state["shas"]["reviewed"], state["shas"]["reviewed_tree"] = rev2, c_sha, c_tree
+        state["shas"]["committed"], state["step"] = c_sha, "commit"; save_state(state_path, state)
+    if not step_done(state, "push"):
+        must(git(wt, "push", "origin", f"HEAD:{state['branch']}"), task, "push", state, "git push failed")
+        state["shas"]["pushed"], state["step"] = state["shas"]["committed"], "push"; save_state(state_path, state)
+    if not state.get("pr"):
+        gh = find_bin("GH_BIN", "gh")
+        chk_pr = run_cmd(gh + ["pr", "list", "-R", code_repo, "--head", state["branch"], "--state", "open", "--json", "number"])
+        existing = json.loads(chk_pr.stdout) if chk_pr.returncode == 0 and chk_pr.stdout.strip().startswith("[") else []
+        if existing:
+            state["pr"] = int(existing[0]["number"])
+        else:
+            body = build_pr_body(task, doc_json, doc_ref, state["review_result"], state.get("gate_results") or [], git(wt, "diff", "--stat", f"{base_ref}...HEAD").stdout)
+            pr_r = must(run_cmd(gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body]), task, "pr", state, "gh pr create failed")
+            pm = re.search(r"/pull/(\d+)", pr_r.stdout) or re.search(r"\b(\d+)\b", pr_r.stdout)
+            if not pm:
+                finish(task, "fail", "pr", state, f"cannot parse PR number: {pr_r.stdout.strip()}", 1)
+            state["pr"] = int(pm.group(1))
+        state["step"] = "pr"; save_state(state_path, state)
+    if not state.get("review_posted"):
+        p_tree = git(wt, "rev-parse", f"{state['shas']['pushed']}^{{tree}}").stdout.strip()
+        rcmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--dir", str(wt), "--pr", str(state["pr"]), "--repo", code_repo, "--post"]
+        if p_tree == state["shas"].get("reviewed_tree"):
+            rf = gd / "review-result.json"; rf.write_text(json.dumps(state["review_result"]), encoding="utf-8"); rcmd += ["--result", str(rf)]
+        else:
+            rcmd += ["--base", base_ref, "--doc", str(doc_path), "--built-by", state["model"], "--risk", eff_risk]
+        must(run_cmd(rcmd), task, "pr", state, "review-pr --post failed")
+        state["review_posted"] = True; save_state(state_path, state)
+    if not step_done(state, "handover"):
+        if eff_risk == "risky":
+            warn_call("tracker beat", find_bin("TRACKER_BIN", "tracker") + ["beat", task, "--project", project, "--status", "In review", "--pr", str(state["pr"]), "--next", "waits for the Opus review"])
+            reason = "waits for the Opus review"
+        else:
+            must(run_cmd(find_bin("PR_WATCH_BIN", "pr-watch") + ["add", str(state["pr"]), "-R", code_repo, "--then", "merge", "--task", task, "--project", project]), task, "handover", state, "pr-watch add failed")
+            reason = f"handed to pr-watch #{state['pr']}"
+        state["step"] = "handover"; save_state(state_path, state)
+    else:
+        reason = "already handed over"
+    finish(task, "pass", "handover", state, reason, 0)
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="build-task")
+    p.add_argument("task"); p.add_argument("--project", required=True)
+    p.add_argument("--shadow", action="store_true"); p.add_argument("--dry-run", action="store_true")
+    for fl in ("--repo-dir", "--doc", "--notes"):
+        p.add_argument(fl, default=None)
+    args = p.parse_args()
+    task, project = args.task, args.project
+    repo_dir = Path(args.repo_dir).resolve() if args.repo_dir else (Path(os.environ["REPO_DIR"]).resolve() if os.environ.get("REPO_DIR") else None)
+    state = {"task": task, "project": project, "step": "doc", "round": 0, "model": None, "harness": None, "effort": None, "session_id": None, "shas": {}, "pr": None}
+    state_path, proj_meta = None, {}
+    if not ((args.shadow or args.dry_run) and args.doc and repo_dir):
+        pr_r = run_cmd(find_bin("TRACKER_BIN", "tracker") + ["projects", "--json"])
+        proj_meta = next((x for x in json.loads(pr_r.stdout) if x.get("project") == project), {}) if pr_r.returncode == 0 else {}
+    if not repo_dir and proj_meta.get("code_repo"):
+        rn = proj_meta["code_repo"].split("/")[-1]
+        repo_dir = next((b for b in (Path.home() / "work" / rn, Path.home() / "Projects" / rn) if b.is_dir()), None)
+    if not args.shadow and not args.dry_run:
+        found_st, found_sp = find_existing_state(repo_dir, task, project)
+        if found_st:
+            state, state_path = found_st, found_sp
+
+    tmp_doc = tempfile.TemporaryDirectory(prefix="bt-doc-")
+    doc_path, doc_ref = load_doc(args, task, project, proj_meta, state, Path(tmp_doc.name))
+    check_repo = repo_dir or (Path(state["worktree"]) if state.get("worktree") else Path.cwd())
+    chk = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)])
+    if chk.returncode != 0:
+        gaps = " | ".join(l.strip() for l in (chk.stdout + "\n" + chk.stderr).splitlines() if l.strip())
+        print(f"build-task: doc incomplete: {gaps}", file=sys.stderr); finish(task, "fail", "doc", state, f"doc incomplete: {gaps}", 1)
+    doc_json = json.loads(must(run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["show", str(doc_path), "--json"]), task, "doc", state, "doc incomplete").stdout)
+    fm = doc_json["front_matter"]
+    risk, size, files, gates = fm.get("risk", "normal"), fm.get("size", "normal"), parse_doc_paths(doc_json.get("files") or []), doc_json.get("gate") or []
+    code_repo, base_branch = proj_meta.get("code_repo") or fm.get("repo") or "", proj_meta.get("base") or "main"
+    state.update({"doc_path": str(doc_path), "repo": code_repo, "base_branch": base_branch})
+    rc_mf, route, err_mf = call_model_for(risk, size, files)
+    if rc_mf != 0:
+        finish(task, "fail", "doc", state, f"model-for failed: {err_mf}", 2)
+    eff_risk = "risky" if (risk == "risky" or route.get("review") == "opus") else risk
+    state["risk_effective"] = eff_risk
+    if args.dry_run:
+        print(f"plan: task={task} model={route['harness']}/{route['model']} risk={eff_risk} size={size}\nfiles: {', '.join(files)}\ngate: {'; '.join(gates)}")
+        finish(task, "dry-run", "doc", {**state, "model": route["model"]}, "dry-run", 0)
+
+    shadow_tmp = None
+    if args.shadow:
+        shadow_tmp = tempfile.TemporaryDirectory(prefix="bt-shadow-")
+        wt, gd = Path(shadow_tmp.name) / "wt", Path(shadow_tmp.name)
+        ref = f"origin/{base_branch}" if git(check_repo, "rev-parse", "--verify", f"origin/{base_branch}").returncode == 0 else fm["base"]
+        must(git(check_repo, "worktree", "add", "--detach", str(wt), ref), task, "claim", state, "shadow worktree failed")
+        state["worktree"], state["shas"]["base"] = str(wt), git(wt, "rev-parse", "HEAD").stdout.strip()
+    elif not step_done(state, "claim"):
+        cr = run_cmd(find_bin("TRACKER_BIN", "tracker") + ["claim", task, "--project", project])
+        if cr.returncode != 0:
+            msg = (cr.stderr or cr.stdout).strip()
+            if msg:
+                print(msg, file=sys.stderr)
+            finish(task, "fail", "claim", state, msg or f"claim exit {cr.returncode}", cr.returncode)
+        m = next((CLAIMED_RE.match(l.strip()) for l in cr.stdout.splitlines() if CLAIMED_RE.match(l.strip())), None)
+        if not m:
+            finish(task, "fail", "claim", state, f"cannot parse CLAIMED line: {cr.stdout.strip()}", 1)
+        wt = Path(m.group(3)).resolve(); gd = git_dir_of(wt); state_path = gd / "build-task.json"
+        state.update({"step": "claim", "branch": m.group(1), "worktree": str(wt)})
+        planner_marker(project, task).unlink(missing_ok=True)
+        # the diff starts where this branch left the base, not at the doc's older base: other people's merges are not this build
+        mb = git(wt, "merge-base", "HEAD", f"origin/{base_branch}").stdout.strip()
+        state["shas"].update({"claim": m.group(2), "base": mb or fm["base"]}); save_state(state_path, state)
+    else:
+        wt = Path(state["worktree"]).resolve(); gd = git_dir_of(wt)
+
+    try:
+        brief_path = gd / "build-brief.md"
+        if not step_done(state, "brief"):
+            facts = next(("\n".join((wt / f).read_text(encoding="utf-8", errors="replace").splitlines()[:60]) for f in ("AGENTS.md", "CLAUDE.md") if (wt / f).is_file()), "")
+            parts = [find_lib("builder-rules.md").read_text(encoding="utf-8"), "## Task Doc\n" + doc_path.read_text(encoding="utf-8")] + (["## Repo Facts\n" + facts] if facts else []) + (["## Notes\n" + Path(args.notes).read_text(encoding="utf-8")] if args.notes else [])
+            brief_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8"); state["step"] = "brief"; save_state(state_path, state)
+        base_ref, gate_log = state["shas"].get("base") or fm["base"], gd / "gate.log"
+        if not step_done(state, "review"):
+            cur = route if not (state.get("model") and state["model"] != route["model"]) else {"harness": state["harness"], "model": state["model"], "effort": state.get("effort"), "next": route.get("next")}
+            if os.environ.get("MODEL_FOR_HARNESS", cur["harness"]) != cur["harness"] and not state.get("review_waiting"):
+                cur = route  # the model it stopped on cannot run here
+            if cur.get("step") == "doc":
+                back_to_planner(args.shadow, task, project, "routing returned step doc", gate_log, state, state_path)
+            # tries and feedback outlive a restart; the session does not (the next run may be another account)
+            out_retried, feedback, state["session_id"], out_resets = False, state.get("feedback"), None, []
+            while True:
+                h, mn, eff = cur["harness"], cur["model"], cur.get("effort")
+                state.update({"harness": h, "model": mn, "effort": eff}); save_state(state_path, state)
+                only_review = state.pop("review_waiting", False)
+                rb = brief_path if feedback is None else gd / f"feedback-{state['round'] + 1}.md"
+                if feedback is not None:
+                    # without a session the next agent has not seen the task: give it the whole brief again
+                    rb.write_text(feedback if state.get("session_id") else brief_path.read_text(encoding="utf-8") + "\n## The work already in this directory failed\n" + feedback, encoding="utf-8")
+                acmd = find_bin("AGENT_RUN_BIN", "agent-run") + ["--role", "builder", "--harness", h, "--model", mn, "--dir", str(wt), "--brief", str(rb), "--timeout", os.environ.get("BUILD_TASK_AGENT_TIMEOUT") or "2400"] + (["--effort", str(eff)] if eff else []) + (["--resume", str(state["session_id"])] if feedback is not None and state.get("session_id") else [])
+                ar = None if only_review else run_cmd(acmd)
+                ares = {"status": "ok"} if only_review else json.loads([l for l in ar.stdout.splitlines() if l.strip()][-1]) if ar.stdout.strip() else {"status": "error", "error": ar.stderr.strip()}
+                if ares.get("status") in ("limit", "auth"):
+                    out_resets += [ares["reset_at"]] if ares.get("reset_at") else []
+                    rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
+                    if rc_n == 0 and nxt.get("step") != "doc":  # out of quota is not a failed try: the next model carries on from what is in the directory
+                        print(f"build-task: {mn} is out ({ares['status']}), {nxt['model']} carries on", file=sys.stderr)
+                        cur, state["session_id"] = nxt, None
+                        continue
+                    ares["reset_at"] = min(out_resets) if out_resets else None
+                if ares.get("status") in ("limit", "auth") or (ares.get("status") == "error" and not ares.get("session_id")):
+                    reason = ares["status"] + (f": {ares.get('error')}" if ares["status"] == "error" else "") + (f" reset_at={ares['reset_at']}" if ares.get("reset_at") else "")
+                    print(f"build-task: {reason}", file=sys.stderr)
+                    save_state(state_path, {**state, "model": state.get("worked")}); finish(task, ares["status"], "build", state, reason, 6)
+                state["lead"], state["worked"] = state.get("lead") or mn, mn
+                if not only_review:
+                    state["round"], state["session_id"], state["step"] = int(state.get("round") or 0) + 1, ares.get("session_id") or state.get("session_id"), "build"
+                    save_state(state_path, state)
+                    record_run(args.shadow, project, task, "build", harness=h, model=mn, rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if ares.get("status") == "ok" else "fail", seconds=float(ares.get("seconds") or 0), tokens=ares.get("tokens"), effort=eff)
+                gate_log = gd / f"gate-round-{state['round']}.log"
+                g_ok, state["gate_results"], g_sec = run_gates(wt, gates, gate_log)
+                record_run(args.shadow, project, task, "gate", harness="local", model="gate", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if g_ok else "fail", seconds=g_sec)
+                if not g_ok:
+                    fail_msg = "Gate failed. Last 80 lines:\n```\n" + "\n".join(gate_log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]) + "\n```\nFix the failure."
+                else:
+                    idx_env, tree_sha, cand_sha = temp_snapshot(wt)
+                    try:
+                        cname, creason = check_diff(wt, base_ref, files, idx_env)
+                    finally:
+                        Path(idx_env["GIT_INDEX_FILE"]).unlink(missing_ok=True)
+                    if cname and cname != "no_change":
+                        if cname == "outside_files" and not out_retried:
+                            out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert files outside doc Files."
+                            continue
+                        print(f"build-task: stopped ({cname}: {creason})", file=sys.stderr); back_to_planner(args.shadow, task, project, f"{cname}: {creason}", gate_log, state, state_path)
+                    if cname == "no_change":
+                        fail_msg = "You stopped without changing any file. Do the whole task now; a message without a tool call ends your run."
+                    else:
+                        state["step"] = "gate"; save_state(state_path, state)
+                        rev_rc, rev = run_review(wt, base_ref, doc_path, mn, eff_risk, gate_log, not git(wt, "status", "--porcelain").stdout.strip(), cand_sha)
+                        rv_v = rev.get("verdict") or "unusable"
+                        if rev_rc == 2:
+                            back_to_planner(args.shadow, task, project, f"cannot be reviewed: {rev.get('error') or 'usage error'}", gate_log, state, state_path)
+                        record_run(args.shadow, project, task, "review", harness=rev.get("harness") or "agy", model=rev.get("model") or "reviewer", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if rv_v == "pass" else "fail", seconds=float(rev.get("seconds") or 0), tokens=rev.get("tokens"), sha=rev.get("sha") or cand_sha)
+                        if rev_rc == 0 and rv_v == "pass":
+                            state["review_result"], state["step"] = rev, "review"
+                            state["shas"].update({"reviewed": rev.get("sha") or cand_sha, "reviewed_tree": tree_sha}); save_state(state_path, state); break
+                        if rv_v != "fail":
+                            state["review_waiting"] = True
+                            stop_without_review(task, state, state_path, rev)
+                        fail_msg = f"Review {rv_v}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
+                # two tries for the first model, one for each after it; what failed goes along to the next model
+                feedback = state["feedback"] = fail_msg
+                state["tries"] = int(state.get("tries") or 0) + 1
+                if mn == state["lead"] and state["tries"] < 2:
+                    continue
+                if cur.get("next") in (None, "doc"):
+                    back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}", gate_log, state, state_path)
+                rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
+                if rc_n != 0 or nxt.get("step") == "doc":
+                    back_to_planner(args.shadow, task, project, f"no model after {mn}", gate_log, state, state_path)
+                cur, state["session_id"], state["tries"] = nxt, None, 0
+        if args.shadow:
+            idx_env, _, _ = temp_snapshot(wt)
+            try:
+                print(git(wt, "diff", "--cached", "--stat", base_ref, env=idx_env).stdout.strip())
+            finally:
+                Path(idx_env["GIT_INDEX_FILE"]).unlink(missing_ok=True)
+            v = state["review_result"]["verdict"]; print(f"verdict: {v}"); finish(task, v, "review", state, "shadow", 0 if v == "pass" else 1)
+        if not state.get("recorded"):  # the tracker gets the outcome once; every round is in the runs ledger
+            rv, tr = state["review_result"], find_bin("TRACKER_BIN", "tracker")
+            warn_call("tracker built", tr + ["built", task, "--project", project, "--agent", agent_tag(state["harness"], state["model"]), "--round", str(state["round"])])
+            warn_call("tracker reviewed", tr + ["reviewed", task, "--project", project, "--agent", agent_tag(rv.get("harness") or "agy", rv.get("model") or "reviewer"), "--verdict", "pass", "--sha", state["shas"]["reviewed"]])
+            state["recorded"] = True; save_state(state_path, state)
+        ship_pr(task, project, wt, gd, state, state_path, doc_path, doc_json, doc_ref, base_ref, base_branch, code_repo, gates, eff_risk)
+    finally:
+        if shadow_tmp is not None:
+            git(check_repo, "worktree", "remove", "--force", str(wt)); shadow_tmp.cleanup()
+        tmp_doc.cleanup()
+
+if __name__ == "__main__":
+    main()

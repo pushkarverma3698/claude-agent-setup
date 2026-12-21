@@ -4,7 +4,7 @@
 Picks the harness, model, effort and next fallback for one workflow step from lib/routing.json.
 Prints one JSON line {harness, model, effort, next} (plus any step extra fields, e.g. review).
 Exits 2 with one plain stderr line on unknown input or broken routing.json; never returns a default.
-Env (override/tests): MODEL_FOR_ROUTING, AGENT_LIB_DIR.
+Env (override/tests): MODEL_FOR_ROUTING, AGENT_LIB_DIR. MODEL_FOR_HARNESS=claude: only models of that tool (Gemini is out).
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
 import argparse
@@ -228,10 +228,16 @@ def main() -> None:
         if idx >= len(resolved):
             die(f"no fallback after {args.after!r} for step {args.step!r}")
 
-    chosen_spec, _ = resolved[idx]
-    next_val = resolved[idx + 1][1] if idx + 1 < len(resolved) else None
+    rest = resolved[idx:]
+    only = os.environ.get("MODEL_FOR_HARNESS")
+    if only:
+        rest = [(spec, label) for spec, label in rest if spec["harness"] == only]
+        if not rest:
+            die(f"no {only} model for step {args.step!r} risk={effective_risk} size={args.size}")
+    chosen_spec, label = rest[0]
+    next_val = rest[1][1] if len(rest) > 1 else None
     out = {
-        "step": args.step,
+        "step": label if label in steps else args.step,  # "doc": the chain is used up, back to the planner
         "harness": chosen_spec["harness"],
         "model": chosen_spec["model"],
         "effort": chosen_spec["effort"],

@@ -1,0 +1,7 @@
+diff --git a/greet.py b/greet.py
+--- a/greet.py
++++ b/greet.py
+@@ -1,2 +1,2 @@
+ def greet(name):
+-    return f"hi {name}"
++    return f"hello {name}"
