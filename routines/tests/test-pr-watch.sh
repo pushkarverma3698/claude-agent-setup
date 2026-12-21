@@ -120,7 +120,23 @@ rm -f "$FAKE/tracker" "$FAKE/notify"; echo 2 >"$FAKE/requeue-rc"
 reds 31 T-301
 [ "$(st 31)" = noted ] && [ "$(lines notify)" = 1 ] && grep -q '^note ' "$FAKE/tracker" && [ -z "$(jq -r '.requeued_sha // ""' "$T/state/acme_app-31.json")" ] \
   && ok "requeue refused (exit 2): note and ping only, state noted" || bad "refused requeue: $(cat "$FAKE/tracker") $(cat "$T/out")"
-rm -f "$FAKE/requeue-rc"
+# the refusal is usually the builder's claim still inside its lease: retried after PR_WATCH_HANDBACK_RETRY while the head stays red
+[ "$(jq -r '.handback_at // 0' "$T/state/acme_app-31.json")" -gt 0 ] && ok "refused requeue: retry time recorded" || bad "no handback_at after a refused requeue"
+rm -f "$FAKE/requeue-rc"; tick
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 1 ] && ok "retry not due: no second requeue yet" || bad "retried before due: $(cat "$FAKE/tracker")"
+PR_WATCH_NOW=$(( $(date +%s) + 4000 )) bash "$PW" tick >"$T/out" 2>&1
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 2 ] && [ "$(jq -r .requeued_sha "$T/state/acme_app-31.json")" = $SHA ] \
+  && [ "$(jq -r '.handback_at // "none"' "$T/state/acme_app-31.json")" = none ] && [ "$(lines notify)" = 1 ] \
+  && ok "retry due and the lease is over: requeued once, requeued_sha set, no second ping" || bad "retry: $(cat "$FAKE/tracker") $(cat "$T/out")"
+PR_WATCH_NOW=$(( $(date +%s) + 9000 )) bash "$PW" tick >"$T/out" 2>&1
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 2 ] && ok "after a successful retry: no further requeue" || bad "requeued again after retry"
+# a refused requeue whose PR then goes green drops the retry
+rm -f "$FAKE/tracker" "$FAKE/notify"; echo 2 >"$FAKE/requeue-rc"
+reds 34 T-304
+rm -f "$FAKE/requeue-rc"; setpr 34 OPEN $SHA "$green"
+PR_WATCH_NOW=$(( $(date +%s) + 4000 )) bash "$PW" tick >"$T/out" 2>&1
+[ "$(grep -c '^requeue ' "$FAKE/tracker")" = 1 ] && [ "$(jq -r '.handback_at // "none"' "$T/state/acme_app-34.json")" = none ] \
+  && ok "no longer red: the retry is dropped, no requeue" || bad "green after refusal: $(cat "$FAKE/tracker") $(cat "$T/out")"
 
 # billing outage: no requeue; one block with the shared cause
 rm -f "$FAKE/tracker" "$FAKE/notify"

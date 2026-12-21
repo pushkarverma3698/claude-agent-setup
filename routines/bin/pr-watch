@@ -4,7 +4,7 @@
 # pr-watch list | rm <n> -R <owner/repo> | tick   (tick: every 5 min, pr-watch.timer, T-112)
 # 2026-12-09: 31 of 52 founder re-prompts came right after a session ended `Verdict: NO` while CI, staging or the deploy was
 # still pending. A session now hands the wait to this timer and ends `Verdict: YES (handed to pr-watch #<n>)`.
-# Each tick, per entry (state in $PR_WATCH_DIR, one JSON per PR: repo n then sha added_at reruns rerun_at ns_period state task project requeued_sha):
+# Each tick, per entry (state in $PR_WATCH_DIR, one JSON per PR: repo n then sha added_at reruns rerun_at ns_period state task project requeued_sha handback_at):
 #   checks pending                 nothing
 #   all green                      pr-automerge <n> -R <repo> --sha <head>: the ONLY merge path (never gh pr merge from here)
 #   never-started CANCELLED (CI_HOURS repo, completedAt - startedAt >= 86000 s)
@@ -13,7 +13,8 @@
 #   red, first time                `gh run rerun --failed` for each live failed/CANCELLED run, reruns=1
 #   red again after the rerun      note the tracker row (when the entry has --task/--project), one Telegram, state=noted. With --task/--project
 #                                  also (T-239) `tracker requeue` the row with `Fix red check <name> on <sha7>: <first failing line>` once per
-#                                  head sha (requeued_sha), so the next dispatch resumes its branch; a refused requeue (exit 2) leaves the note.
+#                                  head sha (requeued_sha), so the next dispatch resumes its branch; a refused requeue (exit 2, usually the builder's claim
+#                                  still in its lease) leaves the note and is retried every PR_WATCH_HANDBACK_RETRY s (handback_at) while the head stays red.
 #                                  A red whose run says the job was not started for failed payments or a spending limit is an outage:
 #                                  no requeue, `tracker block --needs founder --class money --cause <repo>-ci-billing` once, no Telegram.
 #   head sha moved                 the new commit gets a fresh look: reruns and ns_period reset, state back to pending
@@ -22,7 +23,7 @@
 #                                  Merged and closed PRs are marked and pruned after 24 h.
 # The state lives on the VPS. Run anywhere else, the command forwards over ssh to the claude-agent user there.
 # PR_WATCH_DIR, PR_WATCH_AUTOMERGE, PR_WATCH_RERUN_GRACE (s, default 180: how long a rerun may still show the old red),
-# PR_WATCH_TTL (s, default 172800), PR_WATCH_CONF_DIR (default /etc/claude-routines), PR_WATCH_NOW (epoch) are overrides
+# PR_WATCH_TTL (s, default 172800), PR_WATCH_HANDBACK_RETRY (s, default 3600), PR_WATCH_CONF_DIR (default /etc/claude-routines), PR_WATCH_NOW (epoch) are overrides
 # for the tests. Written by setup-claude-routines; edit it in the repo.
 set -uo pipefail
 if [ -z "${PR_WATCH_DIR:-}" ] && [ "$(id -un)" != claude-agent ]; then
@@ -36,6 +37,7 @@ S=${PR_WATCH_DIR:-/home/claude-agent/.cache/pr-watch}
 AM=${PR_WATCH_AUTOMERGE:-pr-automerge}
 GRACE=${PR_WATCH_RERUN_GRACE:-180}
 TTL=${PR_WATCH_TTL:-172800}
+HANDBACK_RETRY=${PR_WATCH_HANDBACK_RETRY:-3600}
 CONF_DIR=${PR_WATCH_CONF_DIR:-/etc/claude-routines}
 mkdir -p "$S"
 say() { echo "pr-watch: $*"; }
@@ -252,9 +254,11 @@ hand_back() { # hand_back <f> <repo> <n> <head> <task> <project> <rollup> <has_h
   fi
   line=$(first_failing_line "$text")
   if tracker requeue --project "$project" "$task" --note "Fix red check ${names:-checks} on ${head:0:7}: $line" >/dev/null 2>&1; then
-    handoff=requeued; setf "$f" '.requeued_sha = $h' --arg h "$head"
+    handoff=requeued; setf "$f" '.requeued_sha = $h | del(.handback_at)' --arg h "$head"
   else
-    say "$repo#$n: tracker requeue refused or failed; note only" >&2
+    # most often the builder's claim is still inside its lease (build-task keeps it after hand-over): try again in an hour
+    setf "$f" '.handback_at = $t' --argjson t "$(( $(now) + HANDBACK_RETRY ))"
+    say "$repo#$n: tracker requeue refused or failed; note only, retry after ${HANDBACK_RETRY}s" >&2
   fi
 }
 
@@ -287,8 +291,20 @@ tick_one() {
     CLOSED) setf "$f" '.state = "closed" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: closed without merging"; return ;;
   esac
   if [ "$head" != "$sha" ]; then   # a new commit: the old verdict on the old head no longer counts
-    setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .ns_period = "" | .state = "pending"' --arg h "$head"
+    setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .ns_period = "" | .state = "pending" | del(.handback_at)' --arg h "$head"
     say "$repo#$n: head moved to ${head:0:7}; watching the new commit"; st=pending; reruns=0; rerun_at=0; ns_period=""
+  fi
+  if [ "$st" = noted ] && [ -n "$task" ] && [ -n "$project" ] && [ "$(jq -r '.handback_at // 0' "$f")" -gt 0 ]; then
+    # a refused hand-back (T-239) is retried while the same head stays red, until it succeeds or the watch expires
+    [ "$now_" -ge "$(jq -r '.handback_at' "$f")" ] || { say "$repo#$n: noted, hand-back retry not due"; return; }
+    rollup=$(jq -c '.statusCheckRollup // []' <<<"$pr")
+    if [ "$(checks_state "$rollup" "$has_hours")" = red ]; then
+      local handoff=""; hand_back "$f" "$repo" "$n" "$head" "$task" "$project" "$rollup" "$has_hours"
+      say "$repo#$n: hand-back retry: ${handoff:-refused again}"
+    else
+      setf "$f" 'del(.handback_at)'; say "$repo#$n: no longer red; hand-back retry dropped"
+    fi
+    return
   fi
   [ "$st" = pending ] || { say "$repo#$n: $st, nothing to do"; return; }
   rollup=$(jq -c '.statusCheckRollup // []' <<<"$pr"); cs=$(checks_state "$rollup" "$has_hours")
