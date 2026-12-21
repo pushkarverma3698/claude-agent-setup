@@ -577,8 +577,8 @@ class BuildTaskTest(unittest.TestCase):
         self.assertNotEqual(p3.returncode, 0)
         self.assertIn("deleted_test", self.parse_last_json(p3)["reason"])
 
-        # 4. File outside doc Files -> goes back to builder ONCE, then stops
-        out_code = self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\n'
+        # 4. A risky file outside doc Files -> goes back to builder ONCE, then stops (T-254: other files are allowed)
+        out_code = self.GOOD_BUILD_CODE + '\n(d / "auth_stray.py").write_text("x = 1\\n")\n'
         self.doc_path.write_text(make_doc(self.base_sha), encoding="utf-8")
         self.worktrees_reset()
         self.agent_log.unlink(missing_ok=True)
@@ -757,9 +757,15 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual(len(b), 2)
         self.assertGreater(b[1]["brief_len"], b[0]["brief_len"])
 
+    def test_a_plain_file_outside_doc_files_is_allowed(self):
+        # T-254 outcome mode: Files is where to start, not a fence; only risky paths outside it stop the build
+        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\n'))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len([c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]), 1)
+
     def test_back_to_the_planner_leaves_a_marker_and_a_new_claim_clears_it(self):
         mk = self.t / "bt-state" / "planner" / "demo.T-42"
-        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\n'))
+        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE + '\n(d / "auth_stray.py").write_text("x = 1\\n")\n'))
         self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
         self.assertIn("outside_files", mk.read_text())
         self.worktrees_reset()
