@@ -328,6 +328,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         else:
             must(run_cmd(find_bin("PR_WATCH_BIN", "pr-watch") + ["add", str(state["pr"]), "-R", code_repo, "--then", "merge", "--task", task, "--project", project]), task, "handover", state, "pr-watch add failed")
             reason = f"handed to pr-watch #{state['pr']}"
+            warn_call("tracker beat", find_bin("TRACKER_BIN", "tracker") + ["beat", task, "--project", project, "--status", "In review", "--pr", str(state["pr"]), "--next", reason])
         state["step"] = "handover"; save_state(state_path, state)
     else:
         reason = "already handed over"
