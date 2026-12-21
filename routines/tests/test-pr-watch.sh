@@ -18,7 +18,7 @@ cat >"$T/bin/gh" <<'EOS'
 case "$1 $2" in
   "pr view") f="$FAKE/pr-$3.json"; [ -f "$f" ] || exit 1
     if [[ "$*" == *--jq* ]]; then jq -r .headRefOid "$f"; else cat "$f"; fi ;;
-  "run view") f="$FAKE/runlog-$3"; [ -f "$f" ] || exit 1; cat "$f" ;;
+  "run view") f="$FAKE/runnotes-$3"; [[ "$*" != *--log-failed* ]] || f="$FAKE/runlog-$3"; [ -f "$f" ] || exit 1; cat "$f" ;;
   "run rerun") [ ! -f "$FAKE/rerun-fail" ] || exit 1; echo "$3 $*" >>"$FAKE/reruns" ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
 esac
@@ -33,9 +33,7 @@ cat >"$T/bin/tracker" <<'EOS'
 #!/bin/bash
 echo "$*" >>"$FAKE/tracker"
 [ "${1:-}" = requeue ] && [ -f "$FAKE/requeue-rc" ] && exit "$(cat "$FAKE/requeue-rc")"
-# block-held: block exits 5 (row still held) until a requeue has cleared the holder; block-rc: block always exits that code
-[ "${1:-}" = requeue ] && rm -f "$FAKE/block-held"
-[ "${1:-}" = block ] && [ -f "$FAKE/block-held" ] && exit 5
+# block-rc: block always exits that code. The real tracker's refusals are in test_tracker_requeue.py
 [ "${1:-}" = block ] && [ -f "$FAKE/block-rc" ] && exit "$(cat "$FAKE/block-rc")"
 exit 0
 EOS
@@ -142,30 +140,33 @@ PR_WATCH_NOW=$(( $(date +%s) + 4000 )) bash "$PW" tick >"$T/out" 2>&1
 [ "$(grep -c '^requeue ' "$FAKE/tracker")" = 1 ] && [ "$(jq -r '.handback_at // "none"' "$T/state/acme_app-34.json")" = none ] \
   && ok "no longer red: the retry is dropped, no requeue" || bad "green after refusal: $(cat "$FAKE/tracker") $(cat "$T/out")"
 
-# billing outage: no requeue; one block with the shared cause
+# a failing test that prints the billing words in its log is a normal red
 rm -f "$FAKE/tracker" "$FAKE/notify"
-printf '%s\n' "The job was not started because recent account payments have failed or your spending limit needs to be increased." >"$FAKE/runlog-77"
+echo "FAILED tests/test_pay.py::test_cap - spending limit exceeded, the job was not started because payments failed" >"$FAKE/runlog-77"
+echo "X test: Process completed with exit code 1." >"$FAKE/runnotes-77"
+reds 37 T-307
+[ "$(grep -c '^requeue .*Fix red check' "$FAKE/tracker")" = 1 ] && ! grep -q '^block ' "$FAKE/tracker" && ok "billing words in a test log: handed back, not an outage" || bad "log words: $(cat "$FAKE/tracker")"
+
+# billing outage: the row is freed (requeue), then one block with the shared cause
+rm -f "$FAKE/tracker" "$FAKE/notify" "$FAKE/runlog-77"
+echo "X The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings" >"$FAKE/runnotes-77"
 reds 32 T-302
 [ "$(grep -c '^block ' "$FAKE/tracker")" = 1 ] && grep '^block ' "$FAKE/tracker" | grep -q -- "--needs founder" \
   && grep '^block ' "$FAKE/tracker" | grep -q -- "--class money" && grep '^block ' "$FAKE/tracker" | grep -q -- "--cause app-ci-billing" \
-  && ! grep -q '^requeue ' "$FAKE/tracker" && ok "billing red: one block --needs founder --class money --cause app-ci-billing, no requeue" || bad "billing: $(cat "$FAKE/tracker")"
+  && ! grep -q 'Fix red check' "$FAKE/tracker" && [ "$(lines notify)" = 0 ] && ok "billing red: one block --needs founder --class money --cause app-ci-billing, no hand-back" || bad "billing: $(cat "$FAKE/tracker")"
 tick; tick; [ "$(grep -c '^block ' "$FAKE/tracker")" = 1 ] && ok "billing red: blocked once" || bad "blocked twice"
-# a held row: block refused, the lease is over, so requeue clears the holder and the block follows
-rm -f "$FAKE/tracker" "$FAKE/notify"; touch "$FAKE/block-held"
-reds 35 T-305
-[ "$(grep -c '^block ' "$FAKE/tracker")" = 2 ] && [ "$(grep -c '^requeue ' "$FAKE/tracker")" = 1 ] && [ "$(jq -r .requeued_sha "$T/state/acme_app-35.json")" = $SHA ] \
-  && ok "billing red on a held row: requeue frees it, then one block" || bad "held billing: $(cat "$FAKE/tracker")"
-# still inside the lease: block and requeue both refused, so no requeued_sha; retried after HANDBACK_RETRY, then it lands
-rm -f "$FAKE/tracker" "$FAKE/notify"; echo 5 >"$FAKE/block-rc"; echo 2 >"$FAKE/requeue-rc"
+# a held or closed row: the requeue is refused, so no block at all; retried after HANDBACK_RETRY, then it lands
+rm -f "$FAKE/tracker" "$FAKE/notify"; echo 2 >"$FAKE/requeue-rc"
 reds 36 T-306
-[ "$(jq -r '.requeued_sha // "none"' "$T/state/acme_app-36.json")" = none ] && [ "$(jq -r '.handback_at // 0' "$T/state/acme_app-36.json")" -gt 0 ] \
-  && ok "billing block refused inside the lease: no requeued_sha, retry set" || bad "refused block: $(cat "$T/state/acme_app-36.json")"
-rm -f "$FAKE/block-rc" "$FAKE/requeue-rc"
+! grep -q '^block ' "$FAKE/tracker" && grep -q '^note ' "$FAKE/tracker" && [ "$(jq -r '.requeued_sha // "none"' "$T/state/acme_app-36.json")" = none ] && [ "$(jq -r '.handback_at // 0' "$T/state/acme_app-36.json")" -gt 0 ] \
+  && ok "billing red on a row requeue refuses: note only, no block, retry set" || bad "refused block: $(cat "$FAKE/tracker") $(cat "$T/state/acme_app-36.json")"
+rm -f "$FAKE/requeue-rc"
 PR_WATCH_NOW=$(( $(date +%s) + 4000 )) bash "$PW" tick >"$T/out" 2>&1
-[ "$(jq -r .requeued_sha "$T/state/acme_app-36.json")" = $SHA ] && [ "$(grep -c '^block ' "$FAKE/tracker")" = 2 ] \
+[ "$(jq -r .requeued_sha "$T/state/acme_app-36.json")" = $SHA ] && [ "$(grep -c '^block ' "$FAKE/tracker")" = 1 ] \
   && ok "billing block retried once due: lands" || bad "block retry: $(cat "$FAKE/tracker") $(cat "$T/out")"
 # a repo name the old slug broke on: digits first, '_.' runs
-grep -q -- '--cause app-ci-billing' <<<"$(sed -n 1p "$FAKE/tracker")" && ok "cause slug unchanged for a plain repo" || bad "slug: $(sed -n 1p "$FAKE/tracker")"
+grep -q -- '--cause app-ci-billing' <<<"$(grep '^block ' "$FAKE/tracker")" && ok "cause slug unchanged for a plain repo" || bad "slug: $(cat "$FAKE/tracker")"
+rm -f "$FAKE/runnotes-77"
 printf '%s\n' "FAILED tests/test_x.py::test_y" >"$FAKE/runlog-77"
 
 # no --task: today's ping, tracker untouched
