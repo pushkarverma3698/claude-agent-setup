@@ -3,7 +3,7 @@ import os, re, subprocess, sys
 
 from .policy import slug
 
-MAX_LINES = 300          # biggest file / range a session may print in one go
+MAX_LINES = 800          # biggest range a session may print in one go; a whole-file Read up to 2x (T-131: 300 refused 144 ordinary reads a week)
 MAX_TOOL_CHARS = 5000    # biggest connector (mcp__) payload the model may write
 READ_HELP = ("Find the spot with `grep -n PATTERN FILE`, then print only that range with "
              f"`sed -n 'A,Bp' FILE` (at most {MAX_LINES} lines), or Read with offset/limit. "

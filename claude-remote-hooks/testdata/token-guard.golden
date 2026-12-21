@@ -5,7 +5,7 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: `cat` in a loop / xargs / -exec prints every file into context. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stderr": "BLOCKED by token-guard: `cat` in a loop / xargs / -exec prints every file into context. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"for f in src/*.ts; do cat $f; done\"}}",
  "stdout": ""
 }
@@ -16,7 +16,7 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: `cat` in a loop / xargs / -exec prints every file into context. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stderr": "BLOCKED by token-guard: `cat` in a loop / xargs / -exec prints every file into context. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"find . -name \\\"*.ts\\\" | xargs cat\"}}",
  "stdout": ""
 }
@@ -27,7 +27,7 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: `cat` in a loop / xargs / -exec prints every file into context. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stderr": "BLOCKED by token-guard: `cat` in a loop / xargs / -exec prints every file into context. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"find . -name \\\"*.ts\\\" -exec cat {} \\\\;\"}}",
  "stdout": ""
 }
@@ -38,7 +38,7 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: `cat src/*.ts` dumps every matching file. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stderr": "BLOCKED by token-guard: `cat src/*.ts` dumps every matching file. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"cat src/*.ts\"}}",
  "stdout": ""
 }
@@ -49,7 +49,7 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: `cat` would print 1000 lines. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stderr": "BLOCKED by token-guard: `cat` would print 1000 lines. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"cat big.txt\"}}",
  "stdout": ""
 }
@@ -60,7 +60,7 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: sed range 1,900 is over 300 lines. Narrow it. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stderr": "BLOCKED by token-guard: sed range 1,900 is over 800 lines. Narrow it. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"sed -n '1,900p' big.txt\"}}",
  "stdout": ""
 }
@@ -71,7 +71,7 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: head/tail of 2000 lines is over 300. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stderr": "BLOCKED by token-guard: head/tail of 2000 lines is over 800. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"head -n 2000 big.txt\"}}",
  "stdout": ""
 }
@@ -117,6 +117,28 @@
  "rc": 0,
  "stderr": "",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"sed -n '10,80p' big.txt\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"sed -n '1,700p' big.txt\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"tail -n 600 big.txt\"}}",
  "stdout": ""
 }
 {
@@ -269,7 +291,18 @@
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: <T>/big.txt has 1000 lines; reading it whole costs ~12K tokens on every later call. Pass offset/limit. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stderr": "BLOCKED by token-guard: <T>/huge.txt has 2000 lines; reading it whole costs ~24K tokens on every later call. Pass offset/limit. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"<T>\",\"tool_input\":{\"file_path\":\"<T>/huge.txt\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"<T>\",\"tool_input\":{\"file_path\":\"<T>/big.txt\"}}",
  "stdout": ""
 }
@@ -5036,8 +5069,8 @@
   "TOKEN_GUARD_POLICY": "<W>/run/none.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: Read limit 601 is too big. Use limit <= 600. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
- "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"<W>/direct\",\"tool_input\":{\"file_path\":\"<W>/direct/big.txt\",\"limit\":601}}",
+ "stderr": "BLOCKED by token-guard: Read limit 1601 is too big. Use limit <= 1600. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"<W>/direct\",\"tool_input\":{\"file_path\":\"<W>/direct/big.txt\",\"limit\":1601}}",
  "stdout": ""
 }
 {
@@ -5048,7 +5081,7 @@
  },
  "rc": 0,
  "stderr": "",
- "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"<W>/direct\",\"tool_input\":{\"file_path\":\"<W>/direct/big.txt\",\"limit\":600}}",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"<W>/direct\",\"tool_input\":{\"file_path\":\"<W>/direct/big.txt\",\"limit\":1600}}",
  "stdout": ""
 }
 {
@@ -5097,8 +5130,8 @@
   "TOKEN_GUARD_POLICY": "<W>/run/none.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: head/tail of 400 lines is over 300. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
- "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<W>/direct\",\"tool_input\":{\"command\":\"tail -n 400 big.txt\"}}",
+ "stderr": "BLOCKED by token-guard: head/tail of 900 lines is over 800. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<W>/direct\",\"tool_input\":{\"command\":\"tail -n 900 big.txt\"}}",
  "stdout": ""
 }
 {
@@ -5108,7 +5141,7 @@
   "TOKEN_GUARD_POLICY": "<W>/run/none.json"
  },
  "rc": 2,
- "stderr": "BLOCKED by token-guard: `cat` in a loop / xargs / -exec prints every file into context. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 300 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
+ "stderr": "BLOCKED by token-guard: `cat` in a loop / xargs / -exec prints every file into context. Find the spot with `grep -n PATTERN FILE`, then print only that range with `sed -n 'A,Bp' FILE` (at most 800 lines), or Read with offset/limit. Whole-repo questions: `graphify update <repo>` then `graphify query \"<q>\" --budget 1500`, or hand the reading to a subagent and keep only its findings.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<W>/direct\",\"tool_input\":{\"command\":\"while read f; do cat $f; done < list\"}}",
  "stdout": ""
 }
