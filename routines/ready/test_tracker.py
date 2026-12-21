@@ -898,6 +898,17 @@ class Dependencies(Sandbox):
         self.other([row("T-4", status="Done")])
         self.assertIn("LEFTOVER T-2", self.tracker("next", who="B").stdout)
 
+    def test_26c_a_merged_dep_waiting_on_its_prod_check_is_met(self):
+        # 2026-12-21 (T-246): oplify-admin T-15..T-21 sat NOT READY behind T-14, merged and Waiting on a staging check
+        # that needs the founder's deploy secrets; merged code is enough to build on
+        vn = "verify after deploy: from 2026-12-21: open an org page"
+        self.other([row("T-9", status="Waiting", PR="#4", **{"Next step": vn})])
+        self.put([row("T-14", status="Waiting", PR="#41", **{"Next step": vn}), row("T-15", **{"Depends on": "T-14, other:T-9"}),
+                  row("T-16", status="Waiting", **{"Next step": "until 2026-12-28"}), row("T-17", **{"Depends on": "T-16"})])
+        out = self.tracker("next").stdout.splitlines()
+        self.assertTrue([l for l in out if l.startswith("NEW T-15")], out)
+        self.assertIn("NOT READY T-17 | deps not done: T-16", out)  # Waiting without a verify step still holds
+
     def test_27_local_and_other_project_deps_mix(self):
         self.other([row("T-9", status="Done")])
         self.put([row("T-1"), row("T-5", **{"Depends on": "T-1, other:T-9"})])
