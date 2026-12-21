@@ -617,6 +617,19 @@ class BuildDispatchTests(unittest.TestCase):
         rows[1]["updated"] = "2026-12-20T23:00:00Z"; write()
         self.assertIn("would start alpha (T-2)", self.run_build("--dry-run", now="2026-12-20T23:10:00Z", env_extra=extra))
 
+    def test_in_review_leftover_with_pr_is_skipped_but_a_requeued_one_resumes(self):
+        old = {"task": "T-1", "priority": "P0", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": "docs/T-1.md", "status": "In review", "pr": "77"}
+        new = {"task": "T-2", "priority": "P1", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": "docs/T-2.md"}
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        def write(lo):
+            (self.t / "next" / "alpha.json").write_text(json.dumps({"next": {"kind": "LEFTOVER", "task": "T-1"}, "new": [new], "leftover": [lo]}))
+        write(old)
+        out = self.run_build("--dry-run", now="2026-12-20T10:10:00Z")
+        self.assertIn("alpha: T-1 in review on PR #77; pr-watch owns it", out)
+        self.assertIn("would start alpha (T-2)", out)
+        write(dict(old, status="Building"))
+        self.assertIn("would start alpha (T-1)", self.run_build("--dry-run", now="2026-12-20T10:10:00Z"))
+
     def test_unreadable_switch_starts_nothing(self):
         self.add_lane("alpha", runner="build-task", task="T-42")
         sw = self.t / "bin" / "broken-switch"

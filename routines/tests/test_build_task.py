@@ -399,6 +399,11 @@ class BuildTaskTest(unittest.TestCase):
         built_calls = [c for c in tcalls if c and c[0] == "built"]
         rev_calls = [c for c in tcalls if c and c[0] == "reviewed"]
         self.assertTrue(built_calls, f"missing tracker built: {tcalls}")
+        beats = [c for c in tcalls if c and c[0] == "beat"]
+        self.assertTrue(beats, f"missing tracker beat on hand-over: {tcalls}")
+        self.assertEqual(beats[-1][beats[-1].index("--status") + 1], "In review")
+        self.assertEqual(beats[-1][beats[-1].index("--pr") + 1], "10")
+        self.assertEqual(beats[-1][beats[-1].index("--next") + 1], "handed to pr-watch #10")
         self.assertIn("agy/helium-high@", built_calls[0][built_calls[0].index("--agent") + 1])
         self.assertTrue(rev_calls, f"missing tracker reviewed: {tcalls}")
         self.assertIn("agy/neon-high@", rev_calls[0][rev_calls[0].index("--agent") + 1])
@@ -515,7 +520,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertIn("AssertionError", neon_calls[0]["brief_tail"], "the next model must be told what failed")
         self.assertGreater(neon_calls[0]["brief_len"], helium_calls[0]["brief_len"], "and get the whole task")
         writes = [c[0] for c in self.read_jsonl(self.tracker_log) if c[0] in ("built", "reviewed", "note", "beat")]
-        self.assertEqual(writes, ["built", "reviewed"], "the tracker gets the outcome once, not every round")
+        self.assertEqual(writes, ["built", "reviewed", "beat"], "the tracker gets the outcome once, not every round")
 
     def test_all_models_exhausted_goes_back_to_planner(self):
         bad_code = textwrap.dedent("""\

@@ -627,6 +627,8 @@ def first_buildable(td, nxt, lane, repo, stopped, now, dry, rows):
         elif not str(r.get("doc") or r.get("Doc") or "").strip():
             print(f"{lane}: {task} needs a doc")
             record_blocked(lane, repo, "blocked:no-doc", f"{task} needs a doc", now, dry, rows)
+        elif kind == "LEFTOVER" and str(r.get("status") or "") == "In review" and str(r.get("pr") or "").strip():
+            print(f"{lane}: {task} in review on PR #{str(r.get('pr')).strip()}; pr-watch owns it")
         elif waits_for_planner(lane, r):
             print(f"{lane}: {task} waits for its planner")
         else:
