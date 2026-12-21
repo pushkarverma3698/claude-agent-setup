@@ -24,8 +24,13 @@ def out(name, default):
 if a[:2] == ["pr", "ready"]:
     sys.exit(0)
 if a[0] == "api":
-    path = next(x for x in a[1:] if not x.startswith("-")).split("?")[0]
+    path = next(x for x in a[1:] if not x.startswith("-") and not x.startswith("Accept")).split("?")[0]
     parts = path.split("/")
+    if "/contents/" in path:  # the tracker repo's files, raw
+        p = F + "/tracker-repo/" + path.split("/contents/", 1)[1]
+        if not os.path.exists(p):
+            print("Not Found", file=sys.stderr); sys.exit(1)
+        sys.stdout.write(open(p).read()); sys.exit(0)
     if path.endswith("/pulls"): out("pulls.json", [])
     elif parts[-1] == "status": out("status-%s.json" % parts[-2], {"state": "pending", "statuses": []})
     elif parts[-1] == "check-runs": out("checks.json", {"check_runs": []})
@@ -135,6 +140,10 @@ class PrIntakeTests(unittest.TestCase):
 
     def row(self, task, agent="claude/sonnet-5-5@vps", doc="docs/T-doc.md"):
         (self.fake / f"show-{task}.json").write_text(json.dumps({"task": task, "columns": [["Agent", agent], ["Doc", doc]]}))
+        if doc:  # the row's Doc is a path in TRACKER_REPO
+            d = self.fake / "tracker-repo" / doc
+            d.parent.mkdir(parents=True, exist_ok=True)
+            d.write_text(f"---\ntask: {task}\n---\n# {task}\n")
 
     def tick(self):
         return subprocess.run([sys.executable, str(PR_INTAKE)], env=self.env, capture_output=True, text=True)
@@ -263,6 +272,22 @@ class PrIntakeTests(unittest.TestCase):
         (self.fake / "files-7.json").write_text(json.dumps([{"filename": "src/auth/login.py"}]))
         self.tick()
         self.assertIn("--risk risky", self.calls("review-pr")[0])
+
+    def test_real_conf_shape_clone_from_repo_and_doc_from_tracker(self):
+        """Live confs carry REPO=<name> (clone at ~/work/<name>), not REPO_DIR, and the row's Doc lives in TRACKER_REPO."""
+        home = self.t / "home"
+        (home / "work").mkdir(parents=True)
+        sh("git", "clone", "-q", str(self.origin), str(home / "work" / "code"))
+        (self.conf / "proj.conf").write_text("TRACKER_REPO=acme/tracker\nCODE_REPO=acme/code\nWORK_BASE=main\nREPO=code\n")
+        self.env["HOME"] = str(home)
+        sha = self.push("feat/t241-x", 7)
+        self.set_prs(self.pr(7, "feat/t241-x", sha))
+        self.row("T-241", doc="docs/agent-setup/T-241.md")
+        r = self.tick()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(self.calls("review-pr")), 1, r.stdout + "\n".join(self.calls()))
+        self.assertIn("gh api -H Accept: application/vnd.github.raw repos/acme/tracker/contents/docs/agent-setup/T-241.md", self.calls("gh api"))
+        self.assertEqual(self.calls("tracker note"), [])
 
     def test_pr_intake_has_no_merge_call(self):
         src = PR_INTAKE.read_text()

@@ -50,7 +50,7 @@ def gh_json(*args):
 
 
 def read_conf(path):
-    keys = ("TRACKER_REPO", "CODE_REPO", "PAUSED", "WORK_BASE", "BRANCH_FMT", "REPO_DIR")
+    keys = ("TRACKER_REPO", "CODE_REPO", "PAUSED", "WORK_BASE", "BRANCH_FMT", "REPO_DIR", "REPO")
     p = run(["bash", "-c", 'source "$1" >/dev/null 2>&1; for k in ' + " ".join(keys) + '; do printf "%s=%s\\n" "$k" "${!k:-}"; done', "_", str(path)])
     return dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
 
@@ -96,10 +96,6 @@ class State:
 
     def save(self):
         self.path.write_text(json.dumps(self.d))
-
-
-def pr_state_ok(pulls_status):
-    return pulls_status
 
 
 def checks_ok(repo, sha):
@@ -193,9 +189,10 @@ def review_one(conf_name, c, pr, st):
     files = [f.get("filename") for f in (gh_json(f"repos/{repo}/pulls/{n}/files?per_page=100") or []) if f.get("filename")]
     agent = [x.strip() for x in (cols.get("Agent") or "").split(",") if x.strip()]
     built_by = agent[-1] if agent else (f"{harness}/{model}" if harness != "external" else "external")
-    repo_dir = c.get("REPO_DIR") or ""
+    # the conf's REPO is the clone's name under ~/work (as build-dispatch reads it); REPO_DIR overrides
+    repo_dir = c.get("REPO_DIR") or (str(Path.home() / "work" / c["REPO"]) if c.get("REPO") else "")
     if not repo_dir or not Path(repo_dir).is_dir():
-        say(f"{key}: no REPO_DIR checkout, skipped")
+        say(f"{key}: no checkout at {repo_dir or '(no REPO in conf)'}, skipped")
         return
     fetch = run(["git", "-C", repo_dir, "fetch", "-q", "origin", f"+refs/pull/{n}/head:refs/pr-intake/{n}", f"+refs/heads/{base}:refs/remotes/origin/{base}"])
     if fetch.returncode != 0 or run(["git", "-C", repo_dir, "rev-parse", f"refs/pr-intake/{n}"]).stdout.strip() != sha:
@@ -207,10 +204,16 @@ def review_one(conf_name, c, pr, st):
             say(f"{key}: git worktree add failed")
             return
         try:
-            doc_rel = cols.get("Doc") or ""
-            doc = (wt / doc_rel) if doc_rel and not doc_rel.startswith(("http", "/")) and ".." not in doc_rel else None
+            # the row's Doc is a path in TRACKER_REPO, fetched as build-task's load_doc does
+            doc_rel = (cols.get("Doc") or "").strip()
+            doc = None
+            if doc_rel and not doc_rel.startswith(("http", "/")) and ".." not in doc_rel:
+                fr = run(find_bin("GH_BIN", "gh") + ["api", "-H", "Accept: application/vnd.github.raw", f"repos/{c['TRACKER_REPO']}/contents/{doc_rel}"])
+                if fr.returncode == 0 and fr.stdout.strip():
+                    doc = Path(td) / "doc.md"
+                    doc.write_text(fr.stdout, encoding="utf-8")
             if not doc or not doc.is_file():
-                note_once(rec, "nodoc", project, task, f"pr-intake: PR {repo}#{n} has no task doc in the row's Doc column at {sha[:7]}; not reviewed.")
+                note_once(rec, "nodoc", project, task, f"pr-intake: PR {repo}#{n} not reviewed at {sha[:7]}: the row's Doc ({doc_rel or 'empty'}) is not readable in {c['TRACKER_REPO']}.")
                 return
             dj = run(find_bin("TASK_DOC_BIN", "task-doc") + ["show", str(doc), "--json"])
             try:
