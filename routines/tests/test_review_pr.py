@@ -684,6 +684,17 @@ class ReviewPrTest(unittest.TestCase):
                             "--pr", "17", "--repo", "acme/demo", "--project", "demo", agent_run=agent, gh=self.make_fake_gh(head_sha))
         self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"agy"}, p.stdout + p.stderr)
 
+    def test_a_large_diff_shows_code_first_and_names_the_rest(self):
+        import importlib.machinery, importlib.util
+        ld = importlib.machinery.SourceFileLoader("review_pr_mod", str(Path(__file__).resolve().parent.parent / "bin" / "review-pr"))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m)
+        part = lambda n, size: f"diff --git a/{n} b/{n}\n+" + "x" * size + "\n"
+        diff = part("tests/testdata/a.golden", 300) + part("tests/test_a.py", 300) + part("src/a.py", 300)
+        self.assertEqual(m.fit_diff(diff, 5000, "b h"), (diff, ""))
+        shown, rest = m.fit_diff(diff, 700, "b h")
+        self.assertTrue(shown.startswith("diff --git a/src/a.py")); self.assertIn("tests/test_a.py", shown)
+        self.assertIn("git diff b h -- <file>", rest); self.assertIn("- tests/testdata/a.golden", rest); self.assertNotIn("src/a.py", rest)
+
     def test_one_command_needs_its_flags(self):
         p = self.run_review("--pr", "17", "--repo", "acme/demo", "--post")
         self.assertEqual(p.returncode, 2)

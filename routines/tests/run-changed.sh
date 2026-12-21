@@ -22,7 +22,7 @@ while read -r c; do
   is_test "$c" && [ -z "${want[$c]:-}" ] || continue
   case "$c" in *.py) want[$c]="python3 $c" ;; *) want[$c]="bash $c" ;; esac
 done <<<"$changed"
-# These need what the build sandbox refuses (chown, tar openat2) or a host without our tools (gh-push-canary on PATH).
+# These need what the build sandbox refuses (a setgid chmod, tar's openat2) or a host without our tools (gh-push-canary on PATH).
 ci_only=" routines/ready/test_decision_bridge.py routines/tests/test-vps-scripts.sh routines/tests/test-routine-gates.sh "
 fail=0
 while read -r c; do
