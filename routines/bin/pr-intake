@@ -14,7 +14,8 @@ A PR built outside build-task gets one ledger row (`runs add --step build`), har
 heads, branches with no tracker row. This script never merges: pr-automerge stays the only merge path.
 A lane whose conf RUNNER is not build-task is a client lane: model-for and review-pr run with MODEL_FOR_HARNESS=claude, so client code
 never goes to Google (founder rule, T-230), as build-dispatch does. A PR with several Co-Authored-By models (and no Agent column)
-is reviewed by a model every one of those builders allows.
+is reviewed by a model every one of those builders allows; when no model suits them all (a reviewer's fix commit on a claude-only lane),
+the first builder alone decides. The lane's runner is `routine-switch runner <name>` (env ROUTINE_SWITCH_BIN), as in build-dispatch.
 Env (tests): PR_INTAKE_CONF_DIR, PR_INTAKE_STATE_DIR, GH_BIN, REVIEW_PR_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, TRACKER_BIN, RUNS_BIN, PR_WATCH_BIN.
 Written by setup-claude-routines; edit it in the repo.
 """
@@ -97,6 +98,15 @@ def trailer_builders(commits):
     return out
 
 
+def runner_of(name, conf):
+    """The lane's runner as build-dispatch reads it: `routine-switch runner <name>` (stored state, else the conf's RUNNER), claude on error."""
+    r = run(find_bin("ROUTINE_SWITCH_BIN", "routine-switch") + ["runner", name])
+    v = r.stdout.strip()
+    if r.returncode == 0 and v in ("claude", "build-task"):
+        return v
+    return conf.get("RUNNER") if conf.get("RUNNER") in ("claude", "build-task") else "claude"
+
+
 def reviewer_for(mf, built_by, env):
     """(model-for result, built-by that review-pr must be given) so that no builder shares the reviewer's family; (None, None) if none."""
     def chain_has(b, model):  # is `model` a reviewer model-for allows against builder b?
@@ -109,13 +119,14 @@ def reviewer_for(mf, built_by, env):
                 return True
             r = run(mf + ["--built-by", b, "--after", m], env=env)
         return False
-    for b in reversed(built_by):
-        r = run(mf + ["--built-by", b], env=env)
-        if r.returncode != 0:
-            continue
-        model = json.loads(r.stdout).get("model")
-        if all(chain_has(o, model) for o in built_by if o != b):
-            return r, b
+    for group in (built_by, built_by[:1]):  # every builder first; else the first (the original builder, not a later fix commit)
+        for b in reversed(group):
+            r = run(mf + ["--built-by", b], env=env)
+            if r.returncode != 0:
+                continue
+            model = json.loads(r.stdout).get("model")
+            if all(chain_has(o, model) for o in group if o != b):
+                return r, b
     return None, None
 
 
@@ -228,7 +239,7 @@ def review_one(conf_name, c, pr, st):
     builders = [agent[-1]] if agent else (trailer_builders(commits) or ["external"])
     built_by = builders[-1]
     # client lanes (RUNNER is not build-task) never go to Google: model-for and review-pr (which asks model-for) stay on claude
-    env = dict(os.environ) if c.get("RUNNER") == "build-task" else dict(os.environ, MODEL_FOR_HARNESS="claude")
+    env = dict(os.environ) if runner_of(project, c) == "build-task" else dict(os.environ, MODEL_FOR_HARNESS="claude")
     # the conf's REPO is the clone's name under ~/work (as build-dispatch reads it); REPO_DIR overrides
     repo_dir = c.get("REPO_DIR") or (str(Path.home() / "work" / c["REPO"]) if c.get("REPO") else "")
     if not repo_dir or not Path(repo_dir).is_dir():

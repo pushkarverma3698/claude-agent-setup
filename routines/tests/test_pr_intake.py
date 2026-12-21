@@ -71,6 +71,12 @@ if not chain:
     print("model-for: no fallback", file=sys.stderr); sys.exit(2)
 print(json.dumps({"harness": "claude", "model": chain[0], "effort": None, "next": None}))
 '''
+SWITCH = r'''#!/usr/bin/env python3
+import os, sys
+F = os.environ["FAKE"]
+p = F + "/runner"
+print(open(p).read().strip() if os.path.exists(p) else "claude")
+'''
 GENERIC = r'''#!/usr/bin/env python3
 import os, sys
 F = os.environ["FAKE"]
@@ -99,7 +105,7 @@ class PrIntakeTests(unittest.TestCase):
         self.fake = t / "fake"
         self.fake.mkdir()
         for name, src in (("gh", GH), ("review-pr", REVIEW_PR), ("model-for", MODEL_FOR), ("pr-watch", GENERIC),
-                          ("tracker", GENERIC), ("runs", GENERIC), ("task-doc", GENERIC)):
+                          ("tracker", GENERIC), ("runs", GENERIC), ("task-doc", GENERIC), ("routine-switch", SWITCH)):
             p = self.fake / name
             p.write_text(src)
             p.chmod(0o755)
@@ -119,7 +125,7 @@ class PrIntakeTests(unittest.TestCase):
         self.env = dict(os.environ, FAKE=str(self.fake), PR_INTAKE_CONF_DIR=str(self.conf), PR_INTAKE_STATE_DIR=str(self.state),
                         GH_BIN=str(self.fake / "gh"), REVIEW_PR_BIN=str(self.fake / "review-pr"), MODEL_FOR_BIN=str(self.fake / "model-for"),
                         PR_WATCH_BIN=str(self.fake / "pr-watch"), TRACKER_BIN=str(self.fake / "tracker"), RUNS_BIN=str(self.fake / "runs"),
-                        TASK_DOC_BIN=str(self.fake / "task-doc"))
+                        TASK_DOC_BIN=str(self.fake / "task-doc"), ROUTINE_SWITCH_BIN=str(self.fake / "routine-switch"))
         (self.fake / "calls.log").write_text("")
 
     def write_conf(self, name, extra):
@@ -300,19 +306,41 @@ class PrIntakeTests(unittest.TestCase):
         sha = self.push("feat/t241-x", 7)
         self.set_prs(self.pr(7, "feat/t241-x", sha))
         self.row("T-241")
-        self.write_conf("proj", "RUNNER=claude")
         self.tick()
         calls = self.calls("model-for") + self.calls("review-pr")
         self.assertEqual(len(self.calls("review-pr")), 1)
         self.assertTrue(calls and all(c.endswith("MFH=claude") for c in calls), calls)
         self.state.rename(self.t / "state-old")
         (self.fake / f"status-{sha}.json").unlink()
-        self.write_conf("proj", "RUNNER=build-task")
+        (self.fake / "runner").write_text("build-task")  # routine-switch decides, as in build-dispatch
         self.clear()
         self.tick()
         calls = self.calls("model-for") + self.calls("review-pr")
         self.assertEqual(len(self.calls("review-pr")), 1)
         self.assertTrue(calls and all(c.endswith("MFH=") for c in calls), calls)
+
+    def test_runner_comes_from_routine_switch_without_a_conf_key(self):
+        sha = self.push("feat/t241-x", 7)
+        self.set_prs(self.pr(7, "feat/t241-x", sha))
+        self.row("T-241")
+        (self.fake / "runner").write_text("build-task")
+        self.tick()
+        calls = self.calls("model-for") + self.calls("review-pr")
+        self.assertEqual(len(self.calls("review-pr")), 1)
+        self.assertTrue(calls and all(c.endswith("MFH=") for c in calls), calls)
+
+    def test_mixed_family_with_no_common_reviewer_falls_back_to_the_first_builder(self):
+        sha = self.push("feat/t241-x", 7)
+        self.set_prs(self.pr(7, "feat/t241-x", sha))
+        self.row("T-241", agent="")
+        (self.fake / "commits-7.json").write_text(json.dumps([
+            {"commit": {"message": "a\n\nCo-Authored-By: Claude Sonnet 5.5 <n@example.invalid>"}},
+            {"commit": {"message": "b\n\nCo-Authored-By: Claude Opus 5.5 <n@example.invalid>"}},
+            {"commit": {"message": "c\n\nCo-Authored-By: Claude Haiku 5.5 <n@example.invalid>"}}]))
+        self.tick()
+        rev = self.calls("review-pr")
+        self.assertEqual(len(rev), 1)
+        self.assertIn("--built-by claude/sonnet-5-5 ", rev[0])
 
     def test_two_family_pr_gets_a_reviewer_every_builder_allows(self):
         sha = self.push("feat/t241-x", 7)
