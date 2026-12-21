@@ -44,7 +44,7 @@ REVIEW_PR = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
 F = os.environ["FAKE"]
 a = sys.argv[1:]
-open(F + "/calls.log", "a").write("review-pr " + " ".join(a) + "\n")
+open(F + "/calls.log", "a").write("review-pr " + " ".join(a) + " MFH=" + os.environ.get("MODEL_FOR_HARNESS", "") + "\n")
 d = a[a.index("--dir") + 1]
 sha = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 v = open(F + "/verdict").read().strip() if os.path.exists(F + "/verdict") else "pass"
@@ -57,11 +57,19 @@ MODEL_FOR = r'''#!/usr/bin/env python3
 import json, os, sys
 F = os.environ["FAKE"]
 a = sys.argv[1:]
-open(F + "/calls.log", "a").write("model-for " + " ".join(a) + "\n")
-if "--built-by" in a and "NOREV" in a[a.index("--built-by") + 1]:
+open(F + "/calls.log", "a").write("model-for " + " ".join(a) + " MFH=" + os.environ.get("MODEL_FOR_HARNESS", "") + "\n")
+by = a[a.index("--built-by") + 1].lower() if "--built-by" in a else ""
+if "norev" in by:
     print("model-for: no reviewer model available distinct from --built-by", file=sys.stderr); sys.exit(2)
 risky = a[a.index("--risk") + 1] == "risky" or ("--paths" in a and any("auth" in p for p in a[a.index("--paths") + 1:]))
-print(json.dumps({"harness": "claude", "model": "opus" if risky else "haiku", "effort": None, "next": None}))
+chain = ["opus", "sonnet"] if risky else ["sonnet", "haiku", "opus"]
+chain = [m for m in chain if m not in by]
+if "--after" in a:
+    i = chain.index(a[a.index("--after") + 1]) if a[a.index("--after") + 1] in chain else len(chain)
+    chain = chain[i + 1:]
+if not chain:
+    print("model-for: no fallback", file=sys.stderr); sys.exit(2)
+print(json.dumps({"harness": "claude", "model": chain[0], "effort": None, "next": None}))
 '''
 GENERIC = r'''#!/usr/bin/env python3
 import os, sys
@@ -166,10 +174,9 @@ class PrIntakeTests(unittest.TestCase):
         self.assertEqual(len(rev), 1, rev)
         for part in ("--pr 7", "--repo acme/code", "--post", "--built-by", "--doc"):
             self.assertIn(part, rev[0])
-        mf = self.calls("model-for")[0]
-        self.assertIn("--step review", mf)
-        self.assertIn("--built-by claude/sonnet-5-5@vps", mf)
-        self.assertIn("--paths a.py", mf)
+        mf = self.calls("model-for")
+        self.assertTrue(all("--step review" in c and "--built-by claude/sonnet-5-5@vps" in c for c in mf), mf)
+        self.assertTrue(any("--paths a.py" in c for c in mf), mf)
         self.assertEqual(self.calls("gh pr ready"), ["gh pr ready 7 -R acme/code"])
         self.assertEqual(self.calls("pr-watch"), ["pr-watch add 7 -R acme/code --then merge --task T-241 --project proj"])
         rv = self.calls("tracker reviewed")
@@ -288,6 +295,37 @@ class PrIntakeTests(unittest.TestCase):
         self.assertEqual(len(self.calls("review-pr")), 1, r.stdout + "\n".join(self.calls()))
         self.assertIn("gh api -H Accept: application/vnd.github.raw repos/acme/tracker/contents/docs/agent-setup/T-241.md", self.calls("gh api"))
         self.assertEqual(self.calls("tracker note"), [])
+
+    def test_client_lane_stays_on_claude_and_build_task_lane_does_not(self):
+        sha = self.push("feat/t241-x", 7)
+        self.set_prs(self.pr(7, "feat/t241-x", sha))
+        self.row("T-241")
+        self.write_conf("proj", "RUNNER=claude")
+        self.tick()
+        calls = self.calls("model-for") + self.calls("review-pr")
+        self.assertEqual(len(self.calls("review-pr")), 1)
+        self.assertTrue(calls and all(c.endswith("MFH=claude") for c in calls), calls)
+        self.state.rename(self.t / "state-old")
+        (self.fake / f"status-{sha}.json").unlink()
+        self.write_conf("proj", "RUNNER=build-task")
+        self.clear()
+        self.tick()
+        calls = self.calls("model-for") + self.calls("review-pr")
+        self.assertEqual(len(self.calls("review-pr")), 1)
+        self.assertTrue(calls and all(c.endswith("MFH=") for c in calls), calls)
+
+    def test_two_family_pr_gets_a_reviewer_every_builder_allows(self):
+        sha = self.push("feat/t241-x", 7)
+        self.set_prs(self.pr(7, "feat/t241-x", sha))
+        self.row("T-241", agent="")
+        (self.fake / "commits-7.json").write_text(json.dumps([
+            {"commit": {"message": "a\n\nCo-Authored-By: Claude Sonnet 5.5 <n@example.invalid>"}},
+            {"commit": {"message": "b\n\nCo-Authored-By: Claude Opus 5.5 <n@example.invalid>"}}]))
+        self.tick()
+        rev = self.calls("review-pr")
+        self.assertEqual(len(rev), 1)
+        # the last builder's own pick would be sonnet (a builder's family); the sonnet builder's pick is haiku, which opus allows too
+        self.assertIn("--built-by claude/sonnet-5-5 ", rev[0])
 
     def test_pr_intake_has_no_merge_call(self):
         src = PR_INTAKE.read_text()

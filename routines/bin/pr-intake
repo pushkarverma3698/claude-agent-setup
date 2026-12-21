@@ -12,6 +12,9 @@ A PR with no `routine/review` status on its head sha and no red check is reviewe
 A PR built outside build-task gets one ledger row (`runs add --step build`), harness and model from its commit trailers
 (Co-Authored-By, Claude-Session) or `external`. Skipped untouched: forks, `hold` / `do-not-merge` labels, chore/promote-*
 heads, branches with no tracker row. This script never merges: pr-automerge stays the only merge path.
+A lane whose conf RUNNER is not build-task is a client lane: model-for and review-pr run with MODEL_FOR_HARNESS=claude, so client code
+never goes to Google (founder rule, T-230), as build-dispatch does. A PR with several Co-Authored-By models (and no Agent column)
+is reviewed by a model every one of those builders allows.
 Env (tests): PR_INTAKE_CONF_DIR, PR_INTAKE_STATE_DIR, GH_BIN, REVIEW_PR_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, TRACKER_BIN, RUNS_BIN, PR_WATCH_BIN.
 Written by setup-claude-routines; edit it in the repo.
 """
@@ -50,7 +53,7 @@ def gh_json(*args):
 
 
 def read_conf(path):
-    keys = ("TRACKER_REPO", "CODE_REPO", "PAUSED", "WORK_BASE", "BRANCH_FMT", "REPO_DIR", "REPO")
+    keys = ("TRACKER_REPO", "CODE_REPO", "PAUSED", "WORK_BASE", "BRANCH_FMT", "REPO_DIR", "REPO", "RUNNER")
     p = run(["bash", "-c", 'source "$1" >/dev/null 2>&1; for k in ' + " ".join(keys) + '; do printf "%s=%s\\n" "$k" "${!k:-}"; done', "_", str(path)])
     return dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
 
@@ -80,6 +83,40 @@ def trailers(commits):
     if harness:
         return harness, model
     return ("claude", "unknown") if session else ("external", "external")
+
+
+def trailer_builders(commits):
+    """Every distinct <harness>/<model> named by a Co-Authored-By trailer, in commit order (a PR can mix model families)."""
+    out = []
+    for c in commits or []:
+        for m in re.finditer(r"(?mi)^Co-Authored-By:\s*([^<\n]+?)\s*<", ((c or {}).get("commit") or {}).get("message") or ""):
+            parts = m.group(1).split()
+            b = f"{slug(parts[0])}/{slug(' '.join(parts[1:])) or 'unknown'}"
+            if b not in out:
+                out.append(b)
+    return out
+
+
+def reviewer_for(mf, built_by, env):
+    """(model-for result, built-by that review-pr must be given) so that no builder shares the reviewer's family; (None, None) if none."""
+    def chain_has(b, model):  # is `model` a reviewer model-for allows against builder b?
+        r, after = run(mf + ["--built-by", b], env=env), None
+        for _ in range(10):
+            if r.returncode != 0:
+                return False
+            m = json.loads(r.stdout).get("model")
+            if m == model:
+                return True
+            r = run(mf + ["--built-by", b, "--after", m], env=env)
+        return False
+    for b in reversed(built_by):
+        r = run(mf + ["--built-by", b], env=env)
+        if r.returncode != 0:
+            continue
+        model = json.loads(r.stdout).get("model")
+        if all(chain_has(o, model) for o in built_by if o != b):
+            return r, b
+    return None, None
 
 
 def agent_part(text):
@@ -188,7 +225,10 @@ def review_one(conf_name, c, pr, st):
         return
     files = [f.get("filename") for f in (gh_json(f"repos/{repo}/pulls/{n}/files?per_page=100") or []) if f.get("filename")]
     agent = [x.strip() for x in (cols.get("Agent") or "").split(",") if x.strip()]
-    built_by = agent[-1] if agent else (f"{harness}/{model}" if harness != "external" else "external")
+    builders = [agent[-1]] if agent else (trailer_builders(commits) or ["external"])
+    built_by = builders[-1]
+    # client lanes (RUNNER is not build-task) never go to Google: model-for and review-pr (which asks model-for) stay on claude
+    env = dict(os.environ) if c.get("RUNNER") == "build-task" else dict(os.environ, MODEL_FOR_HARNESS="claude")
     # the conf's REPO is the clone's name under ~/work (as build-dispatch reads it); REPO_DIR overrides
     repo_dir = c.get("REPO_DIR") or (str(Path.home() / "work" / c["REPO"]) if c.get("REPO") else "")
     if not repo_dir or not Path(repo_dir).is_dir():
@@ -221,16 +261,21 @@ def review_one(conf_name, c, pr, st):
             except ValueError:
                 fm = {}
             risk, size = fm.get("risk") or "normal", fm.get("size") or "normal"
-            mf = find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "review", "--risk", risk, "--size", size, "--built-by", built_by]
-            with_paths = run(mf + ["--paths", *files]) if files else run(mf)
-            if with_paths.returncode != 0:
-                note_once(rec, "noreviewer", project, task, f"pr-intake: PR {repo}#{n} not reviewed: no reviewer model distinct from the builder ({built_by}).")
+            mf = find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "review", "--risk", risk, "--size", size]
+            plain, built_by = reviewer_for(mf, builders, env)
+            if plain is None:
+                note_once(rec, "noreviewer", project, task, f"pr-intake: PR {repo}#{n} not reviewed: no reviewer model distinct from the builder ({' + '.join(builders)}).")
                 return
             # a diff on routing's risky_paths moves model-for to the risky chain; review-pr only gets the risk, so pass it explicitly
-            if files and with_paths.stdout.strip() != run(mf).stdout.strip():
-                risk = "risky"
+            if files:
+                with_paths = run(mf + ["--built-by", built_by, "--paths", *files], env=env)
+                if with_paths.returncode != 0:
+                    note_once(rec, "noreviewer", project, task, f"pr-intake: PR {repo}#{n} not reviewed: no reviewer model distinct from the builder ({' + '.join(builders)}) on its risky paths.")
+                    return
+                if with_paths.stdout.strip() != plain.stdout.strip():
+                    risk = "risky"
             rp = run(find_bin("REVIEW_PR_BIN", "review-pr") + ["--dir", str(wt), "--base", f"origin/{base}", "--doc", str(doc), "--built-by", built_by,
-                                                                "--risk", risk, "--pr", str(n), "--repo", repo, "--post"])
+                                                                "--risk", risk, "--pr", str(n), "--repo", repo, "--post"], env=env)
             lines = [l for l in rp.stdout.splitlines() if l.strip()]
             try:
                 res = json.loads(lines[-1]) if lines else {}
