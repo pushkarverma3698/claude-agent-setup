@@ -22,7 +22,9 @@ case "$1 $2" in
   "api repos/"*/pulls/*/files*) [ ! -f "$FAKE/files-fail" ] || exit 1
     n=${2#*/pulls/}; n=${n%%/*}; cat "$FAKE/files/$n" 2>/dev/null || echo README.md ;;
   "api repos/"*/issues/*/comments*) [ ! -f "$FAKE/comments-fail" ] || exit 1
-    n=${2#*/issues/}; n=${n%%/*}; [ ! -f "$FAKE/comments/$n.json" ] || jq -c '.[]' "$FAKE/comments/$n.json" ;;
+    n=${2#*/issues/}; n=${n%%/*}   # no file: review-pr's own comment for the head sha
+    if [ -f "$FAKE/comments/$n.json" ]; then jq -c '.[]' "$FAKE/comments/$n.json"
+    else echo '{"user":{"login":"bot"},"body":"Review: APPROVE 0123456789abcdef0123456789abcdef01234567\n\nok"}'; fi ;;
   "api repos/"*) cat "$FAKE/squash" 2>/dev/null || echo 1 ;;
   "pr list") ls "$FAKE/prs" | sed 's/\.json$//' | jq -R '{number: tonumber}' | jq -s . ;;
   "pr view") cat "$FAKE/prs/$3.json" ;;
@@ -263,12 +265,16 @@ fresh agyfam; pr 72; echo "[$(st x 'review-pr: pass (opus; built by agy/gemini-4
 fresh agyopus; pr 73; echo "[$(st x 'review-pr: pass (opus; built by agy/claude-opus-5-5-high)')]" >"$FAKE/statuses.json"; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "own family (opus)" "$FAKE/out" && ok "same family on another harness: refused" || bad "agyopus: $(cat "$FAKE/out")"
 fresh legacy; pr 74; echo "[$(st x 'review-pr: pass (opus)')]" >"$FAKE/statuses.json"; run acme/app
-[ "$(merged 74)" = 1 ] && ok "older description without built by: merges" || bad "legacy: $(cat "$FAKE/out")"
+[ ! -f "$FAKE/merged" ] && grep -q "does not say who built it" "$FAKE/out" && ok "description without built by: refused" || bad "legacy: $(cat "$FAKE/out")"
+fresh forged; pr 92; mkdir -p "$FAKE/comments"; echo '[]' >"$FAKE/comments/92.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "no review-pr comment" "$FAKE/out" && ok "status with the right description but no review comment: refused" || bad "forged: $(cat "$FAKE/out")"
+fresh forgedsha; pr 93; mkdir -p "$FAKE/comments"; echo '[{"user":{"login":"bot"},"body":"Review: APPROVE ffffffffffffffffffffffffffffffffffffffff"}]' >"$FAKE/comments/93.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "review comment for an older sha: refused" || bad "forgedsha merged"
 fresh revfail; pr 75; echo "[$(st x 'review-pr: fail (opus; built by neon)')]" >"$FAKE/statuses.json"; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "is not a review-pr pass" "$FAKE/out" && ok "review-pr fail under a green rollup: refused" || bad "revfail: $(cat "$FAKE/out")"
 fresh handoverfail; pr 76; echo "[$(st x 'by hand' routine/review 2026-12-20T11:00:00Z 2),$(st x 'review-pr: fail (opus)' routine/review 2026-12-20T10:00:00Z 1)]" >"$FAKE/statuses.json"; run acme/app
 [ ! -f "$FAKE/merged" ] && ok "hand success over a review-pr fail: refused" || bad "handoverfail merged"
-fresh newestwins; pr 77; echo "[$(st x 'review-pr: fail (opus)' routine/review 2026-12-20T10:00:00Z 1),$(st x 'review-pr: pass (opus)' routine/review 2026-12-20T11:00:00Z 3)]" >"$FAKE/statuses.json"; run acme/app
+fresh newestwins; pr 77; echo "[$(st x 'review-pr: fail (opus)' routine/review 2026-12-20T10:00:00Z 1),$(st x 'review-pr: pass (opus; built by sonnet)' routine/review 2026-12-20T11:00:00Z 3)]" >"$FAKE/statuses.json"; run acme/app
 [ "$(merged 77)" = 1 ] && ok "newest review-pr status counts (pass after fail): merges" || bad "newestwins: $(cat "$FAKE/out")"
 fresh stfail; pr 78; touch "$FAKE/statuses-fail"; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "cannot read the commit statuses" "$FAKE/out" && ok "statuses API failure: skipped, never merged" || bad "stfail: $(cat "$FAKE/out")"

@@ -160,7 +160,7 @@ def checks_ok(repo, sha):
         return None, False
     statuses = st.get("statuses") or []
     # only review-pr's own status counts as a review; one posted by hand (any other description) does not
-    has_review = any(s.get("context") == "routine/review" and (s.get("description") or "").startswith("review-pr: ") for s in statuses)
+    has_review = any(s.get("context") == "routine/review" and re.match(r"review-pr: .*built by ", s.get("description") or "") for s in statuses)
     for s in statuses:
         if s.get("context") != "routine/review" and s.get("state") in ("failure", "error"):
             return has_review, False

@@ -268,7 +268,7 @@ class PrIntakeTests(unittest.TestCase):
         s1, s2 = self.push("feat/t1-a", 1), self.push("feat/t2-a", 2)
         self.set_prs(self.pr(1, "feat/t1-a", s1), self.pr(2, "feat/t2-a", s2))
         self.row("T-1"); self.row("T-2")
-        (self.fake / f"status-{s1}.json").write_text(json.dumps({"state": "success", "statuses": [{"context": "routine/review", "state": "success", "description": "review-pr: pass (opus-5)"}]}))
+        (self.fake / f"status-{s1}.json").write_text(json.dumps({"state": "success", "statuses": [{"context": "routine/review", "state": "success", "description": "review-pr: pass (opus-5; built by sonnet)"}]}))
         (self.fake / "checks.json").write_text(json.dumps({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "failure"}]}))
         self.tick()
         self.assertEqual(self.calls("review-pr"), [])

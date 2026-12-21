@@ -40,7 +40,7 @@ except ImportError as e:  # a copy of this file without token_guard/: refuse lou
     sys.exit(2)
 
 # Bash rules in the order they run; the first refusal wins, so the order is part of the behaviour.
-LAPTOP_BASH = (check_pr_create, check_api_merge, check_merge_now, check_task_push)
+LAPTOP_BASH = (check_pr_create, check_api_merge, check_merge_now, check_task_push, check_review_status_post)
 VPS_BASH = (check_routine_merge, check_cat, check_ranges, check_pr_create, check_task_push, check_api_merge,
             lambda cmd, cwd: check_local_ci_post(cmd), check_review_status_post, check_routine_wait, check_rm,
             check_tracker_block)
@@ -98,7 +98,7 @@ def vps(data):
     elif tool == "Bash":
         cmd = ti.get("command", "")
         for rule in VPS_BASH:
-            rule(cmd, cwd)
+            rule(cmd, (data.get("cwd") or "/") if rule is check_routine_wait else cwd)  # no cwd: not known to be a routine
         guarded = guard_merge(cmd, cwd, HOOK_FILE)
         if guarded:
             new = dict(ti); new["command"] = guarded

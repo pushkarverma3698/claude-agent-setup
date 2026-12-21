@@ -251,17 +251,19 @@ decide() {
   desc=$(jq -r .description <<<"$st")
   case "$desc" in "review-pr: pass"*) ;; *) echo "skip review on $sha is not a review-pr pass: $desc"; return ;; esac
   built=$(sed -nE 's/.*built by ([^;)]*).*/\1/p' <<<"$desc")
-  if [ -n "$built" ]; then
-    rev=$(sed -nE 's/^review-pr: pass \(([^;)]*).*/\1/p' <<<"$desc")
-    local fam; fam=$(shared_family "$rev" "$built") || { echo "skip cannot read routing.json to compare reviewer and builder"; return; }
-    [ -z "$fam" ] || { echo "skip review on $sha was by the builder's own family ($fam): $desc"; return; }
-  fi
+  [ -n "$built" ] || { echo "skip review on $sha does not say who built it; pr-intake reviews it again"; return; }
+  # the status alone can be typed by any session: review-pr posts its comment for the same sha with it
+  local login comments; login=$(jq -r '.creator.login // ""' <<<"$st")
+  comments=$(gh api "repos/$repo/issues/$n/comments?per_page=100" --paginate --jq '.[]' 2>/dev/null | jq -s . 2>/dev/null) \
+    || { echo "skip cannot read the comments of the PR"; return; }
+  jq -e --arg u "$login" --arg s "$sha" 'any(.[]; .user.login == $u and ((.body // "") | test("^Review: APPROVE " + $s)))' <<<"$comments" >/dev/null 2>&1 \
+    || { echo "skip no review-pr comment (Review: APPROVE $sha) for the status on $sha"; return; }
+  rev=$(sed -nE 's/^review-pr: pass \(([^;)]*).*/\1/p' <<<"$desc")
+  local fam; fam=$(shared_family "$rev" "$built") || { echo "skip cannot read routing.json to compare reviewer and builder"; return; }
+  [ -z "$fam" ] || { echo "skip review on $sha was by the builder's own family ($fam): $desc"; return; }
   local ff2 rp; ff2=$(pr_files "$repo" "$n") || { echo "skip cannot read the files of the PR"; return; }
   rp=$(risky_match "$ff2") || { echo "skip cannot read routing.json risky_paths"; return; }
   if [ -n "$rp" ]; then
-    local login comments; login=$(jq -r '.creator.login // ""' <<<"$st")
-    comments=$(gh api "repos/$repo/issues/$n/comments?per_page=100" --paginate --jq '.[]' 2>/dev/null | jq -s . 2>/dev/null) \
-      || { echo "skip cannot read the comments of the PR"; return; }
     if [ -n "$login" ] && jq -e --arg u "$login" --arg s "$sha" 'any(.[]; .user.login == $u and ((.body // "") | test("^Review: APPROVE " + $s))
           and ((.body // "") | test("(^|\n)Probe: +[^ \n][^\n]*\n+(```|[ \t]+[^ \t\n])")))' <<<"$comments" >/dev/null 2>&1; then :
     else
