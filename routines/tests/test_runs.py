@@ -317,6 +317,17 @@ class Ledger(unittest.TestCase):
                 self.assertEqual(p.returncode, 2, f"expected exit 2 for {args}, got {p.returncode}: {p.stderr}")
                 self.assertEqual(ledger.read_text(), before)
 
+    def test_add_friction_row(self):
+        self.runs("add", "--step", "friction", "--project", "repo-a", "--task", "T-9", "--harness", "agy", "--model", "m1",
+                  "--kind", "guard", "--why", "x" * 400, "--tokens-in", "0", "--tokens-out", "0")
+        self.runs("add", "--step", "friction", "--project", "repo-a", "--kind", "bogus", "--why", "odd")
+        self.runs("add", "--step", "build", "--project", "repo-a", "--task", "T-9")
+        a, b, c = self.rows()
+        self.assertEqual((a["step"], a["kind"], a["task"]), ("friction", "guard", "T-9"))
+        self.assertEqual(len(a["why"]), 300)
+        self.assertEqual(b["kind"], "other")
+        self.assertNotIn("kind", c)
+
     def test_old_lines_parse_and_step_lines_leave_old_outputs_byte_identical(self):
         legacy = [
             {"run": "o1", "start": iso(60), "end": iso(50), "routine": "alpha", "project": "repo-a",

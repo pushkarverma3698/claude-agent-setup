@@ -55,4 +55,20 @@ l 6 | python3 "$FC" >/dev/null; [ "$(grep -c '^set' "$CALLS")" = 1 ] && ok "6th:
 printf '2026-12-07T02:00:00 x commitlint failed\n' | FAILURE_TRACKER=false python3 "$FC" >/dev/null 2>&1; r=$?
 printf '2026-12-07T02:00:00 x commitlint failed\n' | python3 "$FC" >/dev/null
 [ $r = 1 ] && grep -q '^add' "$CALLS" && ok "tracker failure: exit 1, retried next time" || no "retry r=$r $(cat "$CALLS")"
+# friction (T-238): own class and thresholds, card at the 3rd event in 7 days (P2), P1 at the 6th once
+[ "$(cls '2026-12-07T01:00:00 demo friction:guard: token-guard refused sed -n 1,400p')" = friction-guard ] && ok "class friction-guard" || no "class friction-guard"
+[ "$(cls '2026-12-07T01:00:00 demo friction:guard: usage limit blocked:github words')" = friction-guard ] && ok "friction not ignored by IGNORE" || no "friction ignored"
+: >"$CALLS"; rm -f "$T/st.json"
+f() { printf '2026-12-0%sT0%s:00:00 demo friction:guard: refused read %s\n' "$1" "$1" "$1"; }
+{ f 1; f 2; } | python3 "$FC" >/dev/null; [ ! -s "$CALLS" ] && ok "friction 2nd: no card" || no "friction 2nd filed: $(cat "$CALLS")"
+f 3 | python3 "$FC" >/dev/null
+[ "$(grep -c '^add' "$CALLS")" = 1 ] && grep '^add' "$CALLS" | grep -q -- '--priority P2' && grep -q 'refused read 1' "$CALLS" && ok "friction 3rd: one P2 card with raw lines" || no "friction 3rd: $(cat "$CALLS")"
+f 4 | python3 "$FC" >/dev/null; { f 5; } | python3 "$FC" >/dev/null
+[ "$(grep -c '^add' "$CALLS")" = 1 ] && [ "$(grep -c '^note' "$CALLS")" = 2 ] && [ "$(grep -c '^set' "$CALLS")" = 0 ] && ok "friction 4th, 5th: notes only" || no "friction 4-5: $(cat "$CALLS")"
+f 6 | python3 "$FC" >/dev/null; f 7 | python3 "$FC" >/dev/null
+[ "$(grep -c '^set .*P1' "$CALLS")" = 1 ] && ok "friction 6th: P1 once" || no "friction 6th: $(cat "$CALLS")"
+: >"$CALLS"; rm -f "$T/st.json"; { f 1; f 2; f 3; } | python3 "$FC" --dry-run | grep -q 'would run: .*add .*P2' && [ ! -s "$CALLS" ] && ok "friction dry-run prints the card" || no "friction dry-run"
+: >"$CALLS"; rm -f "$T/st.json"
+{ printf '2026-12-01T01:00:00 a friction:doc: one\n2026-12-02T01:00:00 b friction:doc: two\n2026-12-03T01:00:00 a friction:doc: three\n'; } | python3 "$FC" >/dev/null
+[ ! -s "$CALLS" ] && ok "friction counts per project" || no "friction mixed projects filed"
 exit $fail

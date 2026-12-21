@@ -39,7 +39,9 @@ Line fields (readers must ignore ones they do not know):
 Optional step/fault line fields (a line with step or found_after set is not a routine run):
   task          tracker id (e.g. T-220)
   harness       tool/harness name (claude|agy|...)
-  step          workflow step (doc|build|gate|review|release)
+  step          workflow step (doc|build|gate|review|release|friction)
+  kind          friction only: doc|tool|guard|test|flaky|env, any other value is stored as "other"; --why is cut to 300
+                characters. Friction lines are read by failure-classes and the planner, never by a brief (T-238)
   effort        effort level label
   round         round number (1-99)
   risk          small|normal|risky
@@ -77,7 +79,8 @@ CGROUP = Path(os.environ.get("RUNS_CGROUP") or "/sys/fs/cgroup/claude.slice")
 PRICES = Path(os.environ.get("RUNS_PRICES") or next(
     (p for p in (Path(__file__).resolve().parent.parent.parent / "lib" / "prices.json",   # this clone
                  Path("/usr/local/lib/claude-routines/prices.json")) if p.is_file()), "/usr/local/lib/claude-routines/prices.json"))
-STEPS = ("doc", "build", "gate", "review", "release")
+STEPS = ("doc", "build", "gate", "review", "release", "friction")
+KINDS = ("doc", "tool", "guard", "test", "flaky", "env")   # friction kinds; any other is stored as "other" (T-238)
 RISKS = ("small", "normal", "risky")
 SIZES = ("small", "normal", "large")
 VERDICTS = ("pass", "fail")
@@ -597,7 +600,7 @@ def score(a):
                 ensure(h, m, "review")["faults"] += 1
             continue
         st = r.get("step")
-        if not st:
+        if not st or st == "friction":
             continue
         h, m = r.get("harness") or "-", r.get("model") or "-"
         g = ensure(h, m, st)
@@ -690,6 +693,7 @@ def main():
             s.add_argument("--task", type=parse_regex(TASK_ID_RE, "task must look like T-123"))
             s.add_argument("--harness", type=parse_regex(HARNESS_RE, "harness must be lowercase letters, digits, - or _"))
             s.add_argument("--step", choices=STEPS)
+            s.add_argument("--kind")
             s.add_argument("--effort", type=parse_regex(EFFORT_RE, "effort must be a simple label"))
             s.add_argument("--round", type=parse_round)
             s.add_argument("--risk", choices=RISKS)
@@ -727,7 +731,9 @@ def main():
             v = getattr(a, k)
             if v is not None:
                 extra[k] = v
-        row = new_row(a, result=a.result, why=a.why, **extra)
+        if a.step == "friction":
+            extra["kind"] = (a.kind or "").strip().lower() if (a.kind or "").strip().lower() in KINDS else "other"
+        row = new_row(a, result=a.result, why=a.why[:300] if a.step == "friction" and a.why else a.why, **extra)
         if a.tokens_in is not None:
             row["tokens_in"] = a.tokens_in
         if a.tokens_out is not None:

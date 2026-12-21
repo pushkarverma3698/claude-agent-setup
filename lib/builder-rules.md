@@ -10,3 +10,4 @@
 - Refused commands (never run): `git commit`, `git push`, `gh`, `ssh`, `curl`, `sudo`, `rm`.
 - Run every `Gate` command in the task doc and verify it exits 0.
 - End with a short plain report: files changed, commands run with exit codes, and anything not locally verifiable.
+- Optional: after the report add up to 3 lines `Friction: <kind>: <text>` for what slowed you down without failing the run. `<kind>` is one of `doc`, `tool`, `guard`, `test`, `flaky`, `env`. Never put a secret in one.

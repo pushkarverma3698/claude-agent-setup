@@ -275,13 +275,14 @@ class BuildTaskTest(unittest.TestCase):
                 status = "ok"
                 reset_at = None
                 err = None
+                text = "done"
                 model = opts["model"]
                 resume = opts.get("resume")
                 {textwrap.indent(builder_code, "                ").lstrip()}
                 print(json.dumps({{
                     "status": status, "session_id": f"bld-{{model}}", "model": model,
                     "tokens": {{"in": 200, "out": 60, "cached": 20}}, "seconds": 1.2,
-                    "text": "done", "reset_at": reset_at, "error": err,
+                    "text": text, "reset_at": reset_at, "error": err,
                 }}))
                 sys.exit(0 if status == "ok" else 1)
             """),
@@ -652,6 +653,38 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual(self.read_jsonl(self.pr_watch_log), [])
         self.assertIn("app.py", p.stdout)
         self.assertEqual(self.parse_last_json(p)["status"], "pass")
+
+    def friction_rows(self):
+        return [r for r in self.read_jsonl(self.runs_file) if r.get("step") == "friction"]
+
+    def test_shadow_friction_lines_are_written_to_the_ledger(self):
+        code = self.GOOD_BUILD_CODE + 'text = "All done.\\nFriction: guard: token-guard refused sed -n 1,400p\\nFriction: weird-kind: second thing\\nFriction: test: third\\nFriction: doc: fourth is dropped"\n'
+        agent = self.make_fake_agent_run(code)
+        p = self.run_build("T-42", "--project", "demo", "--shadow", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = self.friction_rows()
+        self.assertEqual(len(rows), 3, rows)
+        first = rows[0]
+        self.assertEqual((first["kind"], first["task"], first["project"]), ("guard", "T-42", "demo"))
+        self.assertEqual(first["why"], "token-guard refused sed -n 1,400p")
+        self.assertEqual((first["tokens_in"], first["tokens_out"]), (0, 0))
+        self.assertTrue(first["harness"] and first["model"])
+        self.assertEqual(rows[1]["kind"], "other")
+        self.assertEqual(self.parse_last_json(p)["status"], "pass")
+
+    def test_friction_secret_line_is_dropped_and_counted(self):
+        secret = "ghp_" + "a" * 20
+        code = self.GOOD_BUILD_CODE + f'text = "Friction: env: token {secret} leaked\\nFriction: tool: grep was slow"\n'
+        agent = self.make_fake_agent_run(code)
+        p = self.run_build("T-42", "--project", "demo", "--shadow", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = self.friction_rows()
+        self.assertEqual([r["kind"] for r in rows], ["tool"])
+        self.assertNotIn(secret, self.runs_file.read_text(encoding="utf-8"))
+        self.assertIn("friction dropped: secret", p.stderr)
+
+    def test_builder_rules_mention_friction_line(self):
+        self.assertIn("Friction: <kind>: <text>", BUILDER_RULES.read_text(encoding="utf-8"))
 
     def test_limit_keeps_state_and_exits_6(self):
         limit_code = 'status = "limit"\nreset_at = "2026-12-20T18:30:00Z"\nerr = "rate limited"\n'

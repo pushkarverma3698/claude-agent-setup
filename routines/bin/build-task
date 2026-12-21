@@ -68,8 +68,7 @@ def finish(task: str, status: str, step: str, st: dict, reason: str = "", code: 
     sys.exit(code)
 
 def must(r: subprocess.CompletedProcess, task: str, step: str, st: dict, label: str, code: int = 1) -> subprocess.CompletedProcess:
-    if r.returncode != 0:
-        finish(task, "fail", step, st, f"{label}: {(r.stderr or r.stdout).strip()}", code)
+    if r.returncode != 0: finish(task, "fail", step, st, f"{label}: {(r.stderr or r.stdout).strip()}", code)
     return r
 
 def agent_tag(harness: str, model: str) -> str:
@@ -80,15 +79,13 @@ def agent_tag(harness: str, model: str) -> str:
 def warn_call(label: str, cmd: list[str]) -> None:
     try:
         r = run_cmd(cmd)
-        if r.returncode != 0:
-            print(f"build-task: warn: {label} failed: {(r.stderr or r.stdout).strip()[:200]}", file=sys.stderr)
+        if r.returncode != 0: print(f"build-task: warn: {label} failed: {(r.stderr or r.stdout).strip()[:200]}", file=sys.stderr)
     except OSError as e:
         print(f"build-task: warn: {label} error: {e}", file=sys.stderr)
 
 def record_run(shadow: bool, project: str, task: str, step: str, *, harness: str, model: str, rnd: int,
                risk: str, size: str, verdict: str, seconds: float, tokens=None, effort=None, sha=None) -> None:
-    if shadow:
-        return
+    if shadow: return
     cmd = find_bin("RUNS_BIN", "runs") + [
         "add", "--step", step, "--project", project, "--task", task, "--harness", harness, "--model", model,
         "--round", str(max(1, min(99, rnd))), "--risk", risk, "--size", size, "--verdict", verdict, "--seconds", f"{max(0.0, seconds):.2f}",
@@ -96,6 +93,15 @@ def record_run(shadow: bool, project: str, task: str, step: str, *, harness: str
     if tokens:
         cmd += ["--tokens-in", str(int(tokens.get("in") or 0)), "--tokens-out", str(int(tokens.get("out") or 0)), "--tokens-cached", str(int(tokens.get("cached") or 0))]
     warn_call(f"runs add {step}", cmd)
+
+FRICTION_RE = re.compile(r"^[ \t>*-]*Friction:[ \t]*([A-Za-z_-]+)[ \t]*:[ \t]*(\S.*?)[ \t]*$", re.M)
+
+def record_friction(project: str, task: str, text: str, st: dict, *, harness: str, model: str) -> None:
+    for m in FRICTION_RE.finditer(text or ""):  # T-238: also in --shadow; a secret never reaches the ledger; 3 per build
+        if any(rx.search(m.group(0)) for rx in SECRET_RES): print("build-task: friction dropped: secret", file=sys.stderr); continue
+        if int(st.get("friction_n") or 0) >= 3: break
+        st["friction_n"] = int(st.get("friction_n") or 0) + 1
+        warn_call("runs add friction", find_bin("RUNS_BIN", "runs") + ["add", "--step", "friction", "--kind", m.group(1), "--project", project, "--task", task, "--harness", harness, "--model", model, "--tokens-in", "0", "--tokens-out", "0", "--why", m.group(2)])
 
 def is_test_file(rel: str) -> bool:
     p = Path(rel)
@@ -116,8 +122,7 @@ def temp_snapshot(wt: Path) -> tuple[dict, str, str]:
 
 def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict) -> tuple[str | None, str]:
     ns = [l for l in git(wt, "diff", "--cached", "--name-status", base_ref, env=idx_env).stdout.splitlines() if l.strip()]
-    if not ns:
-        return "no_change", "no change at all"
+    if not ns: return "no_change", "no change at all"
     cur_file = ""
     for ln in git(wt, "diff", "--cached", base_ref, env=idx_env).stdout.splitlines():
         if ln.startswith("+++ b/"):
@@ -130,8 +135,7 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
     outside = []
     for ln in ns:
         st, path = ln.split("\t")[0], ln.split("\t")[-1]
-        if st.startswith("D") and is_test_file(path):
-            return "deleted_test", f"deleted test file: {path}"
+        if st.startswith("D") and is_test_file(path): return "deleted_test", f"deleted test file: {path}"
         if st.startswith("M") and is_test_file(path):
             br = git(wt, "show", f"{base_ref}:{path}")
             if br.returncode == 0 and (wt / path).is_file():
@@ -142,8 +146,7 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
             outside.append(path)
     total = sum(int(c[0]) + int(c[1]) for l in git(wt, "diff", "--cached", "--numstat", base_ref, env=idx_env).stdout.splitlines()
                 for c in [l.split("\t")] if len(c) >= 2 and c[0].isdigit() and c[1].isdigit())
-    if total > 800:
-        return "diff_too_large", f"{total} changed lines exceeds 800"
+    if total > 800: return "diff_too_large", f"{total} changed lines exceeds 800"
     return ("outside_files", f"changes outside doc Files: {', '.join(outside)}") if outside else (None, "")
 
 SANDBOX_USER = None  # --user agy-N: the agent and every gate go through sandbox-run as that user (T-223)
@@ -192,8 +195,7 @@ def build_pr_body(task: str, doc_json: dict, doc_ref: str, rev: dict, gate_res: 
     ])
 
 def find_existing_state(repo_dir: Path | None, task: str, project: str):
-    if not repo_dir or not repo_dir.is_dir():
-        return None, None
+    if not repo_dir or not repo_dir.is_dir(): return None, None
     for ln in git(repo_dir, "worktree", "list", "--porcelain").stdout.splitlines():
         if ln.startswith("worktree "):
             wp = Path(ln[9:].strip())
@@ -246,12 +248,10 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
 
 def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: Path) -> tuple[Path, str]:
     doc_ref = args.doc or st.get("doc_path") or ""
-    if doc_ref and Path(doc_ref).is_file():
-        return Path(doc_ref), doc_ref
+    if doc_ref and Path(doc_ref).is_file(): return Path(doc_ref), doc_ref
     lr = must(run_cmd(find_bin("TRACKER_BIN", "tracker") + ["list", "--json", "--project", project]), task, "doc", st, "doc incomplete: tracker list failed")
     doc_ref = (next((r for r in json.loads(lr.stdout) if r.get("task") == task), None) or {}).get("doc", "").strip()
-    if not doc_ref:
-        finish(task, "fail", "doc", st, "doc incomplete: missing Doc in tracker", 1)
+    if not doc_ref: finish(task, "fail", "doc", st, "doc incomplete: missing Doc in tracker", 1)
     t_repo = "/".join((proj_meta.get("tracker") or "").split("/")[:2])
     fr = must(run_cmd(find_bin("GH_BIN", "gh") + ["api", "-H", "Accept: application/vnd.github.raw", f"repos/{t_repo}/contents/{doc_ref}"]), task, "doc", st, f"doc incomplete: fetch {doc_ref} failed")
     dp = tmp_dir / "doc.md"; dp.write_text(fr.stdout, encoding="utf-8")
@@ -288,8 +288,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         gh = find_bin("GH_BIN", "gh")
         chk_pr = run_cmd(gh + ["pr", "list", "-R", code_repo, "--head", state["branch"], "--state", "open", "--json", "number"])
         existing = json.loads(chk_pr.stdout) if chk_pr.returncode == 0 and chk_pr.stdout.strip().startswith("[") else []
-        if existing:
-            state["pr"] = int(existing[0]["number"])
+        if existing: state["pr"] = int(existing[0]["number"])
         else:
             body = build_pr_body(task, doc_json, doc_ref, state["review_result"], state.get("gate_results") or [], git(wt, "diff", "--stat", f"{base_ref}...HEAD").stdout)
             pr_r = must(run_cmd(gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body]), task, "pr", state, "gh pr create failed")
@@ -339,8 +338,7 @@ def main() -> None:
         repo_dir = next((b for b in (Path.home() / "work" / rn, Path.home() / "Projects" / rn) if b.is_dir()), None)
     if not args.shadow and not args.dry_run:
         found_st, found_sp = find_existing_state(repo_dir, task, project)
-        if found_st:
-            state, state_path = found_st, found_sp
+        if found_st: state, state_path = found_st, found_sp
 
     tmp_doc = tempfile.TemporaryDirectory(prefix="bt-doc-")
     doc_path, doc_ref = load_doc(args, task, project, proj_meta, state, Path(tmp_doc.name))
@@ -374,8 +372,7 @@ def main() -> None:
         cr = run_cmd(find_bin("TRACKER_BIN", "tracker") + ["claim", task, "--project", project])
         if cr.returncode != 0:
             msg = (cr.stderr or cr.stdout).strip()
-            if msg:
-                print(msg, file=sys.stderr)
+            if msg: print(msg, file=sys.stderr)
             finish(task, "fail", "claim", state, msg or f"claim exit {cr.returncode}", cr.returncode)
         m = next((CLAIMED_RE.match(l.strip()) for l in cr.stdout.splitlines() if CLAIMED_RE.match(l.strip())), None)
         if not m:
@@ -431,6 +428,7 @@ def main() -> None:
                     save_state(state_path, {**state, "model": state.get("worked")}); finish(task, ares["status"], "build", state, reason, 6)
                 state["lead"], state["worked"] = state.get("lead") or mn, mn
                 if not only_review:
+                    record_friction(project, task, ares.get("text") or "", state, harness=h, model=mn)
                     state["round"], state["session_id"], state["step"] = int(state.get("round") or 0) + 1, ares.get("session_id") or state.get("session_id"), "build"
                     save_state(state_path, state)
                     record_run(args.shadow, project, task, "build", harness=h, model=mn, rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if ares.get("status") == "ok" else "fail", seconds=float(ares.get("seconds") or 0), tokens=ares.get("tokens"), effort=eff)
