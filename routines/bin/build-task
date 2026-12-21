@@ -97,6 +97,20 @@ def record_run(shadow: bool, project: str, task: str, step: str, *, harness: str
         cmd += ["--tokens-in", str(int(tokens.get("in") or 0)), "--tokens-out", str(int(tokens.get("out") or 0)), "--tokens-cached", str(int(tokens.get("cached") or 0))]
     warn_call(f"runs add {step}", cmd)
 
+FRICTION_RE = re.compile(r"^\s*Friction:\s*([A-Za-z]+):\s*(\S.*)$")
+
+def record_friction(project: str, task: str, text: str, *, harness: str, model: str) -> None:
+    """T-238: `Friction: <kind>: <text>` lines of the agent's final text go to the ledger, even in --shadow. First 3 only."""
+    found = [m for m in (FRICTION_RE.match(l) for l in (text or "").splitlines()) if m][:3]
+    for m in found:
+        why = m.group(2).strip()
+        if any(rx.search(why) for rx in SECRET_RES):
+            print("build-task: friction dropped: secret", file=sys.stderr)
+            continue
+        warn_call("runs add friction", find_bin("RUNS_BIN", "runs") + [
+            "add", "--step", "friction", "--project", project, "--task", task, "--harness", harness, "--model", model,
+            "--kind", m.group(1).lower(), "--why", why[:300], "--tokens-in", "0", "--tokens-out", "0"])
+
 def is_test_file(rel: str) -> bool:
     p = Path(rel)
     return bool(set(p.parts[:-1]) & TEST_DIRS or TEST_NAME_RE.match(p.name))
@@ -434,6 +448,7 @@ def main() -> None:
                     state["round"], state["session_id"], state["step"] = int(state.get("round") or 0) + 1, ares.get("session_id") or state.get("session_id"), "build"
                     save_state(state_path, state)
                     record_run(args.shadow, project, task, "build", harness=h, model=mn, rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if ares.get("status") == "ok" else "fail", seconds=float(ares.get("seconds") or 0), tokens=ares.get("tokens"), effort=eff)
+                    record_friction(project, task, str(ares.get("text") or ""), harness=h, model=mn)
                 gate_log = gd / f"gate-round-{state['round']}.log"
                 g_ok, state["gate_results"], g_sec = run_gates(wt, gates, gate_log)
                 record_run(args.shadow, project, task, "gate", harness="local", model="gate", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if g_ok else "fail", seconds=g_sec)

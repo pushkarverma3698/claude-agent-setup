@@ -9,6 +9,8 @@
                      --verdict V --seconds SEC --pr PR --sha SHA --tokens-in N --tokens-out N
                      --tokens-cached N --routine R --project P --account A --why TEXT]
                                             (a step line; omitted from table, where and close)
+  runs add --step friction --project P [--task T-n --harness H --model M] --kind doc|tool|guard|test|flaky|env --why TEXT
+                                            a builder's slowdown (T-238); other kinds are stored as 'other', --why is cut to 300
   runs fault --project P --task T-n --why TEXT   charge the task's latest build and review models
   runs score [--since 7d] [--before 7d] [--json]
                                             per harness/model and step: runs, first-time pass,
@@ -39,7 +41,8 @@ Line fields (readers must ignore ones they do not know):
 Optional step/fault line fields (a line with step or found_after set is not a routine run):
   task          tracker id (e.g. T-220)
   harness       tool/harness name (claude|agy|...)
-  step          workflow step (doc|build|gate|review|release)
+  step          workflow step (doc|build|gate|review|release|friction)
+  kind          on a friction row: doc|tool|guard|test|flaky|env|other; why is the builder's text, 300 characters at most
   effort        effort level label
   round         round number (1-99)
   risk          small|normal|risky
@@ -77,7 +80,8 @@ CGROUP = Path(os.environ.get("RUNS_CGROUP") or "/sys/fs/cgroup/claude.slice")
 PRICES = Path(os.environ.get("RUNS_PRICES") or next(
     (p for p in (Path(__file__).resolve().parent.parent.parent / "lib" / "prices.json",   # this clone
                  Path("/usr/local/lib/claude-routines/prices.json")) if p.is_file()), "/usr/local/lib/claude-routines/prices.json"))
-STEPS = ("doc", "build", "gate", "review", "release")
+STEPS = ("doc", "build", "gate", "review", "release", "friction")
+FRICTION_KINDS = ("doc", "tool", "guard", "test", "flaky", "env")
 RISKS = ("small", "normal", "risky")
 SIZES = ("small", "normal", "large")
 VERDICTS = ("pass", "fail")
@@ -597,7 +601,7 @@ def score(a):
                 ensure(h, m, "review")["faults"] += 1
             continue
         st = r.get("step")
-        if not st:
+        if not st or st == "friction":
             continue
         h, m = r.get("harness") or "-", r.get("model") or "-"
         g = ensure(h, m, st)
@@ -690,6 +694,7 @@ def main():
             s.add_argument("--task", type=parse_regex(TASK_ID_RE, "task must look like T-123"))
             s.add_argument("--harness", type=parse_regex(HARNESS_RE, "harness must be lowercase letters, digits, - or _"))
             s.add_argument("--step", choices=STEPS)
+            s.add_argument("--kind")
             s.add_argument("--effort", type=parse_regex(EFFORT_RE, "effort must be a simple label"))
             s.add_argument("--round", type=parse_round)
             s.add_argument("--risk", choices=RISKS)
@@ -727,7 +732,11 @@ def main():
             v = getattr(a, k)
             if v is not None:
                 extra[k] = v
-        row = new_row(a, result=a.result, why=a.why, **extra)
+        why = a.why
+        if a.step == "friction":   # T-238: a builder's slowdown; an unknown kind is 'other', the text is cut
+            extra["kind"] = a.kind if a.kind in FRICTION_KINDS else "other"
+            why = (why or "").strip()[:300] or None
+        row = new_row(a, result=a.result, why=why, **extra)
         if a.tokens_in is not None:
             row["tokens_in"] = a.tokens_in
         if a.tokens_out is not None:
