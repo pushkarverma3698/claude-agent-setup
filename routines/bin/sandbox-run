@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# sandbox-run --user agy-N [--dir DIR] [--ro PATH]... [--timeout S] -- CMD...   (T-223)
+# Runs one build command (the agent or a test gate) as a builder user inside systemd's own isolation:
+# no /opt, no database backups, no routine config or tokens, no other homes, no Docker, no sudo, no local ports.
+# Internet, git, node, the user's own home and DIR (the build worktree and its git data) work.
+# Installed root-owned in /usr/local/bin; claude-agent may run only this file through sudo (setup-claude-routines).
+# A build that cannot be isolated does not start: every refusal exits 64 before anything runs.
+set -euo pipefail
+die() { echo "sandbox-run: $*" >&2; exit 64; }
+ROOT="${SANDBOX_ROOT:-/home/claude-agent/work}"
+SYSTEMD_RUN="${SANDBOX_SYSTEMD_RUN:-systemd-run}" SETFACL="${SANDBOX_SETFACL:-setfacl}"
+user="" dir="" timeout=3600 ro=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --user) user="${2:-}"; shift 2 ;;
+    --dir) dir="${2:-}"; shift 2 ;;
+    --ro) ro+=("${2:-}"); shift 2 ;;
+    --timeout) timeout="${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    *) die "unknown argument $1" ;;
+  esac
+done
+[ $# -gt 0 ] || die "no command after --"
+[[ "$user" =~ ^agy-[0-9]$ ]] || die "user must be agy-N, got '$user'"
+id -u "$user" >/dev/null 2>&1 || die "no such user $user"
+[[ "$timeout" =~ ^[0-9]+$ ]] && [ "$timeout" -ge 1 ] && [ "$timeout" -le 14400 ] || die "timeout must be 1..14400 seconds"
+inside() { case "$1" in "$ROOT"/?*) ;; *) return 1 ;; esac; case "$1" in */../*|*/..) return 1 ;; esac; }
+binds=() gitdir=""
+if [ -z "$dir" ]; then dir="/home/$user"; else   # no --dir: a command that needs only the user's home (agy usage)
+[ -d "$dir" ] || die "--dir is not a directory: $dir"
+dir="$(realpath -e "$dir")"; inside "$dir" || die "--dir must be inside $ROOT: $dir"
+# git data of a worktree lives in the main repo's .git; both must be reachable for commits and diffs.
+gitdir="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"; binds=("$dir"); fi
+if [ -n "$gitdir" ]; then gitdir="$(realpath -e "$gitdir")"; inside "$gitdir" || die "git data outside $ROOT: $gitdir"
+  [ "$gitdir" = "$dir/.git" ] || binds+=("$gitdir"); fi
+for p in "${ro[@]+"${ro[@]}"}"; do [ -e "$p" ] || die "--ro path missing: $p"; p="$(realpath -e "$p")"; inside "$p" || die "--ro must be inside $ROOT: $p"; done
+# The builder writes as itself; claude-agent keeps full access to what it writes (default ACL) to commit and clean up.
+for b in "${binds[@]+"${binds[@]}"}"; do "$SETFACL" -R -m "u:$user:rwX,d:u:$user:rwX,d:u:claude-agent:rwX" "$b" || die "cannot grant $user access to $b"; done
+for p in "${ro[@]+"${ro[@]}"}"; do "$SETFACL" -m "u:$user:r" "$p" || die "cannot grant $user read of $p"; done
+props=(
+  --uid="$user" --gid="$user" --working-directory="$dir" --setenv=HOME="/home/$user" --setenv=USER="$user"
+  --setenv=PATH="/home/$user/.local/bin:/usr/local/bin:/usr/bin:/bin" --setenv=GIT_CONFIG_COUNT=1 --setenv=GIT_CONFIG_KEY_0=safe.directory
+  --setenv=GIT_CONFIG_VALUE_0='*' -p RuntimeMaxSec="$timeout" -p NoNewPrivileges=yes -p ProtectSystem=strict
+  -p PrivateTmp=yes -p PrivateDevices=yes -p ProtectProc=invisible -p ProcSubset=pid -p RestrictSUIDSGID=yes
+  -p CapabilityBoundingSet= -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes
+  -p TemporaryFileSystem="/home /opt /root /srv /mnt /media /run:ro /var/lib /var/backups /var/log /var/tmp"
+  -p BindPaths="/home/$user" -p BindReadOnlyPaths="-/run/systemd/resolve -/run/systemd/journal/dev-log"
+  -p InaccessiblePaths="-/etc/claude-routines -/etc/claude-tokens -/etc/sudoers.d -/etc/ssh -/var/run/docker.sock"
+  -p IPAddressDeny="127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/10 fd00::/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10"
+  -p IPAddressAllow="127.0.0.53 127.0.0.54" -p MemoryMax="${SANDBOX_MEMORY:-3G}" -p TasksMax=512 -p CPUQuota=200%
+)
+for b in "${binds[@]+"${binds[@]}"}"; do props+=(-p BindPaths="$b"); done
+for p in "${ro[@]+"${ro[@]}"}"; do props+=(-p BindReadOnlyPaths="$(realpath -e "$p")"); done
+exec "$SYSTEMD_RUN" --quiet --pipe --wait --collect --service-type=exec "${props[@]}" -- "$@"

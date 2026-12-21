@@ -5,7 +5,7 @@ Reads `agy usage` for one account user and returns weekly / five-hour remaining 
 their reset timestamps, and state (ok | auth | unknown). Cached 10 minutes per user.
 unknown never counts as having quota.
 
-On the server: runs `sudo -n -u U /usr/local/bin/sandbox-run --id quota -- agy usage`.
+On the server: runs `sudo -n /usr/local/bin/sandbox-run --user U --timeout 60 -- agy usage` (T-223).
 Env (tests/overrides): AGENT_QUOTA_CMD, AGENT_QUOTA_CACHE_DIR, AGENT_QUOTA_TTL, AGENT_QUOTA_NOW.
 Python standard library only.
 Written by setup-claude-routines on the founder's laptop; edit it there.
@@ -194,7 +194,7 @@ def run_usage(user):
         else:
             cmd = [*parts, user]
     else:
-        cmd = ["sudo", "-n", "-u", user, "/usr/local/bin/sandbox-run", "--id", "quota", "--", "agy", "usage"]
+        cmd = ["sudo", "-n", "/usr/local/bin/sandbox-run", "--user", user, "--timeout", "60", "--", "agy", "usage"]
     try:
         p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
         return p.stdout, p.stderr, p.returncode

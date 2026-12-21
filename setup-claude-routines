@@ -285,6 +285,9 @@ for f in "$r"/bin/*; do
   n=$(basename "$f"); m=755; [ "$n" = claude-profile-env ] && m=644
   put "$m" "/usr/local/bin/$n" "$f"
 done
+# sandbox-run (T-223): root-owned like every file above; claude-agent may run only it as root, to start isolated builds.
+sbx=$(mktemp); echo 'claude-agent ALL=(root) NOPASSWD: /usr/local/bin/sandbox-run' >"$sbx"
+if visudo -cqf "$sbx"; then put 440 /etc/sudoers.d/claude-sandbox-run "$sbx"; else echo "  WARN: sudoers line for sandbox-run refused by visudo"; fi; rm -f "$sbx"
 while IFS= read -r f; do
   rel="${f#$STAGE/lib/}"
   put 644 "/usr/local/lib/claude-routines/$rel" "$f"
