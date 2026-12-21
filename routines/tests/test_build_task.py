@@ -778,7 +778,9 @@ class BuildTaskTest(unittest.TestCase):
         agent.write_text(agent.read_text().replace('f"bld-{model}"', 'None'), encoding="utf-8")
         p = self.build42(agent)
         self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
-        self.assertEqual(len(self.read_jsonl(self.agent_log)), 1)
+        models = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log)]  # T-256: each next model gets one try
+        self.assertEqual(len(models), len(set(models)), models)
+        self.assertGreater(len(models), 1)
 
     def test_reviewer_out_of_quota_keeps_the_build_and_the_next_run_only_reviews(self):
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)

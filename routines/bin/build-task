@@ -434,7 +434,9 @@ def main() -> None:
                 if ar is not None and SANDBOX_USER and ar.returncode == 64 and "sandbox-run:" in ar.stderr:  # cannot isolate: no build
                     finish(task, "error", "build", state, "sandbox refused: " + ar.stderr.strip()[:200], 1)
                 ares = {"status": "ok"} if only_review else json.loads([l for l in ar.stdout.splitlines() if l.strip()][-1]) if ar.stdout.strip() else {"status": "error", "error": ar.stderr.strip()}
-                if ares.get("status") in ("limit", "auth"):
+                # no session means the model never started (not signed in, guard missing): as useless as one out of quota
+                unstarted = ares.get("status") in ("limit", "auth") or (ares.get("status") == "error" and not ares.get("session_id"))
+                if unstarted:
                     out_resets += [ares["reset_at"]] if ares.get("reset_at") else []
                     rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
                     if rc_n == 0 and nxt.get("step") != "doc":  # out of quota is not a failed try: the next model carries on from what is in the directory
@@ -442,7 +444,7 @@ def main() -> None:
                         cur, state["session_id"] = nxt, None
                         continue
                     ares["reset_at"] = min(out_resets) if out_resets else None
-                if ares.get("status") in ("limit", "auth") or (ares.get("status") == "error" and not ares.get("session_id")):
+                if unstarted:
                     reason = ares["status"] + (f": {ares.get('error')}" if ares["status"] == "error" else "") + (f" reset_at={ares['reset_at']}" if ares.get("reset_at") else "")
                     print(f"build-task: {reason}", file=sys.stderr)
                     save_state(state_path, {**state, "model": state.get("worked")}); finish(task, ares["status"], "build", state, reason, 6)
