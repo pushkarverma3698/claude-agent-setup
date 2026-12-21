@@ -18,7 +18,7 @@ case "$*" in
   *"PATCH"*) ;;
   *"--jq .tree.sha"*) echo 2222222222222222222222222222222222222222 ;;
   *"git/commits -f"*) echo CLAIMSHA ;;
-  *"git/commits/"*) echo "feat(x):_work 2026-01-01T00:00:00Z" ;;
+  *"git/commits/"*) echo "${FAKE_TIP:-feat(x):_work 2026-01-01T00:00:00Z -}" ;;
   *) echo "fake gh: unexpected $*" >&2; exit 1 ;;
 esac
 """
@@ -55,8 +55,8 @@ class ResumeRespectsWorktrees(unittest.TestCase):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd or self.d,
                               check=True, capture_output=True)
 
-    def resume(self, cwd, wip_date=""):
-        env = dict(os.environ, HOME=self.d, FAKE_WIP_DATE=wip_date, PATH=os.path.join(self.d, "bin") + os.pathsep + os.environ["PATH"])
+    def resume(self, cwd, wip_date="", tip=""):
+        env = dict(os.environ, HOME=self.d, FAKE_WIP_DATE=wip_date, FAKE_TIP=tip, PATH=os.path.join(self.d, "bin") + os.pathsep + os.environ["PATH"])
         env.pop("CLAIM_REPO_DIR", None)
         return subprocess.run([CLAIM, "--resume", "owner/repo", "feat/t1-x"], cwd=cwd, env=env,
                               capture_output=True, text=True)
@@ -87,6 +87,25 @@ class ResumeRespectsWorktrees(unittest.TestCase):
     def test_allowed_when_the_wip_snapshot_is_old(self):
         r = self.resume(self.d, wip_date="2026-01-01T00:00:00Z")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "CLAIMSHA"), r.stderr)
+
+    def test_refused_while_the_tip_is_fresh(self):
+        now = subprocess.run(["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], capture_output=True, text=True).stdout.strip()
+        r = self.resume(self.d, tip=f"wip:_work {now} -")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("pushed 0h ago", r.stderr)
+
+    def test_allowed_at_once_when_the_tip_hands_the_branch_off(self):
+        # 2026-12-21 (T-236): a branch saved from a dead session carries `Handoff: free`, so its lane need not idle 2 hours
+        now = subprocess.run(["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], capture_output=True, text=True).stdout.strip()
+        r = self.resume(self.d, wip_date=now, tip=f"wip:_work {now} free")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("CLAIMSHA", r.stdout)
+
+    def test_a_handoff_still_respects_a_dirty_worktree(self):
+        now = subprocess.run(["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], capture_output=True, text=True).stdout.strip()
+        write(os.path.join(self.wt, "a.txt"), "dirty")
+        r = self.resume(self.d, tip=f"wip:_work {now} free")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
 
     def test_allowed_from_its_own_worktree(self):
         write(os.path.join(self.wt, "b.txt"), "2")
