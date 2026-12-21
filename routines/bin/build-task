@@ -158,7 +158,10 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
                 for c in [l.split("\t")] if len(c) >= 2 and c[0].isdigit() and c[1].isdigit())
     if total > 800:
         return "diff_too_large", f"{total} changed lines exceeds 800"
-    return ("outside_files", f"changes outside doc Files: {', '.join(outside)}") if outside else (None, "")
+    # T-254 outcome mode: doc Files is where to start, not a fence; only risky paths (routing.json) outside it stop the build
+    risky = re.compile("|".join(json.loads(find_lib("routing.json").read_text()).get("risky_paths") or ["$^"]), re.I)
+    out = [p for p in outside if risky.search(p)]
+    return ("outside_files", f"risky changes outside doc Files: {', '.join(out)}") if out else (None, "")
 
 SANDBOX_USER = None  # --user agy-N: the agent and every gate go through sandbox-run as that user (T-223)
 def sandboxed(cmd: list[str], wt: Path, timeout: float) -> list[str]:
@@ -328,6 +331,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         else:
             must(run_cmd(find_bin("PR_WATCH_BIN", "pr-watch") + ["add", str(state["pr"]), "-R", code_repo, "--then", "merge", "--task", task, "--project", project]), task, "handover", state, "pr-watch add failed")
             reason = f"handed to pr-watch #{state['pr']}"
+            warn_call("tracker beat", find_bin("TRACKER_BIN", "tracker") + ["beat", task, "--project", project, "--status", "In review", "--pr", str(state["pr"]), "--next", reason])
         state["step"] = "handover"; save_state(state_path, state)
     else:
         reason = "already handed over"
@@ -431,7 +435,9 @@ def main() -> None:
                 if ar is not None and SANDBOX_USER and ar.returncode == 64 and "sandbox-run:" in ar.stderr:  # cannot isolate: no build
                     finish(task, "error", "build", state, "sandbox refused: " + ar.stderr.strip()[:200], 1)
                 ares = {"status": "ok"} if only_review else json.loads([l for l in ar.stdout.splitlines() if l.strip()][-1]) if ar.stdout.strip() else {"status": "error", "error": ar.stderr.strip()}
-                if ares.get("status") in ("limit", "auth"):
+                # no session means the model never started (not signed in, guard missing): as useless as one out of quota
+                unstarted = ares.get("status") in ("limit", "auth") or (ares.get("status") == "error" and not ares.get("session_id"))
+                if unstarted:
                     out_resets += [ares["reset_at"]] if ares.get("reset_at") else []
                     rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
                     if rc_n == 0 and nxt.get("step") != "doc":  # out of quota is not a failed try: the next model carries on from what is in the directory
@@ -439,7 +445,7 @@ def main() -> None:
                         cur, state["session_id"] = nxt, None
                         continue
                     ares["reset_at"] = min(out_resets) if out_resets else None
-                if ares.get("status") in ("limit", "auth") or (ares.get("status") == "error" and not ares.get("session_id")):
+                if unstarted:
                     reason = ares["status"] + (f": {ares.get('error')}" if ares["status"] == "error" else "") + (f" reset_at={ares['reset_at']}" if ares.get("reset_at") else "")
                     print(f"build-task: {reason}", file=sys.stderr)
                     save_state(state_path, {**state, "model": state.get("worked")}); finish(task, ares["status"], "build", state, reason, 6)
@@ -462,7 +468,7 @@ def main() -> None:
                         Path(idx_env["GIT_INDEX_FILE"]).unlink(missing_ok=True)
                     if cname and cname != "no_change":
                         if cname == "outside_files" and not out_retried:
-                            out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert files outside doc Files."
+                            out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert the risky files outside doc Files, or leave them and stop so the planner adds them to the doc."
                             continue
                         print(f"build-task: stopped ({cname}: {creason})", file=sys.stderr); back_to_planner(args.shadow, task, project, f"{cname}: {creason}", gate_log, state, state_path)
                     if cname == "no_change":

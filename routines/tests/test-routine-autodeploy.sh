@@ -37,7 +37,7 @@ mkremote setup; mkremote scripts
 push scripts ai-tools/agent-overlay/routines/skills/sup/SKILL.md v1
 push scripts ai-tools/agent-overlay/skills/ship/SKILL.md ship1
 for f in claude-remote-hooks/token-guard.py claude-remote-hooks/token_guard/merge.py claude-remote-hooks/verdict-stop.py \
-         claude-remote-hooks/wip-save.py claude-remote-hooks/guard-bash.sh session-brief skills/work-the-tracker/SKILL.md; do
+         claude-remote-hooks/wip-save.py claude-remote-hooks/guard-bash.sh claude-remote-hooks/agy-guard claude-remote-hooks/agy-guard.json session-brief skills/work-the-tracker/SKILL.md; do
   mkdir -p "$(dirname "$T/setup.work/$f")"; echo "$f v1" >"$T/setup.work/$f"
 done
 git -C "$T/setup.work" add -A; git -C "$T/setup.work" commit -qm hooks
@@ -49,7 +49,11 @@ git -C "$T/setup.work" add setup-claude-routines; git -C "$T/setup.work" commit 
 export AUTODEPLOY_DIR="$T/state" AUTODEPLOY_SETUP_URL="$T/setup.git" AUTODEPLOY_SCRIPTS_URL="$T/scripts.git" \
        AUTODEPLOY_CRED_USER= AUTODEPLOY_NOTIFY="$T/bin/claude-notify" DEPLOY_LOG="$T/deploy.log" \
        AUTODEPLOY_SKILLS_DEST="$T/skills-dest" AUTODEPLOY_SKILLS_OWNER= \
-       AUTODEPLOY_HOOKS_DEST="$T/hooks-dest" AUTODEPLOY_GLOBAL_SKILLS_DEST="$T/gskills"
+       AUTODEPLOY_HOOKS_DEST="$T/hooks-dest" AUTODEPLOY_GLOBAL_SKILLS_DEST="$T/gskills" \
+       AUTODEPLOY_ROUTINES_ENV="$T/routines.env" AUTODEPLOY_RUNUSER="$T/bin/runuser" AUTODEPLOY_HOME_ROOT="$T/home"
+echo 'CLAUDE_PROFILES="main alt agy-1:agy"' >"$T/routines.env"
+printf '#!/bin/sh\necho "$2" >>"%s/runuser.log"; shift 3; exec "$@"\n' "$T" >"$T/bin/runuser"; chmod +x "$T/bin/runuser"
+mkdir -p "$T/home/agy-1/.gemini/config"; echo '{"other": 1}' >"$T/home/agy-1/.gemini/config/hooks.json"
 run() { bash "$AD" "$@" >"$T/out" 2>&1; RC=$?; }
 installs() { grep -c installer "$DEPLOY_LOG" 2>/dev/null || echo 0; }
 sha() { git -C "$T/$1.work" rev-parse HEAD; }
@@ -91,6 +95,12 @@ run
 push scripts ai-tools/agent-overlay/routines/skills/sup/SKILL.md v2
 run
 [ "$RC" = 0 ] && [ "$(cat "$T/skills-dest/sup/SKILL.md")" = v2 ] && ok "a skill-only merge reaches the VPS" || { bad "skill-only merge (rc=$RC)"; cat "$T/out"; }
+
+# 2d. T-256: each agy account gets the guard hook (merged into what is there), no other account does.
+python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["other"]==1 and d["agy-guard"]["PreToolUse"][0]["hooks"][0]["command"]==sys.argv[2]' \
+    "$T/home/agy-1/.gemini/config/hooks.json" "$T/hooks-dest/agy-guard" && [ -x "$T/hooks-dest/agy-guard" ] \
+    && [ -f "$T/hooks-dest/agy-guard.json" ] && [ "$(sort -u "$T/runuser.log")" = agy-1 ] \
+  && ok "agy accounts get the agy-guard hook" || { bad "agy hook"; cat "$T/out" "$T/runuser.log"; }
 
 # 5. only this repo moved, and the install breaks -> state keeps the old shas, exit 1, exactly one notify line across two ticks.
 good=$(cat "$T/state/last")

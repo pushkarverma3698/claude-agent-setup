@@ -2060,7 +2060,9 @@ def cmd_claim(cfg, a):
         raise Fail(2, f"{task} is not ready: {notready_reason(t, rec)}")
     leftovers = [t.get(r, idc) for r in t.rows() if t.state(r) == "leftover"]
     waiting = waiting_ids(t, merged_prs(cfg)) if leftovers else set()
-    leftovers = [x for x in leftovers if x not in waiting]
+    # T-244: an In review row with a PR belongs to pr-watch and build-dispatch skips it, so it must not refuse the NEW row picked instead
+    handed = {t.get(r, idc) for r in t.rows() if t.status(r) == "In review" and t.get(r, "PR")}
+    leftovers = [x for x in leftovers if x not in waiting and x not in handed]
     if st == "new" and leftovers:  # a leftover held by unpushed worktree work is someone's live task, not ours to take
         holds = worktree_held(cfg.get("REPO_DIR"))
         leftovers = [x for x in leftovers if not any(task_in_branch(x, b) for b in holds)]

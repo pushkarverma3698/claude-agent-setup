@@ -515,7 +515,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertIn("AssertionError", neon_calls[0]["brief_tail"], "the next model must be told what failed")
         self.assertGreater(neon_calls[0]["brief_len"], helium_calls[0]["brief_len"], "and get the whole task")
         writes = [c[0] for c in self.read_jsonl(self.tracker_log) if c[0] in ("built", "reviewed", "note", "beat")]
-        self.assertEqual(writes, ["built", "reviewed"], "the tracker gets the outcome once, not every round")
+        self.assertEqual(writes, ["built", "reviewed", "beat"], "the tracker gets the outcome once, not every round, then the hand-over beat")
 
     def test_all_models_exhausted_goes_back_to_planner(self):
         bad_code = textwrap.dedent("""\
@@ -577,8 +577,8 @@ class BuildTaskTest(unittest.TestCase):
         self.assertNotEqual(p3.returncode, 0)
         self.assertIn("deleted_test", self.parse_last_json(p3)["reason"])
 
-        # 4. File outside doc Files -> goes back to builder ONCE, then stops
-        out_code = self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\n'
+        # 4. A risky file outside doc Files -> goes back to builder ONCE, then stops (T-254: other files are allowed)
+        out_code = self.GOOD_BUILD_CODE + '\n(d / "auth_stray.py").write_text("x = 1\\n")\n'
         self.doc_path.write_text(make_doc(self.base_sha), encoding="utf-8")
         self.worktrees_reset()
         self.agent_log.unlink(missing_ok=True)
@@ -715,6 +715,18 @@ class BuildTaskTest(unittest.TestCase):
         self.assertIn("In review", joined)
         self.assertIn("waits for the Opus review", joined)
 
+    def test_handover_moves_the_row_to_in_review_with_the_pr(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.read_jsonl(self.pr_watch_log)), 1)
+        beats = [c for c in self.read_jsonl(self.tracker_log) if c and c[0] == "beat"]
+        self.assertTrue(beats, "non-risky hand-over must call tracker beat")
+        b = beats[-1]
+        self.assertEqual(b[b.index("--status") + 1], "In review")
+        self.assertEqual(b[b.index("--pr") + 1], "10")
+        self.assertEqual(b[b.index("--next") + 1], "handed to pr-watch #10")
+
     def test_dry_run_and_claim_passthrough(self):
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
         p = self.run_build("T-42", "--project", "demo", "--dry-run", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
@@ -757,9 +769,15 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual(len(b), 2)
         self.assertGreater(b[1]["brief_len"], b[0]["brief_len"])
 
+    def test_a_plain_file_outside_doc_files_is_allowed(self):
+        # T-254 outcome mode: Files is where to start, not a fence; only risky paths outside it stop the build
+        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\n'))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len([c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]), 1)
+
     def test_back_to_the_planner_leaves_a_marker_and_a_new_claim_clears_it(self):
         mk = self.t / "bt-state" / "planner" / "demo.T-42"
-        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\n'))
+        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE + '\n(d / "auth_stray.py").write_text("x = 1\\n")\n'))
         self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
         self.assertIn("outside_files", mk.read_text())
         self.worktrees_reset()
@@ -772,7 +790,9 @@ class BuildTaskTest(unittest.TestCase):
         agent.write_text(agent.read_text().replace('f"bld-{model}"', 'None'), encoding="utf-8")
         p = self.build42(agent)
         self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
-        self.assertEqual(len(self.read_jsonl(self.agent_log)), 1)
+        models = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log)]  # T-256: each next model gets one try
+        self.assertEqual(len(models), len(set(models)), models)
+        self.assertGreater(len(models), 1)
 
     def test_reviewer_out_of_quota_keeps_the_build_and_the_next_run_only_reviews(self):
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)

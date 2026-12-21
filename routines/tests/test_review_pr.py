@@ -282,6 +282,15 @@ class ReviewPrTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("X9", calls[1]["brief"])
 
+    def test_a_reviewer_that_cannot_start_hands_over_to_the_next(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "nostart")
+        good = json.dumps({"lines": [{"id": i, "status": "met", "evidence": "calc.py:5"} for i in ("D1", "D2", "R1", "C1")], "findings": []})
+        agent = self.make_fake_agent_run([{"status": "error", "session_id": "", "error": "agy-guard is not installed"}, {"text": good}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        models = [c["opts"]["model"] for c in self.read_jsonl(self.calls_log)]
+        self.assertEqual(len(set(models)), 2, models)
+
     def test_met_without_a_real_file_is_unusable_and_fences_are_accepted(self):
         repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "ev")
         def ans(ev):
