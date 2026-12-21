@@ -158,7 +158,10 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
                 for c in [l.split("\t")] if len(c) >= 2 and c[0].isdigit() and c[1].isdigit())
     if total > 800:
         return "diff_too_large", f"{total} changed lines exceeds 800"
-    return ("outside_files", f"changes outside doc Files: {', '.join(outside)}") if outside else (None, "")
+    # T-254 outcome mode: doc Files is where to start, not a fence; only risky paths (routing.json) outside it stop the build
+    risky = re.compile("|".join(json.loads(find_lib("routing.json").read_text()).get("risky_paths") or ["$^"]), re.I)
+    out = [p for p in outside if risky.search(p)]
+    return ("outside_files", f"risky changes outside doc Files: {', '.join(out)}") if out else (None, "")
 
 SANDBOX_USER = None  # --user agy-N: the agent and every gate go through sandbox-run as that user (T-223)
 def sandboxed(cmd: list[str], wt: Path, timeout: float) -> list[str]:
@@ -463,7 +466,7 @@ def main() -> None:
                         Path(idx_env["GIT_INDEX_FILE"]).unlink(missing_ok=True)
                     if cname and cname != "no_change":
                         if cname == "outside_files" and not out_retried:
-                            out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert files outside doc Files."
+                            out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert the risky files outside doc Files, or leave them and stop so the planner adds them to the doc."
                             continue
                         print(f"build-task: stopped ({cname}: {creason})", file=sys.stderr); back_to_planner(args.shadow, task, project, f"{cname}: {creason}", gate_log, state, state_path)
                     if cname == "no_change":

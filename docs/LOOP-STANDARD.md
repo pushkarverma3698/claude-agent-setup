@@ -1,0 +1,35 @@
+# The loop standard: outcomes, not steps
+
+**Status:** locked 2026-12-21. Change it only by a founder decision recorded in the tracker.
+
+The founder works through the tracker and answers questions on Telegram. Everything between a card and a verified result runs on its own. Current models plan and carry out long multi-step work well, so the loop hands them an outcome and checks the result hard. It does not script how they get there.
+
+## The five rules
+
+| # | Rule | Enforced by |
+|---|---|---|
+| 1 | **A card is an outcome.** It says what is true when finished (`Done when`), the tests that prove it (written to fail on the base), and the hard limits (`Must refuse`, `Must not change`). No numbered build steps. Related small fixes are one card. | `task-doc check` (form); `write-task-doc` and `project-plan` skills (content) |
+| 2 | **One builder, one outcome, one session.** The builder reads, plans, builds, tests and iterates until the gate is green. `Files` is a starting map, not a fence; only risky paths outside it stop the build. | `lib/builder-rules.md`; `build-task` `check_diff` (risky paths from `lib/routing.json`) |
+| 3 | **Proof comes from outside the builder.** Tests that failed before the change, the full gate, a review by a different model, and for risky work an Opus review with a real-path probe. | `build-task` gate and own checks; `review-pr`; `pr-automerge` (green CI, `routine/review` on the head) |
+| 4 | **Done means seen working.** A merged change that only shows on prod waits with a written check; the morning run closes or reopens it. | `tracker wait` (merged PR required); `verify-after-deploy` |
+| 5 | **Only five things reach the founder:** money, an irreversible data change, anything sent as him, access the agents lack, a fact about him. Everything else is decided, written on the card as reversible, and built. | `verdict-stop` hook; `tracker block --why` |
+
+## Who does what
+
+| Role | Who | Does |
+|---|---|---|
+| Planner | Opus (`project-plan`) | Keeps 3 ready cards per project, each with a checked task doc |
+| Builder | Gemini first, then Claude Sonnet (`lib/routing.json`) | One outcome per session, in its own sandbox |
+| Lead | Opus (`project-run`) | Hands outcomes to builders, reviews, merges, promotes, checks the live result |
+| Reviewer | A model other than the builder; Opus for risky work | Tries to prove the work is not done |
+| Helper | The main Claude account | Unsticks lanes and decides what the loop cannot; never builds |
+
+## Size by risk, not by habit
+
+- **Small** (isolated, easy to revert): no doc needed beyond the card, cheapest builder, model review, merged on green.
+- **Normal:** task doc with tests, cheap builder first, model review.
+- **Risky** (money, auth, tenants, schema, deploy, guards, secrets): task doc required, Claude builds, Opus reviews against `production-ready`, a real-path probe before merge.
+
+## What the loop must not grow
+
+A loop change needs numbers from the run ledger (`/var/lib/claude-routines/runs.jsonl`) or transcripts behind it. Target: the loop's own repositories take under 15% of merged PRs; the twice-weekly agent audit measures it.

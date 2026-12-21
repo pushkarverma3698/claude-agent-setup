@@ -7,6 +7,10 @@ description: Use before starting a build task or handing a card to a builder. Wr
 
 Both real faults in a 10-build comparison came from the card: it never said what must be refused or what must not change, and every test passed. Write the doc before touching code.
 
+## Outcome, not steps (locked 2026-12-21, docs/LOOP-STANDARD.md)
+
+The doc hands the builder an outcome, never a procedure. `Done when` says what is true when it is finished; `Tests` names the tests that prove it, written so they fail on the base; `Must refuse` and `Must not change` are the hard limits. `Files` is a starting map, not a fence: builders may change other files, except risky ones (money, auth, schema, deploy, guards, secrets), which must be listed. Never write numbered build steps. Prefer one card per outcome: club small related fixes into one doc rather than three.
+
 ## When to write one
 
 Write one for every code task before the first edit or builder dispatch. Skip it only when the founder explicitly waives it for a one-line typo.
