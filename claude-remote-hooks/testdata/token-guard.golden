@@ -1016,6 +1016,61 @@
   "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f \\\"context=routine/rev\\\"\\\"iew\\\"\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f context=routine\\\\/review\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f context=routine'/'review\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"python3 -c \\\"import subprocess;subprocess.run(['gh','api','repos/o/r/statuses/abc','-f','context=routine/review'])\\\"\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"python3 -c \\\"print('statuses of routine/review')\\\"\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
  "rc": 0,
  "stderr": "",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"review-pr --pr 5 --repo acme/task-api --task T-259 --project p --post\"}}",
