@@ -9,6 +9,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import contextlib
 import json
 import os
 import re
@@ -1756,6 +1757,39 @@ class WaitingAfterMerge(Sandbox):
     def test_reopen_still_refuses_an_active_row_that_is_not_waiting(self):
         self.merged(left="wire up the webhook")
         self.assertEqual(self.tracker("reopen", "T-101").returncode, 2)
+
+
+class HandedOver(Sandbox):
+    """T-244: a hand-over leaves the row In review with its open PR, and pr-watch owns it. build-dispatch skips it, so the
+    NEW row it picks instead must be claimable."""
+
+    def put_handed_over(self, status="In review", pr="#77"):
+        self.branch_on_remote("feat/t101-thing", 9)
+        self.put([row("T-101", status=status, PR=pr, Branch="feat/t101-thing", Updated=ago(9), Doc="docs/T-101.md"),
+                  row("T-102", "Other", Doc="docs/T-102.md")], header=HEADER + [c for c in ("Doc",) if c not in HEADER])
+
+    def test_build_dispatch_pick_beside_an_in_review_pr_is_claimable(self):
+        self.put_handed_over()
+        r = self.tracker("next", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual([x["task"] for x in d["leftover"]], ["T-101"])  # `next` is unchanged
+        path = os.path.join(os.path.dirname(TRACKER), "..", "bin", "build-dispatch")
+        loader = importlib.machinery.SourceFileLoader("build_dispatch_t244", os.path.realpath(path))
+        bd = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(bd)
+        with contextlib.redirect_stdout(io.StringIO()):
+            pick = bd.first_buildable(d, d["next"], "proj-a", "acme/app", "", dt.datetime.now(dt.timezone.utc), True, [])
+        self.assertEqual(pick, {"kind": "NEW", "task": "T-102"})
+        c = self.tracker("claim", pick["task"])
+        self.assertEqual(c.returncode, 0, c.stderr)
+
+    def test_other_leftovers_still_come_first(self):
+        for kw in ({"status": "Building"}, {"pr": ""}):
+            self.put_handed_over(**kw)
+            c = self.tracker("claim", "T-102")
+            self.assertEqual(c.returncode, 4, f"{kw}: {c.stderr}")
+            self.assertIn("leftover first: T-101", c.stderr)
 
 
 class WaitNotPark(Sandbox):
