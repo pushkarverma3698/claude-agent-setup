@@ -47,6 +47,9 @@ a = sys.argv[1:]
 open(F + "/calls.log", "a").write("review-pr " + " ".join(a) + " MFH=" + os.environ.get("MODEL_FOR_HARNESS", "") + "\n")
 d = a[a.index("--dir") + 1]
 sha = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+if os.path.exists(F + "/broken"):  # no verdict: what to put on stderr / stdout, and the exit code
+    b = json.load(open(F + "/broken"))
+    sys.stderr.write(b.get("stderr", "")); sys.stdout.write(b.get("stdout", "")); sys.exit(b["code"])
 v = open(F + "/verdict").read().strip() if os.path.exists(F + "/verdict") else "pass"
 json.dump({"state": "success" if v == "pass" else "failure", "statuses": [{"context": "routine/review", "state": "success" if v == "pass" else "failure"}]}, open(F + "/status-%s.json" % sha, "w"))
 print(json.dumps({"verdict": v, "sha": sha, "model": "opus-5", "harness": "claude",
@@ -329,7 +332,7 @@ class PrIntakeTests(unittest.TestCase):
         self.assertEqual(len(self.calls("review-pr")), 1)
         self.assertTrue(calls and all(c.endswith("MFH=") for c in calls), calls)
 
-    def test_mixed_family_with_no_common_reviewer_falls_back_to_the_first_builder(self):
+    def test_mixed_family_with_no_common_reviewer_is_refused(self):
         sha = self.push("feat/t241-x", 7)
         self.set_prs(self.pr(7, "feat/t241-x", sha))
         self.row("T-241", agent="")
@@ -338,9 +341,8 @@ class PrIntakeTests(unittest.TestCase):
             {"commit": {"message": "b\n\nCo-Authored-By: Claude Opus 5.5 <n@example.invalid>"}},
             {"commit": {"message": "c\n\nCo-Authored-By: Claude Haiku 5.5 <n@example.invalid>"}}]))
         self.tick()
-        rev = self.calls("review-pr")
-        self.assertEqual(len(rev), 1)
-        self.assertIn("--built-by claude/sonnet-5-5 ", rev[0])
+        self.assertEqual(self.calls("review-pr"), [])
+        self.assertIn("no reviewer model distinct", self.calls("tracker note")[0])
 
     def test_two_family_pr_gets_a_reviewer_every_builder_allows(self):
         sha = self.push("feat/t241-x", 7)
@@ -354,6 +356,114 @@ class PrIntakeTests(unittest.TestCase):
         self.assertEqual(len(rev), 1)
         # the last builder's own pick would be sonnet (a builder's family); the sonnet builder's pick is haiku, which opus allows too
         self.assertIn("--built-by claude/sonnet-5-5 ", rev[0])
+
+    # --- T-257: the reason is recorded and a stopped sha is retried
+    def at(self, hours):
+        self.env["PR_INTAKE_NOW"] = str(1_000_000 + hours * 3600)
+        self.clear()
+        r = self.tick()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+    def record(self, sha):
+        return json.loads((self.state / "proj.json").read_text())["acme/code#7"][sha]
+
+    def broken(self, **kw):
+        (self.fake / "broken").write_text(json.dumps(kw))
+
+    def one_pr(self, **kw):
+        sha = self.push("feat/t241-x", 7)
+        self.set_prs(self.pr(7, "feat/t241-x", sha))
+        self.row("T-241", **kw)
+        return sha
+
+    def test_no_verdict_records_stderr_and_is_retried_every_6h(self):
+        sha = self.one_pr()
+        self.broken(code=2, stderr="HEAD-" + "x" * 400 + " review-pr: model-for failed: boom in /tmp/review-pr-abcd1234/wt\n")
+        self.at(0)
+        err = self.record(sha)["error"]
+        self.assertEqual(len(err), 300)
+        self.assertIn("model-for failed: boom", err)
+        self.at(0.5)
+        self.assertEqual(self.calls("tracker note"), [])
+        self.at(1)
+        notes = self.calls("tracker note")
+        self.assertEqual(len(notes), 1)
+        self.assertIn("model-for failed: boom", notes[0])
+        self.assertNotIn("HEAD-", notes[0])
+        self.at(6.9)
+        self.assertEqual(self.calls("review-pr"), [])
+        self.broken(code=2, stderr="HEAD-" + "x" * 400 + " review-pr: model-for failed: boom in /tmp/review-pr-zzzz9999/wt\n")
+        self.at(7)
+        self.assertEqual(len(self.calls("review-pr")), 1)
+        self.assertEqual(self.calls("tracker note"), [], "same reason, no new note")
+        self.at(7.5)
+        self.assertEqual(self.calls("review-pr"), [], "one retry per 6 h")
+        self.broken(code=2, stderr="review-pr: git worktree add failed\n")
+        self.at(13)
+        self.assertEqual(len(self.calls("tracker note")), 1)
+        self.assertIn("worktree add failed", self.calls("tracker note")[0])
+        (self.fake / "broken").unlink()
+        self.at(19)
+        self.assertEqual(len(self.calls("review-pr")), 1)
+        self.assertEqual(len(self.calls("tracker reviewed")), 1)
+        self.at(30)
+        self.assertEqual(self.calls("review-pr"), [], "one review per sha on success")
+
+    def test_unusable_review_with_empty_stderr_reports_its_json_error(self):
+        self.one_pr()
+        self.broken(code=3, stdout=json.dumps({"verdict": "unusable", "status": "limit", "error": "usage limit reached"}))
+        for h in (0, 0.5, 1):
+            self.at(h)
+        self.assertIn("usage limit reached", self.calls("tracker note")[0])
+
+    def test_retry_hours_come_from_the_env(self):
+        self.one_pr()
+        self.env["PR_INTAKE_RETRY_HOURS"] = "2"
+        self.broken(code=2, stderr="nope\n")
+        for h in (0, 0.1, 0.2):
+            self.at(h)
+        self.at(2.1)
+        self.assertEqual(self.calls("review-pr"), [])
+        self.at(2.3)
+        self.assertEqual(len(self.calls("review-pr")), 1)
+
+    def test_no_reviewer_is_retried_after_6h_with_no_second_note(self):
+        self.one_pr(agent="claude/NOREV@vps")
+        self.at(0)
+        self.assertEqual(len(self.calls("tracker note")), 1)
+        self.at(5)
+        self.assertEqual(self.calls("model-for"), [])
+        self.at(6)
+        self.assertTrue(self.calls("model-for"))
+        self.assertEqual(self.calls("tracker note"), [])
+        self.row("T-241")
+        self.at(12)
+        self.assertEqual(len(self.calls("review-pr")), 1)
+
+    def test_trailer_builders_count_beside_the_agent_column(self):
+        self.one_pr(agent="claude/opus-5-5@vps")
+        (self.fake / "commits-7.json").write_text(json.dumps([{"commit": {"message": "a\n\nCo-Authored-By: Claude Sonnet 5.5 <n@example.invalid>"}}]))
+        self.at(0)
+        # opus alone would be reviewed by sonnet, which also built this PR: the pick must avoid both (the fake's haiku)
+        self.assertIn("--built-by claude/sonnet-5-5 ", self.calls("review-pr")[0])
+
+    def test_real_model_for_opus_built_client_lane_is_reviewed(self):
+        self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")
+        self.one_pr(agent="claude/opus-5-5@vps")
+        self.at(0)
+        self.assertEqual(len(self.calls("review-pr")), 1, self.calls())
+        self.assertIn("--built-by claude/opus-5-5@vps", self.calls("review-pr")[0])
+        self.assertEqual(self.calls("tracker note"), [])
+
+    def test_real_model_for_risky_paths_avoid_every_builder(self):
+        self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")
+        (self.fake / "runner").write_text("build-task")
+        self.one_pr(agent="claude/opus-5-5@vps, agy/gemini-4-neon-high@vps")
+        (self.fake / "files-7.json").write_text(json.dumps([{"filename": "src/auth/x.py"}]))
+        self.at(0)
+        # built-by neon would give the risky chain's opus, a builder's family; built-by opus gives neon, also a builder's
+        self.assertEqual(self.calls("review-pr"), [])
+        self.assertEqual(len(self.calls("tracker note")), 1)
 
     def test_pr_intake_has_no_merge_call(self):
         src = PR_INTAKE.read_text()

@@ -5,7 +5,8 @@
 
 Per conf in $PR_INTAKE_CONF_DIR (default /etc/claude-routines) with TRACKER_REPO and CODE_REPO, not PAUSED: every open PR of
 the same repo, into WORK_BASE, whose head branch fits BRANCH_FMT (default feat/t{num}-{slug}) and maps to a tracker row.
-A PR with no `routine/review` status on its head sha and no red check is reviewed once per sha:
+A PR with no `routine/review` status on its head sha and no red check is reviewed once per sha. A sha that gave no verdict
+MAX_ATTEMPTS times, or had no reviewer, is tried again every PR_INTAKE_RETRY_HOURS (6); the card gets a note only when the reason changes:
   review-pr --dir <checkout of the head> --base origin/<base> --doc <row's Doc> --built-by <row's Agent> --pr N --repo R --post
   pass  a draft is marked ready, `pr-watch add --then merge`, `tracker reviewed`; pr-automerge merges as it does for build-task
   fail  review-pr has posted the failing status; `tracker note` carries the findings (the red-check path requeues the row)
@@ -13,13 +14,13 @@ A PR built outside build-task gets one ledger row (`runs add --step build`), har
 (Co-Authored-By, Claude-Session) or `external`. Skipped untouched: forks, `hold` / `do-not-merge` labels, chore/promote-*
 heads, branches with no tracker row. This script never merges: pr-automerge stays the only merge path.
 A lane whose conf RUNNER is not build-task is a client lane: model-for and review-pr run with MODEL_FOR_HARNESS=claude, so client code
-never goes to Google (founder rule, T-230), as build-dispatch does. A PR with several Co-Authored-By models (and no Agent column)
-is reviewed by a model every one of those builders allows; when no model suits them all (a reviewer's fix commit on a claude-only lane),
-the first builder alone decides. The lane's runner is `routine-switch runner <name>` (env ROUTINE_SWITCH_BIN), as in build-dispatch.
-Env (tests): PR_INTAKE_CONF_DIR, PR_INTAKE_STATE_DIR, GH_BIN, REVIEW_PR_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, TRACKER_BIN, RUNS_BIN, PR_WATCH_BIN.
+never goes to Google (founder rule, T-230), as build-dispatch does. A PR's builders are the Agent column's entries plus every
+other Co-Authored-By model; it is reviewed by a model every one of them allows, else not at all. The lane's runner is `routine-switch runner <name>` (env ROUTINE_SWITCH_BIN), as in build-dispatch.
+Env (tests): PR_INTAKE_CONF_DIR, PR_INTAKE_STATE_DIR, GH_BIN, REVIEW_PR_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, TRACKER_BIN, RUNS_BIN, PR_WATCH_BIN,
+PR_INTAKE_RETRY_HOURS, PR_INTAKE_NOW (epoch seconds).
 Written by setup-claude-routines; edit it in the repo.
 """
-import fcntl, json, os, re, socket, subprocess, sys, tempfile
+import fcntl, json, os, re, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
@@ -119,14 +120,13 @@ def reviewer_for(mf, built_by, env):
                 return True
             r = run(mf + ["--built-by", b, "--after", m], env=env)
         return False
-    for group in (built_by, built_by[:1]):  # every builder first; else the first (the original builder, not a later fix commit)
-        for b in reversed(group):
-            r = run(mf + ["--built-by", b], env=env)
-            if r.returncode != 0:
-                continue
-            model = json.loads(r.stdout).get("model")
-            if all(chain_has(o, model) for o in group if o != b):
-                return r, b
+    for b in reversed(built_by):
+        r = run(mf + ["--built-by", b], env=env)
+        if r.returncode != 0:
+            continue
+        model = json.loads(r.stdout).get("model")
+        if all(chain_has(o, model) for o in built_by if o != b):
+            return r, b
     return None, None
 
 
@@ -172,6 +172,18 @@ def note_once(rec, key, project, task, text):
     r = run(tracker("note", task, text, "--project", project, "--label", "Review"))
     if r.returncode == 0:
         rec["noted"].append(key)
+    else:
+        say(f"{task}: tracker note failed: {(r.stderr or r.stdout).strip()[:200]}")
+
+
+def note_reason(rec, reason, project, task, text):
+    """Note why a sha is stuck, again only when the reason changes (temp dir names, pids and times do not count)."""
+    sig = re.sub(r"(pr-intake-|review-pr-)\w+|\d{4,}", r"\1*", reason)
+    if rec.get("noted_reason") == sig:
+        return
+    r = run(tracker("note", task, " ".join(text.split())[:1500], "--project", project, "--label", "Review"))
+    if r.returncode == 0:
+        rec["noted_reason"] = sig
     else:
         say(f"{task}: tracker note failed: {(r.stderr or r.stdout).strip()[:200]}")
 
@@ -229,15 +241,17 @@ def review_one(conf_name, c, pr, st):
     if rec.get("result"):
         finish(rec, sha, n, project, task, repo, harness, model, draft)
         return
-    if rec.get("attempts", 0) >= MAX_ATTEMPTS:
+    now = float(os.environ.get("PR_INTAKE_NOW") or time.time())
+    stopped = rec.get("attempts", 0) >= MAX_ATTEMPTS or rec.get("no_reviewer")
+    if stopped and now - rec.get("last_attempt", 0) < float(os.environ.get("PR_INTAKE_RETRY_HOURS") or 6) * 3600:
         return
     has_review, ok = checks_ok(repo, sha)
     if has_review or not ok:
         return
     files = [f.get("filename") for f in (gh_json(f"repos/{repo}/pulls/{n}/files?per_page=100") or []) if f.get("filename")]
     agent = [x.strip() for x in (cols.get("Agent") or "").split(",") if x.strip()]
-    builders = [agent[-1]] if agent else (trailer_builders(commits) or ["external"])
-    built_by = builders[-1]
+    named = {a.split("@")[0] for a in agent}
+    builders = [b for b in trailer_builders(commits) if b not in named] + agent or ["external"]
     # client lanes (RUNNER is not build-task) never go to Google: model-for and review-pr (which asks model-for) stay on claude
     env = dict(os.environ) if runner_of(project, c) == "build-task" else dict(os.environ, MODEL_FOR_HARNESS="claude")
     # the conf's REPO is the clone's name under ~/work (as build-dispatch reads it); REPO_DIR overrides
@@ -273,18 +287,19 @@ def review_one(conf_name, c, pr, st):
                 fm = {}
             risk, size = fm.get("risk") or "normal", fm.get("size") or "normal"
             mf = find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "review", "--risk", risk, "--size", size]
-            plain, built_by = reviewer_for(mf, builders, env)
-            if plain is None:
-                note_once(rec, "noreviewer", project, task, f"pr-intake: PR {repo}#{n} not reviewed: no reviewer model distinct from the builder ({' + '.join(builders)}).")
+            # a diff on routing's risky_paths moves model-for to the risky chain, so the reviewer is picked on that chain
+            picked, built_by = reviewer_for(mf + (["--paths", *files] if files else []), builders, env)
+            rec["no_reviewer"] = picked is None
+            if picked is None:
+                rec["last_attempt"] = now
+                reason = f"no reviewer model distinct from the builder ({' + '.join(builders)})"
+                note_reason(rec, reason, project, task, f"pr-intake: PR {repo}#{n} not reviewed at {sha[:7]}: {reason}.")
                 return
-            # a diff on routing's risky_paths moves model-for to the risky chain; review-pr only gets the risk, so pass it explicitly
-            if files:
-                with_paths = run(mf + ["--built-by", built_by, "--paths", *files], env=env)
-                if with_paths.returncode != 0:
-                    note_once(rec, "noreviewer", project, task, f"pr-intake: PR {repo}#{n} not reviewed: no reviewer model distinct from the builder ({' + '.join(builders)}) on its risky paths.")
-                    return
-                if with_paths.stdout.strip() != plain.stdout.strip():
-                    risk = "risky"
+            # review-pr only gets the risk, so pass it explicitly when the paths changed the pick
+            if files and run(mf + ["--built-by", built_by], env=env).stdout.strip() != picked.stdout.strip():
+                risk = "risky"
+            rec["last_attempt"] = now
+            st.save()  # a tick killed mid-review still counts as this window's attempt
             rp = run(find_bin("REVIEW_PR_BIN", "review-pr") + ["--dir", str(wt), "--base", f"origin/{base}", "--doc", str(doc), "--built-by", built_by,
                                                                 "--risk", risk, "--pr", str(n), "--repo", repo, "--post"], env=env)
             lines = [l for l in rp.stdout.splitlines() if l.strip()]
@@ -296,9 +311,13 @@ def review_one(conf_name, c, pr, st):
                 rec["result"] = {k: res.get(k) for k in ("verdict", "model", "harness", "findings", "lines")}
             else:
                 rec["attempts"] = rec.get("attempts", 0) + 1
-                say(f"{key}: review-pr exit {rp.returncode}: {(rp.stderr or '').strip()[:200]}")
+                # exit 3 (unusable) says why on stdout, not stderr
+                rec["error"] = ((rp.stderr or "").strip() or f"status={res.get('status')} {res.get('error') or ''}".strip())[-300:]
+                say(f"{key}: review-pr exit {rp.returncode}: {rec['error']}")
                 if rec["attempts"] >= MAX_ATTEMPTS:
-                    note_once(rec, "unusable", project, task, f"pr-intake: review of PR {repo}#{n} at {sha[:7]} gave no verdict {MAX_ATTEMPTS} times; stopped until a new push.")
+                    note_reason(rec, f"exit {rp.returncode} {rec['error']}", project, task,
+                                f"pr-intake: review of PR {repo}#{n} at {sha[:7]} gave no verdict {MAX_ATTEMPTS} times; retried every few hours. "
+                                f"review-pr exit {rp.returncode}: {rec['error']}")
                 return
         finally:
             run(["git", "-C", repo_dir, "worktree", "remove", "--force", str(wt)])

@@ -182,6 +182,18 @@ class ModelForTest(unittest.TestCase):
             {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": "opus"},
         )
 
+    def test_claude_only_opus_built_review_returns_sonnet_high(self):
+        env = {"MODEL_FOR_HARNESS": "claude"}
+        for risk in ("normal", "risky"):
+            for built_by in ("claude/opus-5-5", "opus"):
+                with self.subTest(risk=risk, built_by=built_by):
+                    base = ("--step", "review", "--risk", risk, "--size", "small", "--built-by", built_by)
+                    self.assertEqual(self.pick(*base, env=env), {"harness": "claude", "model": "sonnet", "effort": "high", "next": None})
+                    self.assert_exit2_plain(self.run_mf(*base, "--after", "sonnet", env=env))  # nothing else: no Gemini, no Opus
+            with self.subTest(risk=risk, built_by="sonnet"):
+                got = self.pick("--step", "review", "--risk", risk, "--size", "small", "--built-by", "claude/sonnet-5-5", env=env)
+                self.assertEqual((got["harness"], got["model"], got["next"]), ("claude", "opus", None))
+
     def test_unknown_inputs_exit_2_plain_line(self):
         bad_cases = [
             ("--step", "bogus", "--risk", "normal", "--size", "normal"),

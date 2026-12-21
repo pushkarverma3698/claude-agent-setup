@@ -806,7 +806,7 @@ class BuildTaskTest(unittest.TestCase):
         agent.write_text(good, encoding="utf-8")
         p = self.build42(agent)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual([c["role"] for c in self.read_jsonl(self.agent_log)], ["builder"] + ["reviewer"] * 4, "all three reviewers were out, then one answered")
+        self.assertEqual([c["role"] for c in self.read_jsonl(self.agent_log)], ["builder"] + ["reviewer"] * 5, "all four reviewers were out, then one answered")
         self.assertEqual(self.parse_last_json(p)["rounds"], 1)
 
     def test_gemini_out_the_next_model_carries_on_and_it_is_no_failed_try(self):
