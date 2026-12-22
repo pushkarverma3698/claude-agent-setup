@@ -30,7 +30,7 @@ Line fields (readers must ignore ones they do not know):
              The result keeps its own class (a capped run can still have merged a PR).
   result     null while open, else merged | pr-open | done | idle | blocked:<class> | failed:<class>
              done = no PR, but a commit, push or tracker change; idle = none of those
-             blocked: login | limit | access | approval | needs-you
+             blocked: login | limit | approval | billing | apify | access | needs-you
              failed:  oom | auth | limit | error | stalled | unknown | no-account | start | lock | daemon |
                       dirty-clone | worktree | print
              blocked:github = not started, GitHub refuses pushes (gh-push-canary); idle also = PRECHECK found no work
@@ -99,10 +99,13 @@ TASK = re.compile(r"\btracker\s+(?:claim|beat|done|block)\s+(?:--[\w-]+(?:=|\s+)
 CHANGE = re.compile(r"\bgit(?:\s+-C\s+\S+)?\s+(?:commit|push)\b|"
                     r"\btracker\s+(?:add|note|claim|beat|done|block|unblock|release|park|cancel|reopen|set)\b")
 LOGIN_ENDED = r"login (?:has )?(?:reached|expired|ended)"   # "Login reached its time limit" ran 49 dead starts as needs-you (2026-12-14)
-ORG_OFF = r"organization has disabled"   # "Your organization has disabled Claude subscription access": main, alt2 since 2026-12-14
-BLOCKED = (("login", r"/login|sign.?in|oauth|" + LOGIN_ENDED + "|" + ORG_OFF), ("limit", r"usage limit|session limit|weekly limit|hit your"),
-           ("access", r"sudo|permission|access|token|secret|credential|api key|\.env"),
-           ("approval", r"approv|decid|decision|confirm|release ok|review"))
+ORG_OFF = r"organization has disabled|org disabled (?:oauth|claude subscription)"   # main, alt2 since 2026-12-14
+BLOCKED = (("login", r"/login|sign.?in|oauth|" + LOGIN_ENDED + "|" + ORG_OFF),
+           ("limit", r"usage limit|session limit|weekly limit|hit your"),
+           ("approval", r"\b(?:approv\w*|decid\w*|decisions?|confirm\w*|release ok|review\w*|questions?|answers?|sign-?off|manual run)\b"),
+           ("billing", r"(?:org|ci|github(?:\s+actions)?|account)\s+billing|\bbilling\s+(?:block\w*|outage|fail\w*|limit|past due|issue|error|disabled|suspended|required)|spending limit|payments?\s+(?:have\s+)?failed|actions minutes"),
+           ("apify", r"\bapify\b.*(?:token|key|auth|reject\w*|invalid|expired|401|403)|(?:token|key).*\bapify\b"),
+           ("access", r"sudo|permission|access|token|secret|credential|api key|\.env"))
 FAILED = (("auth", r"/login|oauth|authenticat|invalid api key|" + LOGIN_ENDED + "|" + ORG_OFF), ("limit", r"usage limit|session limit|hit your"))
 
 

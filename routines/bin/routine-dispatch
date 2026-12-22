@@ -40,6 +40,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -91,7 +92,7 @@ NEVER = {"supervisor", "telegram-triage", "agent-audit"}
 LIVE_MAX = 6 * 3600
 INTERACTIVE_MIN = 30 * 60
 DEAD_HOURS = 24      # an unusable account (organization turned subscription access off) does not come back within the hour
-ORG_OFF = "organization has disabled"
+ORG_OFF = re.compile(r"organization has disabled|org disabled (?:oauth|claude subscription)", re.I)
 COOL_HOURS = 12      # a leftover whose last run ended blocked waits this long, or until its card changes
 ACCOUNT_SIDE = ("blocked:login", "blocked:limit", "blocked:github", "blocked:merge-path")   # blocked on the account, GitHub or merge path, not on the task
 PLAN_DAYS = 3
@@ -167,11 +168,13 @@ def account_blocked(acct, rows, interactive=True):
         res, when = r.get("result") or "", r.get("end") or r.get("start")
         if r.get("account") != acct or not res:
             continue
+        if r.get("routine") == "account-check" and res == "failed:unknown":
+            continue
         if res.endswith(":limit") and age(when) < LIMIT_HOURS * 3600:
             return f"limit hit {int(age(when) // 60)} min ago, resets ~{reset_at(when)}"
         # 2026-12-16: main and alt2 answered "organization has disabled" since 12-14 20:44Z; the 1 h window below let
         # dispatch start a dead run on each about hourly. A later passing run (account-check done) ends it early.
-        dead = ORG_OFF in (r.get("why") or "").lower() or (
+        dead = bool(ORG_OFF.search(r.get("why") or "")) or (
             r.get("routine") == "account-check" and res in ("failed:auth", "failed:billing"))
         if dead and age(when) < DEAD_HOURS * 3600:
             return f"unusable ({res}, {int(age(when) // 3600)} h ago), skipped for 24 h or until an account-check passes"
