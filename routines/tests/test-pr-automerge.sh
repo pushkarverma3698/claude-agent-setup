@@ -19,6 +19,8 @@ case "$1 $2" in
     cat "$FAKE/statuses.json" 2>/dev/null || echo '[{"id":1,"context":"routine/review","state":"success","description":"review-pr: pass (opus; built by sonnet)","created_at":"2026-12-20T10:00:00Z","creator":{"login":"bot"}}]' ;;
   "api repos/"*/actions/runs*) echo "runs $2" >>"$FAKE/apicalls"; [ ! -f "$FAKE/runs-fail" ] || exit 1
     b=${2#*branch=}; b=${b%%&*}; cat "$FAKE/runs-$b.json" 2>/dev/null || echo '{"workflow_runs":[]}' ;;
+  "api repos/"*/compare/*) cat "$FAKE/behind" 2>/dev/null || echo 0 ;;
+  "api -X") echo "$*" >>"$FAKE/updated"; [ ! -f "$FAKE/update-fail" ] || exit 1 ;;
   "api repos/"*/pulls/*/files*) [ ! -f "$FAKE/files-fail" ] || exit 1
     n=${2#*/pulls/}; n=${n%%/*}; cat "$FAKE/files/$n" 2>/dev/null || echo README.md ;;
   "api repos/"*/issues/*/comments*) [ ! -f "$FAKE/comments-fail" ] || exit 1
@@ -100,7 +102,7 @@ pr 2 '.isDraft = true'
 pr 3 '.statusCheckRollup[0].status = "IN_PROGRESS" | .statusCheckRollup[0].conclusion = null'
 pr 4 '.statusCheckRollup[0].conclusion = "FAILURE"'
 pr 5 '.statusCheckRollup = []'
-pr 6 '.mergeStateStatus = "BEHIND"'
+pr 6 '.mergeStateStatus = "BEHIND"'; echo 2 >"$FAKE/behind"
 pr 7 '.labels = [{"name": "hold"}]'
 pr 8 '.baseRefName = "main"'
 pr 9 '.baseRefName = "release"'
@@ -108,10 +110,22 @@ pr 10 '.isCrossRepository = true'
 pr 11 '.statusCheckRollup += [{"__typename":"StatusContext","context":"x","state":"PENDING"}]'
 run acme/app:promote
 [ ! -f "$FAKE/merged" ] && ok "draft, running, failed, no checks, behind, held, non-promotion into main, unknown base, fork, pending status: none merge" || bad "merged: $(cat "$FAKE/merged")"
-for w in "2: draft" "3: checks not all green" "4: checks not all green" "5: checks not all green" "6: merge state BEHIND" \
+for w in "2: draft" "3: checks not all green" "4: checks not all green" "5: checks not all green" "6: head is 2 commit(s) behind beta" \
          "7: held by label" "8: only a chore/promote-\* head" "9: base release is not in the policy" "10: from a fork" "11: checks not all green"; do
   grep -q "acme/app#$w" "$FAKE/out" && ok "says #$w" || bad "missing reason #$w: $(cat "$FAKE/out")"
 done
+[ "$(cat "$FAKE/updated" 2>/dev/null)" = "api -X PUT repos/acme/app/pulls/6/update-branch -f expected_head_sha=$SHA" ] && ok "T-263: BEHIND PR: GitHub asked to update the branch, once, pinned to the head" || bad "update-branch: $(cat "$FAKE/updated" 2>/dev/null)"
+grep -q "acme/app#6: head is 2 commit(s) behind beta: asked GitHub to update" "$FAKE/out" && ok "says it asked for the update" || bad "behind msg: $(cat "$FAKE/out")"
+fresh behinddry; echo 1 >"$FAKE/behind"; pr 6; run acme/app --dry-run
+[ ! -f "$FAKE/updated" ] && [ ! -f "$FAKE/merged" ] && grep -q "would ask GitHub to update" "$FAKE/out" && ok "--dry-run: no update call" || bad "behind dry: $(cat "$FAKE/out")"
+fresh behindfail; echo 1 >"$FAKE/behind"; pr 6; touch "$FAKE/update-fail"; run acme/app 6 -R acme/app
+[ ! -f "$FAKE/merged" ] && [ $RC = 1 ] && grep -q "asking GitHub to update the branch failed" "$FAKE/out" && ok "update failure: not merged, says so" || bad "behind fail: $RC $(cat "$FAKE/out")"
+fresh behindpromo; echo 1 >"$FAKE/behind"; pr 6 ' .baseRefName = "main" | .headRefName = "chore/promote-x"'; run acme/app:promote
+[ ! -f "$FAKE/updated" ] && ok "a promotion PR is never updated" || bad "promo updated"
+fresh behindbad; echo 3 >"$FAKE/behind"; pr 6 '.statusCheckRollup[0].conclusion = "FAILURE"'; run acme/app
+[ ! -f "$FAKE/updated" ] && ok "behind with red checks: not updated" || bad "updated a red PR"
+fresh behindcompare; echo 3 >"$FAKE/behind"; pr 6; run acme/app
+[ -f "$FAKE/updated" ] && [ ! -f "$FAKE/merged" ] && ok "T-263: CLEAN but behind (strict=false): updated, not merged" || bad "clean behind: $(cat "$FAKE/out")"
 [ ! -f "$FAKE/notify" ] && ok "no Telegram when nothing merged" || bad "notify: $(cat "$FAKE/notify")"
 
 fresh promote; pr 20 '.baseRefName = "main" | .headRefName = "chore/promote-2026-11-30" | .body = ""'

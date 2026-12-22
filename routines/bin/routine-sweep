@@ -14,6 +14,8 @@
 #     card is open, each further day adds a note to it. A lane whose blocked rows all share blocked:github|merge-path|limit adds
 #     a note to that cause's open card instead: a card that names the ledger word in its title, or a bug that names it in its
 #     notes. No card while all routines are off; no Telegram (the 19:00 digest carries cards).
+#   - red main (T-263): a failed push run on main of SWEEP_CI_REPOS (default claude-agent-setup) files ONE P0 agent-setup
+#     card with the failing lines, once per main sha + workflow (marker). Nothing else watched main's own CI.
 #   - hook drift (T-39): harness-selftest check 7 on this host; one Telegram per claude-agent-setup origin/main sha.
 #   - Blocked rows: not sent here. `tracker block` sends the first notice and routine-verdict lists them daily under
 #     "Needs you" (2026-11-07: the daily re-send here was 66 messages a week, the same row reaching him up to 4 ways a day).
@@ -154,6 +156,34 @@ Source: routine-sweep lane watchdog (T-240), $day." || { say "lane watchdog: car
   done
 }
 shopt -s nullglob; lane_watchdog
+# Red main (T-263): see the header. The latest completed push run of each workflow on main; red = failure/timed_out.
+main_ci() {
+  local r js rows id wf sha url mk log notes err crc dup
+  for r in ${SWEEP_CI_REPOS-pushkarverma3698/claude-agent-setup}; do
+    js=$(gh api "repos/$r/actions/runs?branch=main&event=push&status=completed&per_page=50" 2>/dev/null) || { say "main CI: cannot read runs of $r" >&2; continue; }
+    rows=$(jq -r '.workflow_runs | arrays | group_by(.workflow_id // .path // .name) | map(max_by([.created_at // "", .id // 0]))[]
+      | select(.conclusion | IN("failure", "timed_out")) | [.id, (.name // .path // "?"), .head_sha, (.html_url // "")] | @tsv' <<<"$js" 2>/dev/null) || continue
+    while IFS=$'\t' read -r id wf sha url; do
+      [ -n "$id" ] || continue
+      mk="main-red-${r//\//_}-${sha:0:12}-${wf//[^A-Za-z0-9_.-]/_}"
+      [ ! -e "$S/$mk" ] || continue
+      if [ $dry = 1 ]; then say "would file a P0 card: CI red on main of $r: $wf ${sha:0:7}"; continue; fi
+      log=$(gh run view "$id" -R "$r" --log-failed 2>/dev/null | grep -E 'FAIL|Error|error|assert' | cut -c1-200 | head -8)
+      notes="Problem: the CI run of workflow \"$wf\" on main of $r failed at ${sha:0:12}: $url
+Failing lines:
+${log:-  (no failing lines could be read; open the run)}
+Done when: CI on main is green again, and the cause (two PRs green alone, red together, or a flaky test) is fixed.
+Source: routine-sweep main CI watch (T-263), one card per main sha."
+      # a still-open red-main card takes a note instead of a second P0 card
+      err=$(tracker add --project agent-setup --type bug --priority P0 --notes "$notes" "CI red on main of ${r##*/}: $wf at ${sha:0:7}" 2>&1 >/dev/null); crc=$?
+      if [ $crc = 5 ] && dup=$(grep -oE 'possible duplicate of [A-Za-z]+-[0-9]+' <<<"$err" | head -1 | grep -oE '[A-Za-z]+-[0-9]+$') && [ -n "$dup" ]; then
+        tracker note "$dup" --project agent-setup "main is still red at ${sha:0:7} ($wf): $url" >/dev/null 2>&1 && crc=0
+      fi
+      if [ $crc = 0 ]; then : >"$S/$mk"; say "main CI: red $wf ${sha:0:7} of $r, P0 card filed"; else echo "$err" >&2; say "main CI: card for $wf ${sha:0:7} failed" >&2; rc=1; fi
+    done <<<"$rows"
+  done
+}
+main_ci
 # Hook drift (T-39): /opt/agent-rules/hooks must match claude-agent-setup origin/main. One Telegram per origin/main sha.
 G=${SWEEP_GUARD_DIR:-/home/claude-agent/work/claude-agent-setup/claude-remote-hooks}
 if command -v harness-selftest >/dev/null && [ -d "$G" ]; then
