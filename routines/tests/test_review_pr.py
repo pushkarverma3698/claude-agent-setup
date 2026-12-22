@@ -382,6 +382,19 @@ class ReviewPrTest(unittest.TestCase):
         out2 = self.parse_json_stdout(p2)
         self.assertEqual(out2["verdict"], "fail")
 
+    def test_live_status_passes_a_done_line_that_waits_on_production(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "wait")
+        def run(d1, r1="met", ev="calc.py:5"):
+            ans = json.dumps({"lines": [{"id": "D1", "status": d1, "evidence": ev}, {"id": "D2", "status": "met", "evidence": "calc.py:5"},
+                                        {"id": "R1", "status": r1, "evidence": "calc.py:6"}, {"id": "C1", "status": "met", "evidence": "calc.py:1"}], "findings": []})
+            return self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                                   agent_run=self.make_fake_agent_run([{"text": ans}, {"text": ans}]))
+        p = run("live")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.parse_json_stdout(p)["live_checks"]), 1)
+        self.assertEqual(run("live", ev="needs a week").returncode, 3, "live must name the code that is done")
+        self.assertEqual(run("met", r1="live").returncode, 3, "a refusal is proven by a test, never later")
+
     def sandbox_calls(self) -> list:
         return self.read_jsonl(self.t / "sandbox.jsonl")
 

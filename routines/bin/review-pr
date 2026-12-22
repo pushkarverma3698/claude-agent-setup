@@ -24,7 +24,7 @@ import argparse, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
-VALID_STATUSES = {"met", "not_met", "not_proven"}
+VALID_STATUSES = {"met", "not_met", "not_proven", "live"}
 VALID_SEVERITIES = {"blocker", "minor"}
 BULLET_RE = re.compile(r"^(?:[-*]|\d+\.)\s+(.*)$")
 NONE_RE = re.compile(r"^none\s*:", re.I)
@@ -175,8 +175,8 @@ def validate_answer(raw_text: str, criteria: list[tuple[str, str]], repo: Path, 
             errs.append(f"Duplicate criterion id: {cid}.")
             continue
         seen.append(cid)
-        if st not in VALID_STATUSES:
-            errs.append(f"Invalid status {st!r} for {cid} (use met|not_met|not_proven).")
+        if st not in VALID_STATUSES or (st == "live" and not cid.startswith("D")):
+            errs.append(f"Invalid status {st!r} for {cid} (use met|not_met|not_proven, or live on a D line).")
         if not isinstance(ev, str) or not ev.strip():
             errs.append(f"Missing evidence string for {cid}.")
         else:
@@ -184,7 +184,7 @@ def validate_answer(raw_text: str, criteria: list[tuple[str, str]], repo: Path, 
             gone = [p for p in named if git(repo, "cat-file", "-t", f"{sha}:{p}").stdout.strip() != "blob"]
             if gone and len(gone) == len(named):  # one real file is enough: evidence may also name a file of another repo
                 errs.append(f"Evidence file for {cid} does not exist at {sha[:7]}: {', '.join(gone)}.")
-            if st == "met" and not names_real_file(ev, repo, sha):
+            if st in ("met", "live") and not names_real_file(ev, repo, sha):
                 errs.append(f"Evidence for {cid} names no file in this commit (use path/to/file:line or the command that ran).")
         norm_lines.append({"id": cid, "status": st, "evidence": str(ev or "")})
     missing = [cid for cid in expected_ids if cid not in seen]
@@ -220,7 +220,9 @@ def decide_verdict(parsed: dict, criteria: list[tuple[str, str]]) -> tuple[str, 
         text = crit_map[cid]
         if st == "met":
             continue
-        if st == "not_proven" and cid.startswith("D") and text.strip().lower().startswith("real path:"):
+        if st == "live" and cid.startswith("D"):  # code proven, the rest needs days or production data: a check after deploy
+            live_checks.append(text)
+        elif st == "not_proven" and cid.startswith("D") and text.strip().lower().startswith("real path:"):
             live_checks.append(text)
         else:
             all_ok = False

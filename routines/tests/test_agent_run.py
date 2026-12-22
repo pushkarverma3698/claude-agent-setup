@@ -69,6 +69,7 @@ class AgentRunTest(unittest.TestCase):
             "USER": "tester",
             "SHELL": "/bin/sh",
             "XDG_STATE_HOME": str(self.state),
+            "AGENT_ACCOUNTS_ENV": str(self.t / "no-routines.env"),  # never the accounts of the machine it runs on
         }
         hooks = self.t / "home" / ".gemini" / "config"
         hooks.mkdir(parents=True, exist_ok=True)
@@ -367,6 +368,13 @@ class AgentRunTest(unittest.TestCase):
             self.assertNotIn(bad, got_env, f"{bad} leaked into child env")
         for keep in ("PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER", "SHELL"):
             self.assertIn(keep, got_env, f"{keep} missing from child env")
+
+    def test_agy_keeps_the_sandbox_git_setting_and_claude_does_not_need_it(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+        from adapters import clean_env
+        src = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*", "GH_TOKEN": "x"}
+        self.assertEqual(clean_env("agy", src), {k: v for k, v in src.items() if k != "GH_TOKEN"})
+        self.assertEqual(clean_env("claude", src), {})
 
     def test_reviewer_changed_files_detected(self):
         # 1) Reviewer touches nothing -> ok

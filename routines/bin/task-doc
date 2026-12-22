@@ -497,7 +497,10 @@ def card_done_when(body):
     body = body.strip()
     items = re.split(r"(?:^|\s)\(\d{1,2}\)\s+", body) if re.search(r"(?:^|\s)\(1\)\s", body) else re.split(r"\n\s*(?:[-*]|\d+\.)\s+", "\n" + body)
     items = [re.sub(r"^\[[ xX]\]\s*", "", " ".join(i.split())).strip(" ;") for i in items]
-    return [i for i in items if i]
+    items = [i for i in items if i]
+    if len(items) == 1:   # "a; b; c" is three criteria: judged one by one, a wait on production does not hide the rest
+        items = [i.strip() for i in re.split(r";\s+(?![^()]*\))", items[0]) if i.strip()]
+    return items
 
 
 def card_files(body, repo, base):

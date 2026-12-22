@@ -316,6 +316,7 @@ class BuildTaskTest(unittest.TestCase):
     def run_build(self, *args, tracker=None, gh=None, agent=None, pr_watch=None, model_for=None, extra_env=None):
         env = os.environ.copy()
         env["AGENT_RUN_BIN"] = str(agent)
+        env["BUILD_TASK_RETRY_WAIT"] = "0"
         env["MODEL_FOR_BIN"] = str(model_for or MODEL_FOR)
         env["TASK_DOC_BIN"] = str(TASK_DOC)
         env["REVIEW_PR_BIN"] = str(REVIEW_PR)
@@ -800,8 +801,16 @@ class BuildTaskTest(unittest.TestCase):
         p = self.build42(agent)
         self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
         models = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log)]  # T-256: each next model gets one try
-        self.assertEqual(len(models), len(set(models)), models)
-        self.assertGreater(len(models), 1)
+        self.assertEqual(len(models), 2 * len(set(models)), f"one retry each, then the next model: {models}")
+        self.assertGreater(len(set(models)), 1)
+
+    def test_a_stop_after_a_failed_round_remembers_the_tool_of_the_model_that_worked(self):
+        agent = self.make_fake_agent_run("if call_num > 1:\n    status = 'error'\n    err = 'down'\n")
+        agent.write_text(agent.read_text().replace('f"bld-{model}"', '(f"bld-{model}" if status == "ok" else None)'), encoding="utf-8")
+        p = self.build42(agent)
+        self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
+        st = json.loads(next(self.clone.glob(".git/worktrees/*/build-task.json")).read_text())
+        self.assertEqual((st["harness"], st["model"]), ("agy", "gemini-helium-high"))
 
     def test_reviewer_out_of_quota_keeps_the_build_and_the_next_run_only_reviews(self):
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
@@ -855,6 +864,22 @@ class BuildTaskTest(unittest.TestCase):
             "if __name__ == '__main__': unittest.main()\\n"
         )
     """)
+
+    def test_gemini_out_hands_over_to_claude_outside_the_sandbox_after_one_retry(self):
+        sb, real = self.make_fake_sandbox(), self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        log = self.t / "starts.log"
+        agent = write_exe(self.bin / "agy-down", f"""#!/bin/sh
+case "$*" in *"--role builder"*"--harness agy"*) echo agy >>{log}; echo '{{"status": "error", "session_id": null, "error": "agy broke"}}'; exit 1;; esac
+exec {real} "$@"
+""")
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), "--user", "agy-1",
+                           agent=agent, extra_env={"SANDBOX_RUN_BIN": str(sb), "BUILD_TASK_RETRY_WAIT": "0"})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("agy broke", p.stderr)
+        built = [c["opts"]["harness"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
+        self.assertEqual(built, ["claude"])
+        starts = log.read_text().split()
+        self.assertEqual(len(starts), 4, "each Gemini model is tried twice")
 
     def test_tests_that_pass_on_base_are_sent_back_and_the_base_run_uses_the_sandbox(self):
         code = "if call_num == 1:\n" + textwrap.indent(self.PASS_ON_BASE, "    ") + "else:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    ")
