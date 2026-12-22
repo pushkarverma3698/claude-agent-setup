@@ -15,6 +15,10 @@
   runs score [--since 7d] [--before 7d] [--json]
                                             per harness/model and step: runs, first-time pass,
                                             send-backs, faults, median seconds, list-price cost/PR
+  runs trial --project P --tasks T-1,T-2 [--baseline 2.25] [--json]
+                                            T-222 trial: per task builds, merged, minutes first row to release, list-price cost,
+                                            then the card's four numeric lines (merged 4 of 5, each under 60 min, at most 4 builds,
+                                            cost per merged PR at most half the baseline). "No lead session" and the Opus review are not in the ledger.
   runs close [--routine R] [--final]        fill in ended runs from jobs/<id>/state.json (routine-sweep, hourly)
                                             --final: the jobs are about to be removed, so end them now
 
@@ -676,6 +680,60 @@ def score(a):
     )
 
 
+def trial(a):
+    ids = [t.strip() for t in a.tasks.split(",") if t.strip()]
+    for t in ids:
+        if not TASK_ID_RE.match(t):
+            sys.exit(f"runs: task must look like T-123, got {t!r}")
+    prices = load_prices()
+    mine = {}
+    for r in rows():
+        if r.get("project") == a.project and r.get("task") in ids and r.get("step") and not r.get("found_after"):
+            mine.setdefault(r["task"], []).append(r)
+    tasks = []
+    for t in ids:
+        rs = [r for r in mine.get(t, []) if r.get("step") != "friction"]
+        builds = sum(1 for r in rs if r["step"] == "build")
+        rel = [r for r in rs if r["step"] == "release" and r.get("verdict") == "pass"]
+        merged = bool(rel)
+        minutes = None
+        if merged:
+            first = max(age(r.get("start")) for r in rs)
+            last = rel[-1]
+            minutes = round((first - age(last.get("start")) + float(last.get("seconds") or 0)) / 60)
+        cost, unknown = 0.0, False
+        for r in rs:
+            c = row_cost(r, prices)
+            if c == "unknown":
+                unknown = True
+            elif c is not None:
+                cost += c
+        tasks.append({"task": t, "builds": builds, "merged": merged, "minutes": minutes,
+                      "cost": None if unknown else round(cost, 4)})
+    done = [x for x in tasks if x["merged"]]
+    cpm = None
+    if done and all(x["cost"] is not None for x in done):
+        cpm = round(sum(x["cost"] for x in done) / len(done), 4)
+    need = math.ceil(len(ids) * 4 / 5)
+    criteria = {
+        "merged_4_of_5": len(done) >= need,
+        "under_60_min": bool(done) and all(x["minutes"] < 60 for x in done),
+        "max_4_builds": all(x["builds"] <= 4 for x in tasks),
+        "cost_half_baseline": cpm is not None and cpm <= a.baseline / 2,
+    }
+    out = {"project": a.project, "tasks": tasks, "merged": len(done), "cost_per_merged": cpm,
+           "baseline": a.baseline, "criteria": criteria}
+    if a.json:
+        print(json.dumps(out))
+        return
+    table(["task", "builds", "merged", "minutes", "cost"],
+          [[x["task"], x["builds"], "yes" if x["merged"] else "no",
+            "-" if x["minutes"] is None else x["minutes"], "-" if x["cost"] is None else f"${x['cost']:.4f}"] for x in tasks])
+    print(f"merged {len(done)} of {len(ids)}; cost per merged PR " + ("-" if cpm is None else f"${cpm:.4f}") + f" (limit ${a.baseline / 2:.4f})")
+    for k, v in criteria.items():
+        print(f"{'pass' if v else 'FAIL'}  {k}")
+
+
 def main():
     p = argparse.ArgumentParser(prog="runs", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--since", default="7d")
@@ -717,6 +775,11 @@ def main():
     s.add_argument("--since", default="7d")
     s.add_argument("--before")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("trial")
+    s.add_argument("--project", required=True)
+    s.add_argument("--tasks", required=True)
+    s.add_argument("--baseline", type=float, default=2.25)
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("close")
     s.add_argument("--routine")
     s.add_argument("--final", action="store_true")
@@ -750,6 +813,8 @@ def main():
         fault(a)
     elif a.cmd == "score":
         score(a)
+    elif a.cmd == "trial":
+        trial(a)
     elif a.cmd == "close":
         close(a)
     elif a.cmd == "where":

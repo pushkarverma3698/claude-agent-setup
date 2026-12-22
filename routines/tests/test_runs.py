@@ -410,6 +410,69 @@ class Ledger(unittest.TestCase):
         self.assertEqual(fault["why"], "post-merge bug")
         self.assertIsNone(fault["result"])
 
+    def test_trial_scores_five_tasks_against_the_card_numbers(self):
+        now_ts = datetime.datetime(2026, 12, 22, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        prices = self.t / "prices.json"
+        prices.write_text(json.dumps({"models": {"m": {"in": 1.0, "out": 5.0, "cached": 0.1}}}))
+        env = dict(self.env, RUNS_NOW=now_ts.strftime("%Y-%m-%dT%H:%M:%SZ"), RUNS_PRICES=str(prices))
+
+        def ts(minutes_ago):
+            return (now_ts - datetime.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        lines = []
+
+        def step(task, mins, st, verdict="pass", rnd=1, tin=None, tout=None, project="p"):
+            r = {"run": f"{task}{st}{mins}", "start": ts(mins), "end": ts(mins), "project": project, "task": task,
+                 "harness": "claude", "model": "m", "step": st, "round": rnd, "verdict": verdict, "seconds": 60}
+            if tin is not None:
+                r.update(tokens_in=tin, tokens_out=tout, tokens_cached=0)
+            lines.append(r)
+
+        for n, (mins, builds) in enumerate([(30, 1), (40, 2), (50, 1), (20, 1)], start=1):   # merged: 4 tasks
+            t = f"T-{n}"
+            for b in range(builds):
+                step(t, mins, "build", rnd=b + 1, tin=100000, tout=10000)   # 0.15 each
+            step(t, 1, "release")
+        step("T-5", 90, "build", tin=100000, tout=10000)   # never released
+        step("T-9", 90, "build", project="other")          # another project: ignored
+        (self.t / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+
+        p = subprocess.run([str(RUNS), "trial", "--project", "p", "--tasks", "T-1,T-2,T-3,T-4,T-5", "--json"],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        by = {x["task"]: x for x in out["tasks"]}
+        self.assertEqual([by[f"T-{n}"]["merged"] for n in range(1, 6)], [True, True, True, True, False])
+        self.assertEqual(by["T-2"]["builds"], 2)
+        self.assertEqual(by["T-1"]["minutes"], 30)   # first row to the release row
+        self.assertAlmostEqual(by["T-2"]["cost"], 0.30)
+        self.assertEqual(out["merged"], 4)
+        self.assertAlmostEqual(out["cost_per_merged"], (0.15 + 0.30 + 0.15 + 0.15) / 4, places=4)
+        c = out["criteria"]
+        self.assertTrue(c["merged_4_of_5"])
+        self.assertTrue(c["under_60_min"])      # the unmerged T-5 has no end and is not timed
+        self.assertTrue(c["max_4_builds"])
+        self.assertTrue(c["cost_half_baseline"])  # 0.1875 <= 1.125
+        self.assertFalse(self.runs_env(env, "trial", "--project", "p", "--tasks", "T-1,T-5").strip() == "")
+        # a fifth build and a slow task fail their lines
+        lines.append({"run": "x", "start": ts(200), "end": ts(200), "project": "p", "task": "T-3", "step": "build",
+                      "harness": "claude", "model": "m", "round": 3})
+        lines.append({"run": "y", "start": ts(199), "end": ts(199), "project": "p", "task": "T-3", "step": "build",
+                      "harness": "claude", "model": "m", "round": 4})
+        lines.append({"run": "z", "start": ts(198), "end": ts(198), "project": "p", "task": "T-3", "step": "build",
+                      "harness": "claude", "model": "m", "round": 5})
+        lines.append({"run": "w", "start": ts(197), "end": ts(197), "project": "p", "task": "T-3", "step": "build",
+                      "harness": "claude", "model": "m", "round": 6})
+        (self.t / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+        out = json.loads(self.runs_env(env, "trial", "--project", "p", "--tasks", "T-1,T-2,T-3,T-4,T-5", "--json"))
+        self.assertFalse(out["criteria"]["max_4_builds"])
+        self.assertFalse(out["criteria"]["under_60_min"])
+
+    def runs_env(self, env, *a):
+        p = subprocess.run([str(RUNS), *a], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
     def test_score_empty_ledger(self):
         out = self.runs("score")
         self.assertEqual(len(out.strip().splitlines()), 1)
