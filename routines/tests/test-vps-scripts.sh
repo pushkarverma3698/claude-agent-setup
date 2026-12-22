@@ -270,7 +270,7 @@ HOME="$T/home" PATH="$T/bin:$PATH" ROOT="$R" ROUTINES_ALLOW_UNMERGED=1 CALLS="$T
   && ok "setup refuses PROFILE=alt when CLAUDE_PROFILES=main" \
   || bad "setup did not refuse unlisted PROFILE (rc=$rcbp): $(tail -3 "$T/out-badp")"
 # T-277: the definitions are updated inside the same folder (a swap unmasks it in running sandboxes); a removed one goes
-mkdir -p "$R/etc/claude-routines"; echo old >"$R/etc/claude-routines/demo.md"; echo gone >"$R/etc/claude-routines/gone.conf"
+mkdir -p "$R/etc/claude-routines"; echo old >"$R/etc/claude-routines/demo.md"; echo gone >"$R/etc/claude-routines/old gone.conf"
 ino=$(ls -di "$R/etc/claude-routines" | awk '{print $1}'); rc=$(COPY_DEFS=1 run)
 [ "$rc" = 0 ] && [ "$(ls -di "$R/etc/claude-routines" | awk '{print $1}')" = "$ino" ] && ok "definitions: the folder is kept, not swapped" || bad "definitions: folder swapped (rc=$rc)"
 cmp -s "$T/defs/demo.conf" "$R/etc/claude-routines/demo.conf" && cmp -s "$T/defs/demo.md" "$R/etc/claude-routines/demo.md" && [ "$(ls "$R/etc/claude-routines" | wc -l)" -eq 2 ] \

@@ -212,7 +212,7 @@ echo "== routines: copy definitions to /etc/claude-routines"
   tar -xf - -C /etc/claude-routines.new --no-same-owner --no-same-permissions
   chown -R root:root /etc/claude-routines.new; chmod 755 /etc/claude-routines.new; chmod 644 /etc/claude-routines.new/*
   mkdir -p /etc/claude-routines; chown root:root /etc/claude-routines; chmod 755 /etc/claude-routines
-  for f in /etc/claude-routines/*; do [ -e /etc/claude-routines.new/\${f##*/} ] || rm -rf \$f; done
+  for f in /etc/claude-routines/*; do [ -e \"/etc/claude-routines.new/\${f##*/}\" ] || rm -rf \"\$f\"; done
   mv -f /etc/claude-routines.new/* /etc/claude-routines/; rmdir /etc/claude-routines.new"'
 
 echo "== routines: claude-notify (Telegram status messages) and its env file"

@@ -53,7 +53,7 @@ grep -q "GitHub: the push check could not get an answer" "$T/sent" 2>/dev/null &
 [ "$(cat "$T/kinds" 2>/dev/null)" = alert ] && ok "claude-auth-check sends --kind alert" || bad "auth-check kind: $(cat "$T/kinds" 2>/dev/null)"
 rm -f "$T/sent" "$T/tokens/alt"
 # 2026-12-07: setup-claude-routines empties /etc/claude-routines of files it did not write, which deleted tokens kept inside it.
-sync_dir=$(grep -oE 'for f in /etc/[a-z-]+/' "$HERE/../../setup-claude-routines" | sed 's#for f in ##; s#/$##' | sort -u)
+sync_dir=$(sed -nE 's#^ *for f in (/etc/[a-z-]+)/\*; do \[ -e .*\.new/.*#\1#p' "$HERE/../../setup-claude-routines")
 def_dir=$(grep -o 'CLAUDE_TOKEN_DIR:-[^}]*' "$HERE/../bin/claude-profile-env" | cut -d- -f2-)
-[ -n "$sync_dir" ] && [ -n "$def_dir" ] && case "$def_dir/" in "$sync_dir"/*) false;; esac && ok "token dir $def_dir is outside the replaced $sync_dir" || bad "token dir $def_dir is inside $sync_dir, which setup-claude-routines replaces"
+[ -n "$sync_dir" ] && [ "$(wc -l <<<"$sync_dir")" -eq 1 ] && [ -n "$def_dir" ] && case "$def_dir/" in "$sync_dir"/*) false;; esac && ok "token dir $def_dir is outside the replaced $sync_dir" || bad "token dir $def_dir is inside $sync_dir, which setup-claude-routines replaces"
 [ $fails = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

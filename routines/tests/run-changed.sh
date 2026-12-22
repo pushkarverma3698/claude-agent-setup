@@ -9,15 +9,18 @@ for a in "$@"; do if [ "$a" = --list ]; then list=1; else base="$a"; fi; done
 mb=$(git merge-base HEAD "$base") || { echo "run-changed: no merge base with $base" >&2; exit 2; }
 changed=$( { git diff --name-only --diff-filter=d "$mb"; git ls-files --others --exclude-standard; } | sort -u)
 is_test() { case "${1##*/}" in test_*.py|test-*.sh|test_*.sh) return 0 ;; esac; return 1; }
-# A plain word ("runs", "tracker") counts only as a path end or a quoted name; as text it is in almost every test.
-names() { case "$1" in *[!a-z]*) grep -qF -- "$1" "$2" ;; *) grep -qE -- "[/\"']$1(\$|[^A-Za-z0-9_./-])" "$2" ;; esac; }
+# A plain word ("runs", "tracker") counts only as <its folder>/<name> or the whole quoted name; as text it is in almost every test.
+names() {
+  local n=${1##*/} d=${1%/*}; d=${d##*/}
+  case "$n" in *[!a-z]*) grep -qF -- "$n" "$2" ;; *) grep -qE -- "(^|[^A-Za-z0-9_-])$d/$n(\$|[^A-Za-z0-9_./-])|\"$n\"|'$n'" "$2" ;; esac
+}
 declare -A want=()
 while read -r cmd; do
   f=$(grep -oE '[A-Za-z0-9_./-]*test[-_][A-Za-z0-9_.-]+\.(py|sh)' <<<"$cmd" | head -1); f=${f#./}
   [ -f "$f" ] || continue
   while read -r c; do
     [ -n "$c" ] || continue
-    if [ "$c" = "$f" ] || { ! is_test "$c" && [[ "$c" != *.md || "$c" == lib/* ]] && names "${c##*/}" "$f"; }; then want[$f]="$cmd"; break; fi
+    if [ "$c" = "$f" ] || { ! is_test "$c" && [[ "$c" != *.md || "$c" == lib/* ]] && names "$c" "$f"; }; then want[$f]="$cmd"; break; fi
   done <<<"$changed"
 done < <(sed -nE 's/^ *(- )?run: (.*test[-_].*)$/\2/p' .github/workflows/test.yml)
 while read -r c; do
