@@ -199,6 +199,136 @@ class LiveRunGuard(unittest.TestCase):
     def test_stopped_job_is_not_live(self):
         self.assertEqual(self.check("stopped", 1), "1")
 
+    def test_metadata_lines_and_malformed_line_do_not_hide_live_run(self):
+        d = tempfile.mkdtemp()
+        try:
+            now = datetime.datetime.now(datetime.timezone.utc)
+            ts = lambda m: (now - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            meta = '{"type":"custom-title","customTitle":"routine: demo"}\n'
+            write(f"{d}/state.json", '{"state": "working"}')
+            # 60 timestamp-less metadata lines after a 10-min-old entry exceed tail -n 50
+            write(f"{d}/t.jsonl", '{"type":"assistant","timestamp":"%s"}\n' % ts(10) + meta * 60)
+            funcs = extract(ROUTINE, "newest_record", "live_run")
+            run = lambda: subprocess.run(
+                ["bash", "-c", f'set -euo pipefail\n{funcs}\nrc=0; live_run {d}/state.json {d}/t.jsonl || rc=$?; echo "$rc"'],
+                capture_output=True, text=True).stdout.strip()
+            self.assertEqual(run(), "0", "60 metadata-only lines must not make a live run look dead")
+            # A stale entry behind 60 metadata lines must still be dead
+            write(f"{d}/t.jsonl", '{"type":"assistant","timestamp":"%s"}\n' % ts(90) + meta * 60)
+            self.assertEqual(run(), "1", "a stale run behind 60 metadata-only lines must stay dead")
+            # A corrupt line or older trailing timestamp must not hide a newer entry
+            write(f"{d}/t.jsonl",
+                  '{"type":"assistant","timestamp":"%s"}\n{not-json\n{"type":"assistant","timestamp":"%s"}\n' % (ts(10), ts(90)))
+            self.assertEqual(run(), "0", "a malformed line or older trailing timestamp must not hide a live record")
+            # Under set -euo pipefail, an older subagent or timestamp-less file must not abort newest_record
+            write(f"{d}/t.jsonl", '{"type":"assistant","timestamp":"%s"}\n' % ts(20))
+            write(f"{d}/t/subagents/a.jsonl", '{"type":"assistant","timestamp":"%s"}\n' % ts(60))
+            write(f"{d}/t/subagents/b.jsonl", meta)
+            write(f"{d}/t/subagents/c.jsonl", '{"type":"assistant","timestamp":"%s"}\n' % ts(5))
+            r = subprocess.run(["bash", "-c", f'set -euo pipefail\n{funcs}\nnewest_record {d}/t.jsonl'],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            want_ep = int((now - datetime.timedelta(minutes=5)).timestamp())
+            self.assertTrue(r.stdout.strip().isdigit() and abs(int(r.stdout.strip()) - want_ep) <= 2,
+                            f"got {r.stdout!r}, stderr={r.stderr!r}")
+        finally:
+            shutil.rmtree(d)
+
+    def test_working_run_without_transcript_timestamp_is_protected_until_stale(self):
+        d = tempfile.mkdtemp()
+        try:
+            now = datetime.datetime.now(datetime.timezone.utc)
+            ts = lambda m: (now - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ms = lambda m: int((now - datetime.timedelta(minutes=m)).timestamp() * 1000)
+            funcs = extract(ROUTINE, "newest_record", "live_run", "slot_busy")
+
+            def run_slot(st_path, tr_path, started=""):
+                r = subprocess.run(
+                    ["bash", "-c",
+                     f'set -euo pipefail\n{funcs}\nrc=0; slot_busy demo alt j1 "$1" "$2" "$3" || rc=$?; echo "RC=$rc"',
+                     "_", st_path, tr_path, str(started)],
+                    capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"crashed under set -euo pipefail: {r.stderr}")
+                return r.stdout
+
+            # Working run with no linkScanPath / nonexistent transcript yet (e.g. "context loaded, waiting on claim guard")
+            write(f"{d}/state.json", json.dumps({"state": "working", "updatedAt": ts(5),
+                                                 "detail": "oplify-admin routine: context loaded, waiting on claim guard"}))
+            out = run_slot(f"{d}/state.json", "")
+            self.assertIn("RC=0", out)
+            self.assertIn("slot skipped, demo run j1 (alt)", out)
+            out = run_slot(f"{d}/state.json", f"{d}/missing.jsonl")
+            self.assertIn("RC=0", out)
+            # Metadata-only transcript (no timestamped record yet)
+            write(f"{d}/meta.jsonl", '{"type":"custom-title","customTitle":"routine: demo"}\n')
+            out = run_slot(f"{d}/state.json", f"{d}/meta.jsonl")
+            self.assertIn("RC=0", out)
+            # Immutable startedAt >= 45 min old must NOT be kept alive by a fresh updatedAt when no transcript record exists
+            write(f"{d}/oldstart.json", json.dumps({"state": "working", "startedAt": ms(60), "updatedAt": ts(2)}))
+            self.assertIn("RC=1", run_slot(f"{d}/oldstart.json", f"{d}/meta.jsonl"))
+            # Stale transcript record (>= 45 min) must NEVER be masked by a fresh updatedAt or startedAt
+            write(f"{d}/stale.jsonl", '{"type":"assistant","timestamp":"%s"}\n' % ts(60))
+            write(f"{d}/fresh_st.json", json.dumps({"state": "working", "startedAt": ms(2), "updatedAt": ts(1)}))
+            self.assertIn("RC=1", run_slot(f"{d}/fresh_st.json", f"{d}/stale.jsonl", ms(2)))
+            # Brand-new job whose state.json does not exist yet: protected for START_GRACE (10 min), dead after
+            self.assertIn("RC=0", run_slot(f"{d}/no-state.json", "", ms(2)))
+            self.assertIn("RC=1", run_slot(f"{d}/no-state.json", "", ms(15)))
+        finally:
+            shutil.rmtree(d)
+
+    def test_slot_guard_blocks_overlap_without_transcript_or_when_agents_misses_ledger_row(self):
+        d = tempfile.mkdtemp()
+        try:
+            with open(ROUTINE) as fh:
+                src = fh.read()
+            self.assertTrue("# >>> slot_guard" in src and "# <<< slot_guard" in src, "claude-routine must expose slot_guard block")
+            block = src[src.index("# >>> slot_guard"):src.index("# <<< slot_guard")]
+            funcs = extract(ROUTINE, "newest_record", "live_run", "slot_busy")
+            now = datetime.datetime.now(datetime.timezone.utc)
+            ts = lambda m: (now - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ms = lambda m: int((now - datetime.timedelta(minutes=m)).timestamp() * 1000)
+
+            write(f"{d}/profile-env", f'export CLAUDE_CONFIG_DIR="{d}/cfg-$1"\nclaude="{d}/claude"\n', 0o755)
+            write(f"{d}/claude", '#!/bin/bash\ncat "$CLAUDE_CONFIG_DIR/agents.json" 2>/dev/null || exit 1\n', 0o755)
+            os.makedirs(f"{d}/cfg-alt/jobs/j1", exist_ok=True)
+            os.makedirs(f"{d}/cfg-main/jobs/j2", exist_ok=True)
+
+            def run_guard(runs_file):
+                script = (f'set -euo pipefail\n{funcs}\nname=oplify-admin dir="{d}" plist=(alt)\n'
+                          f'export CLAUDE_PROFILE_ENV="{d}/profile-env" RUNS_FILE="{runs_file}"\n'
+                          f'{block}\necho REACHED\n')
+                return subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+
+            # Case A: working run has no linkScanPath yet -> slot_guard must skip and exit 0 (never reach ledger close --final)
+            write(f"{d}/cfg-alt/agents.json", json.dumps([
+                {"id": "j1", "kind": "background", "name": "routine: oplify-admin 2026-12-21 08:01 UTC", "startedAt": ms(5)}]))
+            write(f"{d}/cfg-alt/jobs/j1/state.json", json.dumps({
+                "state": "working", "updatedAt": ts(5), "detail": "oplify-admin routine: context loaded, waiting on claim guard"}))
+            r = run_guard(f"{d}/empty-runs.jsonl")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("REACHED", r.stdout, r.stdout)
+            self.assertIn("slot skipped, oplify-admin run j1 (alt)", r.stdout)
+
+            # Case B: `claude agents` fails/returns empty, but runs.jsonl (with a corrupt line) has an open live run on main
+            write(f"{d}/cfg-alt/agents.json", "[]")
+            write(f"{d}/j2.jsonl", '{"type":"assistant","timestamp":"%s"}\n' % ts(10))
+            write(f"{d}/cfg-main/jobs/j2/state.json", json.dumps({"state": "working", "linkScanPath": f"{d}/j2.jsonl"}))
+            write(f"{d}/runs.jsonl", "not-json\n" + json.dumps({
+                "run": "j2", "start": ts(15), "end": None, "result": None, "routine": "oplify-admin",
+                "account": "main", "state_file": f"{d}/cfg-main/jobs/j2/state.json"}) + "\n")
+            r = run_guard(f"{d}/runs.jsonl")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("REACHED", r.stdout, r.stdout)
+            self.assertIn("slot skipped, oplify-admin run j2 (main)", r.stdout)
+
+            # Case C: stale working run (60 min old) -> slot_guard allows replacement
+            write(f"{d}/j2.jsonl", '{"type":"assistant","timestamp":"%s"}\n' % ts(60))
+            r = run_guard(f"{d}/runs.jsonl")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("REACHED", r.stdout, r.stdout)
+        finally:
+            shutil.rmtree(d)
+
 
 class OnceToday(unittest.TestCase):
     """claude-routine once_today: a failure the hourly sweep repeats sends one Telegram a day (2026-11-07: 13 in a day)."""

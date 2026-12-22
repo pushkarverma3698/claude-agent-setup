@@ -126,12 +126,20 @@ def iso(t):
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def parse_iso(stamp):
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
 def age(stamp):
     """Seconds since an ISO time; very old when missing or unreadable."""
-    try:
-        return (now() - datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds()
-    except (AttributeError, ValueError, TypeError):
-        return 10**9
+    t = parse_iso(stamp)
+    return (now() - t).total_seconds() if t is not None else 10**9
 
 
 def read_lines():
@@ -211,15 +219,36 @@ def json_lines(path):
 TURN_CAP = re.compile(r"\bstop after (\d+) turns\b", re.I)
 
 
+def message_text(d):
+    m = d.get("message")
+    if isinstance(m, dict):
+        c = m.get("content")
+        if isinstance(c, str) and c.strip():
+            return c.strip()
+        if isinstance(c, list):
+            parts = [b.get("text", "").strip() for b in c
+                     if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+            joined = " ".join(p for p in parts if p)
+            if joined:
+                return joined
+    err = d.get("error")
+    return str(err).strip() if err else ""
+
+
 def transcript_facts(path):
-    """Tokens, model, tasks, whether anything changed, and the newest record time: lead and subagents."""
-    usage, tasks, changed, model, newest, goal, lead_ids = {}, [], False, None, "", None, set()
+    """Tokens, model, tasks, whether anything changed, the newest record time, and any trailing lead API error."""
+    usage, tasks, changed, model, newest, newest_dt, goal, lead_ids, api_error = {}, [], False, None, "", None, None, set(), None
     if not path:
         return {}
     lead = Path(path)
     for f in [lead, *sorted((lead.with_suffix("") / "subagents").glob("*.jsonl"))]:
         for d in json_lines(f):
-            newest = max(newest, str(d.get("timestamp") or ""))
+            ts = d.get("timestamp")
+            dt = parse_iso(ts)
+            if dt is not None and (newest_dt is None or dt > newest_dt):
+                newest_dt, newest = dt, ts
+            if f == lead and d.get("type") in ("user", "assistant") and not d.get("isSidechain"):
+                api_error = (message_text(d) or "API error") if d.get("isApiErrorMessage") is True else None
             a = d.get("attachment")
             if f == lead and isinstance(a, dict) and a.get("type") == "goal_status":
                 goal = TURN_CAP.search(str(a.get("condition") or "")) or goal
@@ -243,12 +272,13 @@ def transcript_facts(path):
                     changed = changed or bool(CHANGE.search(cmd))
                     tasks += [t for t in TASK.findall(cmd) if t not in tasks]
     if not usage:
-        return {"last": newest}
+        return {"last": newest, **({"api_error": api_error} if api_error else {})}
     capped = bool(goal) and len(lead_ids) >= int(goal.group(1))
     return {"capped": capped, "tokens_in": sum(v[0] for v in usage.values()), "tokens_out": sum(v[1] for v in usage.values()),
             "tokens_uncached": sum(v[2] for v in usage.values()), "tokens_cache_write": sum(v[3] for v in usage.values()),
             "tokens_cache_read": sum(v[4] for v in usage.values()), "requests": len(usage),
-            "model": model, "tasks": tasks, "changed": changed, "last": newest}
+            "model": model, "tasks": tasks, "changed": changed, "last": newest,
+            **({"api_error": api_error} if api_error else {})}
 
 
 def pr_state(url):
@@ -326,8 +356,14 @@ def evaluate(row, final):
         result = "pr-open" if any(s in ("OPEN", None) for s in states) else ("done" if facts.get("changed") or prs else "idle")
     else:
         unit = row.get("unit") if closed else oom(row)   # a later kill in the same unit is another run's
-        default = "error" if state == "failed" else "stalled" if state == "working" else "unknown"
-        result = "failed:oom" if unit else "failed:" + classify(FAILED, text, default)
+        api_err = facts.get("api_error") or ""
+        if not unit and api_err:
+            result = "failed:" + classify(FAILED, f"{text} {api_err}", "error")
+            if state == "working" or not why:
+                why = api_err
+        else:
+            default = "error" if state == "failed" else "stalled" if state == "working" else "unknown"
+            result = "failed:oom" if unit else "failed:" + classify(FAILED, text, default)
 
     out = {"end": row["end"] if closed else (last or iso(now())), "result": result, "prs": prs,
            "why": " ".join(why.split())[:200] or None}
