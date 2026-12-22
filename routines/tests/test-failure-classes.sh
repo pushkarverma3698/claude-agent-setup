@@ -45,7 +45,10 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "ignored|2026-12-18T16:30:38 bh blocked:approval: approve the billing screen copy" \
          "ignored|2026-12-18T16:30:38 bh blocked:needs-you: what should the billing screen show for past due invoices?" \
          "ci-billing|2026-12-19T03:19:00 bh-client blocked:billing: bh-client org billing blocks CI; needs access" \
-         "apify-token|2026-12-19T03:19:00 founderos-jobs blocked:apify: Apify token rejected" \
+         "ignored|2026-12-16T09:26:39 founderos-jobs blocked:access: Apify prod token rejected since 15 Dec; no work shipped" \
+         "ignored|2026-12-19T03:20:29 founderos-jobs blocked:access: Apify job-search token rejected; needs new token and restart" \
+         "apify-token|2026-12-19T03:20:29 founderos-jobs failed:unknown: Apify job-search token rejected" \
+         "access|2026-12-19T03:21:00 supervisor blocked:access: needs sudo to restart founderos" \
          "access|2026-12-15T14:50:12 supervisor blocked:access: T-651 needs AWS credentials; none found in config files" \
          "run-error|2026-12-16T01:00:00 bh-morning failed:error: e2e GET /login returned 500" \
          "run-error|2026-12-16T01:00:00 bh-morning failed:error: tests hit the limit of 3 retries" \

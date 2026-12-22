@@ -2041,6 +2041,28 @@ def claim_branch_bin():
     raise Fail(2, "claim-branch not found (set TRACKER_CLAIM_BRANCH)")
 
 
+def adopt_dirty(gitc, wt, branch, m):
+    """--resume merges the base in, so a dead run's unsaved edits can block the merge and the task could never be claimed
+    again (T-116, 2026-12-22). Commit them and merge; if they conflict, keep them on a wip/ branch and start from origin."""
+    gitc("merge", "--abort", cwd=wt)
+    if gitc("status", "--porcelain", cwd=wt).stdout.strip():
+        gitc("add", "-A", cwd=wt)
+        c = gitc("commit", "-q", "--no-verify", "-m", "wip: unsaved work of the last run", cwd=wt)
+        if c.returncode:
+            return c
+        m = gitc("merge", "-q", "--no-edit", f"origin/{branch}", cwd=wt)
+        if m.returncode == 0:
+            log("committed the last run's unsaved work and merged the claim")
+            return m
+        gitc("merge", "--abort", cwd=wt)
+    keep = f"wip/{branch.replace('/', '-')}-{gitc('rev-parse', '--short', 'HEAD', cwd=wt).stdout.strip()}"
+    b = gitc("branch", "-f", keep, "HEAD", cwd=wt)
+    if b.returncode:
+        return b
+    log(f"the last run's work conflicts with the base: kept on local branch {keep}, starting from origin/{branch}")
+    return gitc("reset", "-q", "--hard", f"origin/{branch}", cwd=wt)
+
+
 def restore_wip(wt):
     """A leftover's dead run on another machine pushed its unpushed work to refs/wip/<branch> (wip-save Stop hook,
     2026-11-06): lay it into the fresh worktree so the new holder starts from it, not from the claim commit."""
@@ -2134,8 +2156,10 @@ def cmd_claim(cfg, a):
             raise Fail(2, f"git worktree add failed: {w.stderr.strip()}")
         if st == "leftover":
             restore_wip(wt)
-    else:   # adopted: bring it up to the claim commit (empty, so uncommitted files never conflict)
+    else:   # adopted: bring it up to the claim commit
         m = gitc("merge", "-q", "--no-edit", f"origin/{branch}", cwd=wt)
+        if m.returncode and st == "leftover":
+            m = adopt_dirty(gitc, wt, branch, m)
         if m.returncode:
             raise Fail(2, f"git merge origin/{branch} in {wt} failed: {(m.stderr or m.stdout).strip()}")
     env, run, holder = identity(cfg)
@@ -2957,6 +2981,13 @@ def append_note(t, rec, label, note):
         t.set(rec, col, (old + "\n" if old else "") + f"{label} {stamp()[:10]}: {note}")
 
 
+def touch_queued(t, rec):
+    """A planner's note on a waiting card is newer than build-task's hand-back marker, so the loop builds it again. Only a
+    Not started row: on any other, Updated is the claim's lease. 2026-12-22: six corrected cards stayed skipped without it."""
+    if t.status(rec) == "Not started" and t.index("Updated") >= 0:
+        t.set(rec, "Updated", stamp())
+
+
 def requeue(t, rec):
     """Back in the queue, whoever held it: a row with a branch becomes a leftover, so `next` hands that branch to the next builder
     first; one without goes back to Not started. Returns (state, branch)."""
@@ -3292,6 +3323,7 @@ def cmd_note(cfg, a):
         if f": {text}" in t.get(rec, col):
             return False, (False, None)
         append_note(t, rec, label, text)
+        touch_queued(t, rec)
         # T-108: an Answer is the reply a Blocked row waits for, so it unblocks in the same write
         if label.lower() == "answer" and t.status(rec) == "Blocked":
             return True, (True, requeue(t, rec))

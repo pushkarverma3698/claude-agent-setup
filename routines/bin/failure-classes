@@ -15,6 +15,7 @@ Nothing is sent to Telegram; the cards reach the founder in the Monday review.
 Expected events are not failures and are dropped: an account at its usage limit (the dispatcher moves on, T-92/T-98),
 a run skipped because GitHub refuses pushes (blocked:github, gh-push-canary; claude-auth-check reports it daily),
 a run skipped because the project's merge path is blocked (blocked:merge-path, merge-path-check),
+a run that ends blocked:access on a rejected Apify token (claude-auth-check reads the ledger daily and tells the founder, T-173),
 and a run that ends on a question for the founder (blocked:needs-you|approval; the digest carries it, T-113), unless its
 text is an expired login (T-142). A question is free text, so the other classes are not tried on it.
 An organization that turned off subscription access is 'org-disabled' even on a blocked:login or failed:auth row:
@@ -28,7 +29,7 @@ Written by setup-claude-routines on the founder's laptop; edit it there.
 import hashlib, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
-IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) (\w+ )?limit\b(?! of)|blocked:(github|merge-path)", re.I)
+IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) (\w+ )?limit\b(?! of)|blocked:(github|merge-path)|blocked:access:[^\n]*apify", re.I)
 ORG_OFF = re.compile(r"organization has disabled|disabled Claude subscription access|org disabled (?:oauth|claude subscription)", re.I)  # a re-login cannot fix it: org-disabled
 LOGIN = re.compile(r"blocked:login|failed:auth|\brun /login\b|login (?:has )?reached its time limit", re.I)  # CLI wording only; before QUESTION
 QUESTION = re.compile(r"blocked:(needs-you|approval)\b", re.I)  # free text, so no class below applies

@@ -30,6 +30,7 @@ SECRET_RES = tuple(re.compile(p) for p in (
 ))
 CLAIMED_RE = re.compile(r"^CLAIMED\s+\S+\s+branch\s+(\S+)\s+claim\s+([0-9a-fA-F]{7,40})\s+worktree=(\S+)")
 ENV_SECRET_RE = re.compile(r"(?:^GH_TOKEN$|^GITHUB_TOKEN$|_TOKEN$|_KEY$|_SECRET$)", re.I)
+DISPATCH_ENV = ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")  # build-dispatch's choice of builder, not for a repo's own tests
 
 def find_bin(env_key: str, name: str) -> list[str]:
     val = os.environ.get(env_key)
@@ -188,7 +189,7 @@ def sandboxed(cmd: list[str], wt: Path, timeout: float, offline: bool = False) -
     pre = [os.environ["SANDBOX_RUN_BIN"]] if os.environ.get("SANDBOX_RUN_BIN") else ["sudo", "-n", "/usr/local/bin/sandbox-run"]
     return pre + ["--user", SANDBOX_USER, "--dir", str(wt), "--timeout", str(int(timeout) + 60), *(["--offline"] if offline else []), "--"] + cmd if SANDBOX_USER else cmd
 def run_gates(wt: Path, gates: list[str], log_path: Path) -> tuple[bool, list[tuple[str, int]], float]:
-    clean_env = {**{k: v for k, v in os.environ.items() if not ENV_SECRET_RE.search(k)}, "PYTHONDONTWRITEBYTECODE": "1"}
+    clean_env = {**{k: v for k, v in os.environ.items() if not ENV_SECRET_RE.search(k) and k not in DISPATCH_ENV}, "PYTHONDONTWRITEBYTECODE": "1"}
     timeout, t0, results, all_ok = float(os.environ.get("BUILD_TASK_GATE_TIMEOUT") or 1800), time.monotonic(), [], True
     with open(log_path, "w", encoding="utf-8") as lf:
         for cmd in gates:
@@ -511,7 +512,7 @@ def main() -> None:
             out_retried, check_asked, start_retried, feedback, state["session_id"], out_resets = False, False, False, state.get("feedback"), None, []
             while True:
                 h, mn, eff = cur["harness"], cur["model"], cur.get("effort")
-                state.update({"harness": h, "model": mn, "effort": eff}); save_state(state_path, state)
+                state.update({"harness": h, "model": mn, "effort": eff}); save_state(state_path, state); why = ""
                 only_review = state.pop("review_waiting", False)
                 rb = brief_path if feedback is None else gd / f"feedback-{state['round'] + 1}.md"
                 if feedback is not None:
@@ -590,17 +591,18 @@ def main() -> None:
                         if rv_v != "fail":
                             state["review_waiting"] = True
                             stop_without_review(task, state, state_path, rev)
+                        why = " | ".join(str(f.get("problem")) for f in rev.get("findings") or [] if f.get("severity") != "minor")
                         fail_msg = f"Review {rv_v}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
-                # two tries for the first model, one for each after it; what failed goes along to the next model
+                # two tries for the first model (three when no other model follows), one for each after it; what failed goes along
                 feedback = state["feedback"] = fail_msg
                 state["tries"] = int(state.get("tries") or 0) + 1
-                if mn == state["lead"] and state["tries"] < 2:
-                    continue
-                if cur.get("next") in (None, "doc"):
-                    back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}", gate_log, state, state_path)
                 rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
-                if rc_n != 0 or nxt.get("step") == "doc":
-                    back_to_planner(args.shadow, task, project, f"no model after {mn}", gate_log, state, state_path)
+                last = rc_n != 0 or nxt.get("step") == "doc"
+                if mn == state["lead"] and state["tries"] < (3 if last else 2):
+                    continue
+                if last:
+                    said = f"; the reviewer said - {' '.join(why.replace(':', ' ').split())[:600]}" if why else ""  # no colons: the card parser reads `Files:` as a label
+                    back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}{said}", gate_log, state, state_path)
                 cur, state["session_id"], state["tries"] = nxt, None, 0
         if args.shadow:
             idx_env, _, _ = temp_snapshot(wt)

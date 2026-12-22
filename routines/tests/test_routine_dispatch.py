@@ -588,6 +588,7 @@ class Dispatch(unittest.TestCase):
     def test_build_task_runner_is_skipped_while_claude_runs(self):
         self.routine("a", "P0")
         self.routine("b", "P1")
+        (self.t / "conf" / "a.conf").write_text((self.t / "conf" / "a.conf").read_text() + "GATE='bash t.sh'\n")
         subprocess.run([str(DISPATCH.parent / "routine-switch"), "runner", "a", "build-task"],
                        env=self.env, check=True, capture_output=True)
         starts, out = self.run_dispatch()
