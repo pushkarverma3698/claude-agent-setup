@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
-# sandbox-run --user agy-N [--dir DIR] [--ro PATH]... [--timeout S] -- CMD...   (T-223)
+# sandbox-run --user agy-N [--dir DIR] [--ro PATH]... [--timeout S] [--offline] -- CMD...   (T-223)
 # Runs one build command (the agent or a test gate) as a builder user inside systemd's own isolation:
 # no /opt, no database backups, no routine config or tokens, no other homes, no Docker, no sudo, no local ports.
 # Internet, git, node, the user's own home and DIR (the build worktree and its git data) work.
+# --offline (T-270, test gates): a private network instead: CMD gets its own localhost, so a test can start a server
+# and call it, and has no route to this machine's ports or the internet.
 # Installed root-owned in /usr/local/bin; claude-agent may run only this file through sudo (setup-claude-routines).
 # A build that cannot be isolated does not start: every refusal exits 64 before anything runs.
 set -euo pipefail
 die() { echo "sandbox-run: $*" >&2; exit 64; }
 ROOT="${SANDBOX_ROOT:-/home/claude-agent/work}"
 SYSTEMD_RUN="${SANDBOX_SYSTEMD_RUN:-systemd-run}" SETFACL="${SANDBOX_SETFACL:-setfacl}"
-user="" dir="" timeout=3600 ro=()
+user="" dir="" timeout=3600 offline="" ro=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --user) user="${2:-}"; shift 2 ;;
     --dir) dir="${2:-}"; shift 2 ;;
     --ro) ro+=("${2:-}"); shift 2 ;;
     --timeout) timeout="${2:-}"; shift 2 ;;
+    --offline) offline=1; shift ;;
     --) shift; break ;;
     *) die "unknown argument $1" ;;
   esac
@@ -46,9 +49,13 @@ props=(
   -p TemporaryFileSystem="/home /opt /root /srv /mnt /media /run:ro /var/lib /var/backups /var/log /var/tmp"
   -p BindPaths="/home/$user" -p BindReadOnlyPaths="-/run/systemd/resolve -/run/systemd/journal/dev-log"
   -p InaccessiblePaths="-/etc/claude-routines -/etc/claude-tokens -/etc/sudoers.d -/etc/ssh -/var/run/docker.sock"
-  -p IPAddressDeny="127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/10 fd00::/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10"
-  -p IPAddressAllow="127.0.0.53 127.0.0.54" -p MemoryMax="${SANDBOX_MEMORY:-3G}" -p TasksMax=512 -p CPUQuota=200%
+  -p MemoryMax="${SANDBOX_MEMORY:-3G}" -p TasksMax=512 -p CPUQuota=200%
 )
+# IPAddressDeny also filters a private localhost, so the two never go together.
+if [ -n "$offline" ]; then props+=(-p PrivateNetwork=yes); else props+=(
+  -p IPAddressDeny="127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/10 fd00::/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10"
+  -p IPAddressAllow="127.0.0.53 127.0.0.54"
+); fi
 for b in "${binds[@]+"${binds[@]}"}"; do props+=(-p BindPaths="$b"); done
 for p in "${ro[@]+"${ro[@]}"}"; do props+=(-p BindReadOnlyPaths="$(realpath -e "$p")"); done
 exec "$SYSTEMD_RUN" --quiet --pipe --wait --collect --service-type=exec "${props[@]}" -- "$@"

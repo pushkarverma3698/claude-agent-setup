@@ -169,26 +169,38 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
     return ("outside_files", f"risky changes outside the card's Files: {', '.join(out)}") if out else (None, "")
 
 SANDBOX_USER = None  # --user agy-N: the agent and every gate go through sandbox-run as that user (T-223)
-def sandboxed(cmd: list[str], wt: Path, timeout: float) -> list[str]:
+INSTALL_RE = r"(?:pnpm|npm|yarn|bun|uv|pip3?)\s+(?:install|ci|sync)\b"
+def gate_parts(cmd: str) -> list[tuple[str, bool]]:
+    """(command, offline) parts of a sandboxed gate: its leading install gets the internet, the tests get --offline, where localhost works (T-270)."""
+    m = re.match(rf"\s*({INSTALL_RE}[^&|;]*?)\s*&&\s*(.+)$", cmd, re.S)
+    parts = [(m[1], False), (m[2], True)] if m else [(cmd, True)]
+    # an install anywhere else cannot be cut out safely: that gate keeps the internet, as before
+    return parts if SANDBOX_USER and not re.search(INSTALL_RE, parts[-1][0]) else [(cmd, False)]
+def sandboxed(cmd: list[str], wt: Path, timeout: float, offline: bool = False) -> list[str]:
     pre = [os.environ["SANDBOX_RUN_BIN"]] if os.environ.get("SANDBOX_RUN_BIN") else ["sudo", "-n", "/usr/local/bin/sandbox-run"]
-    return pre + ["--user", SANDBOX_USER, "--dir", str(wt), "--timeout", str(int(timeout) + 60), "--"] + cmd if SANDBOX_USER else cmd
+    return pre + ["--user", SANDBOX_USER, "--dir", str(wt), "--timeout", str(int(timeout) + 60), *(["--offline"] if offline else []), "--"] + cmd if SANDBOX_USER else cmd
 def run_gates(wt: Path, gates: list[str], log_path: Path) -> tuple[bool, list[tuple[str, int]], float]:
     clean_env = {**{k: v for k, v in os.environ.items() if not ENV_SECRET_RE.search(k)}, "PYTHONDONTWRITEBYTECODE": "1"}
     timeout, t0, results, all_ok = float(os.environ.get("BUILD_TASK_GATE_TIMEOUT") or 1800), time.monotonic(), [], True
     with open(log_path, "w", encoding="utf-8") as lf:
         for cmd in gates:
             lf.write(f"$ {cmd}\n"); lf.flush()
-            proc = subprocess.Popen(sandboxed(["bash", "-c", cmd], wt, timeout), cwd=str(wt), env=clean_env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
-            try:
-                rc = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                rc = 124; lf.write(f"\n[TIMEOUT after {timeout}s]\n")
-            finally:
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        os.killpg(proc.pid, sig); proc.wait(timeout=2); break
-                    except (ProcessLookupError, subprocess.TimeoutExpired):
-                        pass
+            deadline = time.monotonic() + timeout
+            for part, offline in gate_parts(cmd):
+                left = max(1.0, deadline - time.monotonic())
+                proc = subprocess.Popen(sandboxed(["bash", "-c", part], wt, left, offline), cwd=str(wt), env=clean_env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    rc = proc.wait(timeout=left)
+                except subprocess.TimeoutExpired:
+                    rc = 124; lf.write(f"\n[TIMEOUT after {timeout}s]\n")
+                finally:
+                    for sig in (signal.SIGTERM, signal.SIGKILL):
+                        try:
+                            os.killpg(proc.pid, sig); proc.wait(timeout=2); break
+                        except (ProcessLookupError, subprocess.TimeoutExpired):
+                            pass
+                if rc != 0:
+                    break
             results.append((cmd, rc))
             if rc != 0:
                 all_ok = False; break
