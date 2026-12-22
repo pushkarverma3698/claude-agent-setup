@@ -617,8 +617,9 @@ def waits_for_planner(project, row):
         sent_back = (Path(d) / "planner" / f"{project}.{row.get('task')}").stat().st_mtime
     except OSError:
         return False
-    updated = parse_iso(row.get("updated") or "")
-    return updated is None or updated.timestamp() <= sent_back
+    # `answered` is `tracker unblock`'s stamp: it leaves `updated` empty on a leftover. Both stamps are cut to the minute.
+    changed = [parse_iso(row.get(k) or "") for k in ("updated", "answered")]
+    return not any(c and c.timestamp() + 59 > sent_back for c in changed)
 
 
 def card_is_over(lane, task):
