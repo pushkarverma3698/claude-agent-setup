@@ -81,16 +81,16 @@ mirror)
   url=$(git -C "$clone" remote get-url origin) || { echo "routine-worktree: $clone has no origin" >&2; exit 64; }
   m="$M/$(basename "$clone").git"; mkdir -p "$M"
   # runs that start together share this mirror: one at a time, or the slower fetch fails on "incorrect old value" (T-146)
-  exec 9>"$m.lock"; flock -w 300 9 || { echo "routine-worktree: mirror fetch failed: $m.lock held for 300 s" >&2; exit 3; }
+  exec 9>"$m.lock"; flock -w "${ROUTINE_MIRROR_WAIT:-300}" 9 || { echo "routine-worktree: mirror fetch failed: $m.lock held for ${ROUTINE_MIRROR_WAIT:-300} s" >&2; exit 3; }
   if [ ! -d "$m" ]; then
     git init -q --bare "$m"
     git -C "$m" remote add origin "$url"
     git -C "$m" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
   fi
   git -C "$m" remote set-url origin "$url"
-  # a session in one of the mirror's worktrees can fetch too, without the lock: try once more. 9>&-: git's background gc must not keep the lock
+  # a session in one of the mirror's worktrees can fetch too, without the lock: try a lost ref race once more. 9>&-: git's background gc must not keep the lock
   mfetch() { timeout 300 git -C "$m" fetch --prune --quiet origin 2>&1 9>&-; }
-  err=$(mfetch) || { sleep 2; err=$(mfetch); } || { echo "routine-worktree: mirror fetch failed: $(tr '\n' ' ' <<<"$err" | cut -c1-200)" >&2; exit 3; }
+  err=$(mfetch) || { grep -qE 'incorrect old value|cannot lock ref' <<<"$err" && sleep 2 && err=$(mfetch); } || { echo "routine-worktree: mirror fetch failed: $(tr '\n' ' ' <<<"$err" | cut -c1-200)" >&2; exit 3; }
   if [ -z "$base" ]; then
     base=$(git -C "$m" ls-remote --symref origin HEAD 2>/dev/null | sed -n 's|^ref: refs/heads/\(.*\)\tHEAD$|\1|p')
     [ -n "$base" ] || base=$(git -C "$clone" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')
