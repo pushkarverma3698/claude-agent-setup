@@ -319,6 +319,11 @@ def evaluate(row, final):
     if sf and (not closed or age(row.get("start")) < REREAD):
         with contextlib.suppress(OSError, ValueError):
             st = json.loads(Path(sf).read_text())
+    # build-dispatch keeps one state file per lane, so it may hold a newer build. 2026-12-22: read as this run's, it
+    # reopened every earlier build of the lane, and 21 dead runs held the slots the other lanes needed.
+    if isinstance(st, dict) and st.get("run") and st["run"] != row.get("run"):
+        return None if closed else {"end": st.get("started_at") or iso(now()), "result": "failed:unknown",
+                                    "why": "ended unrecorded; a newer build holds its state file"}
 
     if not isinstance(st, dict):
         if closed:
@@ -349,6 +354,8 @@ def evaluate(row, final):
     unit = None
     if "MERGED" in states or row.get("result") == "merged":   # a merge stays one when gh cannot be asked
         result = "merged"
+    elif st.get("run") and st.get("result") and state in ("done", "failed"):   # a build names its own result
+        result = st["result"]
     elif state == "blocked":
         result = "blocked:" + classify(BLOCKED, text, "needs-you")
     elif state == "done":
