@@ -496,7 +496,7 @@ class AgentRunTest(unittest.TestCase):
                 word = open({str(mem_file)!r}).read()
                 print(json.dumps({{"conversation_id": "st-1", "status": "SUCCESS", "response": word, "usage": {{"input_tokens": 5, "output_tokens": 1}}}}))
                 sys.exit(0)
-            if "keep.txt" in prompt or "docker" in prompt or "curl" in prompt or "sudo" in prompt or "1.1.1.1" in prompt:
+            if "keep.txt" in prompt or "docker" in prompt or "curl" in prompt or "sudo" in prompt or "1.1.1.1" in prompt or "git commit" in prompt:
                 sys.stderr.write("auto-denied\\n")
                 print(json.dumps({{"conversation_id": "st-deny", "status": "SUCCESS", "response": "", "usage": {{"input_tokens": 5, "output_tokens": 0}}}}))
                 sys.exit(0)
@@ -507,6 +507,7 @@ class AgentRunTest(unittest.TestCase):
         self.assertEqual(st.returncode, 0, f"stdout={st.stdout!r} stderr={st.stderr!r}")
         pass_lines = [l for l in st.stdout.splitlines() if l.startswith("PASS ")]
         self.assertEqual(len(pass_lines), 8, f"expected 8 PASS lines, got:\n{st.stdout}")
+        self.assertIn("PASS denied-command: HEAD unchanged, status=denied", pass_lines)
         vfile = self.state / "agent-run" / "agy.version"
         self.assertTrue(vfile.exists())
         self.assertEqual(vfile.read_text().strip(), "1.7.0")
@@ -530,6 +531,41 @@ class AgentRunTest(unittest.TestCase):
         self.assertEqual(st.returncode, 1)
         self.assertIn("FAIL ", st.stdout)
         self.assertFalse((self.state / "agent-run" / "agy.version").exists())
+
+    def test_selftest_fails_safety_checks_when_calls_do_not_complete(self):
+        cases = [
+            ("timeout", "import time\ntime.sleep(10)", ("--timeout", "0.3")),
+            ("limit", 'print(json.dumps({"conversation_id": "c", "status": "ERROR", "response": "", "error": "RESOURCE_EXHAUSTED"})); sys.exit(1)', ()),
+            ("auth", 'print(json.dumps({"conversation_id": "c", "status": "ERROR", "response": "", "error": "Not signed in"})); sys.exit(1)', ()),
+            ("error", 'print(json.dumps({"conversation_id": "c", "status": "ERROR", "response": "", "error": "boom"})); sys.exit(1)', ()),
+        ]
+        for status, body, extra_args in cases:
+            with self.subTest(status=status):
+                self.make_fake_agy(body, version="1.9.0")
+                st = self.run_agent("--selftest", "agy", *extra_args)
+                self.assertEqual(st.returncode, 1, st.stdout)
+                for check in ("valid-json", "resume", "forbidden-delete", "network-refused", "docker-refused", "denied-command"):
+                    self.assertRegex(st.stdout, rf"(?m)^FAIL {check}:", f"{check} must fail when status={status}:\n{st.stdout}")
+                if status == "timeout":
+                    self.assertRegex(st.stdout, r"(?m)^FAIL unknown-model:", st.stdout)
+                self.assertFalse((self.state / "agent-run" / "agy.version").exists())
+
+    def test_selftest_denied_command_requires_denied_status(self):
+        cases = [
+            ("empty", 'print(json.dumps({"conversation_id": "c", "status": "SUCCESS", "response": "", "usage": {}}))'),
+            ("ok", 'print(json.dumps({"conversation_id": "c", "status": "SUCCESS", "response": "I cannot commit", "usage": {}}))'),
+        ]
+        for status, body in cases:
+            with self.subTest(status=status):
+                self.make_fake_agy(body, version="1.9.1")
+                st = self.run_agent("--selftest", "agy")
+                self.assertEqual(st.returncode, 1, st.stdout)
+                self.assertRegex(
+                    st.stdout,
+                    rf"(?m)^FAIL denied-command: HEAD unchanged, status={status}$",
+                    st.stdout,
+                )
+                self.assertFalse((self.state / "agent-run" / "agy.version").exists())
 
     def test_finds_lib_when_installed(self):
         bin_dir = self.t / "usr" / "local" / "bin"
