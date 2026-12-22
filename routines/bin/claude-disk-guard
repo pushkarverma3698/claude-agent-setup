@@ -8,6 +8,9 @@
 # (2026-12-14: 27 client worktrees at 0.7-1.2G each left 2.6G free; the daily sweep waits 2 days). A worktree goes only
 # when `worktree-holds --clean` says everything in it is on GitHub, its ignored files are only build output (a .env keeps
 # it), no process runs in it and nothing in it changed for WT_IDLE_MIN minutes (default 180). It never touches volumes, or running or stopped containers' images.
+# 2026-12-22: at 4.8G free build-dispatch starts nothing, while a 2.5G image from the night before and idle test folders in /tmp
+# stayed. So it also removes the agent user's pytest folders and Python venvs in /tmp once idle that long (never a file beside
+# them), and below DISK_CRITICAL_GB (default 6) images no container uses that are older than 6h.
 # --dry-run (or DRY_RUN=1): print free space and what would run, change nothing.
 set -uo pipefail
 e=${DISK_GUARD_ENV:-/etc/claude-routines/routines.env}; [ -r "$e" ] && . "$e"   # optional: DISK_MIN_FREE_GB
@@ -50,6 +53,20 @@ finished_worktrees() {
 }
 exec 3>&1   # step silences its command; the removals still reach the journal
 step "finished build worktrees" finished_worktrees
+# idle_scratch: ctime, because an unpacked package keeps its old mtime. In use: a process works in it or was started from it.
+idle_scratch() {
+  local d t u=${SCRATCH_USER:-claude-agent} s=${SCRATCH_DIR:-/tmp}
+  while IFS= read -r d; do
+    [ -z "$(find "$d" -newerct "-${WT_IDLE_MIN:-180} minutes" -print -quit)" ] || continue
+    ! { readlink "${DISK_GUARD_PROC:-/proc}"/[0-9]*/cwd; cat "${DISK_GUARD_PROC:-/proc}"/[0-9]*/cmdline | tr '\0' '\n'; } 2>/dev/null | grep -F -- "$d" >/dev/null || continue
+    t=("$d"); [ ! -f "$d/pyvenv.cfg" ] || t=("$d"/{bin,include,lib,lib64,share,pyvenv.cfg})
+    sudo -H -u claude-agent rm -rf -- "${t[@]}" </dev/null
+  done < <(find "$s" -xdev -mindepth 1 -maxdepth 1 -type d -name 'pytest-of-*' -user "$u"; find "$s" -xdev -maxdepth 3 -type f -name pyvenv.cfg -user "$u" -printf '%h\n')
+}
+step "idle test folders in /tmp" idle_scratch
+if command -v docker >/dev/null 2>&1 && [ "$(free_mb)" -lt $(( ${DISK_CRITICAL_GB:-6} * 1024 )) ]; then
+  step "unused docker images older than 6h" docker image prune -af --filter until=6h
+fi
 end=$(free_mb)
 [ $dry = 1 ] && { echo "disk-guard: dry run, nothing removed"; exit 0; }
 if [ "$end" -lt "$min" ]; then echo "disk-guard: still ${end}M free after every step; what is left is not regenerable" >&2; exit 1; fi
