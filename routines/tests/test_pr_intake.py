@@ -340,7 +340,7 @@ class PrIntakeTests(unittest.TestCase):
         self.assertEqual(len(self.calls("review-pr")), 1)
         self.assertTrue(calls and all(c.endswith("MFH=") for c in calls), calls)
 
-    def test_mixed_family_with_no_common_reviewer_falls_back_to_the_first_builder(self):
+    def test_mixed_family_with_no_common_reviewer_is_refused(self):
         sha = self.push("feat/t241-x", 7)
         self.set_prs(self.pr(7, "feat/t241-x", sha))
         self.row("T-241", agent="")
@@ -349,9 +349,8 @@ class PrIntakeTests(unittest.TestCase):
             {"commit": {"message": "b\n\nCo-Authored-By: Claude Opus 5.5 <n@example.invalid>"}},
             {"commit": {"message": "c\n\nCo-Authored-By: Claude Haiku 5.5 <n@example.invalid>"}}]))
         self.tick()
-        rev = self.calls("review-pr")
-        self.assertEqual(len(rev), 1)
-        self.assertIn("--built-by claude/sonnet-5-5 ", rev[0])
+        self.assertEqual(self.calls("review-pr"), [])
+        self.assertIn("no reviewer model distinct", self.calls("tracker note")[0])
 
     def test_two_family_pr_gets_a_reviewer_every_builder_allows(self):
         sha = self.push("feat/t241-x", 7)
@@ -363,8 +362,8 @@ class PrIntakeTests(unittest.TestCase):
         self.tick()
         rev = self.calls("review-pr")
         self.assertEqual(len(rev), 1)
-        # the last builder's own pick would be sonnet (a builder's family); the sonnet builder's pick is haiku, which opus allows too
-        self.assertIn("--built-by claude/sonnet-5-5 ", rev[0])
+        # review-pr gets every builder, so its own fallbacks avoid them all
+        self.assertIn("--built-by claude/sonnet-5-5,claude/opus-5-5 ", rev[0])
 
     # --- T-257: the reason, the 6 h retry, the claude-only fallback reviewer
     def stopped_pr(self, reason="boom stderr"):
@@ -491,6 +490,29 @@ class PrIntakeTests(unittest.TestCase):
         self.assertEqual(self.calls("tracker note"), [])
         self.assertEqual(len(self.calls("tracker reviewed")), 1)
         self.assertEqual(len(self.calls("pr-watch")), 1)
+
+    def test_trailer_builders_count_beside_the_agent_column(self):
+        sha = self.push("feat/t257-x", 7)
+        self.set_prs(self.pr(7, "feat/t257-x", sha))
+        self.row("T-257", agent="claude/opus-5-5@vps")
+        (self.fake / "commits-7.json").write_text(json.dumps([{"commit": {"message": "a\n\nCo-Authored-By: Claude Sonnet 5.5 <n@example.invalid>"}}]))
+        self.tick()
+        self.assertIn("--built-by claude/sonnet-5-5,claude/opus-5-5@vps ", self.calls("review-pr")[0])
+
+    def test_real_model_for_fallbacks_stay_off_every_builders_family(self):
+        sha = self.push("feat/t257-x", 7)
+        self.set_prs(self.pr(7, "feat/t257-x", sha))
+        self.row("T-257", agent="claude/opus-5-5@vps, agy/gemini-4-neon-high@vps")
+        self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")
+        (self.fake / "runner").write_text("build-task")
+        self.tick()
+        a = self.calls("review-pr")[0].split()
+        mf = [str(BIN / "model-for"), "--step", "review", "--risk", "normal", "--size", "normal", "--built-by", a[a.index("--built-by") + 1]]
+        seen, r = [], subprocess.run(mf, capture_output=True, text=True)
+        while r.returncode == 0:  # walk the chain as review-pr does when a reviewer is out
+            seen.append(json.loads(r.stdout)["model"])
+            r = subprocess.run(mf + ["--after", seen[-1]], capture_output=True, text=True)
+        self.assertEqual(seen, ["gemini-4-hydrogen-high", "sonnet"])
 
     def test_pr_intake_has_no_merge_call(self):
         src = PR_INTAKE.read_text()
