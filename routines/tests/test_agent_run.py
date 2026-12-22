@@ -436,6 +436,12 @@ class AgentRunTest(unittest.TestCase):
                 for rule in data[role]["permissions"][kind]:  # Claude's Bash(...) syntax does nothing in agy
                     self.assertRegex(rule, r"^(command|read_file|write_file|read_url)\(.+\)$")
 
+    def test_a_builder_may_run_every_command_of_a_pnpm_gate(self):
+        allow = [r[8:-1] for r in json.loads(AGY_SETTINGS.read_text())["builder"]["permissions"]["allow"] if r.startswith("command(")]
+        for cmd in ("pnpm install --frozen-lockfile", "pnpm lint", "pnpm verify:arch", "pnpm exec vitest run x", "pnpm test"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(any(cmd == a or cmd.startswith(a + " ") for a in allow), f"{cmd} is refused")
+
     def test_reset_time_is_read_from_agys_own_words(self):
         sys.path.insert(0, str(ADAPTERS_DIR.parent))
         import datetime
