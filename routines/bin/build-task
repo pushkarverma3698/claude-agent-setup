@@ -440,7 +440,8 @@ def main() -> None:
     fm = doc_json["front_matter"]
     risk, size, files, gates = fm.get("risk", "normal"), fm.get("size", "normal"), parse_doc_paths(doc_json.get("files") or []), doc_json.get("gate") or []
     code_repo, base_branch = proj_meta.get("code_repo") or fm.get("repo") or "", proj_meta.get("base") or "main"
-    state.update({"doc_path": str(doc_path), "repo": code_repo, "base_branch": base_branch})
+    # doc_ref, not doc_path: a killed build leaves its temp card file, and the resume checked that as a hand-written doc (T-274)
+    state.update({"doc_path": doc_ref, "repo": code_repo, "base_branch": base_branch})
     rc_mf, route, err_mf = call_model_for(risk, size, files)
     if rc_mf != 0:
         finish(task, "fail", "doc", state, f"model-for failed: {err_mf}", 2)
