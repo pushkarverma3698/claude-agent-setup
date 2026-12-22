@@ -133,7 +133,7 @@ class PrIntakeTests(unittest.TestCase):
         self.conf.mkdir()
         self.write_conf("proj", "")
         self.state = t / "state"
-        self.env = dict(os.environ, FAKE=str(self.fake), PR_INTAKE_CONF_DIR=str(self.conf), PR_INTAKE_STATE_DIR=str(self.state),
+        self.env = dict({k: v for k, v in os.environ.items() if k not in ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")}, FAKE=str(self.fake), PR_INTAKE_CONF_DIR=str(self.conf), PR_INTAKE_STATE_DIR=str(self.state),
                         GH_BIN=str(self.fake / "gh"), REVIEW_PR_BIN=str(self.fake / "review-pr"), MODEL_FOR_BIN=str(self.fake / "model-for"),
                         PR_WATCH_BIN=str(self.fake / "pr-watch"), TRACKER_BIN=str(self.fake / "tracker"), RUNS_BIN=str(self.fake / "runs"),
                         TASK_DOC_BIN=str(self.fake / "task-doc"), ROUTINE_SWITCH_BIN=str(self.fake / "routine-switch"))
@@ -508,10 +508,11 @@ class PrIntakeTests(unittest.TestCase):
         self.tick()
         a = self.calls("review-pr")[0].split()
         mf = [str(BIN / "model-for"), "--step", "review", "--risk", "normal", "--size", "normal", "--built-by", a[a.index("--built-by") + 1]]
-        seen, r = [], subprocess.run(mf, capture_output=True, text=True)
+        env = {k: v for k, v in os.environ.items() if k not in ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")}  # a builder's routing pin must not steer the chain
+        seen, r = [], subprocess.run(mf, capture_output=True, text=True, env=env)
         while r.returncode == 0:  # walk the chain as review-pr does when a reviewer is out
             seen.append(json.loads(r.stdout)["model"])
-            r = subprocess.run(mf + ["--after", seen[-1]], capture_output=True, text=True)
+            r = subprocess.run(mf + ["--after", seen[-1]], capture_output=True, text=True, env=env)
         self.assertEqual(seen, ["gemini-4-hydrogen-high", "sonnet"])
 
     def test_pr_intake_has_no_merge_call(self):

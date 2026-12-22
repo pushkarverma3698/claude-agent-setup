@@ -239,7 +239,7 @@ class BuildDispatchTests(unittest.TestCase):
 
         self.now_str = "2026-12-20T10:00:00Z"
         self.env = dict(
-            os.environ,
+            {k: v for k, v in os.environ.items() if k not in ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")},  # a builder's routing pin must not change a fixture
             FAKE=str(t),
             BUILD_DISPATCH_CONF_DIR=str(t / "conf"),
             BUILD_DISPATCH_STATE=str(t / "state"),
@@ -284,7 +284,7 @@ class BuildDispatchTests(unittest.TestCase):
         (t / "proc").mkdir()
 
     def add_lane(self, name, repo=None, code_repo=None, runner=None, task="T-10", doc="docs/t10.md",
-                 kind="NEW", prio="P1", updated="2026-12-19T00:00Z", extra_conf=""):
+                 kind="NEW", prio="P1", updated="2026-12-19T00:00Z", extra_conf="", gate="bash t.sh"):
         repo = repo or name
         code_repo = code_repo or f"org/{repo}"
         lines = [
@@ -296,6 +296,8 @@ class BuildDispatchTests(unittest.TestCase):
         ]
         if runner:
             lines.append(f"RUNNER={runner}")
+        if gate:
+            lines.append(f"GATE='{gate}'")
         if extra_conf:
             lines.append(extra_conf)
         (self.t / "conf" / f"{name}.conf").write_text("\n".join(lines) + "\n")
@@ -412,6 +414,29 @@ class BuildDispatchTests(unittest.TestCase):
         self.run_switch("pause", "alpha")
         self.run_build()
         self.assertEqual(self.builds(), [])
+
+    def test_lane_conf_without_gate_is_not_started_one_blocked_config_row(self):
+        self.add_lane("nogate", runner="build-task", task="T-7", gate="")
+        for _ in range(2):   # two ticks
+            out = self.run_build()
+            self.assertIn("lane nogate has no usable GATE= in its conf", out)
+        self.assertEqual(self.builds(), [])
+        rows = [r for r in self.ledger_rows() if r.get("routine") == "nogate"]
+        self.assertEqual([r.get("result") for r in rows], ["blocked:config"], rows)
+        self.assertEqual(rows[0].get("tokens_in"), 0)
+        self.assertEqual(rows[0].get("tokens_out"), 0)
+        self.assertEqual(rows[0].get("why"), "lane nogate has no usable GATE= in its conf")
+        sent = [n for n in self.notifications() if "nogate" in n[1]]
+        self.assertEqual(len(sent), 1, self.notifications())
+        self.assertNotEqual(sent[0][0], "log", sent)   # claude-notify never sends kind log to Telegram
+        # next UTC day: one more row, one more line
+        self.run_build(now="2026-12-23T10:00:00Z")
+        rows = [r for r in self.ledger_rows() if r.get("routine") == "nogate" and r.get("result") == "blocked:config"]
+        self.assertEqual(len(rows), 2, rows)
+        # once the conf has a GATE= the lane starts
+        self.add_lane("nogate", runner="build-task", task="T-7")
+        self.run_build()
+        self.assertEqual(len(self.builds()), 1, self.builds())
 
     def test_failed_checks_write_one_zero_token_blocked_row_per_lane_reason_day(self):
         # 1. A row without a doc is built: the card is the spec

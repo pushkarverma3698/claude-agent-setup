@@ -190,6 +190,25 @@ class Ledger(unittest.TestCase):
         self.runs("close", "--final")
         self.assertEqual(self.rows()[0]["result"], "failed:unknown")
 
+    def test_a_lane_state_file_only_speaks_for_the_build_it_names(self):
+        # 2026-12-22: 21 finished builds read as live, so bh-client and bh-morning had no slot
+        sf = Path(self.job("lane", state="failed", idle=1, run="b2", result="failed:planner", started_at=iso(60)))
+        for jid in ("b0", "b1", "b2"):
+            self.start(jid, str(sf))
+        lines = self.rows()
+        lines[0].update(end=iso(300), result="done")
+        (self.t / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+        self.runs("close")
+        by = {r["run"]: r for r in self.rows()}
+        self.assertEqual((by["b0"]["end"], by["b0"]["result"]), (lines[0]["end"], "done"), "a closed build keeps its result")
+        self.assertEqual((by["b1"]["end"], by["b1"]["result"]), (json.loads(sf.read_text())["started_at"], "failed:unknown"))
+        self.assertEqual(by["b2"]["result"], "failed:planner", "a build's own result is used, not a guess")
+        # the next build of the lane starts: nothing older is reopened
+        sf.write_text(json.dumps({"run": "b3", "state": "working", "started_at": iso(1), "updatedAt": iso(1)}))
+        self.start("b3", str(sf))
+        self.runs("close")
+        self.assertEqual([r["run"] for r in self.rows() if r["end"] is None], ["b3"])
+
     def test_live_run_stays_open_until_final(self):
         self.start("d1", self.job("d1", state="working", idle=1))
         self.runs("close")
@@ -198,6 +217,48 @@ class Ledger(unittest.TestCase):
         self.assertIsNone(self.rows()[0]["end"], "--routine must not close another routine's run")
         self.runs("close", "--routine", "proj", "--final")
         self.assertEqual(self.rows()[0]["result"], "failed:stalled")
+
+    def test_malformed_timestamp_in_transcript_does_not_mark_live_run_stalled(self):
+        sf = self.job("d2", state="working", idle=1, detail="I'll review each PR as it lands.")
+        tr = self.t / "d2.jsonl"
+        tr.write_text(tr.read_text() + json.dumps({"timestamp": "unknown", "type": "system"}) + "\n")
+        self.start("d2", sf)
+        self.runs("close")
+        row = [r for r in self.rows() if r["run"] == "d2"][0]
+        self.assertIsNone(row["end"], "a non-ISO timestamp string must not make a live run look stalled")
+        self.assertIsNone(row["result"])
+
+    def test_working_run_ending_on_api_error_is_not_classified_as_stalled(self):
+        for i, (msg, want) in enumerate([
+            ("You've hit your session limit · resets 5pm", "failed:limit"),
+            ("OAuth token has expired. Please run /login", "failed:auth"),
+            ("API Error: 529 overloaded_error", "failed:error"),
+        ]):
+            with self.subTest(want):
+                jid = f"ae{i}"
+                sf = self.job(jid, state="working", idle=600, detail="I'll review each PR as it lands.")
+                tr = self.t / f"{jid}.jsonl"
+                err_rec = {"timestamp": iso(600), "type": "assistant", "isApiErrorMessage": True,
+                           "message": {"content": [{"type": "text", "text": msg}]}}
+                tr.write_text(tr.read_text() + json.dumps(err_rec) + "\n")
+                self.start(jid, sf)
+                self.runs("close")
+                row = [r for r in self.rows() if r["run"] == jid][0]
+                self.assertEqual(row["result"], want)
+                self.assertIn(msg[:30], row["why"])
+        # Recovered from an earlier API error, then genuinely stalled on a normal turn -> stays failed:stalled
+        sf = self.job("ae-rec", state="working", idle=600, detail="I'll review each PR as it lands.")
+        tr = self.t / "ae-rec.jsonl"
+        tr.write_text(tr.read_text()
+                      + json.dumps({"timestamp": iso(610), "type": "assistant", "isApiErrorMessage": True,
+                                    "message": {"content": [{"type": "text", "text": "API Error: 529"}]}}) + "\n"
+                      + json.dumps({"timestamp": iso(600), "type": "assistant",
+                                    "message": {"content": [{"type": "text", "text": "continuing"}]}}) + "\n")
+        self.start("ae-rec", sf)
+        self.runs("close")
+        row = [r for r in self.rows() if r["run"] == "ae-rec"][0]
+        self.assertEqual(row["result"], "failed:stalled")
+        self.assertEqual(row["why"], "I'll review each PR as it lands.")
 
     def test_fresh_blocked_run_waits_for_the_founder(self):
         row = self.result_of("e1", state="blocked", idle=1, needs="approve it")

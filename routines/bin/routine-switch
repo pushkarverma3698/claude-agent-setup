@@ -35,6 +35,7 @@ AUDIT = os.environ.get("SWITCH_AUDIT") or os.path.join(os.path.dirname(STATE), "
 LEDGER = os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl"
 TRACKER = os.environ.get("SWITCH_TRACKER") or "tracker"
 SYSTEMCTL = os.environ.get("SWITCH_SYSTEMCTL") or "systemctl"
+TASK_DOC = os.environ.get("SWITCH_TASK_DOC") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "task-doc")
 NOTIFY = os.environ.get("SWITCH_NOTIFY") or "claude-notify"
 KEEP_DEFAULT = ("supervisor", "verify-after-deploy")
 MAX_FOR = 7 * 86400
@@ -390,6 +391,15 @@ def set_runner(name, runner, by):
     cs = confs()
     if name not in cs:
         raise Refused("unknown_routine", name=name)
+    if runner == "build-task":   # a lane with no GATE= would fail every build at task-doc
+        try:
+            g = subprocess.run([sys.executable, TASK_DOC, "gate", name], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, PR_INTAKE_CONF_DIR=CONF_DIR))
+        except (OSError, subprocess.TimeoutExpired):   # allow-failopen: the check only stops a doomed switch
+            g = None
+        why = g.stderr.strip() if g is not None else ""
+        if g is not None and g.returncode == 1 and why == f"lane {name} has no usable GATE= in its conf":   # a crash fails open
+            raise Refused(why)
     with Locked():
         st = load()
         before = runner_of(name, st, cs[name])
