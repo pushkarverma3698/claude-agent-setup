@@ -199,6 +199,48 @@ class Ledger(unittest.TestCase):
         self.runs("close", "--routine", "proj", "--final")
         self.assertEqual(self.rows()[0]["result"], "failed:stalled")
 
+    def test_malformed_timestamp_in_transcript_does_not_mark_live_run_stalled(self):
+        sf = self.job("d2", state="working", idle=1, detail="I'll review each PR as it lands.")
+        tr = self.t / "d2.jsonl"
+        tr.write_text(tr.read_text() + json.dumps({"timestamp": "unknown", "type": "system"}) + "\n")
+        self.start("d2", sf)
+        self.runs("close")
+        row = [r for r in self.rows() if r["run"] == "d2"][0]
+        self.assertIsNone(row["end"], "a non-ISO timestamp string must not make a live run look stalled")
+        self.assertIsNone(row["result"])
+
+    def test_working_run_ending_on_api_error_is_not_classified_as_stalled(self):
+        for i, (msg, want) in enumerate([
+            ("You've hit your session limit · resets 5pm", "failed:limit"),
+            ("OAuth token has expired. Please run /login", "failed:auth"),
+            ("API Error: 529 overloaded_error", "failed:error"),
+        ]):
+            with self.subTest(want):
+                jid = f"ae{i}"
+                sf = self.job(jid, state="working", idle=600, detail="I'll review each PR as it lands.")
+                tr = self.t / f"{jid}.jsonl"
+                err_rec = {"timestamp": iso(600), "type": "assistant", "isApiErrorMessage": True,
+                           "message": {"content": [{"type": "text", "text": msg}]}}
+                tr.write_text(tr.read_text() + json.dumps(err_rec) + "\n")
+                self.start(jid, sf)
+                self.runs("close")
+                row = [r for r in self.rows() if r["run"] == jid][0]
+                self.assertEqual(row["result"], want)
+                self.assertIn(msg[:30], row["why"])
+        # Recovered from an earlier API error, then genuinely stalled on a normal turn -> stays failed:stalled
+        sf = self.job("ae-rec", state="working", idle=600, detail="I'll review each PR as it lands.")
+        tr = self.t / "ae-rec.jsonl"
+        tr.write_text(tr.read_text()
+                      + json.dumps({"timestamp": iso(610), "type": "assistant", "isApiErrorMessage": True,
+                                    "message": {"content": [{"type": "text", "text": "API Error: 529"}]}}) + "\n"
+                      + json.dumps({"timestamp": iso(600), "type": "assistant",
+                                    "message": {"content": [{"type": "text", "text": "continuing"}]}}) + "\n")
+        self.start("ae-rec", sf)
+        self.runs("close")
+        row = [r for r in self.rows() if r["run"] == "ae-rec"][0]
+        self.assertEqual(row["result"], "failed:stalled")
+        self.assertEqual(row["why"], "I'll review each PR as it lands.")
+
     def test_fresh_blocked_run_waits_for_the_founder(self):
         row = self.result_of("e1", state="blocked", idle=1, needs="approve it")
         self.assertIsNone(row["end"])

@@ -94,27 +94,61 @@ rotate() {
 }
 
 # Record timestamps, not mtimes (2026-10-29): the lead file's mtime moved at 07:04 with its last record at 06:25.
+# Same tail-400 + max parsing as claude-session-reaper's last_entry: metadata-only lines (custom-title, mode,
+# last-prompt) carry no timestamp and can exceed 50 lines, and a corrupt or older trailing line must not hide a live run.
 newest_record() { # newest_record <transcript>: epoch of the newest record of the session or any subagent ("" = none)
-  local p t s newest=0
+  local p s newest=0
+  [ -n "${1:-}" ] || return 0
   for p in "$1" "${1%.jsonl}"/subagents/*.jsonl; do
     [ -f "$p" ] || continue
-    t=$(tail -n 50 "$p" | jq -r '.timestamp // empty' 2>/dev/null | tail -1 || true)
-    [ -n "$t" ] && s=$(date -d "$t" +%s 2>/dev/null) && [ "$s" -gt "$newest" ] && newest=$s || true
+    s=$(tail -n 400 "$p" | jq -Rn '[inputs | fromjson? | objects | .timestamp | strings
+          | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601? // empty] | max // 0' 2>/dev/null) || continue
+    [ "${s%.*}" -gt "$newest" ] 2>/dev/null && newest=${s%.*} || true
   done
   [ "$newest" -gt 0 ] && echo "$newest" || true
 }
-# live_run <state.json> <transcript>: working with a record under 45 min old. A manual start must not kill it
-# (10-29 10:49: `systemctl start claude-routine@<name>` removed live run 72c597ce).
+# live_run <state.json> <transcript> [<startedAt_ms>]: working with a transcript record under 45 min old,
+# or (before the transcript has its first timestamped record) started/updated under 45 min ago (10 min if state.json
+# does not exist yet). A manual/sweep start must not kill a live run (10-29 10:49: removed live run 72c597ce).
 live_run() {
-  [ "$(jq -r '.state // ""' "$1")" = working ] || return 1
-  local newest; newest=$(newest_record "$2")
-  [ -n "$newest" ] && [ $(( $(date +%s) - newest )) -lt 2700 ]
+  local st=${1:-} tr=${2:-} started_ms=${3:-${SLOT_STARTED_MS:-}} now newest="" raw="" ep=""
+  now=$(date +%s)
+  if [ -f "$st" ]; then
+    [ "$(jq -r '.state // ""' "$st" 2>/dev/null || true)" = working ] || return 1
+    newest=$(newest_record "$tr")
+    if [ -n "$newest" ]; then
+      [ $(( now - newest )) -lt 2700 ] && return 0 || return 1
+    fi
+    # No timestamped transcript record yet (missing linkScanPath, transcript not created, or metadata-only startup):
+    # fall back to immutable startedAt (state.json or agents listing), else state.json's updatedAt.
+    raw=$(jq -r '.startedAt // empty' "$st" 2>/dev/null || true)
+    [ -n "$raw" ] || { [[ "$started_ms" =~ ^[0-9]+$ ]] && [ "$started_ms" -gt 0 ] && raw=$started_ms || true; }
+    [ -n "$raw" ] || raw=$(jq -r '.updatedAt // empty' "$st" 2>/dev/null || true)
+    if [[ "$raw" =~ ^[0-9]+$ ]]; then
+      [ "$raw" -gt 9999999999 ] && ep=$(( raw / 1000 )) || ep=$raw
+    elif [ -n "$raw" ]; then
+      ep=$(jq -rn --arg t "$raw" '$t | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601? // empty' 2>/dev/null || true)
+      [ -n "$ep" ] || ep=$(date -d "$raw" +%s 2>/dev/null || true)
+    fi
+    [ -n "$ep" ] && [ "${ep%.*}" -gt 0 ] 2>/dev/null && [ $(( now - ${ep%.*} )) -lt 2700 ] && return 0 || return 1
+  fi
+  # state.json not written yet (brand-new job just listed by claude agents): protect for START_GRACE (10 min).
+  if [[ "$started_ms" =~ ^[0-9]+$ ]] && [ "$started_ms" -gt 0 ]; then
+    [ "$started_ms" -gt 9999999999 ] && ep=$(( started_ms / 1000 )) || ep=$started_ms
+    [ $(( now - ep )) -lt 600 ] && return 0 || return 1
+  fi
+  return 1
 }
-# slot_busy <name> <profile> <id> <state.json> <transcript>: a timer slot (several per day: SCHEDULE="03:04 15:00") that fires
+# slot_busy <name> <profile> <id> <state.json> <transcript> [<startedAt_ms>]: a timer slot (several per day: SCHEDULE="03:04 15:00") that fires
 # while this routine's lead is still working skips. Prints the one line saying which run is live and returns 0; 1 = not live.
 slot_busy() {
-  live_run "$4" "$5" || return 1
-  echo "claude-routine: slot skipped, $1 run $3 ($2) is still working (last record $(( ($(date +%s) - $(newest_record "$5")) / 60 )) min ago); it is left alone"
+  live_run "$4" "$5" "${6:-${SLOT_STARTED_MS:-}}" || return 1
+  local last; last=$(newest_record "$5")
+  if [ -n "$last" ]; then
+    echo "claude-routine: slot skipped, $1 run $3 ($2) is still working (last record $(( ($(date +%s) - last) / 60 )) min ago); it is left alone"
+  else
+    echo "claude-routine: slot skipped, $1 run $3 ($2) is still starting/working (no transcript record yet); it is left alone"
+  fi
 }
 if [ $# -eq 0 ]; then
   for c in "$D"/*.conf; do [ -e "$c" ] || continue; n=$(basename "$c" .conf)
@@ -200,15 +234,33 @@ wt_remove() { local c; c=$(git -C "$1" rev-parse --path-format=absolute --git-co
 
 # One open run per routine: stop and remove the previous ones, under every listed account.
 IFS=, read -ra plist <<<"$profiles"
-# ... unless one is still working (a record under 45 min old): a second start never kills a live run, so the slot skips and exits 0.
+# >>> slot_guard (the test runs this block with stubs)
+# ... unless one is still working (a record under 45 min old, or newly started without a transcript record yet):
+# a second start never kills a live run, so the slot skips and exits 0.
 for p in "${plist[@]}"; do
-  source /usr/local/bin/claude-profile-env "$p"
-  for id in $(cd "$dir" && "$claude" agents --json --all 2>/dev/null | jq -r --arg p "routine: $name " \
-               '.[] | select(.kind == "background" and ((.name // "") | startswith($p))) | .id'); do
-    st="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/jobs/$id/state.json"; f=$([ -f "$st" ] && jq -r '.linkScanPath // empty' "$st" || true)
-    if [ -f "$st" ] && [ -f "$f" ] && slot_busy "$name" "$p" "$id" "$st" "$f"; then exit 0; fi
-  done
+  source "${CLAUDE_PROFILE_ENV:-/usr/local/bin/claude-profile-env}" "$p"
+  while read -r id started_ms; do
+    [ -n "$id" ] || continue
+    st="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/jobs/$id/state.json"
+    f=$([ -f "$st" ] && jq -r '.linkScanPath // empty' "$st" 2>/dev/null || true)
+    if SLOT_STARTED_MS=$started_ms slot_busy "$name" "$p" "$id" "$st" "$f"; then exit 0; fi
+  done < <(cd "$dir" && "$claude" agents --json --all 2>/dev/null | jq -r --arg p "routine: $name " \
+             '.[] | select(.kind == "background" and ((.name // "") | startswith($p))) | "\(.id) \(.startedAt // 0)"' 2>/dev/null || true)
 done
+# Also check open ledger rows for this routine: if `claude agents` failed transiently or the live run is on an account
+# outside $profiles, do not fall through to `ledger close --final` and mark a live working run failed:stalled.
+if [ -f "${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl}" ]; then
+  while IFS=$'\t' read -r rid racct rst rstart; do
+    [ -n "$rst" ] || continue
+    f=$([ -f "$rst" ] && jq -r '.linkScanPath // empty' "$rst" 2>/dev/null || true)
+    rstart_s=""
+    [ "$rstart" = "-" ] || rstart_s=$(jq -rn --arg t "$rstart" '$t | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601? // empty' 2>/dev/null || true)
+    if SLOT_STARTED_MS=$rstart_s slot_busy "$name" "$racct" "$rid" "$rst" "$f"; then exit 0; fi
+  done < <(jq -Rr --arg n "$name" \
+             'fromjson? | objects | select(.routine == $n and .end == null and .result == null and (.state_file // "") != "" and (.step // null) == null and (.found_after // null) == null) | [(.run // "-"), (.account // "-"), .state_file, (.start // "-")] | @tsv' \
+             "${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl}" 2>/dev/null || true)
+fi
+# <<< slot_guard
 # >>> gates (the test runs this block with stubs)
 # Before anything that costs: no previous run is removed, no account probed, no session started (2026-12-16 audit).
 # The lines say "skipped", not "not started": routine-sweep feeds "not started" journal lines to failure-classes as failures.
