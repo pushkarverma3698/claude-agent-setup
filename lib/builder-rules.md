@@ -13,4 +13,5 @@ Make every `Done when` line of the task true and prove it with tests. How you ge
 - Write no tokens, keys, passwords, emails or phone numbers into files.
 - Some `Done when` lines show only on production. Build what makes them true and list them in your report as not verified here.
 - End with a short report: what changed, the commands you ran with their exit codes, and what is not verified.
+- If you add a code file, search the repo first for code that already does it. Put one line in the report: `Checked first: <what you searched and what you found>`.
 - Optional, at most 3: a line `Friction: <kind>: <text>` for what slowed you down. Kind is `doc`, `tool`, `guard`, `test`, `flaky` or `env`.
