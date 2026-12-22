@@ -59,7 +59,7 @@ PROFILE=main}" >"$FAKE/conf/proj.conf"
 }
 sweep() { # sweep [args]: stdout+stderr in $FAKE/out, exit code in $RC
   PATH="$T/bin:$PATH" SWEEP_NO_SUDO=1 SWEEP_CONF_DIR="$FAKE/conf" SWEEP_STATE_DIR="$FAKE/state" SWEEP_PROFILE_ENV="$T/profile-env" \
-    SWEEP_HOME="$FAKE/home" NOTIFY_TZ=UTC bash "$SWEEP" "$@" >"$FAKE/out" 2>&1; RC=$?
+    SWEEP_HOME="$FAKE/home" SWEEP_CI_REPOS="${CI_REPOS:-}" NOTIFY_TZ=UTC bash "$SWEEP" "$@" >"$FAKE/out" 2>&1; RC=$?
 }
 lines() { if [ -f "$FAKE/$1" ]; then grep -c "$2" "$FAKE/$1" || true; else echo 0; fi; }
 now_ms() { echo $(( $(date +%s) * 1000 - ${1:-3600} * 1000 )); }
@@ -181,5 +181,24 @@ echo '[{"task":"T-70","title":"Raise token limit on the digest","status":"Not st
 [ "$(adds)" = 1 ] && ! grep -q '^note ' "$FAKE/tracker.log" && ok "a card that only shares the word limit is not the cause card" || bad "loose cause match: $(cat "$FAKE/tracker.log")"
 fresh w8; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep --dry-run
 [ "$(adds)" = 0 ] && [ ! -e "$FAKE/state" ] && grep -q 'would file a card: Lane proj finished nothing' "$FAKE/out" && ok "--dry-run: says it would file, writes nothing" || bad "watchdog dry-run: $(cat "$FAKE/out")"
+
+# T-263: red CI on main: one P0 card per main sha
+cat >"$T/bin/gh" <<'EOS'
+#!/bin/bash
+echo "$*" >>"$FAKE/gh.log"
+case "$1" in api) cat "$FAKE/runs.json" ;; run) printf 'FAIL: test_script_and_rules_line_limits\n' ;; esac
+EOS
+chmod +x "$T/bin/gh"
+red_runs() { echo '{"workflow_runs":[{"id":9,"workflow_id":1,"name":"test","head_sha":"'"$1"'","conclusion":"'"$2"'","created_at":"2026-12-21T10:00:00Z","html_url":"u"}]}' >"$FAKE/runs.json"; }
+fresh m1; red_runs aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa failure; CI_REPOS=acme/tools sweep
+grep -q '^add --project agent-setup --type bug --priority P0' "$FAKE/tracker.log" && grep -q 'FAIL: test_script_and_rules_line_limits' "$FAKE/tracker.log" && ok "red main: one P0 card with the failing test" || bad "red main: rc=$RC $(cat "$FAKE/tracker.log") $(cat "$FAKE/out")"
+CI_REPOS=acme/tools sweep
+[ "$(adds)" = 1 ] && ok "same main sha: no second card" || bad "second card: $(cat "$FAKE/tracker.log")"
+red_runs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb failure; CI_REPOS=acme/tools sweep
+[ "$(adds)" = 2 ] && ok "new main sha: a new card" || bad "new sha: $(cat "$FAKE/tracker.log")"
+fresh m2; red_runs cccccccccccccccccccccccccccccccccccccccc success; CI_REPOS=acme/tools sweep
+[ "$(adds)" = 0 ] && ok "green main: no card" || bad "green main: $(cat "$FAKE/tracker.log")"
+fresh m3; red_runs dddddddddddddddddddddddddddddddddddddddd failure; CI_REPOS=acme/tools sweep --dry-run
+[ "$(adds)" = 0 ] && grep -q 'would file a P0 card' "$FAKE/out" && ok "--dry-run: says it would file" || bad "m3 dry: $(cat "$FAKE/out")"
 
 [ "$fails" = 0 ] && { echo "all passed"; exit 0; } || { echo "$fails failed"; exit 1; }

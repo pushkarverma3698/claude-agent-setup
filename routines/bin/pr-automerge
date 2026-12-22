@@ -12,6 +12,9 @@
 # The bases come from the token guard's routine-policy.json (bases[0] = integration branch, later ones = promotion
 # targets), so this script and the guard read one rule set. A PR merges only when ALL of these hold:
 #   - open, not a draft, not from a fork, no `hold` or `do-not-merge` label
+#   - T-263: a work PR into bases[0] whose head is behind its base (compare API behind_by > 0; mergeStateStatus shows
+#     BEHIND only under strict protection) is not merged: once every other gate passes, GitHub is asked to update the
+#     branch (PUT pulls/N/update-branch, pinned to the head sha), and the PR merges on the next green run of the new head
 #   - mergeStateStatus CLEAN (BEHIND, DIRTY, BLOCKED, UNSTABLE: skipped; the author updates the branch), or UNSTABLE
 #     when the repo lists optional checks: the next rule then decides, so only an optional check may be red (T-141)
 #   - every check run and commit status on the head commit finished green (success, skipped, neutral), at least one,
@@ -215,7 +218,8 @@ decide() {
   local first; first=$(jq -r '.[0]' <<<"$bases")
   local later=0; jq -e --arg b "$base" '.[1:] | index($b)' <<<"$bases" >/dev/null && later=1
   if [ "$base" != "$first" ] && [ $later = 0 ]; then echo "skip base $base is not in the policy"; return; fi
-  [ "$state" = CLEAN ] || { [ "$state" = UNSTABLE ] && [ "$opt" != "[]" ]; } || { echo "skip merge state $state"; return; }
+  # BEHIND passes here: it is handled last, after every other gate (T-263), so a PR that cannot merge is never updated
+  [ "$state" = CLEAN ] || [ "$state" = BEHIND ] || { [ "$state" = UNSTABLE ] && [ "$opt" != "[]" ]; } || { echo "skip merge state $state"; return; }
   checks_green "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$need" "$opt" || { echo "skip checks not all green"; return; }
   # T-260: a red deploy on the PR's own base holds the merge (the main -> beta sync is exempt like in the review gate)
   if ! jq -e --arg h "$head" '.[1:] | index($h)' <<<"$bases" >/dev/null; then
@@ -277,6 +281,18 @@ decide() {
   fi
   local why; why=$(jq -r '.body // ""' <<<"$pr" | python3 "$GUARD" --check-body "$repo" "$n" 2>&1) \
     || { echo "body ${why:-token-guard refused the body}"; return; }
+  # T-263: a head behind its base was never tested merged with it (#200 + #202 each passed alone and broke main together).
+  # mergeStateStatus says BEHIND only with strict branch protection, so ask the compare API. Ask GitHub to merge the base
+  # into the branch; the new head runs CI and is reviewed again, then merges on the next green.
+  local bb; bb=$(gh api "repos/$repo/compare/$base...$sha" --jq '.behind_by' 2>/dev/null)
+  [[ "$bb" =~ ^[0-9]+$ ]] || { echo "skip cannot tell whether the head is behind $base"; return; }
+  if [ "$bb" -gt 0 ]; then
+    if [ $dry = 1 ]; then echo "skip head is $bb commit(s) behind $base: would ask GitHub to update the branch (PUT pulls/$n/update-branch)"; return; fi
+    if gh api -X PUT "repos/$repo/pulls/$n/update-branch" -f expected_head_sha="$sha" >/dev/null 2>&1; then
+      echo "skip head is $bb commit(s) behind $base: asked GitHub to update the branch; merges on the next green"
+    else echo "skip head is $bb commit(s) behind $base: asking GitHub to update the branch failed; the author updates it"; fi
+    return
+  fi
   if [ "$squash" = 1 ]; then echo "merge --squash --match-head-commit $sha$risky_wait"; else echo "merge --merge --match-head-commit $sha$risky_wait"; fi
 }
 
