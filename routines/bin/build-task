@@ -30,6 +30,7 @@ SECRET_RES = tuple(re.compile(p) for p in (
 ))
 CLAIMED_RE = re.compile(r"^CLAIMED\s+\S+\s+branch\s+(\S+)\s+claim\s+([0-9a-fA-F]{7,40})\s+worktree=(\S+)")
 ENV_SECRET_RE = re.compile(r"(?:^GH_TOKEN$|^GITHUB_TOKEN$|_TOKEN$|_KEY$|_SECRET$)", re.I)
+DISPATCH_ENV = ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")  # build-dispatch's choice of builder, not for a repo's own tests
 
 def find_bin(env_key: str, name: str) -> list[str]:
     val = os.environ.get(env_key)
@@ -188,7 +189,7 @@ def sandboxed(cmd: list[str], wt: Path, timeout: float, offline: bool = False) -
     pre = [os.environ["SANDBOX_RUN_BIN"]] if os.environ.get("SANDBOX_RUN_BIN") else ["sudo", "-n", "/usr/local/bin/sandbox-run"]
     return pre + ["--user", SANDBOX_USER, "--dir", str(wt), "--timeout", str(int(timeout) + 60), *(["--offline"] if offline else []), "--"] + cmd if SANDBOX_USER else cmd
 def run_gates(wt: Path, gates: list[str], log_path: Path) -> tuple[bool, list[tuple[str, int]], float]:
-    clean_env = {**{k: v for k, v in os.environ.items() if not ENV_SECRET_RE.search(k)}, "PYTHONDONTWRITEBYTECODE": "1"}
+    clean_env = {**{k: v for k, v in os.environ.items() if not ENV_SECRET_RE.search(k) and k not in DISPATCH_ENV}, "PYTHONDONTWRITEBYTECODE": "1"}
     timeout, t0, results, all_ok = float(os.environ.get("BUILD_TASK_GATE_TIMEOUT") or 1800), time.monotonic(), [], True
     with open(log_path, "w", encoding="utf-8") as lf:
         for cmd in gates:
