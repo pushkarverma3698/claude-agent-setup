@@ -19,8 +19,8 @@ def iso(minutes_from_now):
 
 
 CONFS = {
-    "agent-setup": "REPO=claude-agent-setup\nCODE_REPO=o/claude-agent-setup\nTRACKER_REPO=o/t\nDISPATCH=1\n",
-    "founderos-jobs": "REPO=FounderOS\nCODE_REPO=o/FounderOS\nTRACKER_REPO=o/t\nDISPATCH=1\n",
+    "agent-setup": "REPO=claude-agent-setup\nCODE_REPO=o/claude-agent-setup\nTRACKER_REPO=o/t\nDISPATCH=1\nGATE='bash t.sh'\n",
+    "founderos-jobs": "REPO=FounderOS\nCODE_REPO=o/FounderOS\nTRACKER_REPO=o/t\nDISPATCH=1\nGATE='pnpm test'\n",
     "oplify-api": "REPO=oplify-messaging-api\nCODE_REPO=x/oplify-messaging-api\nTRACKER_REPO=o/oplify-tracker\n",
     "oplify-app": "REPO=oplify-messaging-app\nCODE_REPO=x/oplify-messaging-app\nTRACKER_REPO=o/oplify-tracker\n",
     "supervisor": "REPO=claude-agent-setup\n",
@@ -228,6 +228,17 @@ class Switch(unittest.TestCase):
         self.assertIn("switch not readable", r.stderr)
         env["ROUTINE_SWITCH"] = "/nonexistent/routine-switch"
         self.assertIn("RAN", run().stdout)
+
+    def test_runner_build_task_refused_without_gate(self):
+        # oplify-api has no GATE= in its conf: the switch is refused with task-doc's reason and nothing is stored
+        p = subprocess.run([str(SWITCH), "runner", "oplify-api", "build-task"], env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("lane oplify-api has no usable GATE= in its conf", p.stderr)
+        self.assertEqual(self.sw("runner", "oplify-api").strip(), "claude")
+        self.assertFalse((self.t / "state" / "switch.json").exists() and "oplify-api" in (self.t / "state" / "switch.json").read_text())
+        # claude is always allowed, and a lane with a GATE= may switch
+        self.sw("runner", "oplify-api", "claude")
+        self.sw("runner", "agent-setup", "build-task")
 
     def test_runner_get_set_default_rollback_list_and_unreadable(self):
         # No entry and no RUNNER= in conf -> claude
