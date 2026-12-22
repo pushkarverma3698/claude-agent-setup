@@ -116,6 +116,13 @@ def record_friction(project: str, task: str, text: str, *, harness: str, model: 
             "add", "--step", "friction", "--project", project, "--task", task, "--harness", harness, "--model", model,
             "--kind", m.group(1).lower(), "--why", why[:300], "--tokens-in", "0", "--tokens-out", "0"])
 
+CHECKED_RE = re.compile(r"^[\s>*_`-]*Checked first[*_`]*:[*_`\s]*([^\s*_`].*)$", re.I)
+
+def checked_first(text: str) -> str:
+    """The builder's `Checked first:` line for the PR body, or "" when there is none or it holds a secret."""
+    found = [m.group(1).strip().rstrip("`") for m in (CHECKED_RE.match(l) for l in (text or "").splitlines()) if m]
+    return found[-1][:600] if found and not any(rx.search(found[-1]) for rx in SECRET_RES) else ""
+
 def is_test_file(rel: str) -> bool:
     p = Path(rel)
     return bool(set(p.parts[:-1]) & TEST_DIRS or TEST_NAME_RE.match(p.name))
@@ -257,7 +264,12 @@ def call_model_for(risk: str, size: str, paths: list[str], after=None) -> tuple[
     r = run_cmd(cmd)
     return (0, json.loads(r.stdout), "") if r.returncode == 0 else (r.returncode, {}, (r.stderr or r.stdout).strip())
 
-def build_pr_body(task: str, doc_json: dict, doc_ref: str, rev: dict, gate_res: list, diff_stat: str) -> str:
+def new_code_files(name_status: str) -> list[str]:
+    """Added files that CI wants a `Checked first:` line for: no tests, docs or markdown."""
+    added = [l.split("\t")[-1] for l in name_status.splitlines() if l.startswith("A\t")]
+    return [f for f in added if not (is_test_file(f) or f.startswith("docs/") or f.endswith(".md"))]
+
+def build_pr_body(task: str, doc_json: dict, doc_ref: str, rev: dict, gate_res: list, diff_stat: str, checked: str) -> str:
     live, fm = rev.get("live_checks") or [], doc_json.get("front_matter") or {}
     head = f"Part of {task}\nLeft: {'; '.join(live)}" if live else f"Closes {task}"
     crits = [f"- [{'x' if l['status'] == 'met' else ' '}] {l['id']} ({l['status']}): {l['evidence']}" for l in rev.get("lines") or []] or ["- [x] Criteria verified"]
@@ -267,7 +279,7 @@ def build_pr_body(task: str, doc_json: dict, doc_ref: str, rev: dict, gate_res: 
         head, "", "## What changed", diff_stat.strip() or f"Implemented {task}.", "", "## Criteria", *crits, "",
         "## Spec refs", f"- {doc_ref}" if doc_ref.startswith(CARD_REF) else f"- `{doc_ref}` (sha256: `{(doc_json.get('sha256') or '')[:12]}`)", "",
         "## Risk", f"{fm.get('risk', 'normal')} (size: {fm.get('size', 'normal')})", "",
-        "## Checked first", f"- The card and the code at base `{(fm.get('base') or '')[:7]}`", "- Diff checks passed", "",
+        "## Checked first", checked, "",
         "## How it was verified", *glines, "", "## NOT VERIFIED", *nv, "", f"Verify after deploy: {'; '.join(live) if live else 'none'}",
     ])
 
@@ -321,7 +333,7 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
         warn_call("tracker release", find_bin("TRACKER_BIN", "tracker") + ["release", task, "--project", project])
         mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
     st["step"] = "doc"
-    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None})  # a revised doc starts over
+    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None})  # a revised doc starts over
     finish(task, "planner", "doc", st, note, 5)
 
 CARD_REF = "tracker card "
@@ -377,7 +389,11 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         if existing:
             state["pr"] = int(existing[0]["number"])
         else:
-            body = build_pr_body(task, doc_json, doc_ref, state["review_result"], state.get("gate_results") or [], git(wt, "diff", "--stat", f"{base_ref}...HEAD").stdout)
+            # nothing stated for a new file: say so without the `Checked first:` line, so the repo's own check stays red
+            ob = f"origin/{base_branch}"; own = ob if git(wt, "rev-parse", "--verify", ob).returncode == 0 else base_ref  # base_ref would count files merged in from the base
+            said = state.get("checked_first") or ("" if new_code_files(git(wt, "diff", "--name-status", f"{own}...HEAD").stdout) else "this adds no new code file.")
+            body = build_pr_body(task, doc_json, doc_ref, state["review_result"], state.get("gate_results") or [], git(wt, "diff", "--stat", f"{own}...HEAD").stdout,
+                                 f"Checked first: {said}" if said else "- NOT STATED by the builder")
             pr_r = must(run_cmd(gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body]), task, "pr", state, "gh pr create failed")
             pm = re.search(r"/pull/(\d+)", pr_r.stdout) or re.search(r"\b(\d+)\b", pr_r.stdout)
             if not pm:
@@ -492,7 +508,7 @@ def main() -> None:
             if cur.get("step") == "doc":
                 back_to_planner(args.shadow, task, project, "routing returned step doc", gate_log, state, state_path)
             # tries and feedback outlive a restart; the session does not (the next run may be another account)
-            out_retried, start_retried, feedback, state["session_id"], out_resets = False, False, state.get("feedback"), None, []
+            out_retried, check_asked, start_retried, feedback, state["session_id"], out_resets = False, False, False, state.get("feedback"), None, []
             while True:
                 h, mn, eff = cur["harness"], cur["model"], cur.get("effort")
                 state.update({"harness": h, "model": mn, "effort": eff}); save_state(state_path, state)
@@ -534,6 +550,7 @@ def main() -> None:
                     save_state(state_path, state)
                     record_run(args.shadow, project, task, "build", harness=h, model=mn, rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if ares.get("status") == "ok" else "fail", seconds=float(ares.get("seconds") or 0), tokens=ares.get("tokens"), effort=eff)
                     record_friction(project, task, str(ares.get("text") or ""), harness=h, model=mn)
+                    state["checked_first"] = checked_first(str(ares.get("text") or "")) or state.get("checked_first") or ""
                 gate_log = gd / f"gate-round-{state['round']}.log"
                 g_ok, state["gate_results"], g_sec = run_gates(wt, gates, gate_log)
                 record_run(args.shadow, project, task, "gate", harness="local", model="gate", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if g_ok else "fail", seconds=g_sec)
@@ -551,6 +568,11 @@ def main() -> None:
                             out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert the risky files outside the card's Files, or leave them and stop so the planner adds them to the card."
                             continue
                         print(f"build-task: stopped ({cname}: {creason})", file=sys.stderr); back_to_planner(args.shadow, task, project, f"{cname}: {creason}", gate_log, state, state_path)
+                    new_code = new_code_files(name_status)
+                    if not cname and new_code and not (only_review or check_asked or state.get("checked_first")):
+                        check_asked, feedback = True, ("Own check failed (checked_first): you add " + ", ".join(new_code[:5]) + ". Search the repo for code that already does this and use it if it exists. "
+                                                       "Then end your report with one line `Checked first: <what you searched and what you found>`.")
+                        continue
                     if cname == "no_change":
                         fail_msg = "You stopped without changing any file. Do the whole task now; a message without a tool call ends your run."
                     elif proof_msg := base_proof(wt, base_ref, name_status, gates, doc_json, gd, state["round"]):

@@ -4,6 +4,7 @@ No network, no real models.
 Usage: python3 routines/tests/test_build_task.py"""
 import json
 import os
+import runpy
 import shutil
 import stat
 import subprocess
@@ -435,7 +436,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertTrue(body.startswith("Closes T-42"))
         with mock.patch.object(tg_policy, "TASK_LINE_REPOS", ("acme/demo",)):
             self.assertEqual(tg_policy.body_missing("acme/demo", body), [], f"PR body failed body_missing:\n{body}")
-        self.assertIn("Checked first", body)
+        self.assertRegex(body, r"(?m)^Checked first: this adds no new code file\.$")
         self.assertIn("Verify after deploy:", body)
 
         # Check pr-watch handed off, tracker built/reviewed recorded, runs ledger recorded
@@ -483,6 +484,53 @@ class BuildTaskTest(unittest.TestCase):
         p = self.run_build("T-42", "--project", "demo", "--shadow", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual([r["kind"] for r in self.friction_rows()], ["tool", "flaky"])
+
+    def checked_first_run(self, text):
+        code = self.GOOD_BUILD_CODE + '(d / "helper.py").write_text("X = 1\\n")\n' + text
+        self.agent_log.unlink(missing_ok=True)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        calls = [c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
+        return len(calls), json.loads(self.pr_state_file.read_text(encoding="utf-8"))["prs"][0]["body"], p
+
+    def test_checked_first_line_goes_into_the_body(self):
+        n, body, _ = self.checked_first_run('text = "done\\n**Checked first:** grep helper: none"\n')
+        self.assertEqual(n, 1)
+        self.assertRegex(body, r"(?m)^Checked first: grep helper: none$")
+
+    def test_new_code_file_without_checked_first_is_asked_for_once(self):
+        n, body, p = self.checked_first_run("")
+        self.assertEqual(n, 2, "asked once, then shipped")
+        self.assertEqual(self.parse_last_json(p)["rounds"], 2)
+        self.assertIn("NOT STATED by the builder", body)
+        self.assertNotRegex(body, r"(?mi)^\s*checked first\s*:", "the repo's own check must stay red")
+
+    def test_checked_first_with_a_secret_stays_out_of_the_body(self):
+        secret = "ghp_" + "a1B2c3D4e5F6g7H8"
+        _, body, _ = self.checked_first_run(f'text = "Checked first: token {secret}"\n')
+        self.assertNotIn(secret, body)
+
+    def test_file_merged_in_from_the_base_is_not_this_builds_new_file(self):
+        other = self.t / "other_clone"
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(self.origin), str(other)], check=True)
+        git(other, "config", "user.email", "other@example.invalid"); git(other, "config", "user.name", "other")
+        code = self.GOOD_BUILD_CODE + textwrap.dedent(f"""
+            import subprocess
+            (Path({str(other)!r}) / "upstream.py").write_text("Y = 1\\n")
+            for c in (["add", "upstream.py"], ["commit", "-qm", "upstream"], ["push", "-q", "origin", "main"]):
+                subprocess.run(["git", "-C", {str(other)!r}, *c], check=True)
+        """)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        body = json.loads(self.pr_state_file.read_text(encoding="utf-8"))["prs"][0]["body"]
+        self.assertRegex(body, r"(?m)^Checked first: this adds no new code file\.$")
+        self.assertNotIn("upstream.py", body)
+
+    def test_checked_first_forms_and_a_secret_past_the_cut(self):
+        ns = runpy.run_path(str(BUILD_TASK), run_name="build_task")
+        for line in ("**Checked first**: grep x: none", "`Checked first: grep x: none`", "- Checked first: grep x: none"):
+            self.assertEqual(ns["checked_first"](line), "grep x: none", line)
+        self.assertEqual(ns["checked_first"]("Checked first: " + "a" * 592 + " ghp_" + "a1B2c3D4e5F6g7H8"), "")
 
     def test_part_of_body_when_live_checks_present(self):
         rev_live = {
@@ -818,7 +866,7 @@ class BuildTaskTest(unittest.TestCase):
 
     def test_a_plain_file_outside_doc_files_is_allowed(self):
         # T-254 outcome mode: Files is where to start, not a fence; only risky paths outside it stop the build
-        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\n'))
+        p = self.build42(self.make_fake_agent_run(self.GOOD_BUILD_CODE + '\n(d / "stray.py").write_text("x = 1\\n")\ntext = "Checked first: grep stray: none"\n'))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(len([c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]), 1)
 
@@ -1040,7 +1088,7 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 700)  # T-259: one-command mode, sandbox user, probe
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 620)  # T-261 added the base proof (about 50 lines)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 630)  # T-261 added the base proof (about 50 lines), `Checked first:` about 20
 
 
 if __name__ == "__main__":
