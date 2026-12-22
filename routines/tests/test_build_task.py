@@ -939,6 +939,19 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual([(c["role"], c["opts"]["model"], c["opts"].get("pool")) for c in self.read_jsonl(self.agent_log)],
                          [("builder", "sonnet", None), ("reviewer", "opus", "builders")])
 
+    def test_the_only_model_gets_three_tries_and_the_card_says_what_the_reviewer_refused(self):
+        rev = {"lines": [{"id": "D1", "status": "not_met", "evidence": "app.py:5"}, *({"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D2", "R1", "C1"))],
+               "findings": [{"severity": "blocker", "file": "app.py", "line": 5, "problem": "Files: the stale head\nstill merges", "scenario": "x"},
+                            {"severity": "minor", "file": "app.py", "line": 1, "problem": "a small thing", "scenario": "x"}]}
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=rev)
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertEqual([c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"], ["sonnet"] * 3)
+        note = next(" ".join(c) for c in self.read_jsonl(self.tracker_log) if c and c[0] == "note")
+        self.assertIn("the reviewer said: Files - the stale head still merges, log ", note)
+        self.assertNotIn("a small thing", note)
+
     def test_a_restart_on_the_last_model_never_lets_the_planner_build(self):
         bad = "if call_num == 1 or call_num > 3:\n    status = 'limit' if model.startswith('gemini') else 'ok'\n"
         agent = self.make_fake_agent_run("status = 'ok' if model in ('sonnet', 'opus') else 'limit'\n")

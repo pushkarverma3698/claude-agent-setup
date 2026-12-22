@@ -512,7 +512,7 @@ def main() -> None:
             out_retried, check_asked, start_retried, feedback, state["session_id"], out_resets = False, False, False, state.get("feedback"), None, []
             while True:
                 h, mn, eff = cur["harness"], cur["model"], cur.get("effort")
-                state.update({"harness": h, "model": mn, "effort": eff}); save_state(state_path, state)
+                state.update({"harness": h, "model": mn, "effort": eff}); save_state(state_path, state); why = ""
                 only_review = state.pop("review_waiting", False)
                 rb = brief_path if feedback is None else gd / f"feedback-{state['round'] + 1}.md"
                 if feedback is not None:
@@ -591,14 +591,17 @@ def main() -> None:
                         if rv_v != "fail":
                             state["review_waiting"] = True
                             stop_without_review(task, state, state_path, rev)
+                        why = " | ".join(str(f.get("problem")) for f in rev.get("findings") or [] if f.get("severity") != "minor")
                         fail_msg = f"Review {rv_v}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
-                # two tries for the first model, one for each after it; what failed goes along to the next model
+                # two tries for the first model (three when no other model follows), one for each after it; what failed goes along
                 feedback = state["feedback"] = fail_msg
                 state["tries"] = int(state.get("tries") or 0) + 1
-                if mn == state["lead"] and state["tries"] < 2:
+                last = cur.get("next") in (None, "doc")
+                if mn == state["lead"] and state["tries"] < (3 if last else 2):
                     continue
-                if cur.get("next") in (None, "doc"):
-                    back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}", gate_log, state, state_path)
+                if last:
+                    said = f"; the reviewer said: {' '.join(why.split())[:600].replace(': ', ' - ')}" if why else ""  # no colon: the card parser reads `Files:` as a label
+                    back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}{said}", gate_log, state, state_path)
                 rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
                 if rc_n != 0 or nxt.get("step") == "doc":
                     back_to_planner(args.shadow, task, project, f"no model after {mn}", gate_log, state, state_path)
