@@ -365,6 +365,42 @@ class BuildTaskTest(unittest.TestCase):
             self.assertEqual(c[:2], ["--user", "agy-1"])
             self.assertEqual(Path(c[c.index("--dir") + 1]).name, Path(self.parse_last_json(p).get("worktree", c[c.index("--dir") + 1])).name)
 
+    def test_sandboxed_gate_installs_online_and_tests_offline(self):
+        """T-270: the shared network blocks localhost, so a gate's tests run in a private one; only the install needs the internet."""
+        sb = self.make_fake_sandbox()
+        write_exe(self.bin / "pnpm", "#!/bin/sh\necho installed\n")
+        for gate, want in (("pnpm install --frozen-lockfile && python3 test_app.py", [False, True]),
+                           ("python3 test_app.py", [True]),
+                           ("pnpm --dir . i && python3 test_app.py", [False, True]),
+                           ("true && pnpm install && python3 test_app.py", [False])):
+            with self.subTest(gate=gate):
+                (self.bin / "sandbox.jsonl").unlink(missing_ok=True)
+                self.doc_path.write_text(make_doc(self.base_sha, gate=gate), encoding="utf-8")
+                p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), "--user", "agy-1", "--shadow",
+                                   agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                                   extra_env={"SANDBOX_RUN_BIN": str(sb), "PATH": f"{self.bin}:{os.environ['PATH']}"})
+                calls = self.read_jsonl(self.bin / "sandbox.jsonl")
+                self.assertNotIn("--offline", calls[0], "the model needs the internet")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                gate_calls = [c for c in calls[1:] if c[c.index("--dir") + 1] == calls[0][calls[0].index("--dir") + 1]]
+                self.assertEqual(["--offline" in c for c in gate_calls], want, p.stdout + p.stderr)
+
+    def test_sandbox_run_offline_swaps_the_ip_filter_for_a_private_network(self):
+        fake = write_exe(self.bin / "fake-systemd-run", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+        me = write_exe(self.bin / "id", "#!/bin/sh\nexit 0\n").parent
+        def props(*flags):
+            p = subprocess.run(["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", *flags, "--", "true"], capture_output=True, text=True,
+                               env={**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "PATH": f"{me}:{os.environ['PATH']}"})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout
+        on, off = props(), props("--offline")
+        self.assertIn("IPAddressDeny=127.0.0.0/8", on)
+        self.assertNotIn("PrivateNetwork", on)
+        self.assertIn("PrivateNetwork=yes", off)
+        self.assertNotIn("IPAddress", off)
+        for keep in ("MemoryMax=", "NoNewPrivileges=yes", "ProtectSystem=strict", "InaccessiblePaths="):
+            self.assertIn(keep, on); self.assertIn(keep, off)
+
     def test_sandbox_refusal_means_the_build_does_not_start(self):
         sb = self.make_fake_sandbox(refuse=True)
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), "--user", "agy-1",
