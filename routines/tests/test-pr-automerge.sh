@@ -58,6 +58,7 @@ mkdir -p "$T/confs"; printf 'TRACKER_REPO=acme/tracker\nCODE_REPO=acme/app\n' >"
 cat >"$T/policy.json" <<'EOS'
 {"repos": {"acme/app": {"bases": ["beta", "main"]}, "acme/ci": {"bases": ["dev"], "status": "local-ci"},
            "acme/web": {"bases": ["dev"], "optional": ["Vercel", "Vercel Preview Comments"]},
+           "acme/bh": {"bases": ["dev"], "status": "local-ci", "optional": ["ci", "gitleaks", "Analyze (javascript)", "Vercel"]},
            "acme/bad": {"bases": ["dev"], "optional": "Vercel"},
            "acme/auto": {"bases": ["beta", "main"], "promote": "auto"}, "acme/tap": {"bases": ["beta", "main"], "promote": "tap"}}}
 EOS
@@ -230,6 +231,16 @@ fresh opt_blocked; pr 56 '.baseRefName = "dev" | .mergeStateStatus = "BLOCKED" |
 [ ! -f "$FAKE/merged" ] && grep -q "merge state BLOCKED" "$FAKE/out" && ok "optional checks never excuse BLOCKED" || bad "opt_blocked: $(cat "$FAKE/out")"
 fresh opt_one; pr 57 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup += ['"$VERCEL_RED"']'; run "" 57 -R acme/web --sha 0123456
 [ $RC = 0 ] && [ "$(merged 57)" = 1 ] && ok "one PR (session path): optional red merges" || bad "opt_one: $RC $(cat "$FAKE/out")"
+
+# T-191: billing-blocked Actions checks are optional and local-ci (from the VPS) is the required one.
+BHRED='[{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"FAILURE"},{"__typename":"CheckRun","name":"gitleaks","status":"COMPLETED","conclusion":"FAILURE"},{"__typename":"CheckRun","name":"Analyze (javascript)","status":"COMPLETED","conclusion":"FAILURE"},{"__typename":"StatusContext","context":"Vercel","state":"FAILURE"}]'
+LCI='{"__typename":"StatusContext","context":"local-ci","state":"SUCCESS"}'
+fresh bh_ok; pr 80 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup = ('"$BHRED"' + ['"$LCI"','"$REVIEW"'])'; run acme/bh
+[ "$(merged 80)" = 1 ] && ok "red optional Actions checks + local-ci success: merges" || bad "bh_ok: $(cat "$FAKE/out")"
+fresh bh_nolci; pr 81 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup = ('"$BHRED"' + ['"$REVIEW"'])'; run acme/bh
+[ ! -f "$FAKE/merged" ] && ok "red optional Actions checks, no local-ci: refused" || bad "bh_nolci merged"
+fresh bh_lcired; pr 82 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup = ('"$BHRED"' + ['"${LCI/SUCCESS/FAILURE}"','"$REVIEW"'])'; run acme/bh
+[ ! -f "$FAKE/merged" ] && ok "local-ci failure: refused" || bad "bh_lcired merged"
 
 fresh opt_malformed; pr 58 '.baseRefName = "dev" | .mergeStateStatus = "UNSTABLE" | .statusCheckRollup += ['"$VERCEL_RED"']'; run acme/bad
 [ ! -f "$FAKE/merged" ] && grep -q "acme/bad#58: merge state UNSTABLE" "$FAKE/out" && ok "malformed optional (a string, not a list): read as none, UNSTABLE skipped" || bad "opt_malformed: $(cat "$FAKE/out")"
