@@ -66,4 +66,18 @@ f 3 | python3 "$FC" >/dev/null
 f 4 | python3 "$FC" >/dev/null; [ "$(grep -c '^note' "$CALLS")" = 1 ] && ok "friction 4th: note" || no "friction 4th"
 { f 5; f 6; } | python3 "$FC" >/dev/null
 [ "$(grep -c '^set .*P1' "$CALLS")" = 1 ] && ! grep -q '^set .*P0' "$CALLS" && ok "friction 6th: P1 once" || no "friction 6th: $(cat "$CALLS")"
+# the tracker takes one class's card for another's (exit 5): this file already counts per class, so it files anyway; its own old card is noted
+cat >"$T/tracker" <<'X'
+#!/bin/bash
+echo "$*" >>"$CALLS"; [ "$1" = add ] || exit 0
+case " $* " in *" --not-duplicate-of T-269 "*) echo "added T-901"; exit 0;; esac
+echo "tracker: possible duplicate of T-269 ($DUP_TITLE; similar title). Add to it instead:" >&2; exit 5
+X
+g() { printf '2026-12-0%sT0%s:00:00 founderos-jobs friction:tool: rg is missing (%s)\n' "$1" "$1" "$1"; }
+export DUP_TITLE="Repeated friction: env in founderos-jobs"; : >"$CALLS"; rm -f "$T/st.json"
+{ g 1; g 2; g 3; } | python3 "$FC" >"$T/out" 2>&1; r=$?; g 4 | python3 "$FC" >/dev/null
+[ $r = 0 ] && grep -q 'filed T-901' "$T/out" && grep -q '^note .*T-901 repeat' "$CALLS" && ok "another class's card is not a duplicate: own card filed" || no "not-duplicate r=$r $(cat "$T/out" "$CALLS")"
+export DUP_TITLE="Repeated friction: tool in founderos-jobs"; : >"$CALLS"; rm -f "$T/st.json"
+{ g 1; g 2; g 3; } | python3 "$FC" >"$T/out" 2>&1; r=$?
+[ $r = 0 ] && [ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q '^note .*T-269 repeat' "$CALLS" && ok "its own open card: noted, no second one" || no "own card r=$r $(cat "$T/out" "$CALLS")"
 exit $fail
