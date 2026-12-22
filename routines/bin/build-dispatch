@@ -56,6 +56,7 @@ TRACKER = os.environ.get("BUILD_DISPATCH_TRACKER") or os.environ.get("DISPATCH_T
 MERGE_PATH = os.environ.get("BUILD_DISPATCH_MERGE_PATH") or os.environ.get("DISPATCH_MERGE_PATH") or "merge-path-check"
 CANARY = os.environ.get("BUILD_DISPATCH_CANARY") or os.environ.get("DISPATCH_CANARY") or "gh-push-canary"
 QUOTA = os.environ.get("BUILD_DISPATCH_QUOTA") or str(HERE / "agent-quota")
+TASK_DOC = os.environ.get("BUILD_DISPATCH_TASK_DOC") or str(HERE / "task-doc")
 BUILD_TASK = os.environ.get("BUILD_DISPATCH_BUILD_TASK") or "build-task"
 NOTIFY = os.environ.get("BUILD_DISPATCH_NOTIFY") or os.environ.get("DISPATCH_NOTIFY") or "claude-notify"
 RUNS = os.environ.get("BUILD_DISPATCH_RUNS") or str(HERE / "runs")
@@ -835,6 +836,18 @@ def pick_claude(renv, rows, busy_accounts, now):
     return (free[0] if free else None), "; ".join(f"{a}: {cd[2]}" for a, cd in out.items())
 
 
+def gate_missing(lane):
+    """task-doc's reason when the lane's conf has no GATE= it accepts (every build would end at once), else "".
+    Fails open when task-doc cannot run."""
+    try:
+        p = subprocess.run([sys.executable, TASK_DOC, "gate", lane], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, PR_INTAKE_CONF_DIR=str(CONF_DIR)))
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: the check only saves a doomed start
+        return ""
+    why = p.stderr.strip()
+    return why if p.returncode == 1 and why == f"lane {lane} has no usable GATE= in its conf" else ""   # a crash fails open
+
+
 def lane_gate_skips(lane, dry, harness="agy"):
     """lane-gate's reason (exit 10) when the lane's last run ended on an outside blocker that is still there, else "".
     Any other answer, or no lane-gate installed, starts the lane."""
@@ -849,13 +862,15 @@ def lane_gate_skips(lane, dry, harness="agy"):
     return (p.stdout.strip().split("\n")[-1] or "skip") if p.returncode == 10 else ""
 
 
-def say_once_a_day(key, text, now, dry):
-    """Print text unless the same key was printed on this UTC day."""
+def say_once_a_day(key, text, now, dry, notify=False):
+    """Print text (and send it to Telegram when notify) unless the same key was said on this UTC day."""
     marker = STATE / f"said-{safe_slug(key)}-{now.date().isoformat()}"
     if marker.exists():
         return
     print(text)
     if not dry:
+        if notify:
+            send_notify("alert", text, dry)
         try:
             STATE.mkdir(parents=True, exist_ok=True)
             for old in STATE.glob(f"said-{safe_slug(key)}-*"):
@@ -1106,6 +1121,12 @@ def main(argv):
 
             if canonical_repo in live_repos:
                 print(f"{name}: {task} waits, a build is already live for {canonical_repo}")
+                continue
+            no_gate = gate_missing(name)
+            if no_gate:
+                print(f"{name}: {task} {prio} waits, {no_gate}")
+                record_blocked(name, repo, "blocked:config", no_gate, now, dry, rows)
+                say_once_a_day(f"config-{name}", f"build-dispatch: {no_gate}; its builds are not started", now, dry, notify=True)
                 continue
             if len(live_builds) >= MAX_MACHINE:
                 print(f"{name}: {task} {prio} waits, {len(live_builds)}/{MAX_MACHINE} builds live on machine")

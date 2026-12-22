@@ -41,7 +41,7 @@ RUNS = os.environ.get("LANE_GATE_RUNS") or "runs"
 HOME = Path(os.environ.get("LANE_GATE_HOME") or Path.home())
 LET_THROUGH = 24 * 3600
 # Rows that are not a lane's own run: other gates'/dispatchers' 0-token rows and this gate's own.
-DISPATCHER_BLOCKED = {"merge-path", "github", "no-doc", "disk", "quota", "no-account", "account-expired", "auth", "build-died"}
+DISPATCHER_BLOCKED = {"merge-path", "github", "no-doc", "disk", "quota", "no-account", "account-expired", "auth", "build-died", "config"}
 IGNORE = {"skipped:gate"} | {f"blocked:{k}" for k in DISPATCHER_BLOCKED}
 NOT_OUTSIDE = {"limit"} | DISPATCHER_BLOCKED
 BILLING = re.compile(r"billing|spending limit|payment|payments have failed|actions minutes", re.I)

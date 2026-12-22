@@ -62,6 +62,17 @@ printf 'AGENT_BOT=1\n' >"$T/routines/routines.env"
 rc=$(doc); grep -q '^FAIL  agent-bot  *AGENT_BOT=1 but not running' "$T/out" && ok "AGENT_BOT=1 with the bot down fails" || bad "agent-bot on: $(grep agent-bot "$T/out")"
 rm "$T/routines/routines.env"
 
+# T-266: a build-task lane with no GATE= fails; one with GATE=, and a claude lane without, pass.
+printf 'RUNNER=build-task\nGATE='"'"'bash t.sh'"'"'\n' >"$T/routines/good.conf"
+printf 'RUNNER=build-task\n' >"$T/routines/nogate.conf"
+printf 'REPO=x\n' >"$T/routines/claudelane.conf"
+GATEENV="DOCTOR_TASK_DOC=$REPO/routines/bin/task-doc DOCTOR_SWITCH=$REPO/routines/bin/routine-switch SWITCH_CONF_DIR=$T/routines SWITCH_FILE=$T/switch.json"
+rc=$(doc $GATEENV); [ "$rc" = 1 ] && grep -q '^FAIL  build-task lanes have GATE=  *no usable GATE= in the conf of: nogate$' "$T/out" \
+  && ok "a build-task lane with no GATE= fails, naming it" || bad "no-gate rc=$rc: $(grep -i gate "$T/out")"
+rm "$T/routines/nogate.conf"
+rc=$(doc $GATEENV); grep -q '^PASS  build-task lanes have GATE=' "$T/out" && ok "build-task lanes with GATE= pass" || bad "gate pass: $(grep -i gate "$T/out")"
+rm "$T/routines/good.conf" "$T/routines/claudelane.conf"
+
 rm "$H/.claude/hooks/guard-bash.sh"
 rc=$(doc); [ "$rc" = 1 ] && grep -q 'FAIL  hook files  *missing: guard-bash.sh' "$T/out" && grep -q 'install-laptop' "$T/out" \
   && ok "a missing hook fails with install-laptop as the fix" || bad "missing hook rc=$rc: $(grep hook "$T/out")"

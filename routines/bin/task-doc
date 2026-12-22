@@ -542,6 +542,21 @@ def lane_gate_command(project):
         return ""
 
 
+def gate_problem(lane):
+    """Why the lane's conf has no GATE= that `card` accepts, or "" when it has one. The one check build-dispatch,
+    routine-switch and agent-doctor share."""
+    gate = lane_gate_command(lane)
+    return "" if gate and "`" not in gate else f"lane {lane} has no usable GATE= in its conf"
+
+
+def cmd_gate(args):
+    why = gate_problem(args.project)
+    if why:
+        print(why, file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_card(args):
     tracker = os.environ.get("TRACKER_BIN") or "tracker"
     argv = [sys.executable, tracker] if Path(tracker).is_file() and not os.access(tracker, os.X_OK) else [tracker]
@@ -561,8 +576,8 @@ def cmd_card(args):
     if not args.for_review:
         if not done:
             die(f"{args.task} has no `Done when:` on its card", 1)
-        if not gate or "`" in gate:
-            die(f"lane {args.project} has no usable GATE= in its conf", 1)
+        if gate_problem(args.project):
+            die(gate_problem(args.project), 1)
     done = done or [f"The PR delivers: {title}"]
     files = card_files(parts.get("files", ""), args.repo, base)
     risk = args.risk or str(cols.get("Risk") or "").strip().lower()
@@ -598,6 +613,10 @@ def main(argv=None):
     p_card.add_argument("--risk", choices=sorted(RISK_VALUES), default=None, help="Overrides the row's Risk")
     p_card.add_argument("--for-review", action="store_true", help="Accept a card without Done when or gate")
     p_card.set_defaults(func=cmd_card)
+
+    p_gate = sub.add_parser("gate", help="Exit 0 when the lane's conf has a GATE= that card accepts, else 1 with the reason.")
+    p_gate.add_argument("project", help="Lane name")
+    p_gate.set_defaults(func=cmd_gate)
 
     p_check = sub.add_parser("check", help="Validate a task doc against its base commit.")
     p_check.add_argument("file", help="Path to task doc markdown file")
