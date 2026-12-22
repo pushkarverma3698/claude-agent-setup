@@ -18,7 +18,7 @@ A row marked **founder grants** is a missing credential: do that step once, then
 | Vercel deploys | none | n/a | deploy previews for one team | n/a | **founder grants:** Vercel, Account Settings, Tokens, create a token scoped to the team; save it as `VERCEL_TOKEN` in routines.env |
 | AWS | none | n/a | least-privilege IAM user per job | n/a | **founder grants:** IAM, create a user with only the policy the task needs; save `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` in routines.env |
 | Meta test accounts | none | n/a | test users of the app | n/a | **founder grants:** Meta developer app, Roles, Test Users, create one; save its login as `META_TEST_USER` / `META_TEST_PASSWORD` in routines.env |
-| Apify | none | n/a | run actors | n/a | **founder grants:** Apify Console, Integrations, create an API token; save it as `APIFY_TOKEN` in routines.env |
+| Apify | none | n/a | run actors | n/a | **founder grants:** Apify Console, Integrations, create an API token; save it as `APIFY_TOKEN` in routines.env; `claude-auth-check` reads the run ledger daily and sends one alert when a run was blocked on a rejected token; the token lives in `/opt/founderos/.env` |
 
 ## Rules
 

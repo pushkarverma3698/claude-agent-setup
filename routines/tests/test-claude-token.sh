@@ -56,4 +56,16 @@ rm -f "$T/sent" "$T/tokens/alt"
 sync_dir=$(sed -nE 's#^ *for f in (/etc/[a-z-]+)/\*; do \[ -e .*\.new/.*#\1#p' "$HERE/../../setup-claude-routines")
 def_dir=$(grep -o 'CLAUDE_TOKEN_DIR:-[^}]*' "$HERE/../bin/claude-profile-env" | cut -d- -f2-)
 [ -n "$sync_dir" ] && [ "$(wc -l <<<"$sync_dir")" -eq 1 ] && [ -n "$def_dir" ] && case "$def_dir/" in "$sync_dir"/*) false;; esac && ok "token dir $def_dir is outside the replaced $sync_dir" || bad "token dir $def_dir is inside $sync_dir, which setup-claude-routines replaces"
+# Apify (T-173): the token is FounderOS's own and unreadable here, so a recent blocked:access ledger row naming a rejected Apify token
+# is one line with the fix; no row, an old row, another cause, or no ledger is silent.
+achk() { AUTH_CHECK_PROFILE_ENV="$T/penv" AUTH_CHECK_PROFILES=alt AUTH_CHECK_NOTIFY="$T/notify" AUTH_CHECK_GH_PROBE="$T/ghprobe" AUTH_CHECK_RUNS_FILE="$T/runs.jsonl" bash "$HERE/../bin/claude-auth-check" >/dev/null; }
+touch "$T/login_ok"; echo good >"$T/tokens/alt"; touch "$T/tokens/alt"
+now=$(date -u +%Y-%m-%dT%H:%M:%S); old=$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%S)
+row() { printf '{"routine":"founderos-jobs","end":"%s","result":"%s","why":"%s"}\n' "$1" "$2" "$3" >"$T/runs.jsonl"; }
+rm -f "$T/sent"; row "$now" blocked:access "Apify job-search token rejected; needs new token and restart"; achk
+[ "$(wc -l <"$T/sent" 2>/dev/null)" -eq 1 ] && grep -q "Apify: the token is rejected.*new token.*APIFY_TOKEN.*restart founderos" "$T/sent" && ok "apify row: one line with the fix" || bad "apify row: $(cat "$T/sent" 2>/dev/null)"
+rm -f "$T/sent"; row "$old" blocked:access "Apify prod token rejected since 15 Dec"; achk; [ ! -e "$T/sent" ] && ok "old apify row: silent" || bad "old row sent"
+rm -f "$T/sent"; row "$now" blocked:access "needs sudo to restart founderos"; achk; [ ! -e "$T/sent" ] && ok "other blocked:access: silent" || bad "other cause sent"
+rm -f "$T/sent" "$T/runs.jsonl"; achk; [ ! -e "$T/sent" ] && ok "no ledger: silent" || bad "no ledger sent"
+rm -f "$T/tokens/alt"
 [ $fails = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

@@ -5,8 +5,8 @@
 # to authenticate, its token was rejected, or its token is within 30 days of its 1-year life (from the file's mtime,
 # which `install` sets when the founder installs it), or the login behind a good token ended or is about to. Then one
 # gh-push-probe: GitHub refusing pushes (2026-12-16: unverified email, 403, while `gh auth status` stayed green) adds
-# `GitHub: <reason>. Send /github here.` Silent when healthy. Never prints a token.
-# Test overrides: AUTH_CHECK_PROFILE_ENV, AUTH_CHECK_PROFILES, AUTH_CHECK_NOTIFY, AUTH_CHECK_GH_PROBE, CLAUDE_TOKEN_DIR, TOKEN_LIFE_DAYS.
+# `GitHub: <reason>. Send /github here.` Then Apify (T-173: its token was rejected from 2026-12-15 and the daily runs only ledgered blocked:access): a recent ledger row saying so adds `Apify: ...`. Silent when healthy. Never prints a token.
+# Test overrides: AUTH_CHECK_PROFILE_ENV, AUTH_CHECK_PROFILES, AUTH_CHECK_NOTIFY, AUTH_CHECK_GH_PROBE, AUTH_CHECK_RUNS_FILE (run ledger), CLAUDE_TOKEN_DIR, TOKEN_LIFE_DAYS.
 set -uo pipefail
 [ "$(id -un)" = claude-agent ] || [ -n "${AUTH_CHECK_PROFILE_ENV:-}" ] || exec sudo -n -u claude-agent -H "$0" "$@"
 PENV=${AUTH_CHECK_PROFILE_ENV:-/usr/local/bin/claude-profile-env}
@@ -52,6 +52,15 @@ case $g in
   no_token) problems+=("GitHub: not signed in, routines cannot push. Send /github here.") ;;
   *) problems+=("GitHub: the push check could not get an answer from GitHub. Send /github here.") ;;
 esac
+# Apify (T-173): the token that fails is FounderOS's own (/opt/founderos/.env, not readable here), so go by the run ledger: a
+# founderos-jobs row of the last 36 h that is blocked:access and names a rejected Apify token adds one line. No ledger, no row: silent.
+RUNS=${AUTH_CHECK_RUNS_FILE:-/var/lib/claude-routines/runs.jsonl}
+if [ -f "$RUNS" ]; then
+  asince=$(date -u -d '36 hours ago' +%Y-%m-%dT%H:%M:%S)
+  if jq -e --arg s "$asince" 'select((.end // .start // "") >= $s and ((.result // "") | test("blocked:access")) and ((.why // "") | test("apify"; "i")) and ((.why // "") | test("reject|invalid|expired|token"; "i")))' "$RUNS" >/dev/null 2>&1; then
+    problems+=("Apify: the token is rejected, so the job search ships nothing. Make a new token (Apify Console, Settings, Integrations), set it as APIFY_TOKEN in /opt/founderos/.env, then run sudo -n systemctl restart founderos.")
+  fi
+fi
 [ ${#problems[@]} -gt 0 ] || { echo "claude-auth-check: all accounts sign in and GitHub accepts pushes"; exit 0; }
 printf '%s\n' "${problems[@]}"
 msg="Accounts on the server — you need to: $(IFS=';'; echo "${problems[*]}" | sed 's/;/; /g')"
