@@ -1011,6 +1011,18 @@ exec {real} "$@"
         from importlib.machinery import SourceFileLoader
         return SourceFileLoader("build_task_mod", str(BUILD_TASK)).load_module()
 
+    def test_the_review_snapshot_keeps_tracked_files_that_gitignore_matches(self):
+        r = self.clone
+        for name in ("kept.min.js", "gone.min.js"):
+            (r / "vendor").mkdir(exist_ok=True); (r / "vendor" / name).write_text("x\n")
+        (r / ".gitignore").write_text("vendor/\n")
+        git(r, "add", "-f", "."); git(r, "commit", "-q", "-m", "vendored"); (r / "vendor" / "gone.min.js").unlink()
+        (r / "vendor" / "junk.js").write_text("built\n"); (r / "new.py").write_text("y = 1\n")
+        env, _, _ = self.load_build_task().temp_snapshot(r)
+        self.addCleanup(Path(env["GIT_INDEX_FILE"]).unlink, True)
+        out = subprocess.run(["git", "-C", str(r), "diff", "--cached", "--name-status", "HEAD"], env=env, capture_output=True, text=True).stdout
+        self.assertEqual(out.split("\n")[:-1], ["A\tnew.py", "D\tvendor/gone.min.js"])
+
     def test_docs_only_and_tests_only_diffs_skip_the_base_run(self):
         mod = self.load_build_task()
         doc = {"sections": {"Tests": ""}}
