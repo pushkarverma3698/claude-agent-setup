@@ -24,7 +24,7 @@ import argparse, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
-VALID_STATUSES = {"met", "not_met", "not_proven"}
+VALID_STATUSES = {"met", "not_met", "not_proven", "live"}
 VALID_SEVERITIES = {"blocker", "minor"}
 BULLET_RE = re.compile(r"^(?:[-*]|\d+\.)\s+(.*)$")
 NONE_RE = re.compile(r"^none\s*:", re.I)
@@ -151,8 +151,12 @@ def names_real_file(evidence: str, repo: Path, sha: str) -> bool:
 
 
 def validate_answer(raw_text: str, criteria: list[tuple[str, str]], repo: Path, sha: str, risky: bool = False):
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw_text or "").strip())
     try:
-        obj = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw_text or "").strip()))
+        try:
+            obj = json.loads(text)
+        except ValueError:  # a sentence before or after the object: take the object
+            obj = json.loads(text[text.index("{"):text.rindex("}") + 1])
     except ValueError as e:
         return None, f"Response is not valid JSON ({e}). Reply with one raw JSON object only."
     if not isinstance(obj, dict) or not isinstance(obj.get("lines"), list) or not isinstance(obj.get("findings"), list):
@@ -171,16 +175,16 @@ def validate_answer(raw_text: str, criteria: list[tuple[str, str]], repo: Path, 
             errs.append(f"Duplicate criterion id: {cid}.")
             continue
         seen.append(cid)
-        if st not in VALID_STATUSES:
-            errs.append(f"Invalid status {st!r} for {cid} (use met|not_met|not_proven).")
+        if st not in VALID_STATUSES or (st == "live" and not cid.startswith("D")):
+            errs.append(f"Invalid status {st!r} for {cid} (use met|not_met|not_proven, or live on a D line).")
         if not isinstance(ev, str) or not ev.strip():
             errs.append(f"Missing evidence string for {cid}.")
         else:
-            for p in extract_evidence_paths(ev):
-                chk = git(repo, "cat-file", "-t", f"{sha}:{p}")
-                if chk.returncode != 0 or chk.stdout.strip() != "blob":
-                    errs.append(f"Evidence file for {cid} does not exist at {sha[:7]}: {p}.")
-            if st == "met" and not names_real_file(ev, repo, sha):
+            named = extract_evidence_paths(ev)
+            gone = [p for p in named if git(repo, "cat-file", "-t", f"{sha}:{p}").stdout.strip() != "blob"]
+            if gone and len(gone) == len(named):  # one real file is enough: evidence may also name a file of another repo
+                errs.append(f"Evidence file for {cid} does not exist at {sha[:7]}: {', '.join(gone)}.")
+            if st in ("met", "live") and not names_real_file(ev, repo, sha):
                 errs.append(f"Evidence for {cid} names no file in this commit (use path/to/file:line or the command that ran).")
         norm_lines.append({"id": cid, "status": st, "evidence": str(ev or "")})
     missing = [cid for cid in expected_ids if cid not in seen]
@@ -216,7 +220,9 @@ def decide_verdict(parsed: dict, criteria: list[tuple[str, str]]) -> tuple[str, 
         text = crit_map[cid]
         if st == "met":
             continue
-        if st == "not_proven" and cid.startswith("D") and text.strip().lower().startswith("real path:"):
+        if st == "live" and cid.startswith("D"):  # code proven, the rest needs days or production data: a check after deploy
+            live_checks.append(text)
+        elif st == "not_proven" and cid.startswith("D") and text.strip().lower().startswith("real path:"):
             live_checks.append(text)
         else:
             all_ok = False
@@ -590,7 +596,7 @@ def main() -> None:
     shown, rest = fit_diff(diff_r.stdout, room, f"{mb} {sha}")
     brief = f"{head}{shown}\n```{rest}{gate_block}\n"
 
-    tokens, seconds, parsed = {"in": 0, "out": 0, "cached": 0}, 0.0, None
+    tokens, seconds, parsed, err = {"in": 0, "out": 0, "cached": 0}, 0.0, None, None
     last: dict = {}  # the reviewer's last run: says whether an unusable review was a limit, a sign-in or a bad answer
     # sandbox-run (agy reviewers) accepts only paths under ~/work, so the review folder is made under ~/work/wt, not /tmp
     tmp_root = Path(os.environ.get("REVIEW_PR_TMP_ROOT") or Path.home() / "work" / "wt")
@@ -636,7 +642,7 @@ def main() -> None:
                     for k in tokens:
                         tokens[k] += int((r2.get("tokens") or {}).get(k) or 0)
                     if r2.get("status") == "ok":
-                        parsed, _ = validate_answer(r2.get("text", ""), criteria, repo_dir, sha, risk == "risky")
+                        parsed, err = validate_answer(r2.get("text", ""), criteria, repo_dir, sha, risk == "risky")
         finally:
             git(repo_dir, "worktree", "remove", "--force", str(wt_dir))
             def _writable(fn, path, _exc):  # a file the sandbox user wrote: claude-agent owns the folder, so open it up and retry
@@ -649,7 +655,7 @@ def main() -> None:
     if parsed is None:
         print(json.dumps({"verdict": "unusable", "sha": sha, "model": rev_model, "harness": rev_harness,
                           "lines": [], "findings": [], "live_checks": [], "seconds": round(seconds, 3), "tokens": tokens,
-                          "status": last.get("status"), "reset_at": last.get("reset_at"), "error": last.get("error")}, ensure_ascii=False))
+                          "status": last.get("status"), "reset_at": last.get("reset_at"), "error": last.get("error") or err}, ensure_ascii=False))
         sys.exit(3)
 
     verdict, live_checks = decide_verdict(parsed, criteria)

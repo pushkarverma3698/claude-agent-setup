@@ -620,6 +620,16 @@ def waits_for_planner(project, row):
     return updated is None or updated.timestamp() <= sent_back
 
 
+def card_is_over(lane, task):
+    """The status of a card that needs no more building (closed, parked or merged and waiting), else "". Unreadable = go on."""
+    try:
+        p = subprocess.run(cmd_argv(TRACKER, "show", task, "--json", "--project", lane), capture_output=True, text=True, timeout=120)
+        status = str(json.loads(p.stdout).get("status") or "")
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):   # allow-failopen: resume as before
+        return ""
+    return status if status.strip().lower() in ("done", "cancelled", "waiting", "parked", "blocked") else ""
+
+
 def first_buildable(td, nxt, lane, stopped):
     """tracker next's own pick, else the next row in its order that was not given up on."""
     order = [("LEFTOVER", r) for r in td.get("leftover") or []] + [("NEW", r) for r in td.get("new") or []]
@@ -1000,6 +1010,14 @@ def main(argv):
             code_repo = v.get("CODE_REPO") or ""
             canonical_repo = (code_repo or repo).lower()
 
+            if name in dead_builds:
+                over = card_is_over(name, dead_builds[name][1].get("task") or "")
+                if over:   # closed while its build was down: nothing to resume, the lane takes its next row
+                    sf, d = dead_builds.pop(name)
+                    print(f"{name}: {d.get('task')} is {over}; its dead build is dropped")
+                    if not dry:
+                        d["status"] = "stopped"
+                        write_state_locked(sf, d)
             if name in dead_builds:
                 sf, d = dead_builds[name]
                 task = d.get("task") or ""

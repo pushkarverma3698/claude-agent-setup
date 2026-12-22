@@ -44,6 +44,7 @@ for p in $profiles; do
 done
 
 # T-247: users and profile dirs on the box against the list.
+profiles=$(printf '%s' "$profiles" | tr '\n' ' ')   # agent-accounts prints one per line; in_list matches on spaces
 in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
 home=${ACCOUNT_CHECK_HOME:-/home/claude-agent}; tokdir=${ACCOUNT_CHECK_TOKEN_DIR:-/etc/claude-tokens}
 for d in "$home"/.claude "$home"/.claude-*; do
