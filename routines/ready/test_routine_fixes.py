@@ -691,6 +691,52 @@ class VerdictThreeFacts(unittest.TestCase):
         self.assertTrue(needs.startswith(": 5"), needs)
         self.assertIn("app#39", r.stderr)
 
+    def test_ledger_tag_resolves_across_sibling_groups_not_unrelated_ones(self):
+        """T-203 (2026-12-22): oplify-admin lists Oplify items with ref api#39 whose tag lives in another Oplify group's VERDICT_REPOS."""
+        base = "VERDICT_AT=14:00:00\nREPO=app\nPROFILE=p1\nVERDICT_CHECKS=()\nVERDICT_QUEUE='echo \"READY (0)\"'\n"
+        write(f"{self.defs}/routines.env", "AUTHOR=bot\nPROJ_admin=Demo\nPROJ_api=Demo\nPROJ_other=Other\n")
+        write(f"{self.defs}/admin.conf", base + "VERDICT=admin\nTRACKER_REPO=acme/tracker\nCODE_REPO=acme/admin\n"
+              "VERDICT_REPOS=(\"admin|acme/admin|main\")\n")
+        write(f"{self.defs}/api.conf", base + "VERDICT=api\nCODE_REPO=acme/api\n"
+              "VERDICT_REPOS=(\"api|acme/api|beta\")\n")
+        write(f"{self.defs}/sib.conf", base + "VERDICT=sib\nLEDGER_PROJECT=DemoSibling\nTRACKER_REPO=acme/tracker\n"
+              "VERDICT_REPOS=(\"svc|acme/svc|main\" \"admin|acme/wrong-admin|main\")\n")
+        write(f"{self.defs}/dupproj.conf", base + "VERDICT=dupproj\nLEDGER_PROJECT=Demo\n"
+              "VERDICT_REPOS=(\"amb|acme/amb1|main\" \"same|acme/same|main\")\n")
+        write(f"{self.defs}/dupproj2.conf", base + "VERDICT=dupproj2\nLEDGER_PROJECT=Demo\n"
+              "VERDICT_REPOS=(\"amb|acme/amb2|main\" \"same|acme/same|beta\")\n")
+        write(f"{self.defs}/other.conf", base + "VERDICT=other\nTRACKER_REPO=other/tracker\n"
+              "VERDICT_REPOS=(\"api|other/api|main\" \"unrel|other/unrel|main\")\n")
+        # Same-project api#39 is closed while unrelated other/api#39 is open; closed unrel/repo#5 must not hide Demo's ask.
+        self.set_issue("acme/admin", 1, state="open")
+        self.set_issue("acme/wrong-admin", 1, state="closed")
+        self.set_issue("acme/api", 39, state="closed")
+        self.set_issue("other/api", 39, state="open")
+        self.set_issue("acme/api", 48, state="open")
+        self.set_issue("acme/api", 95, state="closed", pull_request={"merged_at": "2026-11-02T08:47:03Z"})
+        self.set_issue("acme/svc", 12, state="closed")
+        self.set_issue("acme/same", 14, state="closed")
+        self.set_issue("acme/amb1", 7, state="closed")
+        self.set_issue("acme/amb2", 7, state="closed")
+        self.set_issue("other/unrel", 5, state="closed")
+        self.ledger((56, "Demo", "api#39", "Decide on the unknown test app"),
+                    (55, "Demo", "svc#12", "Tracker sibling issue"),
+                    (54, "Demo", "same#14", "Same repo twice is unambiguous"),
+                    (53, "Demo", "api#48", "Still open in sibling"),
+                    (52, "Demo", "api#95", "Merged PR in sibling"),
+                    (51, "Demo", "amb#7", "Ambiguous tag stays"),
+                    (50, "Demo", "unrel#5", "Unrelated project tag stays"),
+                    (49, "Demo", "admin#1", "Own group tag wins"))
+        r, sent = self.run_verdict("admin")
+        needs = self.needs(sent)
+        for gone in ("Decide on the unknown test app", "Tracker sibling issue", "Same repo twice is unambiguous"):
+            self.assertNotIn(gone, needs)
+        for kept in ("Still open in sibling", "Merged PR in sibling", "Ambiguous tag stays",
+                     "Unrelated project tag stays", "Own group tag wins"):
+            self.assertIn(kept, needs)
+        self.assertTrue(needs.startswith(": 5"), needs)
+        self.assertIn("api#39", r.stderr)
+
     def test_missing_or_unreadable_ledger_is_no_items_and_no_error(self):
         self.conf()
         r, sent = self.run_verdict()  # no ledger file written
