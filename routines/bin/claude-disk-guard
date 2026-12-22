@@ -33,7 +33,7 @@ step "npm cache" sudo -u claude-agent -i npm cache clean --force
 # finished_worktrees: remove them oldest first, stopping once above the threshold.
 finished_worktrees() {
   local w c used ignored A="sudo -H -u claude-agent"
-  local built='^(.*/)?(node_modules|\.next|\.turbo|\.husky/_|dist|build|coverage|__pycache__)/$|(^|/)(next-env\.d\.ts|[^/]*\.tsbuildinfo)$'
+  local built='^(.*/)?(node_modules|\.next|\.turbo|\.husky/_|dist|build|coverage|__pycache__|src/generated)/$|(^|/)(next-env\.d\.ts|[^/]*\.tsbuildinfo)$'
   SECONDS=0
   while IFS= read -r w; do
     [ "$(free_mb)" -lt "$min" ] && [ $SECONDS -lt 900 ] || return 0   # the next run, 10 min later, goes on

@@ -330,6 +330,22 @@ class ReviewPrTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("names no file", self.read_jsonl(self.calls_log)[1]["brief"])
 
+    def test_prose_around_the_json_and_one_foreign_path_are_accepted(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "prose")
+        good = json.dumps({"lines": [{"id": i, "status": "met", "evidence": "calc.py:5, other/repo.py:3"} for i in ("D1", "D2", "R1", "C1")], "findings": []})
+        agent = self.make_fake_agent_run([{"text": "Here is my review:\n" + good + "\nDone."}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(self.read_jsonl(self.calls_log)), 1)
+
+    def test_evidence_with_no_existing_file_is_unusable_and_says_why(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "foreign")
+        bad = json.dumps({"lines": [{"id": i, "status": "met", "evidence": "other/repo.py:3"} for i in ("D1", "D2", "R1", "C1")], "findings": []})
+        agent = self.make_fake_agent_run([{"text": bad, "session_id": "s1"}, {"text": bad, "session_id": "s1"}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent)
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("other/repo.py", self.parse_json_stdout(p)["error"])
+
     def test_real_path_not_proven_allowed_as_live_check_other_fails(self):
         repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "live")
         # D2 starts with "Real path:"; not_proven on D2 should pass and populate live_checks

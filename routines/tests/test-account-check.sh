@@ -53,4 +53,10 @@ for not in "agy-1:" "agy-4:" "mt" "bak.d" "claude profile alt"; do
   printf '%s\n' "$out" | grep -qF -- "$not" && { echo "FAIL unexpected line for $not"; echo "$out"; fails=$((fails+1)); } || echo "ok   no line for $not"
 done
 printf '%s\n' "$out" | grep -qiE 'token|secret|\{' && { echo "FAIL output leaks"; fails=$((fails+1)); } || echo "ok   no token text"
+# agent-accounts prints one profile per line: every one of them counts as listed
+printf '%s\n' '#!/bin/bash' 'printf "%s\n" main alt old' >"$T/bin/agent-accounts"; chmod +x "$T/bin/agent-accounts"
+echo ok >"$T/answer-old"
+out=$(FAKE=$T PATH="$T/bin:$PATH" ACCOUNT_CHECK_ENV="$T/env" ACCOUNT_CHECK_ROUTINE="$HERE/../bin/claude-routine" AGENT_ACCOUNTS_BIN="$T/bin/agent-accounts" \
+      ACCOUNT_CHECK_HOME="$T/home" ACCOUNT_CHECK_TOKEN_DIR="$T/tok" bash "$HERE/../bin/account-check" --no-ledger 2>&1)
+printf '%s\n' "$out" | grep -q 'not listed' && { echo "FAIL listed profiles called not listed"; echo "$out"; fails=$((fails+1)); } || echo "ok   a list with one name per line"
 [ $fails = 0 ] || exit 1

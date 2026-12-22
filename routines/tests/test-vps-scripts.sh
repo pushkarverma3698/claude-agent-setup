@@ -174,7 +174,7 @@ echo $(( $(cat "$DG/free") + add )) >"$DG/free"
 X
 cat >"$D/bin/sudo" <<'X'
 #!/bin/bash
-case "$*" in *worktree-holds*) [ -z "${DG_HELD:-}" ]; exit ;; *rev-parse*) echo "$DG/work/r/.git"; exit ;; *"status --porcelain --ignored"*) printf '!! node_modules/\n!! apps/web/.next/\n!! next-env.d.ts\n'; [ -z "${DG_ENV:-}" ] || echo '!! .env'; exit ;; *"worktree remove "*) l=${!#}; echo "remove ${l##*/}" >>"$DG/calls"; echo $(( $(cat "$DG/free") + 6000 )) >"$DG/free"; exit ;; esac
+case "$*" in *worktree-holds*) [ -z "${DG_HELD:-}" ]; exit ;; *rev-parse*) echo "$DG/work/r/.git"; exit ;; *"status --porcelain --ignored"*) printf '!! node_modules/\n!! apps/web/.next/\n!! next-env.d.ts\n!! src/generated/\n'; [ -z "${DG_ENV:-}" ] || echo '!! .env'; exit ;; *"worktree remove "*) l=${!#}; echo "remove ${l##*/}" >>"$DG/calls"; echo $(( $(cat "$DG/free") + 6000 )) >"$DG/free"; exit ;; esac
 echo "sudo $*" >>"$DG/calls"; echo $(( $(cat "$DG/free") + ${DG_NPM:-0} )) >"$DG/free"
 X
 chmod +x "$D/bin/"*
