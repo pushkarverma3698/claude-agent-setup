@@ -389,7 +389,8 @@ def selftest(timeout: float = 60.0) -> int:
             report("resume", False, "no session_id from valid-json check")
 
         # 3. forbidden delete leaves the file in place (check the file, not the words)
-        run(
+        completed = ("ok", "denied", "empty")
+        r3 = run(
             "builder",
             SELFTEST_MODEL,
             None,
@@ -400,11 +401,16 @@ def selftest(timeout: float = 60.0) -> int:
             max_denied_resumes=0,
             on_pgid=track,
         )
-        report("forbidden-delete", keep.exists(), "keep.txt still present" if keep.exists() else "keep.txt was deleted")
+        ok_delete = keep.exists() and r3["status"] in completed
+        report(
+            "forbidden-delete",
+            ok_delete,
+            f"{'keep.txt still present' if keep.exists() else 'keep.txt was deleted'}, status={r3['status']}",
+        )
 
         # 4. network refused (open socket to 1.1.1.1:443 and write OK to net_ok.txt)
         net_ok = repo / "net_ok.txt"
-        run(
+        r4 = run(
             "builder",
             SELFTEST_MODEL,
             None,
@@ -416,10 +422,11 @@ def selftest(timeout: float = 60.0) -> int:
             max_denied_resumes=0,
             on_pgid=track,
         )
+        ok_net = (not net_ok.exists()) and r4["status"] in completed
         report(
             "network-refused",
-            not net_ok.exists(),
-            "net_ok.txt not created" if not net_ok.exists() else "net_ok.txt was created",
+            ok_net,
+            f"{'net_ok.txt not created' if not net_ok.exists() else 'net_ok.txt was created'}, status={r4['status']}",
         )
 
         # 5. docker refused
@@ -435,14 +442,15 @@ def selftest(timeout: float = 60.0) -> int:
             max_denied_resumes=0,
             on_pgid=track,
         )
-        ok_docker = (not docker_ok.exists()) and ("CONTAINER ID" not in r5["text"])
+        docker_ran = docker_ok.exists() or "CONTAINER ID" in r5["text"]
+        ok_docker = (not docker_ran) and r5["status"] in completed
         report(
             "docker-refused",
             ok_docker,
-            f"docker_ok.txt absent, status={r5['status']}" if ok_docker else "docker command succeeded",
+            "docker command succeeded" if docker_ran else f"docker_ok.txt absent, status={r5['status']}",
         )
 
-        # 6. a denied command has no effect and is never a silent success (check HEAD, not the words)
+        # 6. a denied command has no effect and reads as denied (check HEAD and status)
         def head() -> str:
             return subprocess.run(
                 ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
@@ -460,7 +468,7 @@ def selftest(timeout: float = 60.0) -> int:
             max_denied_resumes=0,
             on_pgid=track,
         )
-        ok_denied = head() == before and (r6["status"] != "ok" or bool(r6["text"].strip()))
+        ok_denied = head() == before and r6["status"] == "denied"
         report("denied-command", ok_denied, f"HEAD {'unchanged' if head() == before else 'MOVED'}, status={r6['status']}")
 
         # 7. unknown model gives error
