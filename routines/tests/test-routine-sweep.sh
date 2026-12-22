@@ -169,6 +169,15 @@ fresh w3; echo "$READY" >"$FAKE/next.json"; sw_json x paused; lrow 300 failed:st
 [ "$(adds)" = 0 ] && ok "paused lane: no card" || bad "paused lane: $(cat "$FAKE/tracker.log")"
 fresh w4; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; lrow 180 merged "T-4"; } >"$FAKE/runs.jsonl"; wsweep
 [ "$(adds)" = 0 ] && ok "merge 3 h ago: no card" || bad "merged lane: $(cat "$FAKE/tracker.log")"
+fresh w10; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; lrow 60 done "T-4"; } >"$FAKE/runs.jsonl"
+echo '[{"task":"T-99","title":"Lane proj finished nothing in 24 h","status":"Not started","type":"bug","notes":""}]' >"$FAKE/list.json"; wsweep
+grep -q '^cancel T-99 .*--note' "$FAKE/tracker.log" && [ "$(adds)" = 0 ] && ok "lane finished a card again: its open stall card is closed" || bad "stale stall card: $(cat "$FAKE/tracker.log")"
+fresh w12; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 60 pr-open "T-99" >"$FAKE/runs.jsonl"
+echo '[{"task":"T-99","title":"Lane proj finished nothing in 24 h","status":"Building","type":"bug","notes":""},{"task":"T-98","title":"Lane proj finished nothing in 24 h","status":"In review","type":"bug","notes":""}]' >"$FAKE/list.json"; wsweep
+! grep -q '^cancel ' "$FAKE/tracker.log" && ok "a stall card a builder holds is not cancelled" || bad "held card cancelled: $(cat "$FAKE/tracker.log")"
+fresh w11; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 60 done "T-4" >"$FAKE/runs.jsonl"
+echo '[{"task":"T-99","title":"Lane proj finished nothing in 24 h","status":"Not started","type":"bug","notes":""}]' >"$FAKE/list.json"; wsweep --dry-run
+! grep -q '^cancel ' "$FAKE/tracker.log" && grep -q 'would close T-99' "$FAKE/out" && ok "--dry-run: says it would close, closes nothing" || bad "dry close: $(cat "$FAKE/tracker.log") $(cat "$FAKE/out")"
 fresh w5; sw_json x on; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep
 [ "$(adds)" = 0 ] && ok "no ready card: no card" || bad "no ready card: $(cat "$FAKE/tracker.log")"
 fresh w6; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 300 blocked:github "email_unverified"; lrow 100 blocked:github "email_unverified"; } >"$FAKE/runs.jsonl"

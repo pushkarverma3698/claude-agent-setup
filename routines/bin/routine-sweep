@@ -13,7 +13,7 @@
 #     pr-open or done in 24 h gets ONE agent-setup card (P1, its last 5 ledger results), acted on once per UTC day. While that
 #     card is open, each further day adds a note to it. A lane whose blocked rows all share blocked:github|merge-path|limit adds
 #     a note to that cause's open card instead: a card that names the ledger word in its title, or a bug that names it in its
-#     notes. No card while all routines are off; no Telegram (the 19:00 digest carries cards).
+#     notes. A lane that finished a card in 24 h gets its open stall card closed (T-267). No card while all routines are off; no Telegram (the 19:00 digest carries cards).
 #   - red main (T-263): a failed push run on main of SWEEP_CI_REPOS (default claude-agent-setup) files ONE P0 agent-setup
 #     card with the failing lines, once per main sha + workflow (marker). Nothing else watched main's own CI.
 #   - hook drift (T-39): harness-selftest check 7 on this host; one Telegram per claude-agent-setup origin/main sha.
@@ -127,9 +127,17 @@ lane_watchdog() {
     off=$("$SW" is-off "$n" 2>/dev/null); orc=$?
     [ $orc != 0 ] || { [ "${off#all routines}" = "$off" ] || say "lane watchdog: $n: $off; no card"; continue; }
     [ $orc = 1 ] || continue
-    [ ! -e "$S/lane-stalled-$n-$day" ] || continue
     [ -f "$R" ] || continue   # no ledger, nothing to judge by
-    [ "$(jq -r --arg n "$n" --arg s "$since" 'select(.routine == $n and (.result // "") != "" and ((.result // "") | test("^(merged|pr-open|done)")) and (.end // "") >= $s) | 1' "$R" 2>/dev/null | head -1)" != 1 ] || continue
+    if [ "$(jq -r --arg n "$n" --arg s "$since" 'select(.routine == $n and (.result // "") != "" and ((.result // "") | test("^(merged|pr-open|done)")) and (.end // "") >= $s) | 1' "$R" 2>/dev/null | head -1)" = 1 ]; then
+      # T-267: the lane finished a card again, so its open stall card is stale: close it (it stayed open after the cause was fixed)
+      card=$(tracker list --json --open --project agent-setup 2>/dev/null | jq -r --arg t "Lane $n finished nothing in 24 h" 'if type == "array" then [.[] | select(.title == $t and .status == "Not started")][0].task // empty else empty end' 2>/dev/null)   # only an unclaimed card: one a builder holds is left alone
+      if [ -n "$card" ]; then
+        if [ $dry = 1 ]; then say "would close $card: lane $n finished a card again"
+        else tracker cancel "$card" --project agent-setup --note "lane $n finished a card again ($day); the stall is over" >/dev/null 2>&1 && say "lane watchdog: $n finished a card again, closed $card" || { say "lane watchdog: close of $card failed" >&2; rc=1; }; fi
+      fi
+      continue
+    fi
+    [ ! -e "$S/lane-stalled-$n-$day" ] || continue
     json=$(tracker next --json --conf "$c" 2>/dev/null) && [ "$(jq -r '.next.kind // "NONE"' <<<"$json" 2>/dev/null)" != NONE ] || continue
     notes=$(jq -r --arg n "$n" 'select(.routine == $n and (.result // "") != "") | "\(.end // .start) \(.result): \(.why // "")"' "$R" 2>/dev/null | tail -5)
     cause=$(jq -r --arg n "$n" --arg s "$since" 'select(.routine == $n and (.end // "") >= $s and (.result // "") != "") | .result' "$R" 2>/dev/null | sort -u)
