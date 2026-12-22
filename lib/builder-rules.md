@@ -8,6 +8,7 @@ Make every `Done when` line of the task true and prove it with tests. How you ge
 - Fix the cause with the smallest change that does it. Leave unrelated behaviour as it was.
 - Run every `Gate` command until it exits 0. If you are stuck after real attempts, stop and say exactly what blocks you.
 - Your sandbox blocks localhost, so a test that starts a server there fails for you with a connection error (`fetch failed`). The harness runs the gate where localhost works: do not change code or tests for that error, name those tests in your report.
+- A refused command cancels the commands you started beside it: run those again, one at a time. Refused: shell loops, `xargs`, and git with an option before its subcommand (`git -C`, `git -c`, `git --no-pager`); use plain commands and pipes. `rg` is not installed: use `git grep`.
 - Work only in this git worktree. The harness commits, pushes, opens the PR and writes the tracker, so do not run `git commit`, `git push`, `gh`, `ssh`, `curl`, `sudo` or `rm`.
 - Do not delete a test, weaken an assertion, or add `skip`, `only`, `xfail`, `eslint-disable` or `@ts-ignore`.
 - Write no tokens, keys, passwords, emails or phone numbers into files.

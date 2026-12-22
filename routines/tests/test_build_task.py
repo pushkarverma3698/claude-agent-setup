@@ -4,6 +4,7 @@ No network, no real models.
 Usage: python3 routines/tests/test_build_task.py"""
 import json
 import os
+import runpy
 import shutil
 import stat
 import subprocess
@@ -508,6 +509,28 @@ class BuildTaskTest(unittest.TestCase):
         secret = "ghp_" + "a1B2c3D4e5F6g7H8"
         _, body, _ = self.checked_first_run(f'text = "Checked first: token {secret}"\n')
         self.assertNotIn(secret, body)
+
+    def test_file_merged_in_from_the_base_is_not_this_builds_new_file(self):
+        other = self.t / "other_clone"
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(self.origin), str(other)], check=True)
+        git(other, "config", "user.email", "other@example.invalid"); git(other, "config", "user.name", "other")
+        code = self.GOOD_BUILD_CODE + textwrap.dedent(f"""
+            import subprocess
+            (Path({str(other)!r}) / "upstream.py").write_text("Y = 1\\n")
+            for c in (["add", "upstream.py"], ["commit", "-qm", "upstream"], ["push", "-q", "origin", "main"]):
+                subprocess.run(["git", "-C", {str(other)!r}, *c], check=True)
+        """)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        body = json.loads(self.pr_state_file.read_text(encoding="utf-8"))["prs"][0]["body"]
+        self.assertRegex(body, r"(?m)^Checked first: this adds no new code file\.$")
+        self.assertNotIn("upstream.py", body)
+
+    def test_checked_first_forms_and_a_secret_past_the_cut(self):
+        ns = runpy.run_path(str(BUILD_TASK), run_name="build_task")
+        for line in ("**Checked first**: grep x: none", "`Checked first: grep x: none`", "- Checked first: grep x: none"):
+            self.assertEqual(ns["checked_first"](line), "grep x: none", line)
+        self.assertEqual(ns["checked_first"]("Checked first: " + "a" * 592 + " ghp_" + "a1B2c3D4e5F6g7H8"), "")
 
     def test_part_of_body_when_live_checks_present(self):
         rev_live = {

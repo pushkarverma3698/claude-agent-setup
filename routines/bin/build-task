@@ -116,12 +116,12 @@ def record_friction(project: str, task: str, text: str, *, harness: str, model: 
             "add", "--step", "friction", "--project", project, "--task", task, "--harness", harness, "--model", model,
             "--kind", m.group(1).lower(), "--why", why[:300], "--tokens-in", "0", "--tokens-out", "0"])
 
-CHECKED_RE = re.compile(r"^[\s>*_-]*Checked first:[*_\s]*(\S.*)$", re.I)
+CHECKED_RE = re.compile(r"^[\s>*_`-]*Checked first[*_`]*:[*_`\s]*([^\s*_`].*)$", re.I)
 
 def checked_first(text: str) -> str:
     """The builder's `Checked first:` line for the PR body, or "" when there is none or it holds a secret."""
-    found = [m.group(1).strip()[:600] for m in (CHECKED_RE.match(l) for l in (text or "").splitlines()) if m]
-    return found[-1] if found and not any(rx.search(found[-1]) for rx in SECRET_RES) else ""
+    found = [m.group(1).strip().rstrip("`") for m in (CHECKED_RE.match(l) for l in (text or "").splitlines()) if m]
+    return found[-1][:600] if found and not any(rx.search(found[-1]) for rx in SECRET_RES) else ""
 
 def is_test_file(rel: str) -> bool:
     p = Path(rel)
@@ -333,7 +333,7 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
         warn_call("tracker release", find_bin("TRACKER_BIN", "tracker") + ["release", task, "--project", project])
         mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
     st["step"] = "doc"
-    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None})  # a revised doc starts over
+    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None})  # a revised doc starts over
     finish(task, "planner", "doc", st, note, 5)
 
 CARD_REF = "tracker card "
@@ -390,8 +390,9 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
             state["pr"] = int(existing[0]["number"])
         else:
             # nothing stated for a new file: say so without the `Checked first:` line, so the repo's own check stays red
-            said = state.get("checked_first") or ("" if new_code_files(git(wt, "diff", "--name-status", f"{base_ref}...HEAD").stdout) else "this adds no new code file.")
-            body = build_pr_body(task, doc_json, doc_ref, state["review_result"], state.get("gate_results") or [], git(wt, "diff", "--stat", f"{base_ref}...HEAD").stdout,
+            ob = f"origin/{base_branch}"; own = ob if git(wt, "rev-parse", "--verify", ob).returncode == 0 else base_ref  # base_ref would count files merged in from the base
+            said = state.get("checked_first") or ("" if new_code_files(git(wt, "diff", "--name-status", f"{own}...HEAD").stdout) else "this adds no new code file.")
+            body = build_pr_body(task, doc_json, doc_ref, state["review_result"], state.get("gate_results") or [], git(wt, "diff", "--stat", f"{own}...HEAD").stdout,
                                  f"Checked first: {said}" if said else "- NOT STATED by the builder")
             pr_r = must(run_cmd(gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body]), task, "pr", state, "gh pr create failed")
             pm = re.search(r"/pull/(\d+)", pr_r.stdout) or re.search(r"\b(\d+)\b", pr_r.stdout)
