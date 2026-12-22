@@ -373,6 +373,26 @@ class TestCommitBodyAndLog(AuditSandbox):
         self.assertEqual(by_task["T-142"]["fields"]["Status"], {"from": "Not started", "to": "Done"})
         self.assertEqual(by_task["T-143"]["fields"]["PR"], {"from": "", "to": "#11"})
 
+    def test_02b_a_merged_part_of_with_only_its_live_check_left_frees_the_slot(self):
+        held = dict(Holder="vps:r1:a1b2c3", Updated="2026-12-20T08:00:00Z")
+        self.put_csv([row("T-142", "Live only", status="In review", Branch="feat/t142-a", PR="#10", **held),
+                      row("T-143", "Code left", status="In review", Branch="feat/t143-b", PR="#11", **held)])
+        live = "a week of ledger shows blocked-run tokens down"
+        writef(os.path.join(self.fake, "prs__acme__app.json"), json.dumps([
+            {"number": 10, "state": "MERGED", "mergedAt": "2026-12-20T09:00:00Z", "headRefName": "feat/t142-a",
+             "body": f"Part of T-142\nLeft: {live}.\n\nVerify after deploy: {live}."},
+            {"number": 11, "state": "MERGED", "mergedAt": "2026-12-20T09:05:00Z", "headRefName": "feat/t143-b",
+             "body": f"Part of T-143\nLeft: add the export button\n\nVerify after deploy: {live}."},
+        ]))
+        for _ in range(2):   # the second sync must change nothing
+            r = self.run_tracker("sync", "--project", "proj-a")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        rows = {x["task"]: x for x in json.loads(self.run_tracker("list", "--json", "--project", "proj-a").stdout)}
+        self.assertEqual((rows["T-142"]["status"], rows["T-142"]["holder"], rows["T-142"]["pr"]), ("Waiting", "", "#10"))
+        self.assertEqual(rows["T-142"]["next_step"], f"verify after deploy: from 2026-12-20: {live}.")
+        self.assertEqual((rows["T-143"]["status"], rows["T-143"]["next_step"]), ("In review", "add the export button"))
+        self.assertEqual(len(self.written_commits()), 1)
+
     def test_03_tracker_log_shows_time_actor_change_newest_last(self):
         r0 = [row("T-142", "Audit log", status="Not started"), row("T-100", "Other", status="Not started")]
         self.commit_tracker(r0, "chore: seed the task tracker (routine-new)", "2026-12-18T10:00:00Z")

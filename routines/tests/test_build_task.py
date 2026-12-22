@@ -4,6 +4,7 @@ No network, no real models.
 Usage: python3 routines/tests/test_build_task.py"""
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -976,6 +977,22 @@ exec {real} "$@"
         self.assertIn("- tracker card T-42", body)
         self.assertNotIn("task-doc check", body)
 
+    def test_a_killed_card_build_resumes_from_the_card_not_its_left_over_temp_file(self):
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}
+        down = "status = 'limit'\n"
+        run = lambda code: self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(code, rev),
+                                          tracker=self.make_fake_tracker(doc_col="", card=self.CARD), extra_env=self.card_env())
+        p = run(down)
+        self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
+        saved = Path(json.loads(next(self.clone.glob(".git/worktrees/*/build-task.json")).read_text())["doc_path"])
+        if saved.is_absolute():   # a killed build never cleans its temp dir
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            saved.write_text("# T-42: x\n\n## Done when\n1. multiply(3, 4) returns 12\n")
+            self.addCleanup(shutil.rmtree, saved.parent, True)
+        self.agent_log.unlink()
+        p = run(self.GOOD_BUILD_CODE)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
     def test_a_card_with_no_done_when_waits_for_its_planner_without_a_claim(self):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
                            tracker=self.make_fake_tracker(doc_col="", card="Problem: x is slow"), extra_env=self.card_env())
@@ -993,6 +1010,18 @@ exec {real} "$@"
     def load_build_task(self):
         from importlib.machinery import SourceFileLoader
         return SourceFileLoader("build_task_mod", str(BUILD_TASK)).load_module()
+
+    def test_the_review_snapshot_keeps_tracked_files_that_gitignore_matches(self):
+        r = self.clone
+        for name in ("kept.min.js", "gone.min.js"):
+            (r / "vendor").mkdir(exist_ok=True); (r / "vendor" / name).write_text("x\n")
+        (r / ".gitignore").write_text("vendor/\n")
+        git(r, "add", "-f", "."); git(r, "commit", "-q", "-m", "vendored"); (r / "vendor" / "gone.min.js").unlink()
+        (r / "vendor" / "junk.js").write_text("built\n"); (r / "new.py").write_text("y = 1\n")
+        env, _, _ = self.load_build_task().temp_snapshot(r)
+        self.addCleanup(Path(env["GIT_INDEX_FILE"]).unlink, True)
+        out = subprocess.run(["git", "-C", str(r), "diff", "--cached", "--name-status", "HEAD"], env=env, capture_output=True, text=True).stdout
+        self.assertEqual(out.split("\n")[:-1], ["A\tnew.py", "D\tvendor/gone.min.js"])
 
     def test_docs_only_and_tests_only_diffs_skip_the_base_run(self):
         mod = self.load_build_task()

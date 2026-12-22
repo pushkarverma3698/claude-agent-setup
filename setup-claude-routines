@@ -206,11 +206,14 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 echo "== routines: copy definitions to /etc/claude-routines"
+# File by file, never a folder swap: a swap drops the mask sandbox-run puts on this folder in every running build (T-277).
 ( cd "$DEFS" && shopt -s nullglob && COPYFILE_DISABLE=1 tar --no-xattrs -cf - *.conf *.md $( [ -f routines.env ] && echo routines.env ) ) | vps 'sudo -n bash -c "
   set -e; rm -rf /etc/claude-routines.new; mkdir -p /etc/claude-routines.new
   tar -xf - -C /etc/claude-routines.new --no-same-owner --no-same-permissions
   chown -R root:root /etc/claude-routines.new; chmod 755 /etc/claude-routines.new; chmod 644 /etc/claude-routines.new/*
-  rm -rf /etc/claude-routines; mv /etc/claude-routines.new /etc/claude-routines"'
+  mkdir -p /etc/claude-routines; chown root:root /etc/claude-routines; chmod 755 /etc/claude-routines
+  for f in /etc/claude-routines/*; do [ -e \"/etc/claude-routines.new/\${f##*/}\" ] || rm -rf \"\$f\"; done
+  mv -f /etc/claude-routines.new/* /etc/claude-routines/; rmdir /etc/claude-routines.new"'
 
 echo "== routines: claude-notify (Telegram status messages) and its env file"
 # claude-notify is a file next to this script; the two Telegram keys are copied (never printed) from
