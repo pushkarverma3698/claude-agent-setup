@@ -2981,6 +2981,13 @@ def append_note(t, rec, label, note):
         t.set(rec, col, (old + "\n" if old else "") + f"{label} {stamp()[:10]}: {note}")
 
 
+def touch_queued(t, rec):
+    """A planner's note on a waiting card is newer than build-task's hand-back marker, so the loop builds it again. Only a
+    Not started row: on any other, Updated is the claim's lease. 2026-12-22: six corrected cards stayed skipped without it."""
+    if t.status(rec) == "Not started" and t.index("Updated") >= 0:
+        t.set(rec, "Updated", stamp())
+
+
 def requeue(t, rec):
     """Back in the queue, whoever held it: a row with a branch becomes a leftover, so `next` hands that branch to the next builder
     first; one without goes back to Not started. Returns (state, branch)."""
@@ -3316,6 +3323,7 @@ def cmd_note(cfg, a):
         if f": {text}" in t.get(rec, col):
             return False, (False, None)
         append_note(t, rec, label, text)
+        touch_queued(t, rec)
         # T-108: an Answer is the reply a Blocked row waits for, so it unblocks in the same write
         if label.lower() == "answer" and t.status(rec) == "Blocked":
             return True, (True, requeue(t, rec))

@@ -58,6 +58,17 @@ class TestRequeue(AuditSandbox):
         self.assertEqual(self.run_tracker("requeue", "T-239", "--project", "proj-a").returncode, 2)
         self.assertEqual(self.requeue("T-999").returncode, 2)
 
+    def test_a_note_stamps_a_queued_card_and_leaves_a_lease_alone(self):
+        # 2026-12-22: build-dispatch waits for a stamp newer than the hand-back; a note left none, so corrected cards never rebuilt
+        note = ("note", "T-239", "trim the tests", "--project", "proj-a")
+        self.put_csv([row("T-239", status="Not started")])
+        self.assertEqual(self.run_tracker(*note).returncode, 0)
+        self.assertTrue(self.read_rows()["T-239"]["Updated"])
+        old = ago(1)
+        self.put_csv([row("T-239", status="Building", Holder="vps:r1:a1b2c3", Branch="feat/t239-x", Updated=old)])
+        self.assertEqual(self.run_tracker(*note).returncode, 0)
+        self.assertEqual(self.read_rows()["T-239"]["Updated"], old, "a held row's Updated is its lease")
+
     def test_06_usage_lists_requeue(self):
         with open(os.path.join(os.path.dirname(__file__), "..", "bin", "tracker")) as f:
             self.assertIn("tracker requeue T-NNN", f.read())

@@ -763,6 +763,12 @@ class BuildDispatchTests(unittest.TestCase):
         self.assertIn("T-1 waits for its planner", out); self.assertIn("T-2 waits for its planner", out); self.assertIn("would start alpha (T-3)", out)
         rows[1]["updated"] = "2026-12-20T23:00:00Z"; write()
         self.assertIn("would start alpha (T-2)", self.run_build("--dry-run", now="2026-12-20T23:10:00Z", env_extra=extra))
+        os.utime(self.t / "bt" / "planner" / "alpha.T-2", (1797760830, 1797760830))  # 10:00:30Z
+        for answered in ("", "2026-12-20T10:00Z"):   # nothing stamped; stamped earlier in the same minute
+            rows[1].update(updated="", answered=answered); write()
+            self.assertIn("T-2 waits for its planner", self.run_build("--dry-run", now="2026-12-20T23:10:00Z", env_extra=extra))
+        rows[1]["answered"] = "2026-12-20T10:01Z"; write()   # tracker unblock stamps only this
+        self.assertIn("would start alpha (T-2)", self.run_build("--dry-run", now="2026-12-20T23:10:00Z", env_extra=extra))
 
     def test_in_review_leftover_with_a_pr_is_left_to_pr_watch_but_a_requeued_one_resumes(self):
         old = {"task": "T-1", "priority": "P0", "type": "feature", "updated": "2026-12-10T09:00:00Z",
