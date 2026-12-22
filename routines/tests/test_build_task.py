@@ -371,6 +371,7 @@ class BuildTaskTest(unittest.TestCase):
         write_exe(self.bin / "pnpm", "#!/bin/sh\necho installed\n")
         for gate, want in (("pnpm install --frozen-lockfile && python3 test_app.py", [False, True]),
                            ("python3 test_app.py", [True]),
+                           ("pnpm --dir . i && python3 test_app.py", [False, True]),
                            ("true && pnpm install && python3 test_app.py", [False])):
             with self.subTest(gate=gate):
                 (self.bin / "sandbox.jsonl").unlink(missing_ok=True)
@@ -380,7 +381,9 @@ class BuildTaskTest(unittest.TestCase):
                                    extra_env={"SANDBOX_RUN_BIN": str(sb), "PATH": f"{self.bin}:{os.environ['PATH']}"})
                 calls = self.read_jsonl(self.bin / "sandbox.jsonl")
                 self.assertNotIn("--offline", calls[0], "the model needs the internet")
-                self.assertEqual(["--offline" in c for c in calls[1:1 + len(want)]], want, p.stdout + p.stderr)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                gate_calls = [c for c in calls[1:] if c[c.index("--dir") + 1] == calls[0][calls[0].index("--dir") + 1]]
+                self.assertEqual(["--offline" in c for c in gate_calls], want, p.stdout + p.stderr)
 
     def test_sandbox_run_offline_swaps_the_ip_filter_for_a_private_network(self):
         fake = write_exe(self.bin / "fake-systemd-run", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")

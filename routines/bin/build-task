@@ -169,7 +169,7 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
     return ("outside_files", f"risky changes outside the card's Files: {', '.join(out)}") if out else (None, "")
 
 SANDBOX_USER = None  # --user agy-N: the agent and every gate go through sandbox-run as that user (T-223)
-INSTALL_RE = r"(?:pnpm|npm|yarn|bun|uv|pip3?)\s+(?:install|ci|sync)\b"
+INSTALL_RE = r"\b(?:pnpm|npm|yarn|bun|uv|pip3?)\s+(?:-[^\s&|;]+(?:\s+(?!(?:install|ci|sync|i|add)\b)[^\s&|;-][^\s&|;]*)?\s+)*(?:install|ci|sync|i|add)\b(?!:)"
 def gate_parts(cmd: str) -> list[tuple[str, bool]]:
     """(command, offline) parts of a sandboxed gate: its leading install gets the internet, the tests get --offline, where localhost works (T-270)."""
     m = re.match(rf"\s*({INSTALL_RE}[^&|;]*?)\s*&&\s*(.+)$", cmd, re.S)
