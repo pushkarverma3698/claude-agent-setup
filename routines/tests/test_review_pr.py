@@ -724,6 +724,17 @@ class ReviewPrTest(unittest.TestCase):
         self.assertTrue(shown.startswith("diff --git a/src/a.py")); self.assertIn("tests/test_a.py", shown)
         self.assertIn("git diff b h -- <file>", rest); self.assertIn("- tests/testdata/a.golden", rest); self.assertNotIn("src/a.py", rest)
 
+    def test_a_doc_without_criteria_is_refused(self):
+        fdir = sorted(p for p in FIXTURES.iterdir() if p.is_dir())[0]
+        repo, base_sha, _, doc_path, _ = build_fixture_repo(fdir, self.t / "nocrit")
+        doc_path.write_text(doc_path.read_text(encoding="utf-8").replace("## Done when", "## Notes"), encoding="utf-8")
+        ans = json.dumps({"verdict": "pass", "lines": [], "findings": []})
+        agent = self.make_fake_agent_run([{"text": ans}, {"text": ans}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "claude/opus", "--risk", "normal", agent_run=agent)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("nothing to judge", p.stderr)
+        self.assertEqual(self.read_jsonl(self.calls_log), [])
+
     def test_one_command_needs_its_flags(self):
         p = self.run_review("--pr", "17", "--repo", "acme/demo", "--post")
         self.assertEqual(p.returncode, 2)

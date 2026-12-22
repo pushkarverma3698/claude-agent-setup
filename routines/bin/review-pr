@@ -572,6 +572,8 @@ def main() -> None:
     if diff_r.returncode != 0:
         usage_die(f"git diff {args.base}...{sha} failed: {diff_r.stderr.strip()}")
     criteria = build_criteria(doc_json)
+    if not doc_json.get("done_when"):
+        usage_die(f"no numbered items under '## Done when' in {args.doc}: nothing to judge, so no review was run")
     gate_block = ""
     if args.gate_log:
         gl = Path(args.gate_log)
