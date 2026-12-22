@@ -31,16 +31,19 @@ try:
     from token_guard.pr import check_pr_create
     from token_guard.push import check_task_push
     from token_guard.reads import check_cat, check_connector, check_ranges, check_read
+    from token_guard.review import check_review_status_post
     from token_guard.rm import check_rm
+    from token_guard.waits import check_routine_wait
 except ImportError as e:  # a copy of this file without token_guard/: refuse loudly rather than guard nothing
     sys.stderr.write(f"BLOCKED by token-guard: its rules are missing ({e}). Copy the token_guard/ directory from "
                      f"claude-agent-setup/claude-remote-hooks next to {HOOK_FILE}.\n")
     sys.exit(2)
 
 # Bash rules in the order they run; the first refusal wins, so the order is part of the behaviour.
-LAPTOP_BASH = (check_pr_create, check_api_merge, check_merge_now, check_task_push)
+LAPTOP_BASH = (check_pr_create, check_api_merge, check_merge_now, check_task_push, check_review_status_post)
 VPS_BASH = (check_routine_merge, check_cat, check_ranges, check_pr_create, check_task_push, check_api_merge,
-            lambda cmd, cwd: check_local_ci_post(cmd), check_rm, check_tracker_block)
+            lambda cmd, cwd: check_local_ci_post(cmd), check_review_status_post, check_routine_wait, check_rm,
+            check_tracker_block)
 DISPATCH_TOOLS = ("Agent", "Task")
 COMPACT_CONTEXT = ("This session just auto-compacted. Keep going: check the branch and next step with git status, "
                    "do not re-read files you already summarised, and finish the task end to end.")
@@ -95,7 +98,7 @@ def vps(data):
     elif tool == "Bash":
         cmd = ti.get("command", "")
         for rule in VPS_BASH:
-            rule(cmd, cwd)
+            rule(cmd, (data.get("cwd") or "/") if rule is check_routine_wait else cwd)  # no cwd: not known to be a routine
         guarded = guard_merge(cmd, cwd, HOOK_FILE)
         if guarded:
             new = dict(ti); new["command"] = guarded

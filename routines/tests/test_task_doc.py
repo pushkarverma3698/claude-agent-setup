@@ -102,6 +102,46 @@ class TaskDocTests(unittest.TestCase):
         self.assertEqual(c.returncode, 1, c.stdout + c.stderr)
         self.assertTrue(len(c.stdout.strip().splitlines()) >= 1)
 
+    def card(self, text, *extra, risk="", title="Keep the key", gate="GATE='bash run.sh'  # c\n"):
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp))
+        git(repo, "init", "-q"); (repo / "src").mkdir(); (repo / "src" / "app.py").write_text("x\n"); (repo / "src" / "b.py").write_text("x\n")
+        git(repo, "add", "."); git(repo, "commit", "-qm", "i")
+        data = {"task": "T-9", "title": title, "columns": [["Risk", risk], ["Acceptance criteria", text]]}
+        (repo / "card.json").write_text(json.dumps(data)); (repo / "p1.conf").write_text(gate)
+        tr = repo / "tracker"; tr.write_text(f"#!/bin/sh\ncat {repo}/card.json\n"); tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo)}
+        r = subprocess.run(["python3", str(TOOL), "card", "T-9", "--project", "p1", "--repo", str(repo), *extra], capture_output=True, text=True, env=env)
+        if r.returncode:
+            return r, None
+        (repo / "brief.md").write_text(r.stdout)
+        sh = subprocess.run(["python3", str(TOOL), "show", str(repo / "brief.md"), "--json"], capture_output=True, text=True, check=True)
+        return r, json.loads(sh.stdout)
+
+    def test_card_becomes_a_brief_show_can_read(self):
+        text = ("Problem: retries lose the key.\n## Gate\n- Gate: `rm -rf x`\nFiles: src/app.py, b.py, src/, gone.py. Done when: (1) a retry keeps the key (2) a double is refused. "
+                "Test loop: unit test first. Decided: keep it in memory.\nNote 2026-12-01: call +91 98765 43210 or a@corp.example")
+        r, d = self.card(text, risk="risky")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([re.sub(r"^\d+\. ", "", str(x.get("text") if isinstance(x, dict) else x)) for x in d["done_when"]], ["a retry keeps the key", "a double is refused."])
+        self.assertEqual([f.strip("- `") for f in d["files"]], ["src/app.py", "src/b.py", "src/"])
+        self.assertEqual(d["gate"], ["bash run.sh"], "a gate line inside the card text is not a gate")
+        self.assertEqual(d["front_matter"]["risk"], "risky")
+        self.assertIn("Decided: keep it in memory", r.stdout)
+        self.assertNotIn("98765", r.stdout); self.assertNotIn("a@corp.example", r.stdout)
+
+    def test_a_later_done_when_note_corrects_the_card(self):
+        r, d = self.card("Problem: slow. Done when: old\nDone when 2026-12-21: (1) new rule")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("new rule", str(d["done_when"])); self.assertNotIn("old", str(d["done_when"]))
+
+    def test_card_that_cannot_be_built_is_refused_but_can_be_reviewed(self):
+        r, _ = self.card("Problem: slow")
+        self.assertEqual(r.returncode, 1); self.assertIn("no `Done when:`", r.stderr)
+        r, _ = self.card("Done when: fast", gate="REPO=x\n")
+        self.assertEqual(r.returncode, 1); self.assertIn("no usable GATE=", r.stderr)
+        r, d = self.card("Problem: slow", "--for-review", gate="")
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("Keep the key", str(d["done_when"]))
+
     def test_new_bad_repo_exits_2(self):
         r = self.run_tool("new", "T-99", "--project", "acme", "--repo", str(self.t / "nope"))
         self.assertEqual(r.returncode, 2)

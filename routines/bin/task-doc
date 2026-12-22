@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""task-doc: scaffold, check and inspect per-task spec docs (T-212).
+"""task-doc: the brief a builder and a reviewer get for one task (T-212).
+
+The tracker card is the spec; `card` turns it into the brief. A hand-written doc (`new`, `check`) is optional.
 
 Subcommands:
+  card T-n --project P --repo DIR [--base SHA] [--risk R] [--for-review]
+      Print the brief made from the row: the whole card, the files it names that exist in DIR, its Done when items and
+      the lane's gate (GATE= in the lane conf). Secrets, emails and phone numbers are replaced with [redacted].
+      Exit 1: the card has no Done when, or the lane has no GATE (--for-review accepts both).
   new T-n --project P --repo DIR [--title TEXT]
       Print a markdown skeleton with base filled from DIR's HEAD.
   check FILE --repo DIR
@@ -21,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -465,6 +472,110 @@ def cmd_show(args):
     return 0
 
 
+CARD_LABEL_RE = re.compile(
+    r"(?:^|\n|(?<=[.;\])]))[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(Problem|Files|Repro|Done when|Test loop|Tests|Depends on|Decided|Decisions|Evidence|More evidence|Note|"
+    r"Scope|Out of scope|Alternative|Source|Raw lines|Fix|Why|Must refuse|Must not change|Expected effect|Related|Next step)"
+    r"(?:[ \t]+/[ \t]+[^:\n]{1,30}|[ \t]+\([^)\n]{1,60}\)|[ \t]+\d{4}-\d\d-\d\d)?(?:\*\*)?[ \t]*:", re.I)
+CARD_PATH_RE = re.compile(r"[A-Za-z0-9_.@()\[\]-]+(?:/[A-Za-z0-9_.@()\[\]-]+)*/?")
+CARD_MAX_FILES = 20
+
+
+def card_parts(text):
+    """{label: text} of a card's labelled parts; a label used twice keeps its first text (later ones are
+    dated notes), but the newest `Done when` wins: a planner corrects a card with `tracker note --label "Done when"`."""
+    marks, parts = list(CARD_LABEL_RE.finditer(text)), {}
+    for m, nxt in zip(marks, marks[1:] + [None]):
+        key, body = m.group(1).lower(), text[m.end():nxt.start() if nxt else len(text)].strip()
+        if key == "done when" and body:
+            parts[key] = body
+        parts.setdefault(key, body)
+    return parts
+
+
+def card_done_when(body):
+    """The Done when items: `(1) ... (2) ...`, a list, or the one sentence it is."""
+    body = body.strip()
+    items = re.split(r"(?:^|\s)\(\d{1,2}\)\s+", body) if re.search(r"(?:^|\s)\(1\)\s", body) else re.split(r"\n\s*(?:[-*]|\d+\.)\s+", "\n" + body)
+    items = [re.sub(r"^\[[ xX]\]\s*", "", " ".join(i.split())).strip(" ;") for i in items]
+    return [i for i in items if i]
+
+
+def card_files(body, repo, base):
+    """Repo paths the card's Files names: exact paths, folders, or a bare file name only one tracked file has."""
+    r = git_run(repo, "ls-tree", "-r", "--name-only", base)
+    tracked = r.stdout.splitlines() if r.returncode == 0 else []
+    known, by_name, out = set(tracked), {}, []
+    for t in tracked:
+        by_name.setdefault(t.rsplit("/", 1)[-1], []).append(t)
+    for tok in CARD_PATH_RE.findall(body):
+        tok = tok.strip("()[],").rstrip(".")
+        hit = tok if tok in known else None
+        if not hit and "/" in tok and any(t.startswith(tok.rstrip("/") + "/") for t in tracked):
+            hit = tok.rstrip("/") + "/"
+        if not hit and "/" not in tok and len(by_name.get(tok, [])) == 1:
+            hit = by_name[tok][0]
+        if hit and hit not in out:
+            out.append(hit)
+    return out[:CARD_MAX_FILES]
+
+
+def redact(text):
+    for rx in SECRET_TOKEN_PATTERNS:
+        text = re.sub(f"(?:{rx.pattern})\\S*", "[redacted]", text)
+    for rx in (EMAIL_RE, PHONE_INTL_RE, PHONE_US_RE, PHONE_BARE_RE, PHONE_IN_SPACED_RE):
+        text = rx.sub("[redacted]", text)
+    return text
+
+
+def lane_gate_command(project):
+    """GATE= of the lane's conf (one command, single quotes), or ""."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", project):
+        return ""
+    conf = Path(os.environ.get("PR_INTAKE_CONF_DIR") or "/etc/claude-routines") / f"{project}.conf"
+    try:
+        lines = [ln for ln in conf.read_text(encoding="utf-8").splitlines() if ln.startswith("GATE=")]
+        return shlex.split(lines[-1], comments=True)[0][5:].strip() if lines else ""
+    except (OSError, ValueError, IndexError):
+        return ""
+
+
+def cmd_card(args):
+    tracker = os.environ.get("TRACKER_BIN") or "tracker"
+    argv = [sys.executable, tracker] if Path(tracker).is_file() and not os.access(tracker, os.X_OK) else [tracker]
+    r = subprocess.run(argv + ["show", args.task, "--project", args.project, "--json"], capture_output=True, text=True, errors="replace")
+    if r.returncode != 0:
+        die(f"tracker show {args.task} failed: {(r.stderr or r.stdout).strip()[:200]}", 2)
+    try:
+        card = json.loads(r.stdout)
+        cols = {k: v for k, v in (tuple(x) for x in card.get("columns") or [])}
+    except (ValueError, TypeError, AttributeError):
+        die("tracker show gave no usable card", 2)
+    base = args.base or git_run(args.repo, "rev-parse", "HEAD").stdout.strip()
+    title = redact(" ".join(str(card.get("title") or args.task).split()))
+    text = redact(str(cols.get("Acceptance criteria") or "").replace("\r", "")).strip()
+    parts = card_parts(text)
+    done, gate = card_done_when(parts.get("done when", "")), lane_gate_command(args.project)
+    if not args.for_review:
+        if not done:
+            die(f"{args.task} has no `Done when:` on its card", 1)
+        if not gate or "`" in gate:
+            die(f"lane {args.project} has no usable GATE= in its conf", 1)
+    done = done or [f"The PR delivers: {title}"]
+    files = card_files(parts.get("files", ""), args.repo, base)
+    risk = args.risk or str(cols.get("Risk") or "").strip().lower()
+    tests = parts.get("test loop") or parts.get("tests") or "A test that fails on the base code and passes with the change."
+    quote = lambda s: "\n".join("> " + ln.rstrip() for ln in s.splitlines())   # quoted: a heading or fence in a card cannot open a section
+    print("\n".join([
+        "---", f"task: {args.task}", f"project: {args.project}", f"repo: {Path(args.repo).resolve().name}", f"base: {base[:12]}",
+        f"risk: {risk if risk in RISK_VALUES else 'normal'}", "size: normal", "by: card", "---", "", f"# {args.task}: {title}", "",
+        "## Problem", "The whole card, with the evidence and decisions so far. A later dated note wins over an earlier line.", "",
+        quote(text) or "> (the card has only its title)", "",
+        "## Files", *([f"- `{f}`" for f in files] or ["none: the card names no file of this repo"]), "",
+        "## Done when", *[f"{i}. {d}" for i, d in enumerate(done, 1)], "",
+        "## Tests", " ".join(tests.split()), *([f"- Gate: `{gate}`"] if gate and "`" not in gate else [])]))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="task-doc", description="Scaffold, check and inspect task docs.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -475,6 +586,15 @@ def main(argv=None):
     p_new.add_argument("--repo", required=True, help="Path to git repo directory")
     p_new.add_argument("--title", default="", help="Optional task title")
     p_new.set_defaults(func=cmd_new)
+
+    p_card = sub.add_parser("card", help="Print the brief made from the task's tracker card.")
+    p_card.add_argument("task", help="Task id, e.g. T-212")
+    p_card.add_argument("--project", required=True, help="Project name")
+    p_card.add_argument("--repo", required=True, help="Path to git repo directory")
+    p_card.add_argument("--base", default="", help="Commit the files are looked up at (default: HEAD)")
+    p_card.add_argument("--risk", choices=sorted(RISK_VALUES), default=None, help="Overrides the row's Risk")
+    p_card.add_argument("--for-review", action="store_true", help="Accept a card without Done when or gate")
+    p_card.set_defaults(func=cmd_card)
 
     p_check = sub.add_parser("check", help="Validate a task doc against its base commit.")
     p_check.add_argument("file", help="Path to task doc markdown file")

@@ -31,3 +31,14 @@ Reply with **ONLY** one raw JSON object (no markdown fences, no prose before or 
 }
 ```
 Include every expected ID exactly once in `lines`, and include no unknown IDs.
+
+## Probe (risky work only)
+This change is risky. Before you answer, run ONE real-path probe: a command that exercises the changed behaviour for real
+(the test suite for the changed area, or a `python3 -c` / script call into the changed code), not a read of the diff.
+Use only the commands your role allows (git read-only commands, python3, pytest, npm test, grep, cat); you have no `gh`, `curl`,
+`ssh` or network deploy, so you cannot probe the deployed service: probe the code at this commit.
+Add one more field to the JSON object, next to `lines` and `findings`:
+```json
+"probe": {"command": "the exact command you ran", "output": "the last lines it printed, at most 30"}
+```
+Report what the command printed, never what you expect it to print. If you could not run any probe, leave `probe` out and say why in a finding.

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# The agent-setup build gate (GATE= in agent-setup.conf): the tests this change can break, not the whole suite. CI runs that.
+# Picks every CI test command (.github/workflows/test.yml) whose test file changed or names a changed file, plus changed
+# test files CI does not run yet. Usage: run-changed.sh [<base ref>] [--list]   (default base: origin/main)
+set -uo pipefail
+cd "$(dirname "$0")/../.." || exit 2
+base=origin/main list=0
+for a in "$@"; do if [ "$a" = --list ]; then list=1; else base="$a"; fi; done
+mb=$(git merge-base HEAD "$base") || { echo "run-changed: no merge base with $base" >&2; exit 2; }
+changed=$( { git diff --name-only --diff-filter=d "$mb"; git ls-files --others --exclude-standard; } | sort -u)
+is_test() { case "${1##*/}" in test_*.py|test-*.sh|test_*.sh) return 0 ;; esac; return 1; }
+declare -A want=()
+while read -r cmd; do
+  f=$(grep -oE '[A-Za-z0-9_./-]*test[-_][A-Za-z0-9_.-]+\.(py|sh)' <<<"$cmd" | head -1); f=${f#./}
+  [ -f "$f" ] || continue
+  while read -r c; do
+    [ -n "$c" ] || continue
+    if [ "$c" = "$f" ] || { ! is_test "$c" && [[ "$c" != *.md || "$c" == lib/* ]] && grep -qF -- "${c##*/}" "$f"; }; then want[$f]="$cmd"; break; fi
+  done <<<"$changed"
+done < <(sed -nE 's/^ *(- )?run: (.*test[-_].*)$/\2/p' .github/workflows/test.yml)
+while read -r c; do
+  is_test "$c" && [ -z "${want[$c]:-}" ] || continue
+  case "$c" in *.py) want[$c]="python3 $c" ;; *) want[$c]="bash $c" ;; esac
+done <<<"$changed"
+# These need what the build sandbox refuses (a setgid chmod, tar's openat2) or a host without our tools (gh-push-canary on PATH).
+ci_only=" routines/ready/test_decision_bridge.py routines/tests/test-vps-scripts.sh routines/tests/test-routine-gates.sh "
+fail=0
+while read -r c; do
+  case "$c" in *.py) python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$c" || fail=1 ;; *.sh) bash -n "$c" || fail=1 ;; esac
+done <<<"$changed"
+[ "${#want[@]}" -gt 0 ] || echo "run-changed: no test names a changed file"
+for f in $(printf '%s\n' "${!want[@]}" | sort); do
+  [ "$list" = 1 ] && { echo "${want[$f]}"; continue; }
+  if [ -d /etc/claude-routines ] && [ ! -r /etc/claude-routines ]; then
+    [[ "$ci_only" == *" $f "* ]] && { echo "skip $f (only CI can run it)"; continue; }
+  fi
+  if out=$(bash -c "${want[$f]}" 2>&1 </dev/null); then echo "ok   $f"; else echo "FAIL $f"; tail -60 <<<"$out"; fail=1; fi
+done
+exit "$fail"

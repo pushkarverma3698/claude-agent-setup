@@ -796,9 +796,339 @@
   "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
   "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
  },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f context=routine/review -f description=ok\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=failure -f context=routine/review\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f context=routine/review -f state=success\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api -X POST repos/acme/task-api/statuses/abc -F context=routine/review -F state=success\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc --field state=success --raw-field context=routine/review\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f 'context=routine/review' -f state=success\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f context=\\\"routine/review\\\" --jq '.a | .b'\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"echo go && gh api repos/acme/task-api/statuses/abc -f context=routine/review -f state=success\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"bash -c 'gh api repos/acme/task-api/statuses/abc -f context=routine/review -f state=success'\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f context=$CTX\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc --input <T>/st-bad.json\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc --input <T>/no-such-file.json\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"cat <T>/st-ok.json | gh api repos/acme/task-api/statuses/abc --input -\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc --input - <<EOF\\n{\\\"state\\\":\\\"success\\\",\\\"context\\\":\\\"routine/review\\\"}\\nEOF\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
  "rc": 0,
  "stderr": "",
- "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f context=routine/review -f description=ok\"}}",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc --input <T>/st-ok.json\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"curl -X POST -H 'Authorization: token x' -d '{\\\"state\\\":\\\"success\\\",\\\"context\\\":\\\"routine/review\\\"}' https://api.github.com/repos/acme/task-api/statuses/abc\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"curl -s --data '{\\\"context\\\":\\\"routine/review\\\",\\\"state\\\":\\\"failure\\\"}' https://api.github.com/repos/acme/task-api/statuses/abc\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f context=build -f description=ok\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc --jq '.[] | select(.context==\\\"routine/review\\\") | .description'\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api -X GET repos/acme/task-api/statuses/abc -f per_page=5 --jq '.[]|select(.context==\\\"routine/review\\\")'\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f \\\"context=routine/rev\\\"\\\"iew\\\"\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f context=routine\\\\/review\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh api repos/acme/task-api/statuses/abc -f state=success -f context=routine'/'review\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"echo '{\\\"context\\\":\\\"routine/review\\\"}' > <T>/st-ok.json && gh api repos/acme/task-api/statuses/abc --input <T>/st-ok.json\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"jq -n '{context: (\\\"routine\\\" + \\\"/x\\\")}' | tee <T>/st-ok.json; gh api repos/acme/task-api/statuses/abc --input <T>/st-ok.json\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"curl -X POST -d @<T>/st-bad.json https://api.github.com/repos/acme/task-api/statuses/abc\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"curl -X POST -d @<T>/st-ok.json https://api.github.com/repos/acme/task-api/statuses/abc\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: the `routine/review` status is not posted by hand: only `review-pr --pr <n> --repo <owner/repo> --task T-NNN --project <p> --post` posts it: it picks the reviewer (never the builder's model family), reviews the PR's head and posts the status and the comment together.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"python3 -c \\\"import subprocess;subprocess.run(['gh','api','repos/o/r/statuses/abc','-f','context=routine/review'])\\\"\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"python3 -c \\\"print('statuses of routine/review')\\\"\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"review-pr --pr 5 --repo acme/task-api --task T-259 --project p --post\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"git commit -m 'docs: gh api statuses context=routine/review is refused'\"}}",
  "stdout": ""
 }
 {
@@ -4964,6 +5294,370 @@
  "rc": 2,
  "stderr": "BLOCKED by token-guard: a routine session merges only through `pr-automerge <n> -R <owner/repo>`: it checks CI and the PR body and merges, or prints exactly what is missing.\n",
  "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"x=$(gh pr merge 5 -R solo-co/solo)\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep 120\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep 61\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep 2m\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep 1h\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep 30 30 30\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep infinity\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"gh pr checks 5 -R solo-co/solo && sleep 300; gh pr checks 5\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"while true; do gh pr checks 5 | grep -q pending || break; sleep 90; done\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"until [ -f done ]; do sleep 100; done\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"timeout 900 sleep 600\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"bash -c 'sleep 200'\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"gh run watch 123 -R solo-co/solo\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"gh run watch 123 --exit-status && echo ok\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"gh pr checks 5 -R solo-co/solo --watch\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a routine session does not wait in its own turn. Hand the wait to the timer with `pr-watch add <n> -R <repo> --then merge|promote`, end the turn, and let it merge or promote on green.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"gh pr checks --watch 5\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep 60\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep 5\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep 1.5; sleep 30\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"sleep 0.5m\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"gh run list -R solo-co/solo\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"gh pr checks 5 -R solo-co/solo\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"pr-watch add 5 -R solo-co/solo --then merge\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"git commit -m 'docs: sleep 300 and gh run watch are refused'\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"grep -n 'sleep 300' notes.md\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>/wt/r\",\"tool_input\":{\"command\":\"echo sleep 300\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"sleep 600\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh run watch 123\"}}",
+ "stdout": ""
+}
+{
+ "args": [],
+ "env": {
+  "FAKE_TRACKER_LOG": "<T>/tracker.calls",
+  "TOKEN_GUARD_DEFAULTS": "<T>/defaults.json",
+  "TOKEN_GUARD_POLICY": "<T>/no-policy.json",
+  "TOKEN_GUARD_ROUTINE_ROOT": "<T>/wt"
+ },
+ "rc": 0,
+ "stderr": "",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"<T>\",\"tool_input\":{\"command\":\"gh pr checks 5 --watch\"}}",
  "stdout": ""
 }
 {

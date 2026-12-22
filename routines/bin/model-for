@@ -200,19 +200,22 @@ def main() -> None:
     rule = select_rule(step_cfg, effective_risk, args.size)
     extra = dict(rule.get("extra") or {})
 
-    raw_chain = list(rule["chain"])
-    if step_cfg.get("exclude_built_by") and args.built_by:
-        filtered = [e for e in raw_chain if not matches_built_by(args.built_by, resolve_entry(e, models, steps)[0])]
-        if not filtered and rule.get("fallback_if_excluded"):
-            filtered = [
-                e for e in rule["fallback_if_excluded"]
-                if not matches_built_by(args.built_by, resolve_entry(e, models, steps)[0])
-            ]
-        if not filtered:
-            die(f"no reviewer model available distinct from --built-by {args.built_by!r}")
-        raw_chain = filtered
+    only = os.environ.get("MODEL_FOR_HARNESS")
+    fallback = rule.get("fallback_if_excluded") or step_cfg.get("fallback_if_excluded") or []
 
-    resolved = [resolve_entry(e, models, steps) for e in raw_chain]
+    def usable(entries):
+        """Resolved (spec, label) of `entries`, minus the builder's family and, on a claude-only lane, minus other tools."""
+        out = [resolve_entry(e, models, steps) for e in entries]
+        if step_cfg.get("exclude_built_by") and args.built_by:
+            out = [r for r in out if not matches_built_by(args.built_by, r[0])]
+        return [r for r in out if not only or r[0]["harness"] == only]
+
+    resolved = usable(rule["chain"])
+    if not resolved and step_cfg.get("exclude_built_by") and args.built_by:
+        # the chain is used up by the builder's family or the lane's tool: the fallback list (Claude models only) takes over
+        resolved = usable(fallback)
+        if not resolved:
+            die(f"no reviewer model available distinct from --built-by {args.built_by!r}" + (f" on a {only} lane" if only else ""))
 
     idx = 0
     if args.after is not None:
@@ -229,11 +232,8 @@ def main() -> None:
             die(f"no fallback after {args.after!r} for step {args.step!r}")
 
     rest = resolved[idx:]
-    only = os.environ.get("MODEL_FOR_HARNESS")
-    if only:
-        rest = [(spec, label) for spec, label in rest if spec["harness"] == only]
-        if not rest:
-            die(f"no {only} model for step {args.step!r} risk={effective_risk} size={args.size}")
+    if not rest:
+        die(f"no {only} model for step {args.step!r} risk={effective_risk} size={args.size}")
     chosen_spec, label = rest[0]
     next_val = rest[1][1] if len(rest) > 1 else None
     out = {

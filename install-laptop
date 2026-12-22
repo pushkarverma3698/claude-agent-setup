@@ -3,7 +3,7 @@
 # install-laptop: put this repo's Claude Code hooks, skills and tools on a laptop, in one idempotent run (T-160).
 #
 #   ~/.claude/hooks/        token-guard.py + token_guard/, guard-bash.sh, verdict-stop.py, wip-save.py (copies)
-#   ~/.claude/skills/       work-the-tracker, onboard-repo, write-task-doc (copies; a skill that is a symlink is yours and left alone)
+#   ~/.claude/skills/       work-the-tracker, onboard-repo (copies; a skill that is a symlink is yours and left alone)
 #   ~/.local/bin/           tracker, claim-branch, worktree-holds, pr-watch, runs, task-doc (links into this clone)
 #   ~/.claude/settings.json the hooks registered; an existing file keeps every other key and hook, and a backup
 #                           settings.json.bak-<time> is written before the first change
@@ -47,7 +47,7 @@ if ! diff -rq -x __pycache__ "$HERE/claude-remote-hooks/token_guard" "$CLAUDE_DI
 fi
 
 echo "== skills -> ${CLAUDE_DIR/#$HOME/~}/skills"
-for s in work-the-tracker onboard-repo write-task-doc; do
+for s in work-the-tracker onboard-repo; do
   dst="$CLAUDE_DIR/skills/$s"
   if [ -L "$dst" ]; then say "$s is a link ($(readlink "$dst")): left alone"; continue; fi
   diff -rq "$HERE/skills/$s" "$dst" >/dev/null 2>&1 && continue

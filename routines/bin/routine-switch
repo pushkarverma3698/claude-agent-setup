@@ -4,6 +4,8 @@
   routine-switch [--json] list                       one row per /etc/claude-routines/<name>.conf
   routine-switch off | on            [--by WHO]      every routine off / everything back on (also ends focus and pauses)
   routine-switch pause | resume NAME [--by WHO]      one routine
+  routine-switch pause NAME --for 8h|focus           a pause that ends by itself: after the time, or with the live focus
+                                                     (unfocus or its time). A pause without --for is by hand and stays (T-262)
   routine-switch focus TARGET [--for 8h] [--by WHO]  TARGET: routine, repo (CODE_REPO or REPO) or a routine-name prefix
   routine-switch unfocus             [--by WHO]
   routine-switch runner NAME [build-task|claude] [--by WHO]  show or set a lane's runner (default: RUNNER= in conf, else claude)
@@ -16,7 +18,7 @@
 
 Why a runtime file: routine-autodeploy rewrites /etc/claude-routines from the scripts repo every 5 min, so PAUSED=1 in a
 conf can only change through a PR. The switch lives in $SWITCH_FILE (/var/lib/claude-routines/switch.json):
-  {"off": {by,at} | null, "paused": {name: {by,at}}, "focus": {target, routines, until, by, at} | null}
+  {"off": {by,at} | null, "paused": {name: {by,at[,until][,focus]}}, "focus": {target, routines, until, by, at} | null}
 A routine's state, first match wins: conf (PAUSED=1 in its conf) · off · focused (in the focus) · paused · kept (a health
 routine during a focus: FOCUS_KEEP in routines.env, default supervisor and verify-after-deploy) · focus-paused · on.
 A focus past its `until` counts as gone at once; `expire` only records it. Nothing here stops a run in progress: the
@@ -127,6 +129,22 @@ def focus_live(st, at=None):
     return f if until is None or until > (at or now()) else None
 
 
+def pause_live(st, name, at=None):
+    """True while name's pause holds: no `until` or one in the future, and a focus-tied pause only while that focus lives."""
+    p = st.get("paused", {}).get(name)
+    if p is None:
+        return False
+    if p.get("until"):
+        u = parse_ts(p["until"])
+        if u is not None and u <= (at or now()):
+            return False
+    if p.get("focus"):
+        f = focus_live(st, at)
+        if not f or f.get("at") != p["focus"]:
+            return False
+    return True
+
+
 def save(st):
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = "%s.new-%d" % (STATE, os.getpid())
@@ -190,7 +208,7 @@ def state_of(name, st, conf=None, keep=None, at=None):
     f = focus_live(st, at)
     if f and name in f.get("routines", []):
         return "focused", "focus on %s" % f.get("target")
-    if name in st.get("paused", {}):
+    if pause_live(st, name, at):
         p = st["paused"][name]
         return "paused", "paused by %s at %s" % (p.get("by", "?"), p.get("at", "?"))
     if f:
@@ -299,7 +317,7 @@ def listing(st, cs, keep, with_ready=True):
 
 def summary(st):
     f = focus_live(st)
-    return {"off": st.get("off"), "focus": f, "paused": sorted(st.get("paused", {}))}
+    return {"off": st.get("off"), "focus": f, "paused": sorted(n for n in st.get("paused", {}) if pause_live(st, n))}
 
 
 # ── changes ──────────────────────────────────────────────────────────────────────────────────
@@ -314,7 +332,7 @@ def audit(by, op, changed, **extra):
     subprocess.run(["logger", "-t", "routine-switch", json.dumps(line)[:900]], capture_output=True)
 
 
-def change(op, by, name=None, target=None, seconds=None):
+def change(op, by, name=None, target=None, seconds=None, tie_focus=False):
     """Apply one switch under the lock. Returns {op, changed: [[name, before, after]], focus?}."""
     cs = confs()
     keep = keep_list()
@@ -333,7 +351,15 @@ def change(op, by, name=None, target=None, seconds=None):
             if name not in cs:
                 raise Refused("unknown_routine", name=name)
             if op == "pause":
-                st["paused"][name] = stamp
+                p = dict(stamp)
+                if tie_focus:
+                    f = focus_live(st)
+                    if not f:
+                        raise Refused("no_focus")
+                    p["focus"] = f.get("at")
+                elif seconds:
+                    p["until"] = iso(now() + datetime.timedelta(seconds=seconds))
+                st["paused"][name] = p
             elif st.get("off"):
                 raise Refused("all_off")
             else:
@@ -351,6 +377,7 @@ def change(op, by, name=None, target=None, seconds=None):
             raise Refused("bad_request")
         if st.get("focus") and not focus_live(st):
             st["focus"] = None
+        st["paused"] = {n: p for n, p in st["paused"].items() if pause_live(st, n)}   # drop ended timed and focus-tied pauses
         save(st)
         after = {n: state_of(n, st, c, keep)[0] for n, c in cs.items()}
     changed = [[n, before[n], after[n]] for n in cs if before[n] != after[n]]
@@ -381,6 +408,7 @@ def expire():
         if not f or focus_live(st):
             return None
         st["focus"] = None
+        st["paused"] = {n: p for n, p in st["paused"].items() if pause_live(st, n)}
         save(st)
     audit("timer", "expire", [], target=f.get("target"), routines=f.get("routines"), until=f.get("until"))
     msg = ("Routines — nothing needed from you.\nFocus on %s ended at its set time: every routine is back to how it was before it."
@@ -477,10 +505,12 @@ def main(argv):
         by = argv[i + 1] if i + 1 < len(argv) else by
         del argv[i:i + 2]
     seconds = DEFAULT_FOR
+    tie_focus = False
     if "--for" in argv:
         i = argv.index("--for")
+        tie_focus = argv[i + 1:i + 2] == ["focus"]
         try:
-            seconds = parse_for(argv[i + 1] if i + 1 < len(argv) else "")
+            seconds = parse_for(argv[i + 1] if i + 1 < len(argv) else "") if not tie_focus else None
         except Refused:
             print("routine-switch: --for takes 90m, 8h or 2d (at most 7d)", file=sys.stderr)
             return 64
@@ -538,7 +568,8 @@ def main(argv):
         elif cmd in ("off", "on", "unfocus") and not args:
             r = change(cmd, by)
         elif cmd in ("pause", "resume") and len(args) == 1:
-            r = change(cmd, by, name=args[0])
+            timed = "--for" in sys.argv[1:] and cmd == "pause"   # without --for a pause is by hand and never expires
+            r = change(cmd, by, name=args[0], seconds=seconds if timed else None, tie_focus=tie_focus and timed)
         elif cmd == "focus" and len(args) == 1:
             r = change(cmd, by, target=args[0], seconds=seconds)
         else:

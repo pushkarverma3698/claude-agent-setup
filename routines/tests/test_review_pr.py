@@ -115,7 +115,28 @@ class ReviewPrTest(unittest.TestCase):
         )
         return script
 
-    def make_fake_gh(self, pr_head: str) -> Path:
+    def make_fake_sandbox(self) -> Path:
+        """Stands in for `sudo -n sandbox-run`: logs its arguments, then runs the command after `--`."""
+        return write_exe(
+            self.bin / "fake-sandbox-run",
+            textwrap.dedent(f"""\
+                #!/usr/bin/env python3
+                import json, os, sys
+                args = sys.argv[1:]
+                with open({str(self.t / "sandbox.jsonl")!r}, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(args) + "\\n")
+                i = args.index("--")
+                os.execv(args[i + 1], args[i + 1:])
+            """),
+        )
+
+    def make_fake_accounts(self, names: list, name: str = "fake-agent-accounts") -> Path:
+        return write_exe(
+            self.bin / name,
+            "#!/bin/sh\n" + "".join(f"echo {n}\n" for n in names),
+        )
+
+    def make_fake_gh(self, pr_head: str, body: str = "") -> Path:
         return write_exe(
             self.bin / "fake-gh",
             textwrap.dedent(f"""\
@@ -125,7 +146,7 @@ class ReviewPrTest(unittest.TestCase):
                 with open({str(self.gh_log)!r}, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(args) + "\\n")
                 if len(args) >= 2 and args[0] == "pr" and args[1] == "view":
-                    print(json.dumps({{"headRefOid": {pr_head!r}}}))
+                    print(json.dumps({{"headRefOid": {pr_head!r}, "body": {body!r}}}))
                     sys.exit(0)
                 print(json.dumps({{"ok": True}}))
                 sys.exit(0)
@@ -136,6 +157,15 @@ class ReviewPrTest(unittest.TestCase):
         env = os.environ.copy()
         env["TASK_DOC_BIN"] = str(TASK_DOC)
         env["MODEL_FOR_BIN"] = str(model_for or MODEL_FOR)
+        env.pop("MODEL_FOR_HARNESS", None)
+        env["SANDBOX_RUN_BIN"] = str(self.make_fake_sandbox())
+        env["AGENT_ACCOUNTS_BIN"] = str(self.make_fake_accounts(["agy-1", "agy-2"]))
+        env["REVIEW_PR_TMP_ROOT"] = str(self.t / "wtroot")
+        conf = self.t / "lane-confs"
+        conf.mkdir(exist_ok=True)
+        (conf / "demo.conf").write_text("CODE_REPO=acme/demo\nRUNNER=build-task\n", encoding="utf-8")
+        env["PR_INTAKE_CONF_DIR"] = str(conf)
+        env["ROUTINE_SWITCH_BIN"] = str(write_exe(self.bin / "rsw-default", "#!/bin/sh\necho build-task\n"))
         if agent_run:
             env["AGENT_RUN_BIN"] = str(agent_run)
         if gh:
@@ -335,6 +365,340 @@ class ReviewPrTest(unittest.TestCase):
         self.assertEqual(p2.returncode, 1)
         out2 = self.parse_json_stdout(p2)
         self.assertEqual(out2["verdict"], "fail")
+
+    def sandbox_calls(self) -> list:
+        return self.read_jsonl(self.t / "sandbox.jsonl")
+
+    def test_agy_reviewer_runs_through_sandbox_run_as_an_agy_user(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "sb")
+        ans = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
+        agent = self.make_fake_agent_run([{"text": ans}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls, runs = self.sandbox_calls(), self.read_jsonl(self.calls_log)
+        self.assertEqual(len(calls), 1, calls)
+        a = calls[0]
+        self.assertEqual(a[a.index("--user") + 1], "agy-1")
+        wt = a[a.index("--dir") + 1]
+        self.assertEqual(wt, runs[0]["opts"]["dir"])
+        self.assertTrue(wt.startswith(str(self.t / "wtroot") + "/"), "the sandbox only accepts dirs under ~/work, so the review folder goes under wt")
+        self.assertEqual(a[a.index("--ro") + 1], runs[0]["opts"]["brief"])
+        self.assertEqual(int(a[a.index("--timeout") + 1]), 1260)
+        self.assertEqual(runs[0]["opts"]["harness"], "agy")
+        self.assertFalse(Path(wt).exists())
+        self.assertEqual(list((self.t / "wtroot").iterdir()), [], "the review folder is removed")
+
+    def test_the_retry_keeps_the_same_sandbox_user_and_reads_retry_md(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "sb-retry")
+        good = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
+        agent = self.make_fake_agent_run([{"text": "not json", "session_id": "s7"}, {"text": good, "session_id": "s7"}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls, runs = self.sandbox_calls(), self.read_jsonl(self.calls_log)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][calls[1].index("--user") + 1], calls[0][calls[0].index("--user") + 1])
+        self.assertEqual(calls[1][calls[1].index("--ro") + 1], runs[1]["opts"]["brief"])
+        self.assertTrue(runs[1]["opts"]["brief"].endswith("retry.md"))
+        self.assertEqual(runs[1]["opts"].get("resume"), "s7")
+
+    def test_no_agy_account_goes_straight_to_the_next_model(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "sb-none")
+        good = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
+        agent = self.make_fake_agent_run([{"text": good}])
+        env = {"AGENT_ACCOUNTS_BIN": str(self.make_fake_accounts([], "no-accounts"))}
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent, extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        runs = self.read_jsonl(self.calls_log)
+        self.assertEqual([r["opts"]["harness"] for r in runs], ["claude"], "no agy reviewer ran: neon and hydrogen are skipped at once")
+        self.assertEqual(self.sandbox_calls(), [])
+
+    def test_claude_reviewer_is_not_sandboxed(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "sb-claude")
+        good = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
+        agent = self.make_fake_agent_run([{"text": good}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent,
+                            extra_env={"MODEL_FOR_HARNESS": "claude"})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.read_jsonl(self.calls_log)[0]["opts"]["harness"], "claude")
+        self.assertEqual(self.sandbox_calls(), [])
+
+    # ---- T-259: status description, family refusal, risky probe, one-command mode ----
+
+    def post_args(self, repo, base_sha, doc_path, built_by, *more):
+        return ["--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", built_by, "--pr", "17", "--repo", "acme/demo", "--post", *more]
+
+    def test_status_description_names_reviewer_and_builder(self):
+        repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "desc")
+        agent = self.make_fake_agent_run([{"text": (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")}])
+        p = self.run_review(*self.post_args(repo, base_sha, doc_path, meta["built_by"]), agent_run=agent, gh=self.make_fake_gh(head_sha))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        status = self.read_jsonl(self.gh_log)[2]
+        desc = next(a for a in status if a.startswith("description="))
+        self.assertEqual(desc, "description=review-pr: pass (gemini-4-neon-high; built by gemini-helium-high)")
+
+    def test_description_is_cut_to_140_characters(self):
+        repo, base_sha, head_sha, doc_path, _meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "desc140")
+        agent = self.make_fake_agent_run([{"text": (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")}])
+        p = self.run_review(*self.post_args(repo, base_sha, doc_path, "gemini-helium-high-" + "x" * 200), agent_run=agent, gh=self.make_fake_gh(head_sha))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        desc = next(a for a in self.read_jsonl(self.gh_log)[2] if a.startswith("description="))
+        self.assertEqual(len(desc[len("description="):]), 140)
+
+    def test_reviewer_of_the_builders_family_is_refused(self):
+        repo, base_sha, _head, doc_path, _meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "family")
+        fake_mf = write_exe(self.bin / "fake-model-for-fam", textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json
+            print(json.dumps({"step": "review", "harness": "agy", "model": "claude-opus-5-5-high", "effort": None, "next": None}))
+        """))
+        agent = self.make_fake_agent_run([{"text": "{}"}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "claude-opus-5-5", model_for=fake_mf, agent_run=agent)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("family", p.stderr)
+        self.assertEqual(self.read_jsonl(self.calls_log), [])
+
+    def risky_answer(self, probe=None):
+        base = json.loads((FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8"))
+        if probe is not None:
+            base["probe"] = probe
+        return json.dumps(base)
+
+    def test_risky_work_carries_a_probe_into_the_comment(self):
+        repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "probe")
+        probe = {"command": "python3 test_calc.py", "output": "ok\nRan 2 tests\nOK"}
+        agent = self.make_fake_agent_run([{"text": self.risky_answer(probe)}])
+        p = self.run_review(*self.post_args(repo, base_sha, doc_path, meta["built_by"], "--risk", "risky"), agent_run=agent, gh=self.make_fake_gh(head_sha))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        body = self.read_jsonl(self.gh_log)[1][self.read_jsonl(self.gh_log)[1].index("--body") + 1]
+        lines = body.splitlines()
+        i = next(n for n, l in enumerate(lines) if l.startswith("Probe: "))
+        self.assertEqual(lines[i], "Probe: python3 test_calc.py")
+        self.assertEqual(lines[i + 1:i + 4], ["    ok", "    Ran 2 tests", "    OK"])
+        self.assertIn("Probe", self.read_jsonl(self.calls_log)[0]["brief"])
+        self.assertEqual(json.loads(p.stdout.splitlines()[-1])["probe"], probe)
+
+    def test_risky_work_without_probe_or_verify_line_is_not_a_pass(self):
+        repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "noprobe")
+        agent = self.make_fake_agent_run([{"text": self.risky_answer()}])
+        p = self.run_review(*self.post_args(repo, base_sha, doc_path, meta["built_by"], "--risk", "risky"), agent_run=agent, gh=self.make_fake_gh(head_sha))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        out = self.parse_json_stdout(p)
+        self.assertEqual(out["verdict"], "fail")
+        self.assertTrue(any("probe" in f["problem"] and "Verify after deploy" in f["problem"] for f in out["findings"]), out["findings"])
+        self.assertIn("state=failure", " ".join(self.read_jsonl(self.gh_log)[-1]))
+
+    def test_risky_work_with_a_verify_after_deploy_line_passes_without_probe(self):
+        repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "verify")
+        agent = self.make_fake_agent_run([{"text": self.risky_answer()}])
+        gh = self.make_fake_gh(head_sha, body="## What changed\nx\n\nVerify after deploy: run review-pr on a fresh PR and read its status\n")
+        p = self.run_review(*self.post_args(repo, base_sha, doc_path, meta["built_by"], "--risk", "risky"), agent_run=agent, gh=gh)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_non_risky_output_and_prompt_are_unchanged(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "plain")
+        agent = self.make_fake_agent_run([{"text": self.risky_answer({"command": "x", "output": "y"})}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("probe", self.parse_json_stdout(p))
+        self.assertNotIn("Probe", self.read_jsonl(self.calls_log)[0]["brief"])
+
+    def test_a_malformed_probe_on_risky_work_is_retried(self):
+        repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "badprobe")
+        agent = self.make_fake_agent_run([{"text": self.risky_answer({"command": "", "output": 3}), "session_id": "s5"},
+                                          {"text": self.risky_answer({"command": "python3 test_calc.py", "output": "OK"}), "session_id": "s5"}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], "--risk", "risky", agent_run=agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("probe", self.read_jsonl(self.calls_log)[1]["brief"])
+
+    # one-command mode: a clone with a PR ref, a conf, a tracker row, a fake gh that serves the PR
+    def one_command_setup(self, name, doc_in_tracker=False, risky_file=False, fork=False, agent_col="", runner="build-task", card_extra=None):
+        w = self.t / name
+        origin = w / "origin.git"
+        work = w / "seed"
+        build_fixture_repo(FIXTURES / "01-clean", w)  # seed repo at w/repo with base + change
+        seed = w / "repo"
+        git(seed, "branch", "-M", "main")
+        base_sha = git(seed, "rev-parse", "HEAD~1")
+        head_sha = git(seed, "rev-parse", "HEAD")
+        subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(origin)], check=True, capture_output=True)
+        git(origin, "update-ref", "refs/pull/17/head", head_sha)
+        git(origin, "update-ref", "refs/heads/main", base_sha)
+        clone = w / "clone"
+        subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
+        confdir = w / "conf"
+        confdir.mkdir()
+        (confdir / "demo.conf").write_text(f'TRACKER_REPO=acme/tracker\nCODE_REPO=acme/demo\nWORK_BASE=main\nREPO_DIR={clone}\nRUNNER={runner}\n', encoding="utf-8")
+        cols = [["Priority", "P1"], ["Acceptance criteria", "- divide(a, b) returns a / b\n- divide(a, 0) raises ValueError"]]
+        if doc_in_tracker:
+            cols.append(["Doc", "docs/T-101.md"])
+        if agent_col:
+            cols.append(["Agent", agent_col])
+        card = {"task": "T-101", "title": "Add divide helper", "status": "In review", "columns": cols + (card_extra or []), "work": []}
+        tracker = write_exe(self.bin / f"fake-tracker-{name}", f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({card!r}))\n")
+        rsw = write_exe(self.bin / f"fake-rsw-{name}", f"#!/bin/sh\necho {runner}\n")
+        doc_text = (FIXTURES / "01-clean" / "doc.md").read_text(encoding="utf-8").replace("BASE_SHA", base_sha)
+        route = {
+            "pr": {"head": {"sha": head_sha, "repo": {"full_name": "someone/fork" if fork else "acme/demo"}}, "base": {"ref": "main"}, "body": ""},
+            "files": [{"filename": "deploy/run.sh" if risky_file else "calc.py"}],
+            "commits": [{"commit": {"message": "x\n\nCo-Authored-By: Gemini Helium High <noreply@example.invalid>"}}],
+            "doc": doc_text,
+        }
+        gh = write_exe(self.bin / f"fake-gh-{name}", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            a = sys.argv[1:]
+            open({str(self.gh_log)!r}, "a").write(json.dumps(a) + "\\n")
+            r = {route!r}
+            if a[0] == "pr" and a[1] == "view":
+                print(json.dumps({{"headRefOid": r["pr"]["head"]["sha"], "body": ""}}))
+            elif a[0] == "api" and "contents/" in a[-1]:
+                print(r["doc"])
+            elif a[0] == "api" and a[-1].endswith("/files?per_page=100"):
+                print(json.dumps(r["files"]))
+            elif a[0] == "api" and a[-1].endswith("/commits?per_page=100"):
+                print(json.dumps(r["commits"]))
+            elif a[0] == "api" and "/pulls/" in a[-1]:
+                print(json.dumps(r["pr"]))
+            else:
+                print(json.dumps({{"ok": True}}))
+        """))
+        # task-doc card --for-review is task-doc's own subcommand; this stand-in prints the doc it would and logs its arguments
+        td = write_exe(self.bin / f"fake-task-doc-{name}", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            a = sys.argv[1:]
+            if a and a[0] == "card":
+                open({str(self.t / "taskdoc.jsonl")!r}, "a").write(json.dumps(a) + "\\n")
+                print("---\\ntask: T-101\\nproject: demo\\nrepo: demo\\nbase: abc1234\\nrisk: normal\\nsize: normal\\nby: x\\n---\\n\\n# T-101: Add divide helper\\n\\n## Problem\\nAdd divide helper\\n\\n## Done when\\n1. divide(a, b) returns a / b\\n2. divide(a, 0) raises ValueError\\n")
+                sys.exit(0)
+            os.execv(sys.executable, [sys.executable, {str(TASK_DOC)!r}, *a])
+        """))
+        env = {"PR_INTAKE_CONF_DIR": str(confdir), "TRACKER_BIN": str(tracker), "ROUTINE_SWITCH_BIN": str(rsw), "TASK_DOC_BIN": str(td)}
+        return clone, head_sha, gh, env
+
+    def one_command(self, name, answer, **kw):
+        clone, head_sha, gh, env = self.one_command_setup(name, **kw)
+        agent = self.make_fake_agent_run([{"text": answer}])
+        p = self.run_review("--pr", "17", "--repo", "acme/demo", "--task", "T-101", "--project", "demo", "--post", agent_run=agent, gh=gh, extra_env=env)
+        return p, clone, head_sha
+
+    def test_one_command_reviews_a_pr_whose_card_has_no_doc(self):
+        p, clone, head_sha = self.one_command("oc1", self.one_command_answer())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)  # the synthesized doc has D1 and D2 only
+        calls = self.read_jsonl(self.calls_log)
+        self.assertTrue(calls, p.stdout + p.stderr)
+        brief = calls[0]["brief"]
+        self.assertIn("divide(a, b) returns a / b", brief)
+        self.assertIn("divide(a, 0) raises ValueError", brief)
+        self.assertIn("D1", brief)
+        self.assertIn("D2", brief)
+        self.assertNotIn("R1:", brief)
+        card_call = self.read_jsonl(self.t / "taskdoc.jsonl")[0]
+        self.assertEqual(card_call[:4], ["card", "T-101", "--project", "demo"])
+        for flag in ("--repo", "--base", "--risk", "--for-review"):
+            self.assertIn(flag, card_call)
+        # built-by came from the commit trailer, and the clone has no leftover review worktree
+        self.assertEqual(git(clone, "worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def one_command_answer(self):
+        return json.dumps({"lines": [{"id": "D1", "status": "met", "evidence": "calc.py:5"}, {"id": "D2", "status": "met", "evidence": "calc.py:6"}], "findings": []})
+
+    def test_one_command_posts_the_review_and_status(self):
+        p, clone, head_sha = self.one_command("oc2", self.one_command_answer())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        gh_calls = self.read_jsonl(self.gh_log)
+        post = [c for c in gh_calls if c[:1] == ["api"] and any(x.startswith("context=routine/review") for x in c)]
+        self.assertEqual(len(post), 1)
+        desc = next(x for x in post[0] if x.startswith("description="))
+        self.assertTrue(desc.startswith("description=review-pr: pass (") and "built by gemini/helium-high" in desc, desc)
+        comment = next(c for c in gh_calls if c[:2] == ["pr", "comment"])
+        self.assertTrue(comment[comment.index("--body") + 1].startswith(f"Review: APPROVE {head_sha}"))
+
+    def test_one_command_uses_the_rows_doc_and_agent_when_it_has_them(self):
+        p, clone, head_sha = self.one_command("oc3", (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8"), doc_in_tracker=True, agent_col="gemini-helium-high")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        brief = self.read_jsonl(self.calls_log)[0]["brief"]
+        self.assertIn("Add divide helper with zero check", brief, "the row's own Doc is used")
+        self.assertIn("built by gemini-helium-high", " ".join(next(c for c in self.read_jsonl(self.gh_log) if any(x.startswith("description=") for x in c))))
+
+    def test_one_command_marks_risky_paths_risky(self):
+        p, clone, head_sha = self.one_command("oc4", self.one_command_answer(), risky_file=True)
+        self.assertEqual(p.returncode, 1, "risky work with no probe is not a pass: " + p.stdout + p.stderr)
+        self.assertIn("Probe", self.read_jsonl(self.calls_log)[0]["brief"])
+
+    def test_one_command_refuses_a_fork(self):
+        p, clone, head_sha = self.one_command("oc5", self.one_command_answer(), fork=True)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertEqual(self.read_jsonl(self.calls_log), [])
+
+    def test_one_command_on_a_client_lane_never_picks_gemini(self):
+        p, clone, head_sha = self.one_command("oc6", self.one_command_answer(), runner="claude")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"claude"})
+
+    def test_one_command_with_an_unreadable_runner_is_a_client_lane(self):
+        clone, head_sha, gh, env = self.one_command_setup("oc7")
+        env["ROUTINE_SWITCH_BIN"] = str(write_exe(self.bin / "rsw-broken", "#!/bin/sh\nexit 1\n"))
+        agent = self.make_fake_agent_run([{"text": self.one_command_answer()}])
+        p = self.run_review("--pr", "17", "--repo", "acme/demo", "--task", "T-101", "--project", "demo", "--post", agent_run=agent, gh=gh, extra_env=env)
+        self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"claude"}, p.stdout + p.stderr)
+
+    def test_client_lane_never_reaches_agy_or_the_sandbox(self):
+        # the lane's runner is not build-task; the caller's env even pins nothing; routing's chain starts with agy models
+        for how in ("project", "repo-only"):
+            with self.subTest(how=how):
+                self.calls_log.unlink(missing_ok=True)
+                (self.t / "sandbox.jsonl").unlink(missing_ok=True)
+                repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / f"cl-{how}")
+                conf = self.t / f"cl-conf-{how}"
+                conf.mkdir()
+                (conf / "demo.conf").write_text("CODE_REPO=acme/demo\nRUNNER=claude\n", encoding="utf-8")
+                rsw = write_exe(self.bin / f"rsw-cl-{how}", "#!/bin/sh\nexit 1\n")
+                agent = self.make_fake_agent_run([{"text": (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")}])
+                extra = ["--project", "demo"] if how == "project" else []
+                p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                                    "--pr", "17", "--repo", "acme/demo", *extra, agent_run=agent, gh=self.make_fake_gh(head_sha),
+                                    extra_env={"PR_INTAKE_CONF_DIR": str(conf), "ROUTINE_SWITCH_BIN": str(rsw), "MODEL_FOR_HARNESS": "agy"})
+                self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"claude"}, p.stdout + p.stderr)
+                self.assertEqual(self.sandbox_calls(), [])
+
+    def test_a_repo_with_no_lane_conf_or_a_different_code_repo_is_a_client_lane(self):
+        for name, content in (("none", None), ("other", "CODE_REPO=acme/other\nRUNNER=build-task\n")):
+            with self.subTest(conf=name):
+                self.calls_log.unlink(missing_ok=True)
+                repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / f"nc-{name}")
+                conf = self.t / f"nc-conf-{name}"
+                conf.mkdir()
+                if content:
+                    (conf / "demo.conf").write_text(content, encoding="utf-8")
+                agent = self.make_fake_agent_run([{"text": (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")}])
+                p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                                    "--pr", "17", "--repo", "acme/demo", "--project", "demo", agent_run=agent, gh=self.make_fake_gh(head_sha),
+                                    extra_env={"PR_INTAKE_CONF_DIR": str(conf)})
+                self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"claude"}, p.stdout + p.stderr)
+
+    def test_a_build_task_lane_may_use_agy(self):
+        repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "bt")
+        agent = self.make_fake_agent_run([{"text": (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")}])
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                            "--pr", "17", "--repo", "acme/demo", "--project", "demo", agent_run=agent, gh=self.make_fake_gh(head_sha))
+        self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"agy"}, p.stdout + p.stderr)
+
+    def test_a_large_diff_shows_code_first_and_names_the_rest(self):
+        import importlib.machinery, importlib.util
+        ld = importlib.machinery.SourceFileLoader("review_pr_mod", str(Path(__file__).resolve().parent.parent / "bin" / "review-pr"))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m)
+        part = lambda n, size: f"diff --git a/{n} b/{n}\n+" + "x" * size + "\n"
+        diff = part("tests/testdata/a.golden", 300) + part("tests/test_a.py", 300) + part("src/a.py", 300)
+        self.assertEqual(m.fit_diff(diff, 5000, "b h"), (diff, ""))
+        shown, rest = m.fit_diff(diff, 700, "b h")
+        self.assertTrue(shown.startswith("diff --git a/src/a.py")); self.assertIn("tests/test_a.py", shown)
+        self.assertIn("git diff b h -- <file>", rest); self.assertIn("- tests/testdata/a.golden", rest); self.assertNotIn("src/a.py", rest)
+
+    def test_one_command_needs_its_flags(self):
+        p = self.run_review("--pr", "17", "--repo", "acme/demo", "--post")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--task", p.stderr)
 
     def test_post_approve_and_changes_and_stale_sha(self):
         repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "post")

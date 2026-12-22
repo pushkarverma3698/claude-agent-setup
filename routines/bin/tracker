@@ -103,7 +103,7 @@ def conf_dirs():
         overlay = bash_vars(envfile, ["AGENT_OVERLAY_DIR"]).get("AGENT_OVERLAY_DIR", "")
     if overlay:
         dirs.append(os.path.join(os.path.expanduser(overlay), "claude-routines"))
-    return [d for d in dirs if d and os.path.isdir(d)]
+    return [d for d in dirs if d and os.path.isdir(d) and os.access(d, os.R_OK | os.X_OK)]  # a sandbox user may not read /etc
 
 
 def repo_of_url(url):
