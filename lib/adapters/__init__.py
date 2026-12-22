@@ -30,7 +30,8 @@ SAFE_ENV_KEYS = (
 
 HARNESS_ENV_KEYS = {
     "claude": ("CLAUDE_CONFIG_DIR",),
-    "agy": ("AGY_CONFIG_DIR", "ANTIGRAVITY_CONFIG_DIR"),
+    # GIT_CONFIG_*: sandbox-run's safe.directory; without it git refuses the builder's worktree ("dubious ownership")
+    "agy": ("AGY_CONFIG_DIR", "ANTIGRAVITY_CONFIG_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"),
 }
 
 SECRET_KEY_RE = re.compile(

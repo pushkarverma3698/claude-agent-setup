@@ -164,6 +164,7 @@ class BuildDispatchTests(unittest.TestCase):
             '  cat "$FAKE/next/$proj.json" 2>/dev/null || echo \'{"next":{"kind":"NONE"}}\'\n'
             '  exit 0\n'
             'fi\n'
+            '[ "$1" = show ] && cat "$FAKE/show.json" 2>/dev/null\n'
             'exit 0\n'
         )
         # fake merge-path-check
@@ -730,6 +731,17 @@ class BuildDispatchTests(unittest.TestCase):
         self.run_build(now="2026-12-20T10:40:00Z")
         self.assertEqual(len(self.builds()), 3)
         self.assertEqual(len([m for k, m in self.notifications() if k == "log" and "T-42" in m]), 1)
+
+    def test_dead_build_of_a_closed_card_is_dropped_and_the_lane_goes_on(self):
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        (self.t / "build.rc").write_text("1")
+        self.run_build(now="2026-12-20T10:00:00Z")
+        (self.t / "show.json").write_text('{"task": "T-42", "status": "Waiting"}')
+        nxt = self.t / "next" / "alpha.json"
+        nxt.write_text(nxt.read_text().replace("T-42", "T-43"))
+        out = self.run_build(now="2026-12-20T10:10:00Z")
+        self.assertIn("T-42 is Waiting", out)
+        self.assertEqual([b.split()[0] for b in self.builds()], ["T-42", "T-43"])
 
     def test_live_build_blocks_second_on_same_repo_and_two_per_machine_cap(self):
         self.add_lane("alpha", repo="repo1", code_repo="org/repo1", runner="build-task", task="T-1", prio="P0")
