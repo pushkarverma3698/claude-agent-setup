@@ -181,7 +181,7 @@ SANDBOX_USER = None  # --user agy-N: the agent and every gate go through sandbox
 INSTALL_RE = r"\b(?:pnpm|npm|yarn|bun|uv|pip3?)\s+(?:-[^\s&|;]+(?:\s+(?!(?:install|ci|sync|i|add)\b)[^\s&|;-][^\s&|;]*)?\s+)*(?:install|ci|sync|i|add)\b(?!:)"
 def gate_parts(cmd: str) -> list[tuple[str, bool]]:
     """(command, offline) parts of a sandboxed gate: its leading install gets the internet, the tests get --offline, where localhost works (T-270)."""
-    m = re.match(rf"\s*({INSTALL_RE}[^&|;]*?)\s*&&\s*(.+)$", cmd, re.S)
+    m = re.match(rf"\s*((?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*{INSTALL_RE}[^&|;]*?)\s*&&\s*(.+)$", cmd, re.S)
     parts = [(m[1], False), (m[2], True)] if m else [(cmd, True)]
     # an install anywhere else cannot be cut out safely: that gate keeps the internet, as before
     return parts if SANDBOX_USER and not re.search(INSTALL_RE, parts[-1][0]) else [(cmd, False)]

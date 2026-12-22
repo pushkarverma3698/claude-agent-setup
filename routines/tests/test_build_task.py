@@ -374,6 +374,7 @@ class BuildTaskTest(unittest.TestCase):
         for gate, want in (("pnpm install --frozen-lockfile && python3 test_app.py", [False, True]),
                            ("python3 test_app.py", [True]),
                            ("pnpm --dir . i && python3 test_app.py", [False, True]),
+                           ("CI=1 pnpm install --frozen-lockfile && python3 test_app.py", [False, True]),  # an env prefix is still the leading install
                            ("true && pnpm install && python3 test_app.py", [False])):
             with self.subTest(gate=gate):
                 (self.bin / "sandbox.jsonl").unlink(missing_ok=True)
