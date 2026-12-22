@@ -596,15 +596,13 @@ def main() -> None:
                 # two tries for the first model (three when no other model follows), one for each after it; what failed goes along
                 feedback = state["feedback"] = fail_msg
                 state["tries"] = int(state.get("tries") or 0) + 1
-                last = cur.get("next") in (None, "doc")
+                rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
+                last = rc_n != 0 or nxt.get("step") == "doc"
                 if mn == state["lead"] and state["tries"] < (3 if last else 2):
                     continue
                 if last:
-                    said = f"; the reviewer said: {' '.join(why.split())[:600].replace(': ', ' - ')}" if why else ""  # no colon: the card parser reads `Files:` as a label
+                    said = f"; the reviewer said - {' '.join(why.replace(':', ' ').split())[:600]}" if why else ""  # no colons: the card parser reads `Files:` as a label
                     back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}{said}", gate_log, state, state_path)
-                rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
-                if rc_n != 0 or nxt.get("step") == "doc":
-                    back_to_planner(args.shadow, task, project, f"no model after {mn}", gate_log, state, state_path)
                 cur, state["session_id"], state["tries"] = nxt, None, 0
         if args.shadow:
             idx_env, _, _ = temp_snapshot(wt)
