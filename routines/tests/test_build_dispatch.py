@@ -596,9 +596,31 @@ class BuildDispatchTests(unittest.TestCase):
         (self.t / "gate").write_text("0")
         self.run_build(now="2026-12-20T10:10:00Z")
         self.assertEqual(self.builds(), ["T-42 --project alpha --user g1"])
+        (self.t / "builds.log").unlink()
         (self.t / "gate").write_text("3")   # a gate that fails is no reason to hold a lane
-        (self.t / "bin" / "lane-gate").unlink()   # missing gate: start as before
         self.run_build(now="2026-12-20T10:20:00Z")
+        self.assertEqual(self.builds(), ["T-42 --project alpha --user g1"])
+        self.assertEqual((self.t / "gate.log").read_text().split(), ["alpha", "alpha", "alpha"])
+        (self.t / "builds.log").unlink()
+        (self.t / "bin" / "lane-gate").unlink()   # missing gate: start as before
+        self.run_build(now="2026-12-20T10:30:00Z")
+        self.assertEqual(self.builds(), ["T-42 --project alpha --user g1"])
+
+    def test_lane_gate_receives_dispatch_harness(self):
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        (self.t / "bin" / "lane-gate").write_text(
+            "#!/bin/bash\n"
+            'echo "${LANE_GATE_HARNESS:-unset} $*" >> "$FAKE/gate_harness.log"\n'
+            "exit 0\n"
+        )
+        (self.t / "bin" / "lane-gate").chmod(0o755)
+        self.run_build(now="2026-12-20T10:00:00Z")
+        self.assertEqual((self.t / "gate_harness.log").read_text().splitlines(), ["agy alpha"])
+        # Fall back to Claude when no agy accounts are listed.
+        (self.t / "conf" / "routines.env").write_text('CLAUDE_PROFILES="main alt"\nCLAUDE_BUILDERS="main alt"\n')
+        (self.t / "gate_harness.log").unlink()
+        self.run_build(now="2026-12-20T10:10:00Z")
+        self.assertEqual((self.t / "gate_harness.log").read_text().splitlines(), ["claude alpha"])
 
     def test_no_agy_accounts_listed_is_said_once_a_day(self):
         (self.t / "conf" / "routines.env").write_text('CLAUDE_PROFILES="main alt"\nCLAUDE_BUILDERS="main alt"\n')

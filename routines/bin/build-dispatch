@@ -823,11 +823,15 @@ def pick_claude(renv, rows, busy_accounts, now):
     return (free[0] if free else None), "; ".join(f"{a}: {cd[2]}" for a, cd in out.items())
 
 
-def lane_gate_skips(lane, dry):
+def lane_gate_skips(lane, dry, harness="agy"):
     """lane-gate's reason (exit 10) when the lane's last run ended on an outside blocker that is still there, else "".
     Any other answer, or no lane-gate installed, starts the lane."""
     try:
-        p = subprocess.run(cmd_argv(LANE_GATE, *(["--dry-run"] if dry else []), lane), capture_output=True, text=True, timeout=120)
+        p = subprocess.run(
+            cmd_argv(LANE_GATE, *(["--dry-run"] if dry else []), lane),
+            env=dict(os.environ, LANE_GATE_HARNESS=harness),
+            capture_output=True, text=True, timeout=120,
+        )
     except (OSError, subprocess.TimeoutExpired):   # allow-failopen: the gate only saves tokens
         return ""
     return (p.stdout.strip().split("\n")[-1] or "skip") if p.returncode == 10 else ""
@@ -1125,7 +1129,7 @@ def main(argv):
                 waiting_for_account.append(f"{name} {task}")
                 continue
 
-            gated = lane_gate_skips(name, dry)   # just before a model starts
+            gated = lane_gate_skips(name, dry, harness)   # just before a model starts
             if gated:
                 print(f"{name}: {task} {prio} waits, lane-gate skips it ({gated})")
                 continue

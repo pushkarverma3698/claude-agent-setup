@@ -9,8 +9,9 @@ The test, by what the run's `why` says (all that apply; the blocker still holds 
   billing / spending limit / payment : the newest GitHub Actions run on the lane's CODE_REPO died at once (no steps) with a
                                        billing annotation
   a path in `why` (/..., ~/...) or the conf's GATE_FILES (space list) : every file is present and not empty
-  login / sign-in / oauth / disabled : the lane's PROFILE accounts (default main,alt,alt2): the newest account-check row
-                                       of each says failed:auth or failed:billing (any account that passes clears it)
+  login / sign-in / oauth / disabled : for Claude runs, the lane's PROFILE accounts (default main,alt,alt2): the newest
+                                       account-check row of each says failed:auth or failed:billing (any account that
+                                       passes clears it); non-Claude / agy runs fail open (account-check is Claude-only)
   staging in `why` and the conf's STAGING_HOURS ("Mon-Fri 09:00-18:00 Asia/Kolkata") : now is outside those hours
   no cheap test applies : skip only while nothing changed since the run ended (tracker rows, the lane's conf)
 Always runs (fails open, because a skip only saves tokens): no ended blocked run, a blocker that cleared or that no test can
@@ -19,7 +20,7 @@ changed), and at least once every 24 h since the last run or the last let-throug
 A skip writes one ledger row per lane, blocker and UTC day (result skipped:gate, no tokens; the last-run lookups ignore
 it) and sends no Telegram message.
 Env (tests): LANE_GATE_CONF_DIR, LANE_GATE_STATE, LANE_GATE_TRACKER, LANE_GATE_GH, LANE_GATE_RUNS, LANE_GATE_HOME,
-LANE_GATE_NOW (ISO UTC), RUNS_FILE.
+LANE_GATE_NOW (ISO UTC), LANE_GATE_HARNESS, RUNS_FILE.
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
 import datetime
@@ -39,12 +40,14 @@ GH = os.environ.get("LANE_GATE_GH") or "gh"
 RUNS = os.environ.get("LANE_GATE_RUNS") or "runs"
 HOME = Path(os.environ.get("LANE_GATE_HOME") or Path.home())
 LET_THROUGH = 24 * 3600
-# Rows that are not a lane's own run: other gates' rows and this gate's own.
-IGNORE = {"blocked:merge-path", "blocked:github", "blocked:no-doc", "skipped:gate"}
-NOT_OUTSIDE = {"limit", "merge-path", "github", "no-doc"}
+# Rows that are not a lane's own run: other gates'/dispatchers' 0-token rows and this gate's own.
+DISPATCHER_BLOCKED = {"merge-path", "github", "no-doc", "disk", "quota", "no-account", "account-expired", "auth", "build-died"}
+IGNORE = {"skipped:gate"} | {f"blocked:{k}" for k in DISPATCHER_BLOCKED}
+NOT_OUTSIDE = {"limit"} | DISPATCHER_BLOCKED
 BILLING = re.compile(r"billing|spending limit|payment|payments have failed|actions minutes", re.I)
 LOGIN = re.compile(r"/login|sign.?in|oauth|login (?:has )?(?:reached|expired|ended)|organization has disabled|signed out", re.I)
-PATH = re.compile(r"(?<![\w.])(~/[\w./-]+|/[\w.-]+(?:/[\w.-]+)+)")
+URL = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s\"'<>)\],;]+", re.I)
+PATH = re.compile(r"(?<![\w.:/])(~/[\w./-]+|/[\w.-]+(?:/[\w.-]+)+)")
 HOURS = re.compile(r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:-(Mon|Tue|Wed|Thu|Fri|Sat|Sun))?\s+(\d{2}):(\d{2})-(\d{2}):(\d{2})\s+(\S+)$", re.I)
 DAYS = {d: i for i, d in enumerate(("mon", "tue", "wed", "thu", "fri", "sat", "sun"))}
 STILL, CLEAR, UNKNOWN = "still", "clear", "unknown"
@@ -154,22 +157,42 @@ def check_files(paths):
 
 
 def check_accounts(profiles, rows):
+    profiles = list(dict.fromkeys(profiles))
     seen = []
     for a in profiles:
-        newest = None
+        newest = newest_t = None
         for r in rows:
             if r.get("routine") == "account-check" and r.get("account") == a and r.get("end") and r.get("result"):
-                if newest is None or str(r["end"]) >= str(newest["end"]):
-                    newest = r
+                t = parse(r["end"])
+                if t is not None and (newest_t is None or t >= newest_t):
+                    newest, newest_t = r, t
         if newest is not None:
             seen.append((a, newest["result"]))
     if not seen:
         return UNKNOWN, "no account-check rows"
     if any(res == "done" for _, res in seen):
         return CLEAR, "an account signs in again"
-    if all(res in ("failed:auth", "failed:billing") for _, res in seen):
+    if len(seen) == len(profiles) and all(res in ("failed:auth", "failed:billing") for _, res in seen):
         return STILL, "account-check: " + ", ".join(f"{a} {res}" for a, res in seen)
     return UNKNOWN, "account-check has no clear answer"
+
+
+def check_login(cf, last, rows):
+    last_harness = str(last.get("harness") or "").strip()
+    env_harness = (os.environ.get("LANE_GATE_HARNESS") or "").strip()
+    if (last_harness and last_harness != "claude") or (env_harness and env_harness != "claude"):
+        return UNKNOWN, f"non-claude harness ({env_harness or last_harness})"
+    if cf.get("RUNNER") == "build-task" and last_harness != "claude" and env_harness != "claude":
+        return UNKNOWN, "build-task lane does not use Claude profiles"
+    raw_profile = cf.get("PROFILE")
+    if raw_profile:
+        profiles = [p for p in raw_profile.replace(" ", ",").split(",") if p]
+    else:
+        profiles = ["main", "alt", "alt2"]
+        last_acct = str(last.get("account") or "").strip()
+        if last_acct and last_acct not in profiles:
+            profiles = [last_acct]
+    return check_accounts(profiles, rows)
 
 
 def check_hours(spec, at):
@@ -197,9 +220,12 @@ def tracker_input(lane, since, prev_ready):
     ready = sorted(str(r.get("task")) for k in ("new", "leftover") for r in d.get(k) or [] if isinstance(r, dict))
     for k in ("new", "leftover", "blocked", "held", "notready", "waiting"):
         for r in d.get(k) or []:
-            t = parse(r.get("updated")) if isinstance(r, dict) and r.get("updated") else None
-            if t is not None and t > since:
-                return True, ready
+            if not isinstance(r, dict):
+                continue
+            for field in ("updated", "answered"):
+                t = parse(r.get(field)) if r.get(field) else None
+                if t is not None and t > since:
+                    return True, ready
     return (prev_ready is not None and ready != prev_ready), ready
 
 
@@ -226,11 +252,14 @@ def skip(lane, why, sig, st, dry, at):
     key = f"{at.strftime('%Y-%m-%d')}|{sig}"
     if not dry and st.get("logged") != key:
         try:
-            subprocess.run([RUNS, "add", "--routine", lane, "--project", lane, "--result", "skipped:gate", "--why", f"lane-gate: {why}"[:200]],
-                           capture_output=True, timeout=60)
+            p = subprocess.run([RUNS, "add", "--routine", lane, "--project", lane, "--result", "skipped:gate", "--why", f"lane-gate: {why}"[:200]],
+                               capture_output=True, timeout=60)
+            if p.returncode == 0:
+                st["logged"] = key
+            else:
+                print(f"lane-gate: ledger not written (exit {p.returncode})", file=sys.stderr)
         except (OSError, subprocess.TimeoutExpired):
             print("lane-gate: ledger not written", file=sys.stderr)
-        st["logged"] = key
     return 10
 
 
@@ -244,16 +273,23 @@ def decide(lane, dry):
     if not res.startswith("blocked:") or res.split(":", 1)[1] in NOT_OUTSIDE:
         return 0
     st = load_state(lane)
+    run_key = f"{last.get('run') or ''}|{iso(ended)}"
+    same_run = st.get("run") == run_key
+    prev_ready = st.get("ready") if same_run else None
+    if not same_run:
+        st.pop("last_pass", None)
     text = " ".join(str(last.get("why") or "").split())
     cf = conf(lane)
     try:
-        new_input, ready = tracker_input(lane, ended, st.get("ready"))
+        new_input, ready = tracker_input(lane, ended, prev_ready)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:   # allow-failopen: an unreadable tracker = run
         print(f"lane-gate: {lane}: tracker unreadable ({e}); running", file=sys.stderr)
         return 0
+    st["run"] = run_key
     st["ready"] = ready
     if new_input:
-        save_state(lane, st)
+        if not dry:
+            save_state(lane, st)
         return 0
     ref = max([ended] + ([parse(st["last_pass"])] if parse(st.get("last_pass")) else []))
     if (at - ref).total_seconds() >= LET_THROUGH:
@@ -265,12 +301,11 @@ def decide(lane, dry):
     try:
         if BILLING.search(text):
             answers.append(check_billing(cf.get("CODE_REPO")))
-        paths = PATH.findall(text) + (cf.get("GATE_FILES") or "").split()
+        paths = [p for p in (m.rstrip(".") for m in PATH.findall(URL.sub(" ", text))) if p not in ("", "/", "~/")] + (cf.get("GATE_FILES") or "").split()
         if paths:
             answers.append(check_files(paths))
         if LOGIN.search(text) or res == "blocked:login":
-            profiles = [p for p in (cf.get("PROFILE") or "main,alt,alt2").replace(" ", ",").split(",") if p]
-            answers.append(check_accounts(profiles, rows))
+            answers.append(check_login(cf, last, rows))
         if "staging" in text.lower() and cf.get("STAGING_HOURS"):
             answers.append(check_hours(cf["STAGING_HOURS"], at))
     except Exception as e:   # allow-failopen: a check that cannot answer must not hold the lane back
