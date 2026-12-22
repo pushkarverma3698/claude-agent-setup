@@ -55,13 +55,15 @@ exec 3>&1   # step silences its command; the removals still reach the journal
 step "finished build worktrees" finished_worktrees
 # idle_scratch: ctime, because an unpacked package keeps its old mtime. In use: a process works in it or was started from it.
 idle_scratch() {
-  local d t u=${SCRATCH_USER:-claude-agent} s=${SCRATCH_DIR:-/tmp}
+  local d t used p=${DISK_GUARD_PROC:-/proc} u=${SCRATCH_USER:-claude-agent} s=${SCRATCH_DIR:-/tmp}
   while IFS= read -r d; do
     [ -z "$(find "$d" -newerct "-${WT_IDLE_MIN:-180} minutes" -print -quit)" ] || continue
-    ! { readlink "${DISK_GUARD_PROC:-/proc}"/[0-9]*/cwd; cat "${DISK_GUARD_PROC:-/proc}"/[0-9]*/cmdline | tr '\0' '\n'; } 2>/dev/null | grep -F -- "$d" >/dev/null || continue
+# captured first, as above: a process that just ended must not read as "not in use"
+    used=$({ readlink "$p"/[0-9]*/cwd; cat "$p"/[0-9]*/cmdline | tr '\0' '\n'; } 2>/dev/null || true)
+    [[ "$used" != *"$d"* ]] || continue
     t=("$d"); [ ! -f "$d/pyvenv.cfg" ] || t=("$d"/{bin,include,lib,lib64,share,pyvenv.cfg})
     sudo -H -u claude-agent rm -rf -- "${t[@]}" </dev/null
-  done < <(find "$s" -xdev -mindepth 1 -maxdepth 1 -type d -name 'pytest-of-*' -user "$u"; find "$s" -xdev -maxdepth 3 -type f -name pyvenv.cfg -user "$u" -printf '%h\n')
+  done < <(find "$s" -xdev -mindepth 1 -maxdepth 1 -type d -name 'pytest-of-*' -user "$u"; find "$s" -xdev -mindepth 2 -maxdepth 3 -type f -name pyvenv.cfg -user "$u" -printf '%h\n')
 }
 step "idle test folders in /tmp" idle_scratch
 if command -v docker >/dev/null 2>&1 && [ "$(free_mb)" -lt $(( ${DISK_CRITICAL_GB:-6} * 1024 )) ]; then

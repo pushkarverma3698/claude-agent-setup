@@ -199,10 +199,11 @@ for w in old1 old2 busy; do touch "$W/$w/f"; touch -d '-5 hours' "$W/$w/f"; touc
 # idle venvs and pytest folders in /tmp go; one just made, one in use and any other file stay. Images 6h old go only below the critical mark
 S="$D/tmp"; mkdir -p "$S/pytest-of-x/a" "$S/x-1/lib" "$S/x-2/venv/bin" "$S/x-3/v/lib" "$S/x-4"; touch "$S/x-1/pyvenv.cfg" "$S/x-1/notes.md" "$S/x-2/venv/pyvenv.cfg" "$S/x-3/v/pyvenv.cfg" "$S/x-4/notes.md"
 printf '%s\0-m\0http.server\0' "$S/x-2/venv/bin/python" >"$D/proc/7/cmdline"; ln -s "$S/x-3/v/lib" "$D/proc/8/cwd"
+mkdir -p "$D/proc/9" "$S/lib"; ln -s /nonexistent "$D/proc/9/cmdline"; touch "$S/pyvenv.cfg"   # 9 ended during the scan; a stray pyvenv.cfg does not make /tmp a venv
 dgrun 1000 DG_HELD=1 >/dev/null; ! grep -q '^rm' "$D/calls" && [ -d "$S/pytest-of-x" ] && ok "disk-guard: keeps test folders changed within the idle time" || bad "disk-guard removed a fresh folder: $(cat "$D/calls")"
 dgrun 1000 DG_HELD=1 DRY_RUN=1 WT_IDLE_MIN=0 >/dev/null; [ -d "$S/pytest-of-x" ] && grep -q 'would run: idle test folders' "$D/out" && ok "disk-guard: dry run keeps test folders" || bad "dry run: $(cat "$D/out")"
 sleep 1; dgrun 1000 DG_HELD=1 WT_IDLE_MIN=0 >/dev/null
-[ ! -e "$S/pytest-of-x" ] && [ ! -e "$S/x-1/lib" ] && [ -f "$S/x-1/notes.md" ] && [ -f "$S/x-4/notes.md" ] && ok "disk-guard: removes an idle venv and pytest folder, keeps files beside them" || bad "disk-guard scratch: $(cat "$D/calls" "$D/out"; find "$S")"
+[ ! -e "$S/pytest-of-x" ] && [ ! -e "$S/x-1/lib" ] && [ -f "$S/x-1/notes.md" ] && [ -f "$S/x-4/notes.md" ] && [ -d "$S/lib" ] && ok "disk-guard: removes an idle venv and pytest folder, keeps files beside them" || bad "disk-guard scratch: $(cat "$D/calls" "$D/out"; find "$S")"
 [ -f "$S/x-2/venv/pyvenv.cfg" ] && [ -f "$S/x-3/v/pyvenv.cfg" ] && ok "disk-guard: keeps a venv a process runs from or works in" || bad "disk-guard removed a venv in use: $(cat "$D/calls")"
 rm "$D/proc/8/cwd"
 grep -q 'image prune -af --filter until=6h' "$D/calls" && ok "disk-guard: below the critical mark, unused images over 6h go" || bad "disk-guard critical: $(cat "$D/calls")"
