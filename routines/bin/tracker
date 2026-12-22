@@ -1637,11 +1637,22 @@ def apply_sync(t, prs):
             tid = t.get(rec, t.cfg["ID_COL"])
             key = (raw_at or epoch, n)
             if tid not in best_part or key > best_part[tid][0]:
-                best_part[tid] = (key, n, left)
-    for task, (_, n, left) in best_part.items():
+                check = verify_check_of(pr.get("body"))
+                best_part[tid] = (key, n, left, at if check and check == clean_check(left) else None)
+    for task, (_, n, left, live_at) in best_part.items():
         rec = t.find(task)
         st = t.status(rec) if rec is not None else ""
-        if st == "Not started":
+        if live_at and st in ACTIVE:   # T-274: only the live check is left; the row kept a one-builder lane's slot with nothing to build
+            step = f"{VERIFY_NEXT}from {stamp(live_at)[:10]}: {left}"
+            if st == "Waiting" and t.get(rec, "PR") == f"#{n}" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
+                continue
+            changes.append(f"{task} {st} -> Waiting (#{n} Part of, only its live check is left)")
+            for c in ASK_COLS:
+                if t.index(c) >= 0:
+                    t.set(rec, c, "")
+            t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=f"#{n}",
+                      Updated=stamp(live_at), **{"Next step": step})
+        elif st == "Not started":
             changes.append(f"{task} Not started -> Building (#{n} Part of)")
             t.setmany(rec, Status="Building", Holder="", PR=f"#{n}")
             if left:
