@@ -83,4 +83,5 @@ jobs:
       - run: python3 routines/tests/test_lane_gate.py
       - run: python3 routines/tests/test_tracker_audit.py
       - run: python3 routines/tests/test_tracker_requeue.py
+      - run: python3 routines/tests/test_tracker_dirty_resume.py
       - run: python3 -m unittest routines/tests/test_pr_intake.py
