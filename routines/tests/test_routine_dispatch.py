@@ -242,6 +242,8 @@ class Dispatch(unittest.TestCase):
 
     def test_all_out_one_notice_with_earliest_reset(self):
         self.routine("a", "P0")
+        want = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=200)
+                + datetime.timedelta(hours=5)).strftime("%H:%M")
         self.ledger(*({"run": a, "start": iso(m + 5), "end": iso(m), "account": a, "result": "failed:limit"}
                       for a, m in (("main", 60), ("alt", 200), ("alt2", 10))))
         for _ in range(2):
@@ -249,8 +251,6 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(starts, [])
         sent = (self.t / "sent").read_text()
         self.assertEqual(sent.count("All 3 Claude accounts are out of usage"), 1, sent)   # once per day
-        want = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=200)
-                + datetime.timedelta(hours=5)).strftime("%H:%M")
         self.assertIn(f"~{want} UTC", sent)   # alt, the oldest limit hit, resets first
 
     def test_newer_ok_after_limit_frees_the_account(self):
