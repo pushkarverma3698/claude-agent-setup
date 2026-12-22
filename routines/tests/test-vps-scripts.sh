@@ -176,13 +176,13 @@ echo $(( $(cat "$DG/free") + add )) >"$DG/free"
 X
 cat >"$D/bin/sudo" <<'X'
 #!/bin/bash
-case "$*" in *worktree-holds*) [ -z "${DG_HELD:-}" ]; exit ;; *rev-parse*) echo "$DG/work/r/.git"; exit ;; *"status --porcelain --ignored"*) printf '!! node_modules/\n!! apps/web/.next/\n!! next-env.d.ts\n!! src/generated/\n'; [ -z "${DG_ENV:-}" ] || echo '!! .env'; exit ;; *"worktree remove "*) l=${!#}; echo "remove ${l##*/}" >>"$DG/calls"; echo $(( $(cat "$DG/free") + 6000 )) >"$DG/free"; exit ;; esac
+case "$*" in *worktree-holds*) [ -z "${DG_HELD:-}" ]; exit ;; *rev-parse*) echo "$DG/work/r/.git"; exit ;; *"status --porcelain --ignored"*) printf '!! node_modules/\n!! apps/web/.next/\n!! next-env.d.ts\n!! src/generated/\n'; [ -z "${DG_ENV:-}" ] || echo '!! .env'; exit ;; *" rm -rf -- "*) echo "rm ${*##*rm -rf -- }" >>"$DG/calls"; "${@:4}"; exit ;; *"worktree remove "*) l=${!#}; echo "remove ${l##*/}" >>"$DG/calls"; echo $(( $(cat "$DG/free") + 6000 )) >"$DG/free"; exit ;; esac
 echo "sudo $*" >>"$DG/calls"; echo $(( $(cat "$DG/free") + ${DG_NPM:-0} )) >"$DG/free"
 X
 chmod +x "$D/bin/"*
 dgrun() { # dgrun <free MB> [env...]: run the guard with a 10G threshold, print its exit code
   local f=$1; shift; echo "$f" >"$D/free"; : >"$D/calls"
-  env PATH="$D/bin:$PATH" DG="$D" DISK_GUARD_ENV=/nonexistent DISK_GUARD_LOCK="$D/lock" WORK_DIR="$D/work" DISK_GUARD_PROC="$D/proc" DISK_MIN_FREE_GB=10 "$@" bash "$dg" >"$D/out" 2>&1; echo "$?"
+  env PATH="$D/bin:$PATH" DG="$D" DISK_GUARD_ENV=/nonexistent DISK_GUARD_LOCK="$D/lock" WORK_DIR="$D/work" DISK_GUARD_PROC="$D/proc" SCRATCH_DIR="$D/tmp" SCRATCH_USER="$(id -un)" DISK_MIN_FREE_GB=10 "$@" bash "$dg" >"$D/out" 2>&1; echo "$?"
 }
 [ "$(dgrun 20000)" = 0 ] && [ ! -s "$D/calls" ] && ok "disk-guard: above the threshold nothing runs" || bad "disk-guard pruned with space free: $(cat "$D/calls")"
 [ "$(dgrun 1000 DG_BUILDER=15000)" = 0 ] && [ "$(cat "$D/calls")" = "docker builder prune -af" ] && ok "disk-guard: stops after build cache once back above" || bad "disk-guard: $(cat "$D/calls")"
@@ -196,6 +196,18 @@ for w in old1 old2 busy; do touch "$W/$w/f"; touch -d '-5 hours' "$W/$w/f"; touc
 [ "$(dgrun 1000 DG_HELD=1)" = 1 ] && ! grep -q '^remove' "$D/calls" && ok "disk-guard: keeps a worktree with work that is only on this disk" || bad "disk-guard removed held work: $(cat "$D/calls")"
 [ "$(dgrun 1000 DG_ENV=1)" = 1 ] && ! grep -q '^remove' "$D/calls" && ok "disk-guard: keeps a worktree with an ignored .env" || bad "disk-guard removed a .env: $(cat "$D/calls")"
 [ "$(dgrun 1000 DRY_RUN=1)" = 0 ] && [ ! -s "$D/calls" ] && ok "disk-guard: dry run removes no worktree" || bad "dry run: $(cat "$D/calls")"
+# idle venvs and pytest folders in /tmp go; one just made, one in use and any other file stay. Images 6h old go only below the critical mark
+S="$D/tmp"; mkdir -p "$S/pytest-of-x/a" "$S/x-1/lib" "$S/x-2/venv/bin" "$S/x-3/v/lib" "$S/x-4"; touch "$S/x-1/pyvenv.cfg" "$S/x-1/notes.md" "$S/x-2/venv/pyvenv.cfg" "$S/x-3/v/pyvenv.cfg" "$S/x-4/notes.md"
+printf '%s\0-m\0http.server\0' "$S/x-2/venv/bin/python" >"$D/proc/7/cmdline"; ln -s "$S/x-3/v/lib" "$D/proc/8/cwd"
+mkdir -p "$D/proc/9" "$S/lib"; ln -s /nonexistent "$D/proc/9/cmdline"; touch "$S/pyvenv.cfg"   # 9 ended during the scan; a stray pyvenv.cfg does not make /tmp a venv
+dgrun 1000 DG_HELD=1 >/dev/null; ! grep -q '^rm' "$D/calls" && [ -d "$S/pytest-of-x" ] && ok "disk-guard: keeps test folders changed within the idle time" || bad "disk-guard removed a fresh folder: $(cat "$D/calls")"
+dgrun 1000 DG_HELD=1 DRY_RUN=1 WT_IDLE_MIN=0 >/dev/null; [ -d "$S/pytest-of-x" ] && grep -q 'would run: idle test folders' "$D/out" && ok "disk-guard: dry run keeps test folders" || bad "dry run: $(cat "$D/out")"
+sleep 1; dgrun 1000 DG_HELD=1 WT_IDLE_MIN=0 >/dev/null
+[ ! -e "$S/pytest-of-x" ] && [ ! -e "$S/x-1/lib" ] && [ -f "$S/x-1/notes.md" ] && [ -f "$S/x-4/notes.md" ] && [ -d "$S/lib" ] && ok "disk-guard: removes an idle venv and pytest folder, keeps files beside them" || bad "disk-guard scratch: $(cat "$D/calls" "$D/out"; find "$S")"
+[ -f "$S/x-2/venv/pyvenv.cfg" ] && [ -f "$S/x-3/v/pyvenv.cfg" ] && ok "disk-guard: keeps a venv a process runs from or works in" || bad "disk-guard removed a venv in use: $(cat "$D/calls")"
+rm "$D/proc/8/cwd"
+grep -q 'image prune -af --filter until=6h' "$D/calls" && ok "disk-guard: below the critical mark, unused images over 6h go" || bad "disk-guard critical: $(cat "$D/calls")"
+dgrun 7000 DG_HELD=1 >/dev/null; ! grep -q 'until=6h' "$D/calls" && ok "disk-guard: above the critical mark, newer images stay" || bad "disk-guard critical too early: $(cat "$D/calls")"
 # claude-remote-update: a daemon started before its token was installed is restarted, only when it has no run
 U="$T/ru"; mkdir -p "$U/bin" "$U/tokens" "$U/proc/50"; echo t >"$U/tokens/main"; printf 'HOME=/x\0' >"$U/proc/50/environ"
 printf '#!/bin/bash\ncase "$*" in "show -p MainPID"*) echo 49;; "restart "*) echo "$*" >>"$RU/calls";; esac\n' >"$U/bin/systemctl"
