@@ -403,6 +403,29 @@ class Dispatch(unittest.TestCase):
                      "routine": "account-check", "why": why})
         self.assertEqual(self.run_dispatch()[0], ["a main"])   # past 24 h: free again
 
+    def test_unknown_account_check_does_not_clear_dead_or_limit_block(self):
+        """T-141: an inconclusive account-check (failed:unknown) must not end a 24 h unusable-account or 5 h limit bench early."""
+        self.routine("a", "P1", profile="main,alt,alt2")
+        self.ledger(
+            {"run": "d", "start": iso(180), "end": iso(180), "account": "main", "result": "blocked:login",
+             "why": "org disabled Claude subscription access"},
+            {"run": "u", "start": iso(30), "end": iso(30), "account": "main", "result": "failed:unknown",
+             "routine": "account-check", "why": "timeout"},
+            {"run": "c", "start": iso(120), "end": iso(120), "account": "alt", "result": "failed:auth",
+             "routine": "account-check", "why": "OAuth token has expired"},
+            {"run": "v", "start": iso(30), "end": iso(30), "account": "alt", "result": "failed:unknown",
+             "routine": "account-check", "why": "529 overloaded"},
+            {"run": "l", "start": iso(60), "end": iso(60), "account": "alt2", "result": "failed:limit",
+             "why": "hit your session limit"},
+            {"run": "w", "start": iso(20), "end": iso(20), "account": "alt2", "result": "failed:unknown",
+             "routine": "account-check", "why": "timeout"},
+        )
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        self.assertIn("main: unusable (blocked:login, 3 h ago)", out)
+        self.assertIn("alt: unusable (failed:auth, 2 h ago)", out)
+        self.assertIn("alt2: limit hit 60 min ago", out)
+
     def leftover(self, name, task="T-1", pr="", updated="2026-12-01T00:00Z", answered=""):
         self.routine(name)
         (self.t / "next" / f"{name}.json").write_text(json.dumps(

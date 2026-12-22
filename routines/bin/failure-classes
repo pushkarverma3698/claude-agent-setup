@@ -17,8 +17,8 @@ a run skipped because GitHub refuses pushes (blocked:github, gh-push-canary; cla
 a run skipped because the project's merge path is blocked (blocked:merge-path, merge-path-check),
 and a run that ends on a question for the founder (blocked:needs-you|approval; the digest carries it, T-113), unless its
 text is an expired login (T-142). A question is free text, so the other classes are not tried on it.
-An organization that turned off subscription access is 'access' even on a blocked:login row: signing in again
-does not fix it.
+An organization that turned off subscription access is 'org-disabled' even on a blocked:login or failed:auth row:
+signing in again does not fix it, and it is not a project access failure.
 Friction (T-238): a line "<end> <project> friction:<kind>: <why>" is a builder's slowdown, not a failure. Its class is
 friction-<kind>, counted per project, with its own thresholds: 3rd event in 7 days one P2 card (raw lines in its notes),
 later events a note, the 6th raises it to P1 once. The failure thresholds above do not apply to it.
@@ -29,7 +29,7 @@ import hashlib, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) (\w+ )?limit\b(?! of)|blocked:(github|merge-path)", re.I)
-ORG_OFF = re.compile(r"disabled Claude subscription access|org disabled OAuth", re.I)  # a re-login cannot fix it: access
+ORG_OFF = re.compile(r"organization has disabled|disabled Claude subscription access|org disabled (?:oauth|claude subscription)", re.I)  # a re-login cannot fix it: org-disabled
 LOGIN = re.compile(r"blocked:login|failed:auth|\brun /login\b|login (?:has )?reached its time limit", re.I)  # CLI wording only; before QUESTION
 QUESTION = re.compile(r"blocked:(needs-you|approval)\b", re.I)  # free text, so no class below applies
 CLASSES = [  # (class or template with \1, pattern)
@@ -44,7 +44,7 @@ CLASSES = [  # (class or template with \1, pattern)
     ("dirty-clone", r"dirty|uncommitted changes|refus\w+ .*clone"),
     (r"ci-red:\1", r"CI red: ([A-Za-z0-9 _./-]+?)(?: on | \(|$)"),
     ("test-flaky", r"flaky|timed out|timeout"),
-    ("access", r"blocked:access|needs sudo|no access|disabled Claude subscription access"),
+    ("access", r"blocked:access|needs sudo(?!\s+(?:decision|question|answer|access\s+answer|or\s+(?:a\s+)?manual\s+run))|no access"),
     ("did-not-start", r"did not start|not started"),
     (r"run-\1", r"\bfailed:([a-z][a-z-]*)"),  # last resort: the run ledger's own class (T-142)
 ]
@@ -64,7 +64,7 @@ def classify(line):
     if IGNORE.search(line):
         return None
     if ORG_OFF.search(line):
-        return "access"
+        return "org-disabled"
     if LOGIN.search(line):
         return "auth-expired"
     if QUESTION.search(line):

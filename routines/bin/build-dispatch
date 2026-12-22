@@ -657,6 +657,8 @@ def ledger_cooldown(acct, rows, now):
             return None
         if not res:
             continue
+        if r.get("routine") == "account-check" and res == "failed:unknown":
+            continue
         when = parse_iso(r.get("end") or r.get("start"))
         if when is None:
             continue
@@ -667,7 +669,7 @@ def ledger_cooldown(acct, rows, now):
             return ("limit", when + datetime.timedelta(seconds=COOLDOWN_SECONDS), f"ledger {res} {int(age_s // 60)}m ago")
         if res in ("auth", "blocked:login") or res.endswith(":auth"):
             return ("auth", None, f"ledger {res} {int(age_s // 60)}m ago")
-        if res == "billing" or res.endswith(":billing"):
+        if res in ("billing", "failed:billing"):
             return ("billing", None, f"ledger {res} {int(age_s // 60)}m ago")
         return None
     return None
