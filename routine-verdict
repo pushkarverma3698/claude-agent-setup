@@ -335,27 +335,54 @@ def cut: if length > 90 then .[0:89] + "…" else . end;
 | ($ledger + $tracker) | sort_by(-(.age // -1))
 | .[] | (.what | cut) + (if (.note // "") != "" then " (\(.note))" else "" end) + (if .age == null then "" elif .age == 0 then " (today)" else " (\(.age)d)" end) + (if .link then " " + .link else "" end)
 JQ
+norm_proj() { tr -cd 'A-Za-z0-9' <<<"$1" | tr 'A-Z' 'a-z'; }
+ledger_proj() { norm_proj "${LEDGER_OF[$1]:-$(proj_of "${ROUTINE_OF[$1]}")}"; }
+
+# tag_repo <group> <tag>: repo for <tag> in the group's VERDICT_REPOS, else uniquely in groups with the same ledger project,
+# else uniquely in groups with the same TRACKER_REPO. Never guesses across unrelated projects or ambiguous tags (T-203).
+tag_repo() {
+  local grp=$1 tag=$2 s g r rest cand lp tr p_hit="" t_hit=""
+  lp=$(ledger_proj "$grp"); tr=${TRACKER_OF[$grp]:-}
+  for s in "${SPECS[@]}"; do
+    IFS='|' read -r g r rest <<<"$s"
+    [ "$r" = "$tag" ] || continue
+    cand=${rest%%|*}
+    [ "$g" != "$grp" ] || { printf '%s\n' "$cand"; return 0; }
+    if [ "$(ledger_proj "$g")" = "$lp" ]; then
+      if [ -z "$p_hit" ]; then p_hit=$cand; elif [ "$p_hit" != "$cand" ]; then p_hit=AMBIG; fi
+    elif [ -n "$tr" ] && [ "${TRACKER_OF[$g]:-}" = "$tr" ]; then
+      if [ -z "$t_hit" ]; then t_hit=$cand; elif [ "$t_hit" != "$cand" ]; then t_hit=AMBIG; fi
+    fi
+  done
+  [ "$p_hit" = AMBIG ] && return 1
+  if [ -n "$p_hit" ]; then printf '%s\n' "$p_hit"; return 0; fi
+  [ "$t_hit" = AMBIG ] && return 1
+  [ -n "$t_hit" ] && printf '%s\n' "$t_hit"
+}
+
 # issue_closed <group> <ledger ref>: true only when the ref is a GitHub issue that is closed (T-203). A closed or merged PR is not:
 # "the code is merged, when do we turn it on?" is still his to answer. Refs: an issues/N URL, #N (the group's CODE_REPO) or
-# <tag>#N (a tag of VERDICT_REPOS). Any other ref, or GitHub not answering, keeps the line.
+# <tag>#N (VERDICT_REPOS of this group, or uniquely of a sibling group in the same ledger project or TRACKER_REPO). Any other ref,
+# or GitHub not answering, keeps the line.
 issue_closed() {
-  local ref=$2 repo="" n="" s g tag r rest
+  local ref=$2 repo="" n="" tag
   if [[ $ref =~ ^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/([0-9]+)([^0-9].*)?$ ]]; then repo=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
   elif [[ $ref =~ ^([A-Za-z0-9_-]*)#([0-9]+)$ ]]; then
     tag=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
     if [ -z "$tag" ]; then repo=${CODE_OF[$1]:-}
-    else for s in "${SPECS[@]}"; do IFS='|' read -r g r rest <<<"$s"; [ "$g|$r" = "$1|$tag" ] && repo=${rest%%|*}; done; fi
+    else repo=$(tag_repo "$1" "$tag"); fi
   fi
   [ -n "$repo" ] || return 1
   [ "$(gh api "repos/$repo/issues/$n" --jq 'if .state == "closed" and (.pull_request | not) then "closed" else "open" end' 2>/dev/null)" = closed ]
 }
 
 ledger_lines() { # group; the open ledger lines, without this group's lines whose issue is closed
-  local l p ref _
+  local l p ref want
+  want=$(norm_proj "$2")
   sed -n 's/^- \[ \] //p' "$LEDGER" 2>/dev/null | while IFS= read -r l; do
     IFS='|' read -r _ p ref _ <<<"$l"
-    p=$(tr -cd 'A-Za-z0-9' <<<"$p" | tr 'A-Z' 'a-z'); ref=$(sed 's/^ *//; s/ *$//' <<<"$ref")
-    if [ "$p" = "$(tr -cd 'A-Za-z0-9' <<<"$2" | tr 'A-Z' 'a-z')" ] && issue_closed "$1" "$ref" </dev/null; then
+    p=$(norm_proj "$p"); ref=$(sed 's/^ *//; s/ *$//' <<<"$ref")
+    if [ "$p" = "$want" ] && issue_closed "$1" "$ref" </dev/null; then
       echo "routine-verdict: $1: not listed, its issue is closed: $ref" >&2; continue
     fi
     printf '%s\n' "$l"
