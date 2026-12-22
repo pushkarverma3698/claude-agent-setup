@@ -110,6 +110,12 @@ def main(argv):
             print("would run:", " ".join(cmd))
             return ""
         p = subprocess.run(cmd, capture_output=True, text=True)
+        dup = re.search(r"possible duplicate of (T-\d+) \((.*?); ", p.stderr) if p.returncode == 5 and args[0] == "add" else None
+        if dup and dup.group(1) not in args:  # the tracker matches on similar words; here one class is one card
+            if dup.group(2) == args[-1]:  # this class's own card, which the state file no longer knows
+                run("note", dup.group(1), f"repeat: {args[-1]}")
+                return dup.group(1)
+            return run("add", "--not-duplicate-of", dup.group(1), "failure-classes counts each class on its own card", *args[1:])
         if p.returncode:
             raise RuntimeError(f"{' '.join(cmd[:3])} failed: {(p.stderr or p.stdout).strip()[-200:]}")
         return p.stdout
