@@ -552,6 +552,15 @@ class BuildTaskTest(unittest.TestCase):
         with mock.patch.object(tg_policy, "TASK_LINE_REPOS", ("acme/demo",)):
             self.assertEqual(tg_policy.body_missing("acme/demo", body), [])
 
+    def test_gate_does_not_see_the_dispatchers_model_settings(self):
+        # With Gemini out, build-dispatch passes these two; a repo's own tests that read them then failed on good code.
+        gate = 'test -z "${MODEL_FOR_HARNESS:-}${AGENT_ACCOUNT_FIRST:-}" && python3 test_app.py'
+        self.doc_path.write_text(make_doc(self.base_sha, gate=gate), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude", "AGENT_ACCOUNT_FIRST": "alt2"}):
+            p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE))
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        self.assertEqual(self.parse_last_json(p)["status"], "pass")
+
     def test_red_gate_fixed_in_round_2(self):
         code = textwrap.dedent("""\
             if call_num == 1:
