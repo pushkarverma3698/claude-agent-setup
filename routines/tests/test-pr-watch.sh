@@ -19,6 +19,7 @@ case "$1 $2" in
   "pr view") f="$FAKE/pr-$3.json"; [ -f "$f" ] || exit 1
     if [[ "$*" == *--jq* ]]; then jq -r .headRefOid "$f"; else cat "$f"; fi ;;
   "run view") f="$FAKE/runnotes-$3"; [[ "$*" != *--log-failed* ]] || f="$FAKE/runlog-$3"; [ -f "$f" ] || exit 1; cat "$f" ;;
+  "pr checks") [ -f "$FAKE/checks-$3.json" ] && { cat "$FAKE/checks-$3.json"; [ ! -f "$FAKE/checks-rc" ] || exit "$(cat "$FAKE/checks-rc")"; } || exit 1 ;;
   "run rerun") [ ! -f "$FAKE/rerun-fail" ] || exit 1; echo "$3 $*" >>"$FAKE/reruns" ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
 esac
@@ -321,6 +322,19 @@ PR_WATCH_NOW=$MON_0905 bash "$PW" add 27 -R acme/app --then merge >/dev/null 2>&
 : >"$FAKE/rerun-fail"; PR_WATCH_NOW=$MON_0905 tick; rm -f "$FAKE/rerun-fail"
 PR_WATCH_NOW=$MON_0910 tick
 [ "$(lines reruns)" = 1 ] && [ "$(st_r acme/app 27)" = pending ] && ok "a refused rerun is tried again on the next tick" || bad "refused rerun: $(cat "$T/out")"
+
+# T-279: a failed run replaced by a newer run counts as green only when every `gh pr checks` row of that check is pass or skipping
+rm -f "$FAKE/notify" "$FAKE/reruns" "$FAKE/automerge" "$T/state/"*.json
+repl='[{"__typename":"CheckRun","name":"scope","workflowName":"ci","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-22T04:10:30Z","detailsUrl":"https://github.com/a/b/actions/runs/301/job/1"},{"__typename":"CheckRun","name":"scope","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-22T04:17:27Z","detailsUrl":"https://github.com/a/b/actions/runs/302/job/1"}]'
+for n in 41 42 43 44; do setpr_repo plain/repo $n OPEN $SHA "$repl"; bash "$PW" add $n -R plain/repo --then merge >/dev/null 2>&1; done
+echo '[{"name":"scope","workflow":"ci","event":"pull_request","bucket":"pass"}]' >"$FAKE/checks-41.json"
+echo '[{"name":"scope","workflow":"ci","event":"push","bucket":"fail"},{"name":"scope","workflow":"ci","event":"pull_request","bucket":"pass"}]' >"$FAKE/checks-42.json"
+echo '[{"name":"other","workflow":"ci","event":"pull_request","bucket":"pass"}]' >"$FAKE/checks-44.json"
+echo 1 >"$FAKE/checks-rc"; tick; rm -f "$FAKE/checks-rc"
+[ "$(st_r plain/repo 41)" = merged ] && grep -q "^41 " "$FAKE/automerge" && ok "replaced failure, every gh pr checks row passes: green, merged" || bad "replaced ok: $(cat "$T/out")"
+[ "$(st_r plain/repo 42)" = pending ] && [ "$(jq -r .reruns "$T/state/plain_repo-42.json")" = 1 ] && ok "failed push run next to a green pull_request run: still red" || bad "replaced push: $(cat "$T/out")"
+[ "$(st_r plain/repo 43)" = pending ] && [ "$(jq -r .reruns "$T/state/plain_repo-43.json")" = 1 ] && ok "gh pr checks failing: strict answer, red" || bad "replaced gh fail: $(cat "$T/out")"
+[ "$(st_r plain/repo 44)" = pending ] && [ "$(jq -r .reruns "$T/state/plain_repo-44.json")" = 1 ] && ok "no gh pr checks row for the check: strict answer, red" || bad "replaced no row: $(cat "$T/out")"
 
 unset PR_WATCH_CONF_DIR PR_WATCH_NOW
 

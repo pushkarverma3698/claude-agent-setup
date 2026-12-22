@@ -111,6 +111,25 @@ checks_green() {
     and ($need == "" or any($all[]; .__typename == "StatusContext" and .context == $need and .state == "SUCCESS"))' <<<"$1" >/dev/null
 }
 
+# drop_replaced_failures <rollup json> <repo> <n>: prints the rollup without each completed failed run that a newer run of the
+# same workflow + name replaced, but only when every row of `gh pr checks` (newest run per name, workflow and event) for that
+# workflow + name is pass or skipping (T-279: a body edit reran "PR scope" green while the old red kept blocking). A failed
+# `gh pr checks`, or no row for the check, keeps the strict answer. Same function in pr-automerge and pr-watch: keep them identical.
+REPLACED_DEF='
+  def replaced($all): . as $r | .__typename != "StatusContext" and .status == "COMPLETED"
+    and (.conclusion | IN("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"))
+    and any($all[]; .__typename != "StatusContext" and (.workflowName // "") == ($r.workflowName // "")
+            and .name == $r.name and (.startedAt // "") > ($r.startedAt // ""));'
+drop_replaced_failures() {
+  local rollup=$1 repo=$2 n=$3 rows
+  jq -e "$REPLACED_DEF"' . as $all | any(.[]; replaced($all))' <<<"$rollup" >/dev/null 2>&1 || { printf '%s\n' "$rollup"; return 0; }
+  rows=$(gh pr checks "$n" -R "$repo" --json name,workflow,event,bucket 2>/dev/null)   # exits non-zero while a check is red: read the JSON anyway
+  jq -e 'type == "array"' <<<"$rows" >/dev/null 2>&1 || { printf '%s\n' "$rollup"; return 0; }
+  jq -c --argjson rows "$rows" "$REPLACED_DEF"'
+    . as $all | [.[] | . as $r | select((replaced($all) and ([$rows[] | select((.workflow // "") == ($r.workflowName // "") and .name == $r.name)]
+      | length > 0 and all(.[]; .bucket | IN("pass", "skipping")))) | not)]' <<<"$rollup" 2>/dev/null || printf '%s\n' "$rollup"
+}
+
 # routing_file: lib/routing.json, found the way model-for finds it
 routing_file() {
   local c
@@ -220,7 +239,7 @@ decide() {
   if [ "$base" != "$first" ] && [ $later = 0 ]; then echo "skip base $base is not in the policy"; return; fi
   # BEHIND passes here: it is handled last, after every other gate (T-263), so a PR that cannot merge is never updated
   [ "$state" = CLEAN ] || [ "$state" = BEHIND ] || { [ "$state" = UNSTABLE ] && [ "$opt" != "[]" ]; } || { echo "skip merge state $state"; return; }
-  checks_green "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$need" "$opt" || { echo "skip checks not all green"; return; }
+  checks_green "$(drop_replaced_failures "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$repo" "$n")" "$need" "$opt" || { echo "skip checks not all green"; return; }
   # T-260: a red deploy on the PR's own base holds the merge (the main -> beta sync is exempt like in the review gate)
   if ! jq -e --arg h "$head" '.[1:] | index($h)' <<<"$bases" >/dev/null; then
     local dep; dep=$(cat "$TMPD/deploy-${repo//\//_}__${base//\//_}" 2>/dev/null)

@@ -30,6 +30,7 @@ case "$1 $2" in
   "api repos/"*) cat "$FAKE/squash" 2>/dev/null || echo 1 ;;
   "pr list") ls "$FAKE/prs" | sed 's/\.json$//' | jq -R '{number: tonumber}' | jq -s . ;;
   "pr view") cat "$FAKE/prs/$3.json" ;;
+  "pr checks") [ -f "$FAKE/checks-$3.json" ] && { cat "$FAKE/checks-$3.json"; [ ! -f "$FAKE/checks-rc" ] || exit "$(cat "$FAKE/checks-rc")"; } || exit 1 ;;
   "pr merge") shift 2; echo "$*" >>"$FAKE/merged" ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
 esac
@@ -94,6 +95,16 @@ fresh newestcancel; pr 32 '.statusCheckRollup = [{"__typename":"CheckRun","workf
 [ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "newest run cancelled: not merged" || bad "newest run cancelled: not merged: $(cat "$FAKE/out")"
 fresh olderred; pr 33 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:05:00Z"}]'; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "an older FAILURE of the same check still blocks" || bad "an older FAILURE of the same check still blocks: $(cat "$FAKE/out")"
+# T-279: a failed run replaced by a newer run is ignored only when every `gh pr checks` row of that check is pass or skipping.
+RUNS='[{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-22T04:10:30Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-22T04:17:27Z"},'"$REVIEW"']'
+fresh replok; pr 41 ".statusCheckRollup = $RUNS"; echo '[{"name":"scope","workflow":"ci","event":"pull_request","bucket":"pass"}]' >"$FAKE/checks-41.json"; run acme/app
+[ "$(cat "$FAKE/merged" 2>/dev/null)" = "41 -R acme/app --squash --match-head-commit $SHA" ] && ok "failed run replaced by a green run of the same event: merged" || bad "replaced failure: $(cat "$FAKE/out")"
+fresh replpush; pr 42 ".statusCheckRollup = $RUNS"; echo '[{"name":"scope","workflow":"ci","event":"push","bucket":"fail"},{"name":"scope","workflow":"ci","event":"pull_request","bucket":"pass"}]' >"$FAKE/checks-42.json"; echo 1 >"$FAKE/checks-rc"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "failed push run next to a green pull_request run still blocks" || bad "replaced push: $(cat "$FAKE/out")"
+fresh replfail; pr 43 ".statusCheckRollup = $RUNS"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "gh pr checks failing keeps the strict answer" || bad "replaced gh fail: $(cat "$FAKE/out")"
+fresh replnone; pr 44 ".statusCheckRollup = $RUNS"; echo '[{"name":"other","workflow":"ci","event":"pull_request","bucket":"pass"}]' >"$FAKE/checks-44.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "no gh pr checks row for the check keeps the strict answer" || bad "replaced no row: $(cat "$FAKE/out")"
 fresh lonecancel; pr 34 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"unit","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-02T10:01:00Z"}]'; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "a lone cancelled check still blocks" || bad "a lone cancelled check still blocks: $(cat "$FAKE/out")"
 
