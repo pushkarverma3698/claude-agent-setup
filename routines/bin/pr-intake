@@ -19,9 +19,8 @@ state file and in the note made at the third failure. A sha that hit MAX_ATTEMPT
 PR_INTAKE_RETRY_HOURS (default 6) after its last attempt, and noted again only when the reason changed; state written before this
 carries no attempt time and counts as due.
 A lane whose conf RUNNER is not build-task is a client lane: model-for and review-pr run with MODEL_FOR_HARNESS=claude, so client code
-never goes to Google (founder rule, T-230), as build-dispatch does. A PR with several Co-Authored-By models (and no Agent column)
-is reviewed by a model every one of those builders allows; when no model suits them all (a reviewer's fix commit on a claude-only lane),
-the first builder alone decides. The lane's runner is `routine-switch runner <name>` (env ROUTINE_SWITCH_BIN), as in build-dispatch.
+never goes to Google (founder rule, T-230), as build-dispatch does. A PR's builders are the Agent column's entries plus every
+other Co-Authored-By model; it is reviewed by a model every one of them allows, else not at all. The lane's runner is `routine-switch runner <name>` (env ROUTINE_SWITCH_BIN), as in build-dispatch.
 Env (tests): PR_INTAKE_NOW (epoch seconds), PR_INTAKE_CONF_DIR, PR_INTAKE_STATE_DIR, GH_BIN, REVIEW_PR_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, TRACKER_BIN, RUNS_BIN, PR_WATCH_BIN.
 Written by setup-claude-routines; edit it in the repo.
 """
@@ -114,27 +113,12 @@ def runner_of(name, conf):
     return conf.get("RUNNER") if conf.get("RUNNER") in ("claude", "build-task") else "claude"
 
 
-def reviewer_for(mf, built_by, env):
-    """(model-for result, built-by that review-pr must be given) so that no builder shares the reviewer's family; (None, None) if none."""
-    def chain_has(b, model):  # is `model` a reviewer model-for allows against builder b?
-        r, after = run(mf + ["--built-by", b], env=env), None
-        for _ in range(10):
-            if r.returncode != 0:
-                return False
-            m = json.loads(r.stdout).get("model")
-            if m == model:
-                return True
-            r = run(mf + ["--built-by", b, "--after", m], env=env)
-        return False
-    for group in (built_by, built_by[:1]):  # every builder first; else the first (the original builder, not a later fix commit)
-        for b in reversed(group):
-            r = run(mf + ["--built-by", b], env=env)
-            if r.returncode != 0:
-                continue
-            model = json.loads(r.stdout).get("model")
-            if all(chain_has(o, model) for o in group if o != b):
-                return r, b
-    return None, None
+def reviewer_for(mf, builders, env):
+    """(model-for result, the --built-by for review-pr); (None, None) if no reviewer is outside every builder's family.
+    review-pr gets all the builders, so its own --after fallbacks stay outside their families too."""
+    built_by = ",".join(builders)
+    r = run(mf + ["--built-by", built_by], env=env)
+    return (r, built_by) if r.returncode == 0 else (None, None)
 
 
 def agent_part(text):
@@ -273,8 +257,8 @@ def review_one(conf_name, c, pr, st):
         return
     files = [f.get("filename") for f in (gh_json(f"repos/{repo}/pulls/{n}/files?per_page=100") or []) if f.get("filename")]
     agent = [x.strip() for x in (cols.get("Agent") or "").split(",") if x.strip()]
-    builders = [agent[-1]] if agent else (trailer_builders(commits) or ["external"])
-    built_by = builders[-1]
+    named = {a.split("@")[0] for a in agent}
+    builders = [b for b in trailer_builders(commits) if b not in named] + agent or ["external"]
     # client lanes (RUNNER is not build-task) never go to Google: model-for and review-pr (which asks model-for) stay on claude
     env = dict(os.environ) if runner_of(project, c) == "build-task" else dict(os.environ, MODEL_FOR_HARNESS="claude")
     # the conf's REPO is the clone's name under ~/work (as build-dispatch reads it); REPO_DIR overrides
