@@ -85,6 +85,17 @@ id -nG claude-agent 2>/dev/null | grep -qw users && out PASS "claude-agent in gr
   || out FAIL "claude for claude-agent" "not installed" "sudo -iu claude-agent bash -c 'curl -fsSL https://claude.ai/install.sh | bash'"
 n=$(ls "$R"/*.conf 2>/dev/null | wc -l | tr -d ' ')
 [ "$n" -gt 0 ] && out PASS "routine confs" "$n in $R" || out FAIL "routine confs" "none in $R" "write one (examples/claude-routines/), then setup-claude-routines; or routine-new"
+td=${DOCTOR_TASK_DOC:-$(command -v task-doc 2>/dev/null)}; rs=${DOCTOR_SWITCH:-$(command -v routine-switch 2>/dev/null)}
+if [ -n "$td" ] && [ -n "$rs" ]; then
+  nogate=""
+  for c in "$R"/*.conf; do
+    [ -e "$c" ] || continue; l=$(basename "$c" .conf)
+    [ "$("$rs" runner "$l" 2>/dev/null)" = build-task ] || continue
+    PR_INTAKE_CONF_DIR="$R" "$td" gate "$l" >/dev/null 2>&1 || nogate="$nogate $l"
+  done
+  [ -z "$nogate" ] && out PASS "build-task lanes have GATE=" "every build-task lane has one" \
+    || out FAIL "build-task lanes have GATE=" "no usable GATE= in the conf of:$nogate" "add GATE='<test command>' to /etc/claude-routines/<lane>.conf (or routine-switch runner <lane> claude)"
+fi
 if sudo -n test -r "$N" 2>/dev/null || test -r "$N"; then
   k=$( (sudo -n cat "$N" 2>/dev/null || cat "$N") | grep -cE '^(TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID)=.+' )
   [ "$k" = 2 ] && out PASS "Telegram keys" "$N has both" || out FAIL "Telegram keys" "$N has $k of 2" "set NOTIFY_ENV_SRC in your env file, then setup-claude-routines"

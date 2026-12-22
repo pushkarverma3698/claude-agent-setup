@@ -134,6 +134,16 @@ class TaskDocTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("new rule", str(d["done_when"])); self.assertNotIn("old", str(d["done_when"]))
 
+    def test_gate_subcommand_is_the_shared_check(self):
+        d = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp))
+        env = {**os.environ, "PR_INTAKE_CONF_DIR": str(d)}
+        (d / "ok.conf").write_text("GATE='bash run.sh'\n"); (d / "none.conf").write_text("REPO=x\n"); (d / "tick.conf").write_text("GATE='a `b`'\n")
+        run = lambda lane: subprocess.run(["python3", str(TOOL), "gate", lane], capture_output=True, text=True, env=env)
+        self.assertEqual(run("ok").returncode, 0)
+        for lane in ("none", "tick", "absent"):
+            r = run(lane)
+            self.assertEqual(r.returncode, 1); self.assertIn(f"lane {lane} has no usable GATE= in its conf", r.stderr)
+
     def test_card_that_cannot_be_built_is_refused_but_can_be_reviewed(self):
         r, _ = self.card("Problem: slow")
         self.assertEqual(r.returncode, 1); self.assertIn("no `Done when:`", r.stderr)
