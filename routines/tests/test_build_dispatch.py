@@ -511,6 +511,64 @@ class BuildDispatchTests(unittest.TestCase):
         self.run_build(now="2026-12-20T10:00:00Z")
         self.assertEqual(self.builds(), ["T-10 --project alpha --user g2"])
 
+    def test_blocked_billing_does_not_cooldown_account_while_failed_billing_does(self):
+        """T-141: project/CI blocked:billing must not bench a healthy account for 5 h; account failed:billing still does."""
+        self.add_lane("alpha", runner="build-task", task="T-10")
+        (self.t / "runs.jsonl").write_text(
+            json.dumps({
+                "run": "b1", "start": "2026-12-20T09:00:00Z", "end": "2026-12-20T09:10:00Z",
+                "routine": "other", "project": "other", "account": "g1", "harness": "agy",
+                "result": "blocked:billing", "why": "bh-client org billing blocks CI",
+            }) + "\n"
+        )
+        self.run_build(now="2026-12-20T10:00:00Z")
+        self.assertEqual(self.builds(), ["T-10 --project alpha --user g1"])
+
+        # Account billing failure (account-check failed:billing) still cools the account down for 5 h,
+        # and a Claude builder account with blocked:billing is still picked when Gemini quota is out.
+        (self.t / "builds.log").unlink()
+        (self.t / "conf" / "routines.env").write_text(
+            'CLAUDE_PROFILES="main alt alt2 g1:agy g2:agy"\nCLAUDE_PLANNER="main"\nCLAUDE_BUILDERS="main alt alt2"\n'
+        )
+        (self.t / "bin" / "build-task").write_text(
+            '#!/bin/bash\necho "$* only=${MODEL_FOR_HARNESS:-} first=${AGENT_ACCOUNT_FIRST:-}" >> "$FAKE/builds.log"\n'
+        )
+        self.set_quota("g1", 80, 0); self.set_quota("g2", 80, 0)
+        (self.t / "runs.jsonl").write_text(
+            json.dumps({
+                "run": "b2", "start": "2026-12-20T09:00:00Z", "end": "2026-12-20T09:10:00Z",
+                "routine": "other", "project": "other", "account": "alt", "harness": "claude",
+                "result": "blocked:billing", "why": "bh-client org billing blocks CI",
+            }) + "\n"
+        )
+        self.run_build(now="2026-12-20T10:20:00Z")
+        for _ in range(100):
+            if (self.t / "builds.log").exists() and (self.t / "builds.log").read_text().strip():
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.builds(), ["T-10 --project alpha only=claude first=alt"])
+
+        # failed:billing benches alt (even if a later account-check returns failed:unknown), so build-dispatch picks alt2
+        (self.t / "builds.log").unlink()
+        (self.t / "runs.jsonl").write_text(
+            json.dumps({
+                "run": "b3", "start": "2026-12-20T09:00:00Z", "end": "2026-12-20T09:10:00Z",
+                "routine": "account-check", "project": "accounts", "account": "alt", "harness": "claude",
+                "result": "failed:billing", "why": "payment past due",
+            }) + "\n" +
+            json.dumps({
+                "run": "b4", "start": "2026-12-20T09:30:00Z", "end": "2026-12-20T09:31:00Z",
+                "routine": "account-check", "project": "accounts", "account": "alt", "harness": "claude",
+                "result": "failed:unknown", "why": "timeout",
+            }) + "\n"
+        )
+        self.run_build(now="2026-12-20T10:30:00Z")
+        for _ in range(100):
+            if (self.t / "builds.log").exists() and (self.t / "builds.log").read_text().strip():
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.builds(), ["T-10 --project alpha only=claude first=alt2"])
+
     def test_gemini_out_builds_carry_on_with_claude_builder_accounts_never_the_planner(self):
         (self.t / "conf" / "routines.env").write_text(
             'CLAUDE_PROFILES="main alt alt2 g1:agy g2:agy"\nCLAUDE_PLANNER="main"\nCLAUDE_BUILDERS="main alt alt2"\n')

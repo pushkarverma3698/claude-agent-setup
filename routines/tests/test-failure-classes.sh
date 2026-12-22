@@ -26,8 +26,10 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "ignored|2026-12-12T17:16:38 pr-review blocked:approval: PR #166 UNSTABLE; waiting on your decision" \
          "run-git|2026-12-12T02:45:13 supervisor failed:git: routine-worktree: mirror fetch failed: error: fetching ref" \
          "run-stalled|2026-12-13T17:04:08 agent-setup failed:stalled: Showing related cards T-122 and T-116" \
-         "access|2026-12-15T01:07:04 account-check failed:unknown: Your organization has disabled Claude subscription access for Claude Code" \
-         "access|2026-12-15T02:43:35 founderos-jobs blocked:login: org disabled OAuth — use API key or ask admin · Your organization has disabled Claude subscription access for Claude Code" \
+         "org-disabled|2026-12-15T01:07:04 account-check failed:unknown: Your organization has disabled Claude subscription access for Claude Code" \
+         "org-disabled|2026-12-15T02:43:35 founderos-jobs blocked:login: org disabled OAuth — use API key or ask admin · Your organization has disabled Claude subscription access for Claude Code" \
+         "org-disabled|2026-12-22T05:15:00 account-check failed:auth: Your organization has disabled Claude subscription access for Claude Code" \
+         "org-disabled|2026-12-22T05:15:00 agent-setup blocked:login: org disabled Claude subscription access" \
          "run-start|2026-12-09T00:13:22 agent-setup failed:start: " \
          "ignored|2026-12-14T01:00:00 bh blocked:needs-you: is login required on checkout?" \
          "ignored|2026-12-14T01:00:00 bh blocked:needs-you: main promotion PR blocked by guard; PR #1401 needs your review" \
@@ -36,10 +38,19 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "ignored|2026-12-16T01:00:00 agent-setup blocked:github: email_unverified" \
          "ignored|2026-12-16T01:00:00 bh blocked:needs-you: should /login redirect to the dashboard after signup?" \
          "ignored|2026-12-16T01:00:00 bh blocked:approval: user login expired page copy needs your sign-off" \
+         "ignored|2026-12-15T16:31:54 founderos-app blocked:approval: FounderOS MCP beta install needs sudo decision; 5 tasks waiting" \
+         "ignored|2026-12-17T16:30:49 founderos-app blocked:approval: beta install needs sudo access answer; nothing built" \
+         "ignored|2026-12-16T16:30:38 founderos-app blocked:approval: FounderOS beta install needs sudo or a manual run" \
+         "ignored|2026-12-18T16:30:38 founderos-app blocked:approval: T-12 blocked; nothing ready to build, sudo question open" \
+         "ignored|2026-12-18T16:30:38 bh blocked:approval: approve the billing screen copy" \
+         "ignored|2026-12-18T16:30:38 bh blocked:needs-you: what should the billing screen show for past due invoices?" \
+         "ci-billing|2026-12-19T03:19:00 bh-client blocked:billing: bh-client org billing blocks CI; needs access" \
+         "apify-token|2026-12-19T03:19:00 founderos-jobs blocked:apify: Apify token rejected" \
+         "access|2026-12-15T14:50:12 supervisor blocked:access: T-651 needs AWS credentials; none found in config files" \
          "run-error|2026-12-16T01:00:00 bh-morning failed:error: e2e GET /login returned 500" \
          "run-error|2026-12-16T01:00:00 bh-morning failed:error: tests hit the limit of 3 retries" \
          "ignored|2026-12-16T01:00:00 bh blocked:limit: hit your session limit" \
-         "access|2026-12-16T09:25:41+00:00 host claude-routine[1]: skip alt2: login expired or invalid, run /login for this account (Your organization has disabled Claude subscription access for Claude Code)" \
+         "org-disabled|2026-12-16T09:25:41+00:00 host claude-routine[1]: skip alt2: login expired or invalid, run /login for this account (Your organization has disabled Claude subscription access for Claude Code)" \
          "unclassified|something odd happened"; do
   want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"
 done

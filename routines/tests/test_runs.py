@@ -128,6 +128,31 @@ class Ledger(unittest.TestCase):
             with self.subTest(want):
                 self.assertEqual(self.result_of(f"t142-{i}", **job)["result"], want)
 
+    def test_billing_apify_approval_and_org_disabled_do_not_land_in_blocked_access(self):
+        # T-141: founder sudo/billing questions, CI/org billing, Apify token rejections, and short "org disabled" wording
+        # belong outside blocked:access; genuine missing credentials/permissions stay blocked:access
+        for i, (want, job) in enumerate([
+            ("blocked:billing", dict(state="blocked", needs="bh-client org billing blocks CI; needs access")),
+            ("blocked:billing", dict(state="blocked", needs="GitHub Actions billing / spending limit; token cannot run")),
+            ("blocked:billing", dict(state="blocked", needs="bh-client org billing")),
+            ("blocked:approval", dict(state="blocked", needs="FounderOS MCP beta install needs sudo decision; 5 tasks waiting")),
+            ("blocked:approval", dict(state="blocked", needs="FounderOS beta install needs sudo or a manual run")),
+            ("blocked:approval", dict(state="blocked", needs="beta install needs sudo access answer; nothing built")),
+            ("blocked:approval", dict(state="blocked", needs="T-12 blocked; nothing ready to build, sudo question open")),
+            ("blocked:approval", dict(state="blocked", needs="awaiting founder: T-94 send decision and Gmail/Mac access")),
+            ("blocked:approval", dict(state="blocked", needs="approve the billing screen copy")),
+            ("blocked:approval", dict(state="blocked", needs="need your decision on past due invoice reminder timing")),
+            ("blocked:needs-you", dict(state="blocked", needs="what should the billing screen show for past due invoices?")),
+            ("blocked:apify", dict(state="blocked", needs="Apify token rejected")),
+            ("blocked:apify", dict(state="blocked", needs="Job sweep failed: Apify API token invalid")),
+            ("blocked:login", dict(state="blocked", needs="org disabled Claude subscription access")),
+            ("failed:auth", dict(state="failed", detail="org disabled Claude subscription access")),
+            ("blocked:access", dict(state="blocked", needs="AWS credentials missing in config files")),
+            ("blocked:access", dict(state="blocked", needs="CI artifact delete refused by permissions; 137 past 14 days")),
+        ]):
+            with self.subTest(f"{i}:{want}"):
+                self.assertEqual(self.result_of(f"t141-{i}", **job)["result"], want)
+
     def test_row_carries_tokens_model_tasks_and_prs(self):
         row = self.result_of("b1", state="done", prs=[1], cmds=["cd /w && tracker claim T-91 --project p", "tracker beat T-91"])
         self.assertEqual((row["tokens_in"], row["tokens_out"]), (200, 10))   # lead once + one subagent message
