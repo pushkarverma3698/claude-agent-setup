@@ -239,7 +239,7 @@ class BuildDispatchTests(unittest.TestCase):
 
         self.now_str = "2026-12-20T10:00:00Z"
         self.env = dict(
-            os.environ,
+            {k: v for k, v in os.environ.items() if k not in ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")},  # a builder's routing pin must not change a fixture
             FAKE=str(t),
             BUILD_DISPATCH_CONF_DIR=str(t / "conf"),
             BUILD_DISPATCH_STATE=str(t / "state"),
