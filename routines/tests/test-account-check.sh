@@ -17,6 +17,8 @@ echo "You've hit your usage limit" >"$T/answer-alt2"
 echo "OAuth token has expired. Please run /login" >"$T/answer-x"
 echo "Your payment is past due" >"$T/answer-y"
 echo "Your organization has disabled Claude subscription access for Claude Code" >"$T/answer-z"
+mkdir -p "$T/emptyhome/.claude" "$T/emptyhome/.claude-alt" "$T/emptyhome/.claude-alt2" "$T/emptyhome/.claude-x" "$T/emptyhome/.claude-y" "$T/emptyhome/.claude-z"
+export ACCOUNT_CHECK_HOME="$T/emptyhome" ACCOUNT_CHECK_AGY_USERS="" ACCOUNT_CHECK_AGY_LISTED=""
 out=$(FAKE=$T PATH="$T/bin:$PATH" ACCOUNT_CHECK_ENV="$T/env" ACCOUNT_CHECK_ROUTINE="$HERE/../bin/claude-routine" \
       ACCOUNT_CHECK_PROFILES="main alt alt2 x y z" bash "$HERE/../bin/account-check" 2>&1)
 want="main: signed-in yes, usage yes, billing ok
@@ -32,4 +34,23 @@ res=$(grep -oE -- '--account [a-z0-9]+ --model haiku --result [a-z:]+' "$T/ledge
 FAKE=$T PATH="$T/bin:$PATH" ACCOUNT_CHECK_ENV="$T/env" ACCOUNT_CHECK_ROUTINE="$HERE/../bin/claude-routine" ACCOUNT_CHECK_PROFILES=main \
   bash "$HERE/../bin/account-check" --no-ledger >/dev/null
 [ ! -s "$T/ledger" ] && echo "ok   --no-ledger writes nothing" || { echo "FAIL --no-ledger wrote"; fails=$((fails+1)); }
+# T-247: users and profile dirs on the box against the list
+mkdir -p "$T/home/.claude-alt" "$T/home/.claude-old" "$T/home/.claude-bak.d" "$T/home/.claude-mt" "$T/tok"
+echo '{}' >"$T/home/.claude-alt/.credentials.json"; echo '{}' >"$T/home/.claude-old/.credentials.json"   # old: signed in, not listed
+echo '{}' >"$T/home/.claude-bak.d/.credentials.json"                                                    # not a profile name: ignored
+# .claude-mt has no credentials and is not listed: nothing to say
+printf '%s\n' '#!/bin/bash' 'case "$2" in agy-2|agy-4) echo "{\"state\":\"auth\"}";; *) echo "{\"state\":\"ok\"}";; esac' >"$T/bin/agent-quota"
+chmod +x "$T/bin/agent-quota"
+echo ok >"$T/answer-main"
+out=$(FAKE=$T PATH="$T/bin:$PATH" ACCOUNT_CHECK_ENV="$T/env" ACCOUNT_CHECK_ROUTINE="$HERE/../bin/claude-routine" ACCOUNT_CHECK_PROFILES="alt gone" \
+      ACCOUNT_CHECK_HOME="$T/home" ACCOUNT_CHECK_TOKEN_DIR="$T/tok" ACCOUNT_CHECK_AGY_USERS="agy-1 agy-2 agy-3 agy-4" ACCOUNT_CHECK_AGY_LISTED="agy-1 agy-2 agy-5" \
+      ACCOUNT_CHECK_QUOTA="$T/bin/agent-quota" bash "$HERE/../bin/account-check" --no-ledger 2>&1)
+for want in "claude profile old: signed in, not listed in agent-accounts" "agy-3: signed in, not listed in agent-accounts" \
+            "agy-2: listed, cannot sign in" "agy-5: listed, no such user on this box" "gone: listed, no profile dir"; do
+  printf '%s\n' "$out" | grep -qxF -- "$want" && echo "ok   $want" || { echo "FAIL missing: $want"; echo "$out"; fails=$((fails+1)); }
+done
+for not in "agy-1:" "agy-4:" "mt" "bak.d" "claude profile alt"; do
+  printf '%s\n' "$out" | grep -qF -- "$not" && { echo "FAIL unexpected line for $not"; echo "$out"; fails=$((fails+1)); } || echo "ok   no line for $not"
+done
+printf '%s\n' "$out" | grep -qiE 'token|secret|\{' && { echo "FAIL output leaks"; fails=$((fails+1)); } || echo "ok   no token text"
 [ $fails = 0 ] || exit 1

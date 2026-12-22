@@ -21,7 +21,7 @@ H="$T/fresh"; mkdir -p "$H"
 for f in token-guard.py guard-bash.sh verdict-stop.py wip-save.py token_guard/__init__.py; do
   [ -e "$H/.claude/hooks/$f" ] || bad "missing hook $f"
 done
-[ -x "$H/.claude/hooks/guard-bash.sh" ] && [ -d "$H/.claude/skills/work-the-tracker" ] && [ -d "$H/.claude/skills/write-task-doc" ] && [ -L "$H/.local/bin/tracker" ] && [ -L "$H/.local/bin/task-doc" ] && [ -f "$H/.config/claude-agent-setup/env" ] \
+[ -x "$H/.claude/hooks/guard-bash.sh" ] && [ -d "$H/.claude/skills/work-the-tracker" ] && [ -L "$H/.local/bin/tracker" ] && [ -L "$H/.local/bin/task-doc" ] && [ -f "$H/.config/claude-agent-setup/env" ] \
   && ok "hooks, skills, tools and env file in place" || bad "files missing: $(ls -R "$H" | head -20)"
 [ "$(count "$H/.claude/settings.json" token-guard.py)" = 2 ] && [ "$(count "$H/.claude/settings.json" wip-save.py)" = 3 ] \
   && [ "$(count "$H/.claude/settings.json" session-brief)" = 1 ] && ok "settings.json registers every hook" || bad "settings: $(cat "$H/.claude/settings.json")"

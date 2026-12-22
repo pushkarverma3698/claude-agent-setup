@@ -175,24 +175,49 @@ class ModelForTest(unittest.TestCase):
         # Risky review when built by opus -> never returns opus
         alt = self.pick("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "opus")
         self.assertNotEqual(alt["model"], "opus")
-        self.assertEqual(alt["model"], "gemini-4-neon-high")
+        self.assertEqual(alt["model"], "sonnet")
+        self.assertEqual(alt["harness"], "claude")
+        self.assertEqual(alt["effort"], "high")
         # Review --after fallback
         self.assertEqual(
             self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--after", "gemini-4-neon-high"),
             {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": "opus"},
         )
 
-    def test_claude_only_opus_built_review_returns_sonnet_high(self):
+    def test_claude_only_review_of_opus_work_is_sonnet_high(self):
+        # T-257: a claude-only lane with an Opus builder used to exit 2; now sonnet at high effort reviews
         env = {"MODEL_FOR_HARNESS": "claude"}
         for risk in ("normal", "risky"):
-            for built_by in ("claude/opus-5-5", "opus"):
-                with self.subTest(risk=risk, built_by=built_by):
-                    base = ("--step", "review", "--risk", risk, "--size", "small", "--built-by", built_by)
-                    self.assertEqual(self.pick(*base, env=env), {"harness": "claude", "model": "sonnet", "effort": "high", "next": None})
-                    self.assert_exit2_plain(self.run_mf(*base, "--after", "sonnet", env=env))  # nothing else: no Gemini, no Opus
-            with self.subTest(risk=risk, built_by="sonnet"):
-                got = self.pick("--step", "review", "--risk", risk, "--size", "small", "--built-by", "claude/sonnet-5-5", env=env)
-                self.assertEqual((got["harness"], got["model"], got["next"]), ("claude", "opus", None))
+            with self.subTest(risk=risk):
+                out = self.pick("--step", "review", "--risk", risk, "--size", "normal", "--built-by", "claude/opus-5-5", env=env)
+                self.assertEqual((out["harness"], out["model"], out["effort"]), ("claude", "sonnet", "high"))
+        # a risky review never falls back to a Gemini model, with or without the claude-only switch
+        for builder in ("opus", "claude/opus-5-5", "agy/claude-opus-5-5-high"):
+            for e in (None, env):
+                with self.subTest(builder=builder, env=e):
+                    out = self.pick("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", builder, env=e)
+                    self.assertEqual(out["harness"], "claude")
+                    self.assertNotIn("opus", out["model"])
+        # never the builder's own family
+        p = self.run_mf("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "sonnet-high", env=env)
+        self.assertEqual(json.loads(p.stdout)["model"], "opus")
+        # the normal chain ends in sonnet at high effort: Opus-built work with the Gemini links used up
+        out = self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "opus", "--after", "gemini-4-hydrogen-high")
+        self.assertEqual((out["harness"], out["model"], out["effort"], out["next"]), ("claude", "sonnet", "high", None))
+        # sonnet-built work never gets sonnet, whatever the chain position
+        for risk in ("normal", "risky"):
+            for e in (None, env):
+                with self.subTest(sonnet_built=risk, env=e):
+                    out = self.pick("--step", "review", "--risk", risk, "--size", "normal", "--built-by", "claude/sonnet-5-5", env=e)
+                    self.assertNotEqual(out["model"], "sonnet")
+                    p = self.run_mf("--step", "review", "--risk", risk, "--size", "normal", "--built-by", "claude/sonnet-5-5", "--after", "opus", env=e)
+                    self.assertNotIn('"sonnet"', p.stdout)
+        # sonnet-built normal work on a claude-only lane is reviewed by opus, as before
+        out = self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "sonnet", env=env)
+        self.assertEqual(out["model"], "opus")
+        # no Claude reviewer at all (opus and sonnet both built it) still exits 2, never a Gemini model
+        self.assert_exit2_plain(self.run_mf("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "opus",
+                                            env={"MODEL_FOR_HARNESS": "agy-none"}))
 
     def test_several_builders_are_all_excluded_along_the_whole_chain(self):
         base = ("--step", "review", "--risk", "normal", "--size", "small")
@@ -201,7 +226,7 @@ class ModelForTest(unittest.TestCase):
         self.assertEqual((got["model"], got["next"]), ("gemini-4-hydrogen-high", "sonnet"))
         self.assertEqual(self.pick(*two, "--after", "gemini-4-hydrogen-high")["model"], "sonnet")  # never opus, a builder's
         risky = self.pick("--step", "review", "--risk", "risky", "--size", "small", "--built-by", "gemini-4-neon-high,opus")
-        self.assertEqual((risky["model"], risky["next"]), ("gemini-4-hydrogen-high", "sonnet"))
+        self.assertEqual((risky["model"], risky["next"]), ("sonnet", None))
         self.assert_exit2_plain(self.run_mf(*base, "--built-by", "claude/sonnet-5-5,claude/opus-5-5", env={"MODEL_FOR_HARNESS": "claude"}))
 
     def test_unknown_inputs_exit_2_plain_line(self):

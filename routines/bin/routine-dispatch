@@ -26,9 +26,13 @@ Routines without DISPATCH=1 keep their timer; supervisor, telegram-triage and ag
   6. project-plan (DISPATCH=arg): a project with fewer than 3 ready rows, at most once per 3 days, and only when its
      tracker changed since the last plan run ended (plan_cands). Only a run that really started counts: its ledger
      row (arg = the project) has tokens or is still open.
+     A build-task lane (never started here) is planned for too, by the same rule. A card build-task sent back since the
+     last plan run is repaired after PLAN_REPAIR_HOURS, whatever the number of ready rows.
+  7. lane-gate <lane> (T-248) is asked just before each start; exit 10 = the lane's last run ended on an outside blocker
+     that is still there, so nothing starts and no model is spent.
   routine-dispatch --cooling <name> [<conf>] < `tracker next --json`: prints why the next leftover waits, exit 1; else 0.
 Env (tests): DISPATCH_RUNS, DISPATCH_NOTIFY, DISPATCH_STATE, DISPATCH_CONF_DIR, RUNS_FILE, DISPATCH_HOME, DISPATCH_TRACKER,
-DISPATCH_START, DISPATCH_SLOTS, DISPATCH_GH, DISPATCH_CANARY, DISPATCH_MERGE_PATH, DISPATCH_SWITCH.
+DISPATCH_START, DISPATCH_SLOTS, DISPATCH_GH, DISPATCH_CANARY, DISPATCH_MERGE_PATH, DISPATCH_SWITCH, DISPATCH_LANE_GATE.
 A routine the runtime switch holds off (routine-switch paused: /routines off, Pause, /focus) is skipped like PAUSED=1.
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
@@ -53,6 +57,7 @@ GH = os.environ.get("DISPATCH_GH") or "gh"
 CANARY = os.environ.get("DISPATCH_CANARY") or "gh-push-canary"
 MERGE_PATH = os.environ.get("DISPATCH_MERGE_PATH") or "merge-path-check"
 SWITCH = os.environ.get("DISPATCH_SWITCH") or "routine-switch"
+LANE_GATE = os.environ.get("DISPATCH_LANE_GATE") or "lane-gate"
 PROC = Path(os.environ.get("DISPATCH_PROC") or "/proc")
 STATE = Path(os.environ.get("DISPATCH_STATE") or "/home/claude-agent/.cache/claude-routine")
 SLOTS = int(os.environ.get("DISPATCH_SLOTS") or 3)
@@ -90,6 +95,7 @@ ORG_OFF = "organization has disabled"
 COOL_HOURS = 12      # a leftover whose last run ended blocked waits this long, or until its card changes
 ACCOUNT_SIDE = ("blocked:login", "blocked:limit", "blocked:github", "blocked:merge-path")   # blocked on the account, GitHub or merge path, not on the task
 PLAN_DAYS = 3
+PLAN_REPAIR_HOURS = 20   # sooner than PLAN_DAYS when build-task sent a card back to the planner since the last plan run
 
 
 def age(stamp):
@@ -272,6 +278,22 @@ def ready(name, rows, code_repo):
     return (row.get("priority") or "P2", row.get("updated") or "", nxt["task"])
 
 
+def count_for_plan(name):
+    """A build-task lane is never started here, but plan_cands still needs its ready rows and fingerprint."""
+    try:
+        p = subprocess.run([TRACKER, "next", "--json", "--project", name], capture_output=True, text=True, timeout=300)
+        if p.returncode:
+            print(f"{name}: tracker next failed (exit {p.returncode}): {p.stderr.strip()[:160]}")
+            return
+        d = json.loads(p.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        print(f"{name}: tracker next unreadable ({e})")
+        return
+    rows = [r for k in ("new", "leftover") for r in d.get(k) or [] if isinstance(r, dict)]
+    READY_COUNT[name] = len(rows)
+    FINGERPRINT[name] = fingerprint(d)
+
+
 def fingerprint(d):
     """The tracker's rows as `next` shows them, task and status only: heartbeats and lease ends do not change it."""
     rows = sorted({(r.get("task") or "", r.get("status") or "") for k in ("leftover", "held", "blocked", "new", "notready", "waiting")
@@ -336,6 +358,16 @@ def github_refused(name, repo):
     return (p.stdout.strip() or "error") if p.returncode == 2 else ""
 
 
+def lane_gate_skips(name):
+    """lane-gate's reason (exit 10) when a lane's last run ended on an outside blocker that is still there, else "" (T-248).
+    Any other answer, or no lane-gate installed, starts the lane."""
+    try:
+        p = subprocess.run([LANE_GATE, name], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: the gate only saves tokens; no gate = start as before
+        return ""
+    return (p.stdout.strip().split("\n")[-1] or "skip") if p.returncode == 10 else ""
+
+
 def merge_path_blocked(name, code_repo, repo, ci_hours, dry):
     """merge-path-check's reason when a project's PRs cannot merge (it ledgers blocked:merge-path unless --dry-run),
     else "" (also when it cannot run)."""
@@ -387,6 +419,16 @@ PLAN = "project-plan"   # conf in the overlay; its skill files at most 3 cards a
 PLAN_BELOW = 3
 
 
+def sent_back(name, last):
+    """Cards build-task sent back to the planner since the last plan run started (its markers, see build-task)."""
+    d = Path(os.environ.get("BUILD_TASK_STATE_DIR") or Path.home() / ".local" / "state" / "build-task") / "planner"
+    since = age(last.get("start")) if last else float("inf")
+    try:
+        return sorted(m.name[len(name) + 1:] for m in d.glob(f"{name}.*") if time.time() - m.stat().st_mtime < since)
+    except OSError:   # allow-failopen: a marker removed meanwhile; the normal plan rule still applies
+        return []
+
+
 def plan_cands(names, rows):
     """Projects with fewer than PLAN_BELOW ready rows get a plan run, after every task run (lowest rank), at most once per
     PLAN_DAYS and only when the tracker changed since the last plan run ended (2026-12-16 audit: 17 plan runs in 7 days
@@ -399,10 +441,11 @@ def plan_cands(names, rows):
     out = []
     for name in names:
         n = READY_COUNT.get(name)
-        if n is None or n >= PLAN_BELOW:
-            continue
         last = next((r for r in reversed(rows) if r.get("routine") == PLAN and r.get("arg") == name
                      and (r.get("tokens_in") or not r.get("result"))), None)
+        repair = [] if last and age(last.get("start")) < PLAN_REPAIR_HOURS * 3600 else sent_back(name, last)
+        if n is None or (n >= PLAN_BELOW and not repair):
+            continue
         seen = STATE / f"dispatch-plan-{name}.json"
         try:
             mark = json.loads(seen.read_text())
@@ -416,6 +459,9 @@ def plan_cands(names, rows):
                 seen.write_text(json.dumps(mark))
             except OSError as e:   # allow-failopen: unrecorded, the next tick records it; the 3-day cap still holds
                 print(f"{PLAN} {name}: could not record the tracker state ({e})")
+        if repair:
+            out.append(("P9", True, "", PLAN, f"plan {name} (repair {', '.join(repair[:3])})", list(ACCOUNTS), name))
+            continue
         if last and age(last.get("start")) < PLAN_DAYS * 86400:
             print(f"{PLAN} {name}: last plan run {int(age(last.get('start')) // 3600)} h ago, next after {PLAN_DAYS} days")
             continue
@@ -474,6 +520,7 @@ def main():
             continue
         if runner_of(name) == "build-task":
             print(f"{name}: skipped, runner is build-task")
+            count_for_plan(name)   # build-dispatch builds it, a plan run files its cards
             continue
         if name in busy_routines:
             print(f"{name}: a run is live")
@@ -516,6 +563,10 @@ def main():
             refused = cv.get("PUSH_CHECK") != "0" and github_refused(name, repo)
             if refused:
                 print(f"{name}: {task} {prio} waits, GitHub refuses pushes ({refused})")
+                continue
+            gated = None if arg else lane_gate_skips(name)   # just before a model starts; a plan run is not a lane
+            if gated:
+                print(f"{name}: {task} {prio} waits, lane-gate skips it ({gated})")
                 continue
             print(f"start {name} on {acct} for {task} {prio}")
             rc = subprocess.run([START, name], env=dict(os.environ, DISPATCH_PROFILE=acct, DISPATCH_ARG=arg)).returncode

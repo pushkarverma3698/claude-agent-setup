@@ -21,6 +21,16 @@
 #   - into bases[0]: commit status `routine/review` = success on the head sha (T-114; "no review on <sha>" otherwise; promotions
 #     and the main -> beta sync are exempt), and the guard's body check passes (`token-guard.py --check-body`). Squash, or --merge when the head is
 #     a later base (the main -> beta sync PR, which a squash would strand)
+#   - T-259: that status must be review-pr's own (newest routine/review status on the sha whose description starts
+#     `review-pr: `, read from the commit statuses API) and a pass; a hand-posted success skips with the review-pr
+#     command to run. A description `... built by <model>` refuses a reviewer of the builder's own family
+#     (lib/routing.json). API failure = skip.
+#   - T-252: a PR touching routing.json risky_paths merges only with a `Probe: <command>` + output block in the
+#     `Review: APPROVE <sha>` comment of the account that posted the status, or a `Verify after deploy:` line in
+#     the body, in which case `tracker wait` is queued after the merge (a failure there never undoes the merge).
+#   - T-260: held while the base branch's deploy is red (latest completed push run of each workflow named or
+#     filed `deploy` failed/timed out). A `fixes-deploy` label or a change under .github/workflows/ still merges;
+#     one claude-notify per repo+workflow while red. No deploy workflow: merges as before; runs API failure: skip.
 #   - into a later base: the repo carries `:promote`, the head is chore/promote-*, and it merges with
 #     `--merge --match-head-commit <sha>`: the same flags the guard demands of a session (never --squash, --auto, --admin)
 # Each merge pins --match-head-commit to the sha whose checks were read, so a push after the read fails the merge.
@@ -46,6 +56,10 @@ S=${AUTOMERGE_STATE_DIR:-/home/claude-agent/.cache/pr-automerge}
 PAUSE_S=${AUTOMERGE_UNKNOWN_WAIT:-5}
 [ $dry = 1 ] || mkdir -p "$S"
 rc=0; merged=()
+US=$'\037'
+HERE=$(cd "$(dirname "$0")" && pwd)
+CONFD=${AUTOMERGE_CONF_DIR:-/etc/claude-routines}
+TMPD=$(mktemp -d); trap 'rm -rf -- "$TMPD"' EXIT   # per-invocation caches: one read of runs/files per repo+base/PR
 
 say() { echo "pr-automerge: $*"; }
 [ -n "${AUTOMERGE+x}" ] || { [ ! -f "$ENVF" ] || AUTOMERGE=$(set +u; source "$ENVF" >/dev/null 2>&1; echo "${AUTOMERGE:-}"); }
@@ -94,6 +108,101 @@ checks_green() {
     and ($need == "" or any($all[]; .__typename == "StatusContext" and .context == $need and .state == "SUCCESS"))' <<<"$1" >/dev/null
 }
 
+# routing_file: lib/routing.json, found the way model-for finds it
+routing_file() {
+  local c
+  for c in "${AUTOMERGE_ROUTING:-}" "${MODEL_FOR_ROUTING:-}" "${AGENT_LIB_DIR:+$AGENT_LIB_DIR/routing.json}" \
+           "$HERE/../../lib/routing.json" "$HERE/../lib/claude-routines/routing.json" /usr/local/lib/claude-routines/routing.json; do
+    [ -n "$c" ] && [ -f "$c" ] && { echo "$c"; return 0; }
+  done
+  return 1
+}
+
+# shared_family <reviewer> <built by>: prints the model families both strings name (model-for's matching); 1 when routing is unreadable
+shared_family() {
+  local rt; rt=$(routing_file) || return 1
+  python3 - "$rt" "$1" "$2" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+def norm(s):
+    s = s.strip().lower()
+    if "@" in s: s = s.split("@", 1)[0]
+    if "/" in s: s = s.split("/", 1)[1]
+    return s
+def fams(text):
+    out = set()
+    for part in text.replace("+", ",").split(","):
+        n = norm(part)
+        if not n: continue
+        for spec in d["models"].values():
+            f = (spec.get("family") or "").lower()
+            if n == spec["model"].lower() or (f and f in n): out.add(f or spec["model"].lower())
+    return out
+print(",".join(sorted(fams(sys.argv[2]) & fams(sys.argv[3]))))
+PY
+}
+
+# risky_match <file with one path per line>: prints the first path matching routing.json risky_paths (model-for's rule); 1 when it cannot check
+risky_match() {
+  local rt; rt=$(routing_file) || return 1
+  python3 - "$rt" "$1" <<'PY'
+import json, re, sys
+d = json.load(open(sys.argv[1])); rx = [re.compile(p, re.I) for p in d["risky_paths"]]
+for line in open(sys.argv[2]):
+    p = line.rstrip("\n")
+    if p and any(r.search(p) for r in rx): print(p); break
+PY
+}
+
+# pr_files <repo> <n>: prints the path of a cache file listing the PR's changed files; 1 on API failure
+pr_files() {
+  local f="$TMPD/files-${1//\//_}-$2"
+  [ -f "$f" ] || { gh api "repos/$1/pulls/$2/files?per_page=100" --paginate --jq '.[].filename' >"$f.t" 2>/dev/null && mv "$f.t" "$f"; } || { rm -f "$f.t"; return 1; }
+  echo "$f"
+}
+
+# review_status <repo> <sha>: prints review-pr's newest routine/review status (json) or nothing; 1 on API failure
+review_status() {
+  local js; js=$(gh api "repos/$1/commits/$2/statuses?per_page=100" 2>/dev/null) || return 1
+  jq -e 'type == "array"' <<<"$js" >/dev/null 2>&1 || return 1
+  jq -c '[.[] | select(.context == "routine/review" and ((.description // "") | startswith("review-pr: ")))]
+         | sort_by([.created_at // "", .id // 0]) | last // empty' <<<"$js"
+}
+
+# conf_project <repo>: the routine conf (= tracker project) whose CODE_REPO is this repo
+conf_project() {
+  local c v
+  for c in "$CONFD"/*.conf; do
+    [ -f "$c" ] || continue
+    v=$(sed -n 's/^CODE_REPO=//p' "$c" | head -1 | tr -d "\"'")
+    [ "$v" = "$1" ] && { basename "$c" .conf; return 0; }
+  done
+  return 1
+}
+
+# deploy_prep <repo> <base>: reads the base's runs once per invocation into $TMPD/deploy-<repo>__<base>: `ok`, `fail`, or
+# `red<TAB>workflow<TAB>url` (first red one). Each deploy workflow is judged by its own latest completed push run. Notifies
+# once per repo+workflow while red; the marker goes when that workflow is green again.
+deploy_prep() {
+  local f="$TMPD/deploy-${1//\//_}__${2//\//_}" js rows wf url red mk reds=""
+  [ ! -f "$f" ] || return 0
+  js=$(gh api "repos/$1/actions/runs?branch=$2&event=push&status=completed&per_page=100" 2>/dev/null) \
+    && rows=$(jq -r '.workflow_runs | arrays
+        | [.[] | select(((.name // "") + " " + (.path // "")) | test("deploy"; "i"))]
+        | group_by(.workflow_id // .path // .name) | map(max_by([.created_at // "", .id // 0]))[]
+        | [(.name // .path // "?"), (.html_url // ""), (.conclusion | IN("failure", "timed_out", "startup_failure"))] | @tsv' <<<"$js" 2>/dev/null) \
+    || { echo fail >"$f"; return 0; }
+  while IFS=$'\t' read -r wf url red; do
+    [ -n "$wf" ] || continue
+    mk="deploy-red-${1//\//_}-${wf//[^A-Za-z0-9_.-]/_}"
+    if [ "$red" = true ]; then
+      [ -n "$reds" ] || reds="red"$'\t'"$wf"$'\t'"$url"
+      notify_once "$mk" "Deploy of $1 is red on $2: $wf $url. Work PRs into $2 are held until it is green again (a fixes-deploy PR still merges)."
+    elif [ $dry = 0 ]; then rm -f "$S/$mk"; fi
+  done <<<"$rows"
+  printf '%s\n' "${reds:-ok}" >"$f"
+}
+
 # decide <repo> <promote 0|1> <pr json> <bases json> <need status> <squash ok 0|1> <optional json>: prints "merge <flags>" or "skip <why>"
 decide() {
   local repo=$1 promote=$2 pr=$3 bases=$4 need=$5 squash=$6 opt=$7 n base head sha state
@@ -108,6 +217,18 @@ decide() {
   if [ "$base" != "$first" ] && [ $later = 0 ]; then echo "skip base $base is not in the policy"; return; fi
   [ "$state" = CLEAN ] || { [ "$state" = UNSTABLE ] && [ "$opt" != "[]" ]; } || { echo "skip merge state $state"; return; }
   checks_green "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$need" "$opt" || { echo "skip checks not all green"; return; }
+  # T-260: a red deploy on the PR's own base holds the merge (the main -> beta sync is exempt like in the review gate)
+  if ! jq -e --arg h "$head" '.[1:] | index($h)' <<<"$bases" >/dev/null; then
+    local dep; dep=$(cat "$TMPD/deploy-${repo//\//_}__${base//\//_}" 2>/dev/null)
+    case "$dep" in
+      fail|"") echo "skip cannot read the deploy runs of $base"; return ;;
+      red*)
+        if ! jq -e '[.labels[]?.name] | any(. == "fixes-deploy")' <<<"$pr" >/dev/null; then
+          local ff; ff=$(pr_files "$repo" "$n") || { echo "skip cannot read the files of the PR while the deploy is red"; return; }
+          grep -q '^\.github/workflows/' "$ff" || { echo "skip base $base deploy is red: $(cut -f2- <<<"$dep" | tr '\t' ' ')"; return; }
+        fi ;;
+    esac
+  fi
   if [ $later = 1 ]; then
     [ "$promote" = 1 ] || { echo "skip promotion into $base is not opted in (PROMOTE=auto, owner/repo:promote, or a founder tap)"; return; }
     [[ "$head" == chore/promote-* ]] || { echo "skip only a chore/promote-* head merges into $base"; return; }
@@ -120,9 +241,43 @@ decide() {
   # is the head commit's own, so a routine/review status on an older sha is not in it. Promotions and the sync PR returned above.
   jq -e '.statusCheckRollup // [] | any(.[]; .__typename == "StatusContext" and .context == "routine/review" and .state == "SUCCESS")' <<<"$pr" >/dev/null \
     || { echo "skip no review on $sha"; return; }
+  # T-259: the status must be review-pr's own pass; a hand-posted success counts as no review. T-252: risky paths need evidence.
+  local st desc rev built task proj pbody risky_wait=""; pbody=$(jq -r '.body // ""' <<<"$pr")
+  st=$(review_status "$repo" "$sha") || { echo "skip cannot read the commit statuses of $sha"; return; }
+  if [ -z "$st" ]; then
+    task=$(head -1 <<<"$pbody" | sed -nE 's/^(Closes|Part of) (T-[0-9]+).*/\2/p'); proj=$(conf_project "$repo")
+    echo "skip review on $sha was posted by hand; run: review-pr --pr $n --repo $repo --task ${task:-T-NNN} --project ${proj:-P} --post"; return
+  fi
+  desc=$(jq -r .description <<<"$st")
+  case "$desc" in "review-pr: pass"*) ;; *) echo "skip review on $sha is not a review-pr pass: $desc"; return ;; esac
+  built=$(sed -nE 's/.*built by ([^;)]*).*/\1/p' <<<"$desc")
+  [ -n "$built" ] || { echo "skip review on $sha does not say who built it; pr-intake reviews it again"; return; }
+  # the status alone can be typed by any session: review-pr posts its comment for the same sha with it
+  local login comments; login=$(jq -r '.creator.login // ""' <<<"$st")
+  comments=$(gh api "repos/$repo/issues/$n/comments?per_page=100" --paginate --jq '.[]' 2>/dev/null | jq -s . 2>/dev/null) \
+    || { echo "skip cannot read the comments of the PR"; return; }
+  jq -e --arg u "$login" --arg s "$sha" 'any(.[]; .user.login == $u and ((.body // "") | test("^Review: APPROVE " + $s)))' <<<"$comments" >/dev/null 2>&1 \
+    || { echo "skip no review-pr comment (Review: APPROVE $sha) for the status on $sha"; return; }
+  rev=$(sed -nE 's/^review-pr: pass \(([^;)]*).*/\1/p' <<<"$desc")
+  local fam; fam=$(shared_family "$rev" "$built") || { echo "skip cannot read routing.json to compare reviewer and builder"; return; }
+  [ -z "$fam" ] || { echo "skip review on $sha was by the builder's own family ($fam): $desc"; return; }
+  local ff2 rp; ff2=$(pr_files "$repo" "$n") || { echo "skip cannot read the files of the PR"; return; }
+  rp=$(risky_match "$ff2") || { echo "skip cannot read routing.json risky_paths"; return; }
+  if [ -n "$rp" ]; then
+    if [ -n "$login" ] && jq -e --arg u "$login" --arg s "$sha" 'any(.[]; .user.login == $u and ((.body // "") | test("^Review: APPROVE " + $s))
+          and ((.body // "") | test("(^|\n)Probe: +[^ \n][^\n]*\n+(```|[ \t]+[^ \t\n])")))' <<<"$comments" >/dev/null 2>&1; then :
+    else
+      local vline; vline=$(sed -nE 's/^[[:space:]]*(Verify after deploy:[[:space:]]*[^[:space:]].*)$/\1/p' <<<"$pbody" | head -1)
+      task=$(head -1 <<<"$pbody" | sed -nE 's/^(Closes|Part of) (T-[0-9]+).*/\2/p'); proj=$(conf_project "$repo")
+      if [ -z "$vline" ] || [ -z "$task" ] || [ -z "$proj" ]; then
+        echo "skip $rp is a risky path: the review-pr comment for $sha needs a Probe: line with output, or the PR body a Verify after deploy: line (plus a first line Closes|Part of T-NNN and a routine conf for $repo)"; return
+      fi
+      risky_wait="$US$task$US$proj$US$vline"
+    fi
+  fi
   local why; why=$(jq -r '.body // ""' <<<"$pr" | python3 "$GUARD" --check-body "$repo" "$n" 2>&1) \
     || { echo "body ${why:-token-guard refused the body}"; return; }
-  if [ "$squash" = 1 ]; then echo "merge --squash --match-head-commit $sha"; else echo "merge --merge --match-head-commit $sha"; fi
+  if [ "$squash" = 1 ]; then echo "merge --squash --match-head-commit $sha$risky_wait"; else echo "merge --merge --match-head-commit $sha$risky_wait"; fi
 }
 
 FIELDS=number,title,isDraft,isCrossRepository,labels,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,body,url
@@ -147,6 +302,7 @@ for entry in $AUTOMERGE; do
     if [ "$(jq -r .mergeStateStatus <<<"$pr")" = UNKNOWN ]; then   # GitHub computes it lazily; the first read starts it
       sleep "$PAUSE_S"; pr=$(gh pr view "$n" -R "$repo" --json "$FIELDS" 2>/dev/null) || continue
     fi
+    pb=$(jq -r .baseRefName <<<"$pr"); jq -e --arg b "$pb" 'index($b)' <<<"$bases" >/dev/null && deploy_prep "$repo" "$pb"
     d=$(decide "$repo" "$promote" "$pr" "$bases" "$need" "$squash" "$opt")
     if [ -n "${one_sha:-}" ] && [[ "$(jq -r .headRefOid <<<"$pr")" != "$one_sha"* ]]; then
       d="skip head $(jq -r '.headRefOid[:7]' <<<"$pr") is not the reviewed ${one_sha:0:7}; review the new commits"
@@ -157,12 +313,24 @@ for entry in $AUTOMERGE; do
                notify_once "body-${repo//\//_}-$n-$(jq -r .headRefOid <<<"$pr")" \
                  "Auto-merge held $repo#$n: checks are green but the PR body fails the guard's check. ${d#body token-guard: }" ;;
       merge\ *)
-        flags=${d#merge }
-        if [ $dry = 1 ]; then say "$repo#$n: would gh pr merge $flags"; continue; fi
+        flags=${d#merge }; waitspec=""
+        case "$flags" in *"$US"*) waitspec=${flags#*"$US"}; flags=${flags%%"$US"*} ;; esac
+        if [ $dry = 1 ]; then
+          say "$repo#$n: would gh pr merge $flags"
+          [ -z "$waitspec" ] || say "$repo#$n: would tracker wait ${waitspec//$US/ | }"
+          continue
+        fi
         # shellcheck disable=SC2086 # flags are this script's own words
         if out=$(gh pr merge "$n" -R "$repo" $flags 2>&1); then
           say "$repo#$n: merged ($flags)"
           merged+=("$repo#$n $(jq -r '.baseRefName + " <- " + .headRefName' <<<"$pr"): $(jq -r .title <<<"$pr")")
+          if [ -n "$waitspec" ]; then   # T-252: the post-deploy check; a failure here never undoes the merge
+            IFS=$US read -r wtask wproj wline <<<"$waitspec"
+            wfrom=$(date -d tomorrow +%F 2>/dev/null || date -v+1d +%F)
+            if wout=$(tracker wait "$wtask" --project "$wproj" --pr "$n" --check "$wline" --from "$wfrom" 2>&1); then
+              say "$repo#$n: tracker wait queued for $wtask ($wproj) from $wfrom"
+            else say "$repo#$n: merged, but tracker wait failed: $wout" >&2; fi
+          fi
         else
           say "$repo#$n: merge failed: $out" >&2; rc=1
         fi ;;

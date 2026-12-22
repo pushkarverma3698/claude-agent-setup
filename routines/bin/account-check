@@ -5,7 +5,13 @@
 # warns about it. One haiku call per account, read with claude-routine's own probe_verdict. Each result goes into the
 # run ledger as routine "account-check" (done | failed:limit | failed:auth | failed:billing | failed:unknown), so
 # routine-dispatch (T-92) skips an account that is out until its window resets, with no probe of its own.
-# Env (tests): ACCOUNT_CHECK_ROUTINE (the claude-routine file), ACCOUNT_CHECK_PROFILES, ACCOUNT_CHECK_ENV (claude-profile-env).
+# T-247: then the box against the list. Prints one line per account that is signed in on the box but not in agent-accounts
+# ("agy-3: signed in, not listed in agent-accounts", "claude profile old: ..."), and per listed one that cannot sign in
+# ("agy-2: listed, cannot sign in", "agy-5: listed, no such user on this box", "gone: listed, no profile dir"). Claude profile
+# dirs are ~/.claude (main) and ~/.claude-<name>; signed in = a .credentials.json there or a token file. agy-N users come
+# from the passwd file and are checked with agent-quota (state auth = signed out). No token or credential text is read out.
+# Env (tests): ACCOUNT_CHECK_ROUTINE (the claude-routine file), ACCOUNT_CHECK_PROFILES, ACCOUNT_CHECK_ENV (claude-profile-env),
+# ACCOUNT_CHECK_HOME, ACCOUNT_CHECK_TOKEN_DIR, ACCOUNT_CHECK_AGY_USERS, ACCOUNT_CHECK_AGY_LISTED, ACCOUNT_CHECK_QUOTA (agent-quota).
 # Written by setup-claude-routines on the founder's laptop; edit it there.
 set -uo pipefail
 [ "$(id -un)" = claude-agent ] || [ -n "${ACCOUNT_CHECK_ENV:-}" ] || exec sudo -n -u claude-agent -H "$0" "$@"
@@ -35,4 +41,35 @@ for p in $profiles; do
     echo "$p: $line${ends:+, sign-in ends $ends}"
     [ $ledger = 0 ] || runs add --routine account-check --project accounts --account "$p" --model haiku --result "$res" \
       --why "$(printf '%s' "$ans" | tr '\n' ' ' | cut -c1-120)" >/dev/null 2>&1 || echo "account-check: ledger not written for $p" >&2 )
+done
+
+# T-247: users and profile dirs on the box against the list.
+in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+home=${ACCOUNT_CHECK_HOME:-/home/claude-agent}; tokdir=${ACCOUNT_CHECK_TOKEN_DIR:-/etc/claude-tokens}
+for d in "$home"/.claude "$home"/.claude-*; do
+  [ -d "$d" ] || continue
+  n=${d##*/.claude}; n=${n#-}; [ -n "$n" ] || n=main
+  [[ "$n" =~ ^[a-z0-9][a-z0-9-]*$ ]] || continue
+  in_list "$n" "$profiles" && continue
+  if [ -s "$d/.credentials.json" ] || [ -s "$tokdir/$n" ]; then echo "claude profile $n: signed in, not listed in agent-accounts"; fi
+done
+for p in $profiles; do
+  [ "$p" = main ] && d=$home/.claude || d=$home/.claude-$p
+  [ -d "$d" ] || echo "$p: listed, no profile dir"
+done
+if [ -n "${ACCOUNT_CHECK_AGY_LISTED+x}" ]; then agy_listed=$ACCOUNT_CHECK_AGY_LISTED
+else agy_listed=$("${AGENT_ACCOUNTS_BIN:-$(dirname "${BASH_SOURCE[0]}")/agent-accounts}" --harness agy 2>/dev/null | tr '\n' ' ') || agy_listed=""; fi   # allow-failopen: no list = nothing listed
+if [ -n "${ACCOUNT_CHECK_AGY_USERS+x}" ]; then agy_users=$ACCOUNT_CHECK_AGY_USERS
+else agy_users=$(getent passwd | cut -d: -f1 | grep -E '^agy-[0-9]+$' | tr '\n' ' ') || agy_users=""; fi   # allow-failopen: no passwd answer = no agy users
+quota=${ACCOUNT_CHECK_QUOTA:-$(dirname "${BASH_SOURCE[0]}")/agent-quota}
+agy_state() { "$quota" --user "$1" --json 2>/dev/null </dev/null | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("state",""))
+except Exception: print("")' 2>/dev/null; }
+for u in $agy_users; do
+  in_list "$u" "$agy_listed" && continue
+  [ "$(agy_state "$u")" = ok ] && echo "$u: signed in, not listed in agent-accounts"
+done
+for u in $agy_listed; do
+  if ! in_list "$u" "$agy_users"; then echo "$u: listed, no such user on this box"
+  elif [ "$(agy_state "$u")" = auth ]; then echo "$u: listed, cannot sign in"; fi
 done

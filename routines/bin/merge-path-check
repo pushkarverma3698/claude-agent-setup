@@ -4,7 +4,7 @@
 Stops NEW-task builders on a project whose finished PRs cannot merge (T-186): 2026-12-16 bh-client burned 236M tokens
 building more PRs while none could merge (GitHub Actions billing, a required Vercel check).
 Prints one line with the reason and exits 2 when no new task may start, else prints ok and exits 0:
-  a. MERGE_PATH_MAX (default 5) or more open PRs whose head branch is a tracker task branch (^[a-z]+/t[0-9]+-, drafts count).
+  a. MERGE_PATH_MAX (default 5) or more open PRs whose head branch is a tracker task branch (^[a-z]+/t[0-9]+-); draft PRs do not count (T-262).
   b. The routine's newest real ledger run (ignores blocked:merge-path, blocked:github, idle, and open rows) ended
      blocked:* with a merge-path cause in `why` (billing, spending limit, "blocks merge", "can't merge", "cannot merge",
      "PRs stuck", "payment failed", required check that cannot pass). Clears after a PR merged in the repo since that run ended, or after 24 h.
@@ -186,7 +186,7 @@ def main():
 
     # allow-failopen: unreadable gh output must not stop runs; start as before
     try:
-        open_prs = gh_json(gh, ["pr", "list", "--repo", args.repo, "--state", "open", "--limit", "100", "--json", "number,headRefName"])
+        open_prs = gh_json(gh, ["pr", "list", "--repo", args.repo, "--state", "open", "--limit", "100", "--json", "number,headRefName,isDraft"])
     except RuntimeError as e:
         print(f"merge-path-check: {e}", file=sys.stderr)
         print("ok")
@@ -194,9 +194,10 @@ def main():
 
     task_prs = [pr for pr in open_prs if isinstance(pr, dict) and TASK_BRANCH.match(str(pr.get("headRefName") or ""))]
     n_open = len(task_prs)
-    if n_open >= limit:
-        word = "PR waits" if n_open == 1 else "PRs wait"
-        return block(f"{n_open} open {word} to merge", args, cache_dir, now)
+    n_ready = sum(1 for pr in task_prs if pr.get("isDraft") is not True)  # a draft is not waiting to merge
+    if n_ready >= limit:
+        word = "PR waits" if n_ready == 1 else "PRs wait"
+        return block(f"{n_ready} open {word} to merge", args, cache_dir, now)
 
     # allow-failopen: unreadable ledger must not stop runs; start as before
     try:

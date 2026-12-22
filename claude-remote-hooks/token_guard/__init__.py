@@ -8,6 +8,8 @@ is read next to the hook file exactly as before the split.
   pr.py        gh pr create: base, body sections, task line, closes=task head branch
   push.py      git push: tracker owner check, claim before push
   dispatch.py  Agent/Task builder prompts: claim before dispatch
+  review.py    the routine/review status: only `review-pr --post` writes it (T-259)
+  waits.py     routine sessions: no sleep above 60 s, gh run watch or gh pr checks --watch (T-249)
   merge.py     gh pr merge (laptop check, VPS wrapper), gh api merges, local-ci status posts
 """
 HOOK_DIR = None  # set by token-guard.py; None means the directory that holds this package

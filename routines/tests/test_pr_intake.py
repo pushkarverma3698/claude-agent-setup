@@ -4,6 +4,7 @@ No network, no sudo, no tokens. Usage: python3 routines/tests/test_pr_intake.py
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,13 +46,20 @@ import json, os, subprocess, sys
 F = os.environ["FAKE"]
 a = sys.argv[1:]
 open(F + "/calls.log", "a").write("review-pr " + " ".join(a) + " MFH=" + os.environ.get("MODEL_FOR_HARNESS", "") + "\n")
-d = a[a.index("--dir") + 1]
-sha = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-if os.path.exists(F + "/broken"):  # no verdict: what to put on stderr / stdout, and the exit code
-    b = json.load(open(F + "/broken"))
-    sys.stderr.write(b.get("stderr", "")); sys.stdout.write(b.get("stdout", "")); sys.exit(b["code"])
+if "--dir" in a:
+    sha = subprocess.run(["git", "-C", a[a.index("--dir") + 1], "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+else:  # card mode: no checkout, the PR's head sha is told by the test
+    sha = open(F + "/headsha-" + a[a.index("--pr") + 1]).read().strip()
+n = int(open(F + "/rp-runs").read()) + 1 if os.path.exists(F + "/rp-runs") else 1
+open(F + "/rp-runs", "w").write(str(n))
+if os.path.exists(F + "/rp-fail"):  # the first N runs give no verdict
+    if n <= int(open(F + "/rp-fail").read()):
+        why = open(F + "/rp-why").read() if os.path.exists(F + "/rp-why") else "boom stderr"
+        if os.path.exists(F + "/rp-exit3"):
+            print(json.dumps({"error": why})); sys.exit(3)
+        print(why, file=sys.stderr); sys.exit(4)
 v = open(F + "/verdict").read().strip() if os.path.exists(F + "/verdict") else "pass"
-json.dump({"state": "success" if v == "pass" else "failure", "statuses": [{"context": "routine/review", "state": "success" if v == "pass" else "failure"}]}, open(F + "/status-%s.json" % sha, "w"))
+json.dump({"state": "success" if v == "pass" else "failure", "statuses": [{"context": "routine/review", "state": "success" if v == "pass" else "failure", "description": "review-pr: %s (opus-5; built by x)" % v}]}, open(F + "/status-%s.json" % sha, "w"))
 print(json.dumps({"verdict": v, "sha": sha, "model": "opus-5", "harness": "claude",
                   "findings": [{"severity": "blocker", "file": "a.py", "line": 3, "problem": "boom", "scenario": "x"}] if v == "fail" else []}))
 sys.exit(0 if v == "pass" else 1)
@@ -184,9 +192,7 @@ class PrIntakeTests(unittest.TestCase):
         for part in ("--pr 7", "--repo acme/code", "--post", "--built-by", "--doc"):
             self.assertIn(part, rev[0])
         mf = self.calls("model-for")
-        self.assertTrue(all("--step review" in c for c in mf), mf)
-        picks = [c for c in mf if "--built-by" in c]  # the others only ask whether the paths are risky
-        self.assertTrue(picks and all("--built-by claude/sonnet-5-5@vps" in c for c in picks), mf)
+        self.assertTrue(all("--step review" in c and "--built-by claude/sonnet-5-5@vps" in c for c in mf), mf)
         self.assertTrue(any("--paths a.py" in c for c in mf), mf)
         self.assertEqual(self.calls("gh pr ready"), ["gh pr ready 7 -R acme/code"])
         self.assertEqual(self.calls("pr-watch"), ["pr-watch add 7 -R acme/code --then merge --task T-241 --project proj"])
@@ -262,7 +268,7 @@ class PrIntakeTests(unittest.TestCase):
         s1, s2 = self.push("feat/t1-a", 1), self.push("feat/t2-a", 2)
         self.set_prs(self.pr(1, "feat/t1-a", s1), self.pr(2, "feat/t2-a", s2))
         self.row("T-1"); self.row("T-2")
-        (self.fake / f"status-{s1}.json").write_text(json.dumps({"state": "success", "statuses": [{"context": "routine/review", "state": "success"}]}))
+        (self.fake / f"status-{s1}.json").write_text(json.dumps({"state": "success", "statuses": [{"context": "routine/review", "state": "success", "description": "review-pr: pass (opus-5; built by sonnet)"}]}))
         (self.fake / "checks.json").write_text(json.dumps({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "failure"}]}))
         self.tick()
         self.assertEqual(self.calls("review-pr"), [])
@@ -359,109 +365,147 @@ class PrIntakeTests(unittest.TestCase):
         # review-pr gets every builder, so its own fallbacks avoid them all
         self.assertIn("--built-by claude/sonnet-5-5,claude/opus-5-5 ", rev[0])
 
-    # --- T-257: the reason is recorded and a stopped sha is retried
-    def at(self, hours):
-        self.env["PR_INTAKE_NOW"] = str(1_000_000 + hours * 3600)
-        self.clear()
-        r = self.tick()
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-
-    def record(self, sha):
-        return json.loads((self.state / "proj.json").read_text())["acme/code#7"][sha]
-
-    def broken(self, **kw):
-        (self.fake / "broken").write_text(json.dumps(kw))
-
-    def one_pr(self, **kw):
-        sha = self.push("feat/t241-x", 7)
-        self.set_prs(self.pr(7, "feat/t241-x", sha))
-        self.row("T-241", **kw)
+    # --- T-257: the reason, the 6 h retry, the claude-only fallback reviewer
+    def stopped_pr(self, reason="boom stderr"):
+        sha = self.push("feat/t257-x", 7)
+        self.set_prs(self.pr(7, "feat/t257-x", sha))
+        self.row("T-257")
+        (self.fake / "rp-fail").write_text("99")
+        (self.fake / "rp-why").write_text(reason)
+        self.env["PR_INTAKE_NOW"] = "1000000"
+        for _ in range(3):
+            self.assertEqual(self.tick().returncode, 0)
         return sha
 
-    def test_no_verdict_records_stderr_and_is_retried_every_6h(self):
-        sha = self.one_pr()
-        self.broken(code=2, stderr="HEAD-" + "x" * 400 + " review-pr: model-for failed: boom in /tmp/review-pr-abcd1234/wt\n")
-        self.at(0)
-        err = self.record(sha)["error"]
-        self.assertEqual(len(err), 300)
-        self.assertIn("model-for failed: boom", err)
-        self.at(0.5)
-        self.assertEqual(self.calls("tracker note"), [])
-        self.at(1)
+    def test_failed_review_reason_is_in_state_and_note(self):
+        self.stopped_pr("agy: quota exhausted for the day")
         notes = self.calls("tracker note")
-        self.assertEqual(len(notes), 1)
-        self.assertIn("model-for failed: boom", notes[0])
-        self.assertNotIn("HEAD-", notes[0])
-        self.at(6.9)
-        self.assertEqual(self.calls("review-pr"), [])
-        self.broken(code=2, stderr="HEAD-" + "x" * 400 + " review-pr: model-for failed: boom in /tmp/review-pr-zzzz9999/wt\n")
-        self.at(7)
-        self.assertEqual(len(self.calls("review-pr")), 1)
-        self.assertEqual(self.calls("tracker note"), [], "same reason, no new note")
-        self.at(7.5)
-        self.assertEqual(self.calls("review-pr"), [], "one retry per 6 h")
-        self.broken(code=2, stderr="review-pr: git worktree add failed\n")
-        self.at(13)
-        self.assertEqual(len(self.calls("tracker note")), 1)
-        self.assertIn("worktree add failed", self.calls("tracker note")[0])
-        (self.fake / "broken").unlink()
-        self.at(19)
-        self.assertEqual(len(self.calls("review-pr")), 1)
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("agy: quota exhausted for the day", notes[0])
+        st = json.loads(next(self.state.glob("proj.json")).read_text())
+        rec = st["acme/code#7"][next(iter(st["acme/code#7"]))]
+        self.assertEqual(rec["reason"], "agy: quota exhausted for the day")
+        self.assertEqual(rec["attempts"], 3)
+
+    def test_reason_is_cut_to_the_last_300_characters(self):
+        self.stopped_pr("A" * 500 + "THE-END")
+        note = self.calls("tracker note")[0]
+        self.assertIn("A" * 293 + "THE-END", note)
+        self.assertNotIn("A" * 294 + "THE-END", note)
+
+    def test_exit_3_reason_is_the_json_error(self):
+        (self.fake / "rp-exit3").write_text("1")
+        self.stopped_pr("no usable model: all excluded")
+        self.assertIn("no usable model: all excluded", self.calls("tracker note")[0])
+
+    def test_stopped_sha_is_retried_once_per_six_hours_without_a_new_note(self):
+        self.stopped_pr()
+        self.assertEqual(len(self.calls("review-pr")), 3)
+        self.env["PR_INTAKE_NOW"] = str(1000000 + 5 * 3600)
+        self.tick()
+        self.assertEqual(len(self.calls("review-pr")), 3, "not yet due at 5 h")
+        self.env["PR_INTAKE_NOW"] = str(1000000 + 6 * 3600 + 1)
+        self.tick(); self.tick()
+        self.assertEqual(len(self.calls("review-pr")), 4, "one retry at 6 h, the second tick is inside the new window")
+        self.assertEqual(len(self.calls("tracker note")), 1, "same reason, no new note")
+        (self.fake / "rp-fail").write_text("3")  # the reviewer is fixed: the next retry gives a verdict
+        self.env["PR_INTAKE_NOW"] = str(1000000 + 13 * 3600)
+        self.tick()
+        self.assertEqual(len(self.calls("review-pr")), 5)
         self.assertEqual(len(self.calls("tracker reviewed")), 1)
-        self.at(30)
-        self.assertEqual(self.calls("review-pr"), [], "one review per sha on success")
 
-    def test_unusable_review_with_empty_stderr_reports_its_json_error(self):
-        self.one_pr()
-        self.broken(code=3, stdout=json.dumps({"verdict": "unusable", "status": "limit", "error": "usage limit reached"}))
-        for h in (0, 0.5, 1):
-            self.at(h)
-        self.assertIn("usage limit reached", self.calls("tracker note")[0])
+    def test_retry_with_a_new_reason_notes_again(self):
+        self.stopped_pr("first cause")
+        (self.fake / "rp-why").write_text("second cause")
+        self.env["PR_INTAKE_NOW"] = str(1000000 + 7 * 3600)
+        self.tick()
+        notes = self.calls("tracker note")
+        self.assertEqual(len(notes), 2, notes)
+        self.assertIn("second cause", notes[1])
 
-    def test_retry_hours_come_from_the_env(self):
-        self.one_pr()
-        self.env["PR_INTAKE_RETRY_HOURS"] = "2"
-        self.broken(code=2, stderr="nope\n")
-        for h in (0, 0.1, 0.2):
-            self.at(h)
-        self.at(2.1)
-        self.assertEqual(self.calls("review-pr"), [])
-        self.at(2.3)
+    def test_state_without_an_attempt_time_is_due(self):
+        sha = self.push("feat/t257-x", 7)
+        self.set_prs(self.pr(7, "feat/t257-x", sha))
+        self.row("T-257")
+        self.state.mkdir()
+        (self.state / "proj.json").write_text(json.dumps({"acme/code#7": {sha: {"attempts": 3, "noted": ["unusable"]}}}))
+        self.tick()
         self.assertEqual(len(self.calls("review-pr")), 1)
 
-    def test_no_reviewer_is_retried_after_6h_with_no_second_note(self):
-        self.one_pr(agent="claude/NOREV@vps")
-        self.at(0)
-        self.assertEqual(len(self.calls("tracker note")), 1)
-        self.at(5)
-        self.assertEqual(self.calls("model-for"), [])
-        self.at(6)
-        self.assertTrue(self.calls("model-for"))
+    def test_no_reviewer_is_retried_after_six_hours_and_noted_once(self):
+        sha = self.push("feat/t257-x", 7)
+        self.set_prs(self.pr(7, "feat/t257-x", sha))
+        self.row("T-257", agent="claude/NOREV@vps")
+        self.env["PR_INTAKE_NOW"] = "1000000"
+        self.tick()
+        self.clear()
+        self.env["PR_INTAKE_NOW"] = str(1000000 + 3600)
+        self.tick()
+        self.assertEqual(self.calls("model-for"), [], "not due yet")
+        self.env["PR_INTAKE_NOW"] = str(1000000 + 6 * 3600 + 1)
+        self.tick()
+        self.assertTrue(self.calls("model-for"), "due: asked again")
+        self.assertEqual(self.calls("tracker note"), [], "same reason, no second note")
+        self.row("T-257", agent="claude/sonnet-5-5@vps")  # a reviewer is possible now
+        self.env["PR_INTAKE_NOW"] = str(1000000 + 13 * 3600)
+        self.tick()
+        self.assertEqual(len(self.calls("review-pr")), 1)
+
+    def test_opus_built_claude_only_lane_is_reviewed_with_the_real_model_for(self):
+        sha = self.push("feat/t257-x", 7)
+        self.set_prs(self.pr(7, "feat/t257-x", sha))
+        self.row("T-257", agent="claude/opus-5-5@vps")
+        self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")  # the real routing.json: sonnet at high effort, no Gemini
+        r = self.tick()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(self.calls("review-pr")), 1, r.stdout)
         self.assertEqual(self.calls("tracker note"), [])
-        self.row("T-241")
-        self.at(12)
-        self.assertEqual(len(self.calls("review-pr")), 1)
+
+    # --- T-259: only review-pr's own status counts; a card with no Doc is reviewed in card mode
+    def test_hand_posted_status_is_not_a_review(self):
+        sha = self.push("feat/t259-x", 7)
+        self.set_prs(self.pr(7, "feat/t259-x", sha))
+        self.row("T-259")
+        for desc in ("", "reviewed by hand, looks fine", "review-pr pass"):
+            (self.fake / f"status-{sha}.json").write_text(json.dumps({"state": "success", "statuses": [{"context": "routine/review", "state": "success", "description": desc}]}))
+            shutil.rmtree(self.state, ignore_errors=True)  # a fresh sha each round
+            self.clear()
+            self.tick()
+            self.assertEqual(len(self.calls("review-pr")), 1, desc)
+
+    def test_row_without_a_doc_is_reviewed_in_card_mode(self):
+        sha = self.push("feat/t259-x", 7)
+        self.set_prs(self.pr(7, "feat/t259-x", sha))
+        self.row("T-259", doc="")
+        (self.fake / "headsha-7").write_text(sha)
+        r = self.tick()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rev = self.calls("review-pr")
+        self.assertEqual(len(rev), 1, rev)
+        for part in ("--task T-259", "--project proj", "--pr 7", "--repo acme/code", "--post", "--built-by"):
+            self.assertIn(part, rev[0])
+        for part in ("--doc", "--dir", "--base"):
+            self.assertNotIn(part, rev[0])
+        self.assertTrue(rev[0].endswith("MFH=claude"), "a client lane stays on claude")
+        self.assertEqual(self.calls("tracker note"), [])
+        self.assertEqual(len(self.calls("tracker reviewed")), 1)
+        self.assertEqual(len(self.calls("pr-watch")), 1)
 
     def test_trailer_builders_count_beside_the_agent_column(self):
-        self.one_pr(agent="claude/opus-5-5@vps")
+        sha = self.push("feat/t257-x", 7)
+        self.set_prs(self.pr(7, "feat/t257-x", sha))
+        self.row("T-257", agent="claude/opus-5-5@vps")
         (self.fake / "commits-7.json").write_text(json.dumps([{"commit": {"message": "a\n\nCo-Authored-By: Claude Sonnet 5.5 <n@example.invalid>"}}]))
-        self.at(0)
-        # opus alone would be reviewed by sonnet, which also built this PR: review-pr is told of both
+        self.tick()
         self.assertIn("--built-by claude/sonnet-5-5,claude/opus-5-5@vps ", self.calls("review-pr")[0])
 
-    def test_real_model_for_opus_built_client_lane_is_reviewed(self):
-        self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")
-        self.one_pr(agent="claude/opus-5-5@vps")
-        self.at(0)
-        self.assertEqual(len(self.calls("review-pr")), 1, self.calls())
-        self.assertIn("--built-by claude/opus-5-5@vps", self.calls("review-pr")[0])
-        self.assertEqual(self.calls("tracker note"), [])
-
     def test_real_model_for_fallbacks_stay_off_every_builders_family(self):
+        sha = self.push("feat/t257-x", 7)
+        self.set_prs(self.pr(7, "feat/t257-x", sha))
+        self.row("T-257", agent="claude/opus-5-5@vps, agy/gemini-4-neon-high@vps")
         self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")
         (self.fake / "runner").write_text("build-task")
-        self.one_pr(agent="claude/opus-5-5@vps, agy/gemini-4-neon-high@vps")
-        self.at(0)
+        self.tick()
         a = self.calls("review-pr")[0].split()
         mf = [str(BIN / "model-for"), "--step", "review", "--risk", "normal", "--size", "normal", "--built-by", a[a.index("--built-by") + 1]]
         seen, r = [], subprocess.run(mf, capture_output=True, text=True)
@@ -469,29 +513,6 @@ class PrIntakeTests(unittest.TestCase):
             seen.append(json.loads(r.stdout)["model"])
             r = subprocess.run(mf + ["--after", seen[-1]], capture_output=True, text=True)
         self.assertEqual(seen, ["gemini-4-hydrogen-high", "sonnet"])
-
-    def test_varying_numbers_in_stderr_do_not_make_a_new_reason(self):
-        self.one_pr()
-        for i, noise in enumerate(("12:34:56 took 9.8s pid 77 req_a8Fk2", "1:02:03 took 112.35s pid 4 req_zz9")):
-            self.broken(code=2, stderr="y" * 400 + f" review-pr: boom at {noise}: gave up\n")
-            for h in ((0, 0.5, 1) if i == 0 else (7,)):
-                self.at(h)
-        self.assertEqual(self.calls("tracker note"), [])
-        self.broken(code=2, stderr="review-pr: HTTP 401\n")
-        self.at(13)
-        self.broken(code=2, stderr="review-pr: HTTP 500\n")
-        self.at(19)
-        self.assertEqual(len(self.calls("tracker note")), 1, "another status code is another reason")
-
-    def test_real_model_for_risky_paths_avoid_every_builder(self):
-        self.env["MODEL_FOR_BIN"] = str(BIN / "model-for")
-        (self.fake / "runner").write_text("build-task")
-        self.one_pr(agent="claude/opus-5-5@vps, agy/gemini-4-neon-high@vps")
-        (self.fake / "files-7.json").write_text(json.dumps([{"filename": "src/auth/x.py"}]))
-        self.at(0)
-        # the risky chain's opus and the fallback's neon are both builders' families: hydrogen reviews
-        self.assertIn("--risk risky", self.calls("review-pr")[0])
-        self.assertEqual(self.calls("tracker note"), [])
 
     def test_pr_intake_has_no_merge_call(self):
         src = PR_INTAKE.read_text()

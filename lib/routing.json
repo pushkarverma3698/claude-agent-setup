@@ -21,7 +21,7 @@
   "models": {
     "opus": {"harness": "claude", "model": "opus", "effort": "high", "family": "opus"},
     "sonnet": {"harness": "claude", "model": "sonnet", "effort": "medium", "family": "sonnet"},
-    "sonnet-review": {"harness": "claude", "model": "sonnet", "effort": "high", "family": "sonnet"},
+    "sonnet-high": {"harness": "claude", "model": "sonnet", "effort": "high", "family": "sonnet"},
     "helium-high": {"harness": "agy", "model": "gemini-helium-high", "effort": null, "family": "helium"},
     "helium-low": {"harness": "agy", "model": "gemini-helium-low", "effort": null, "family": "helium"},
     "neon-high": {"harness": "agy", "model": "gemini-4-neon-high", "effort": null, "family": "neon"},
@@ -49,9 +49,9 @@
     "review": {
       "exclude_built_by": true,
       "by_risk": {
-        "risky": {"chain": ["opus", "agy-opus"], "fallback_if_excluded": ["neon-high", "hydrogen-high", "sonnet-review"]}
+        "risky": {"chain": ["opus", "agy-opus"], "fallback_if_excluded": ["sonnet-high"]}
       },
-      "chain": ["neon-high", "hydrogen-high", "opus", "sonnet-review"]
+      "chain": ["neon-high", "hydrogen-high", "opus", "sonnet-high"]
     }
   }
 }

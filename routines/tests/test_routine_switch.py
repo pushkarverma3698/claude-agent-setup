@@ -105,6 +105,39 @@ class Switch(unittest.TestCase):
         self.assertEqual(s["oplify-app"], "paused")
         self.assertEqual({k for k, v in s.items() if v == "on"}, set(CONFS) - {"old", "oplify-app"})
 
+    def test_timed_pause_expires_by_itself(self):
+        self.sw("pause", "oplify-api", "--for", "2h")
+        self.assertEqual(self.sw("paused").split(), ["oplify-api"])
+        sw = self.t / "state" / "switch.json"
+        st = json.loads(sw.read_text())
+        st["paused"]["oplify-api"]["until"] = iso(-1)
+        sw.write_text(json.dumps(st))
+        self.assertEqual(self.sw("paused"), "")
+        self.assertEqual(self.states()["oplify-api"], "on")
+        self.sw("pause", "oplify-app")   # no --for: a hand pause that never expires
+        st = json.loads(sw.read_text())
+        self.assertNotIn("until", st["paused"]["oplify-app"])
+        self.assertEqual(self.sw("paused").split(), ["oplify-app"])
+
+    def test_pause_for_focus_is_released_by_unfocus_and_by_expiry(self):
+        self.sw("pause", "oplify-app")   # by hand, during the focus
+        self.sw("focus", "FounderOS", "--for", "2h")
+        self.sw("pause", "oplify-api", "--for", "focus")
+        s = self.states()
+        self.assertEqual((s["oplify-api"], s["oplify-app"]), ("paused", "paused"))
+        self.sw("unfocus")
+        s = self.states()
+        self.assertEqual((s["oplify-api"], s["oplify-app"]), ("on", "paused"))   # hand pause stays
+        self.sw("pause", "oplify-api", "--for", "focus", rc=3)                  # no focus live: refused
+        self.sw("focus", "FounderOS", "--for", "2h")
+        self.sw("pause", "oplify-api", "--for", "focus")
+        sw = self.t / "state" / "switch.json"
+        st = json.loads(sw.read_text())
+        st["focus"]["until"] = iso(-1)
+        sw.write_text(json.dumps(st))
+        s = self.states()
+        self.assertEqual((s["oplify-api"], s["oplify-app"]), ("on", "paused"))   # focus time ran out: released too
+
     def test_focus_targets(self):
         r = lambda t: json.loads(self.sw("focus", t, "--json"))["routines"]
         self.assertEqual(r("agent-setup"), ["agent-setup"])
