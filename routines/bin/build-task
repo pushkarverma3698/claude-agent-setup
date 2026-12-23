@@ -348,6 +348,8 @@ def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: 
     dp = tmp_dir / "doc.md"
     if not doc_ref:  # the card is the spec
         cr = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["card", task, "--project", project, "--repo", str(repo)] + (["--base", base] if base else []))
+        if cr.returncode == 1 and "no buildable outcome" in cr.stderr:  # a wait is not an outcome: the planner names the file and the test
+            back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no buildable outcome, only a wait (add one: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
         if cr.returncode == 1 and "no `Done when:`" in cr.stderr:
             back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no `Done when:` (add it: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
         dp.write_text(must(cr, task, "doc", st, "card not usable").stdout, encoding="utf-8")

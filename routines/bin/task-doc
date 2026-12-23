@@ -492,6 +492,9 @@ def card_parts(text):
     return parts
 
 
+WAIT_ONLY_RE = re.compile(r"\b(?:for|within|after|over)\s+(?:the\s+(?:next|last)\s+)?\d+\s*(?:days?|d|hours?|h|weeks?)\b", re.I)
+
+
 def card_done_when(body):
     """The Done when items: `(1) ... (2) ...`, a list, or the one sentence it is."""
     body = body.strip()
@@ -578,8 +581,10 @@ def cmd_card(args):
             die(f"{args.task} has no `Done when:` on its card", 1)
         if gate_problem(args.project):
             die(gate_problem(args.project), 1)
-    done = done or [f"The PR delivers: {title}"]
     files = card_files(parts.get("files", ""), args.repo, base)
+    if done and not files and not args.for_review and all(WAIT_ONLY_RE.search(d) and not re.search(r"[`/]", d) for d in done):
+        die(f"{args.task} has no buildable outcome: no file, and its Done when is only a wait ({done[0][:80]})", 1)
+    done = done or [f"The PR delivers: {title}"]
     risk = args.risk or str(cols.get("Risk") or "").strip().lower()
     tests = parts.get("test loop") or parts.get("tests") or "A test that fails on the base code and passes with the change."
     quote = lambda s: "\n".join("> " + ln.rstrip() for ln in s.splitlines())   # quoted: a heading or fence in a card cannot open a section

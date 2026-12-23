@@ -84,6 +84,25 @@ def when(line, now):
     return datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
 
 
+def done_when(project, cls):
+    """A card a builder can build: a change and a test, not a time window the builder cannot make true."""
+    tail = ("3. The repeat is judged by the PR, not by waiting: the 7-day quiet period is checked afterwards and is not a build step.")
+    if not project:
+        return ("1. The raw lines are traced to the script, config or doc that causes the failure, named in the PR with its path. "
+                "If it is in no file of the repo the card names, the PR says which repo owns it and the card is handed back with that named.\n"
+                "2. That file is changed so the failure cannot happen again, and a test fails on the old file and passes on the new one.\n" + tail)
+    kind = cls.split("-", 1)[1]
+    where = {"doc": "the doc, skill, rule or task card text that misled the agent",
+             "tool": "the script or command that got in the way",
+             "guard": "the hook or guard that refused",
+             "test": "the test or gate that slowed the build",
+             "flaky": "the flaky test or step",
+             "env": "the setup or environment step"}.get(kind, "the file that caused it")
+    return (f"1. Each raw line is traced to {where}, named in the PR with its path in {project}'s repo. If none is in that repo, "
+            f"the PR says which repo owns it and the card is handed back with that named.\n"
+            f"2. That file is changed so the same friction cannot happen again, and a test fails on the old file and passes on the new one.\n" + tail)
+
+
 def main(argv):
     dry = "--dry-run" in argv
     project = argv[argv.index("--project") + 1] if "--project" in argv else "agent-setup"
@@ -142,16 +161,20 @@ def main(argv):
                 what = f"friction class '{cls}' in {fm.group(1)}" if fm else f"run failure class '{cls}'"
                 notes = (f"Problem: {what} repeated {n} times in 7 days; nothing fixes a repeat by itself.\n"
                          f"Raw lines:\n{raw}\n"
-                         f"Done when: the cause is fixed and the class does not appear for 7 days.\n"
+                         f"Done when:\n{done_when(fm.group(1) if fm else None, cls)}\n"
                          f"Source: failure-classes ({'T-238' if fm else 'T-93'}); each further repeat adds a note here.")
                 prio = ("P1" if n >= top_n else "P2") if fm else ("P0" if n >= top_n else "P1")
                 out = run("add", "--type", "bug", "--priority", prio, "--notes", notes,
                           f"Repeated friction: {cls[9:]} in {fm.group(1)}" if fm else f"Repeated run failure: {cls}")
                 m = re.search(r"T-\d+", out)
                 c["task"] = m.group(0) if m else ("T-dry" if dry else None)
+                c["dw"] = "added" in out   # a card this class already had keeps its old Done when until the next repeat corrects it
                 c["p0"] = n >= top_n
                 print(f"failure-classes: {cls}: {n} in 7 d, filed {c['task']}")
             elif c["task"]:
+                if not c.get("dw"):   # a card filed before done_when(): a later Done when note wins, so it can be built
+                    run("note", c["task"], "--label", "Done when", done_when(fm.group(1) if fm else None, cls))
+                    c["dw"] = True
                 run("note", c["task"], f"repeat {day}: {n} in 7 d ({cls}): {line[:200]}")
                 if n >= top_n and not c["p0"]:
                     run("set", c["task"], "--field", "Priority", "--value", "P1" if fm else "P0")

@@ -77,9 +77,23 @@ f 1 | python3 "$FC" >/dev/null; f 2 | python3 "$FC" >/dev/null; [ ! -s "$CALLS" 
 f 3 | python3 "$FC" --dry-run | grep -q 'would run: .* add .*--priority P2' && ok "friction dry-run prints the card" || no "friction dry-run"
 f 3 | python3 "$FC" >/dev/null
 [ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q '^add .*--priority P2' "$CALLS" && grep -q 'friction:guard' "$CALLS" && ok "friction 3rd: one P2 card with raw lines" || no "friction 3rd: $(cat "$CALLS")"
+grep -q '^1\. Each raw line is traced to the hook or guard' "$CALLS" && ok "friction card: numbered, buildable Done when" || no "friction Done when: $(cat "$CALLS")"
+dw() { python3 -c 'import importlib.machinery as m,importlib.util as u,sys;l=m.SourceFileLoader("fc",sys.argv[1]);s=u.spec_from_loader("fc",l);x=u.module_from_spec(s);l.exec_module(x);print(x.done_when(sys.argv[2] or None,sys.argv[3]))' "$FC" "$1" "$2"; }
+dw agent-setup friction-doc | grep -q '^1\. Each raw line is traced to the doc, skill, rule or task card text' && ok "doc kind: its own target" || no "doc kind"
+dw agent-setup friction-zzz | grep -q 'traced to the file that caused it' && ok "unknown kind: fallback" || no "unknown kind"
+dw "" run-stalled | grep -q '^2\. That file is changed .* a test fails on the old file' && ! dw "" run-stalled | grep -q 'does not appear for 7 days' && ok "run-failure card: buildable Done when" || no "run-failure Done when"
 f 4 | python3 "$FC" >/dev/null; [ "$(grep -c '^note' "$CALLS")" = 1 ] && ok "friction 4th: note" || no "friction 4th"
 { f 5; f 6; } | python3 "$FC" >/dev/null
 [ "$(grep -c '^set .*P1' "$CALLS")" = 1 ] && ! grep -q '^set .*P0' "$CALLS" && ok "friction 6th: P1 once" || no "friction 6th: $(cat "$CALLS")"
+# a card filed before done_when() has no `dw` in the state: its next repeat adds one corrected Done when note, once
+: >"$CALLS"; python3 - "$T/st.json" <<'P'
+import json,sys
+st=json.load(open(sys.argv[1]))
+for c in st["classes"].values(): c.pop("dw", None)
+json.dump(st,open(sys.argv[1],"w"))
+P
+printf '2026-12-07T05:00:00 agent-setup friction:guard: token-guard refused sed -n 1,400p (7)\n2026-12-07T06:00:00 agent-setup friction:guard: token-guard refused sed -n 1,400p (8)\n' | FAILURE_NOW=$(date -u -d 2026-12-07T12:00:00 +%s) python3 "$FC" >/dev/null
+[ "$(grep -c -- '--label Done when' "$CALLS")" = 1 ] && ok "old card: one corrected Done when note" || no "old card dw: $(cat "$CALLS")"
 # the tracker takes one class's card for another's (exit 5): this file already counts per class, so it files anyway; its own old card is noted
 cat >"$T/tracker" <<'X'
 #!/bin/bash

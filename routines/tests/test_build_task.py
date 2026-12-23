@@ -1083,6 +1083,13 @@ exec {real} "$@"
         self.assertTrue((self.t / "bts" / "planner" / "demo.T-42").exists())
         self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
 
+    def test_a_card_with_no_file_and_only_a_wait_goes_back_to_its_planner(self):
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                           tracker=self.make_fake_tracker(doc_col="", card="Problem: repeats. Done when: the class does not appear for 7 days."), extra_env=self.card_env())
+        self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stderr)
+        self.assertIn("no buildable outcome", self.parse_last_json(p)["reason"])
+        self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
+
     def test_a_lane_without_a_gate_fails_and_blames_the_lane_not_the_card(self):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
                            tracker=self.make_fake_tracker(doc_col="", card=self.CARD), extra_env=self.card_env("REPO=x\n"))

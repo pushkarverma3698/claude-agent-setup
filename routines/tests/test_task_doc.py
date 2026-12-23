@@ -152,6 +152,16 @@ class TaskDocTests(unittest.TestCase):
         r, d = self.card("Problem: slow", "--for-review", gate="")
         self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("Keep the key", str(d["done_when"]))
 
+    def test_a_card_with_no_file_and_only_a_wait_is_handed_back(self):
+        r, _ = self.card("Problem: repeats. Done when: the cause is fixed and the class does not appear for 7 days.")
+        self.assertEqual(r.returncode, 1); self.assertIn("no buildable outcome", r.stderr)
+        r, d = self.card("Problem: repeats. Done when: the cause is fixed and the class does not appear for 7 days.", "--for-review")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r, d = self.card("Problem: repeats. Files: src/app.py. Done when: the class does not appear for 7 days.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r, d = self.card("Problem: repeats.\nDone when 2026-12-22: (1) a retry keeps the key (2) no repeat for 7 days")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_new_bad_repo_exits_2(self):
         r = self.run_tool("new", "T-99", "--project", "acme", "--repo", str(self.t / "nope"))
         self.assertEqual(r.returncode, 2)
