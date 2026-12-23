@@ -2079,6 +2079,13 @@ def restore_wip(wt):
 
 def cmd_claim(cfg, a):
     task, idc = a.task, cfg["ID_COL"]
+    if a.repo:
+        name = a.repo.split("/")[-1]
+        roots = [x for x in (os.environ.get("TASK_DOC_CLONES") or "").split(":") if x] + [os.path.expanduser("~/work"), os.path.expanduser("~/Projects")]   # the folders task-doc and build-task use
+        rd = next((os.path.join(r, name) for r in roots if os.path.isdir(os.path.join(r, name))), "")
+        if not rd:
+            raise Fail(2, f"no clone of {a.repo} in ~/work or ~/Projects")
+        cfg = {**cfg, "CODE_REPO": a.repo, "REPO_DIR": rd, "WORK_BASE": a.base, "WORKTREE_ROOT": os.path.join(rd, ".claude", "worktrees")}
     t = fetch(cfg)[1]
     if t.missing():
         raise Fail(2, f"the tracker has no {', '.join(t.missing())} column(s): run `tracker migrate` first")
@@ -3868,6 +3875,8 @@ def main(argv=None):
     add("next").add_argument("--json", action="store_true")
     c = add("claim")
     c.add_argument("task"), c.add_argument("--slug"), c.add_argument("--worktree")
+    c.add_argument("--base", default="main", help="with --repo: the branch to cut from (the repo's first GUARD_REPOS base)")
+    c.add_argument("--repo", help="OWNER/NAME of another repo the card names (T-296): the branch, worktree and base main come from its clone")
     b = add("beat")
     b.add_argument("task"), b.add_argument("--status"), b.add_argument("--pr"), b.add_argument("--next")
     k = add("block")

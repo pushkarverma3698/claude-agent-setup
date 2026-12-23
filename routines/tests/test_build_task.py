@@ -134,7 +134,7 @@ class BuildTaskTest(unittest.TestCase):
             self.assertIn(k, data)
         return data
 
-    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply", card="") -> Path:
+    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply", card="", overlay_clone=None) -> Path:
         wt_path = self.worktrees / "t42"
         return write_exe(
             self.bin / "fake-tracker",
@@ -161,7 +161,7 @@ class BuildTaskTest(unittest.TestCase):
                         print({claim_msg!r}, file=sys.stderr)
                         sys.exit({claim_rc})
                     wt = Path({str(wt_path)!r})
-                    repo = Path({str(self.clone)!r})
+                    repo = Path({str(overlay_clone or self.clone)!r}) if "--repo" in args else Path({str(self.clone)!r})
                     if not wt.exists():
                         subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-B", {branch!r}, str(wt), "origin/main"], check=True)
                         subprocess.run(["git", "-C", str(wt), "commit", "-q", "--allow-empty", "-m", "chore(claim): reserve"], check=True)
@@ -1097,6 +1097,47 @@ exec {real} "$@"
         self.assertIn("no usable GATE=", self.parse_last_json(p)["reason"])
         self.assertFalse((self.t / "bts" / "planner" / "demo.T-42").exists())
 
+    OVERLAY_CARD = ("Problem: bh-ci lives in the scripts repo.\nRepo: acme/scripts\nGate: `python3 test_app.py`\nFiles: app.py\n"
+                    "Done when: (1) multiply(3, 4) returns 12 (2) a string is refused with TypeError.\n"
+                    "Test loop: a new test; gate: python3 -V; the PR shows it red on main.")
+
+    def overlay_setup(self):
+        scripts = self.t / "clones" / "scripts"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(scripts)], check=True)
+        git(scripts, "config", "user.email", "tester@example.invalid"); git(scripts, "config", "user.name", "tester")
+        (self.clone / "demo_only.txt").write_text("x\n"); git(self.clone, "add", "demo_only.txt")
+        git(self.clone, "commit", "-qm", "demo only"); git(self.clone, "push", "-q", "origin", "main")
+        env = self.card_env("GATE='python3 -V'\nGUARD_REPOS=('acme/scripts|bases=main|branch=^feat/t(\\d+)-')\n")
+        env["TASK_DOC_CLONES"] = str(self.t / "clones")
+        return scripts, env
+
+    def test_a_card_with_a_repo_line_is_built_and_opened_in_that_repo(self):
+        scripts, env = self.overlay_setup()
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, rev),
+                           tracker=self.make_fake_tracker(doc_col="", card=self.OVERLAY_CARD, overlay_clone=scripts), extra_env=env)
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        claim = next(c for c in self.read_jsonl(self.tracker_log) if c[0] == "claim")
+        self.assertEqual((claim[claim.index("--repo") + 1], claim[claim.index("--base") + 1]), ("acme/scripts", "main"))
+        wt = self.worktrees / "t42"
+        self.assertEqual(Path(git(wt, "rev-parse", "--git-common-dir")).resolve(), (scripts / ".git").resolve())
+        self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD"), "feat/t42-add-multiply")
+        create = next(c for c in self.read_jsonl(self.gh_log) if c[:2] == ["pr", "create"])
+        self.assertEqual((create[create.index("-R") + 1], create[create.index("--base") + 1]), ("acme/scripts", "main"))
+        self.assertEqual(next(c for c in self.read_jsonl(self.pr_watch_log))[:4], ["add", "10", "-R", "acme/scripts"])
+        brief = (Path(git(wt, "rev-parse", "--absolute-git-dir")) / "build-brief.md").read_text()
+        self.assertIn("- Gate: `python3 test_app.py`", brief)
+
+    def test_a_card_whose_files_are_in_two_repos_is_refused_before_any_model_runs(self):
+        scripts, env = self.overlay_setup()
+        card = self.OVERLAY_CARD.replace("Files: app.py", "Files: app.py, demo_only.txt")
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                           tracker=self.make_fake_tracker(doc_col="", card=card, overlay_clone=scripts), extra_env=env)
+        self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stderr)
+        self.assertIn("card spans two repos: split it", self.parse_last_json(p)["reason"])
+        self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
+        self.assertFalse(self.agent_log.exists())
+
     def load_build_task(self):
         from importlib.machinery import SourceFileLoader
         return SourceFileLoader("build_task_mod", str(BUILD_TASK)).load_module()
@@ -1130,7 +1171,7 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 700)  # T-259: one-command mode, sandbox user, probe
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 630)  # T-261 added the base proof (about 50 lines), `Checked first:` about 20
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 650)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20
 
 
 if __name__ == "__main__":
