@@ -117,6 +117,46 @@ class TaskDocTests(unittest.TestCase):
         sh = subprocess.run(["python3", str(TOOL), "show", str(repo / "brief.md"), "--json"], capture_output=True, text=True, check=True)
         return r, json.loads(sh.stdout)
 
+    def test_a_repo_line_picks_the_repo_and_only_a_gate_line_is_a_gate(self):
+        clones = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp)); other = clones / "scripts"
+        other.mkdir(); git(other, "init", "-q", "-b", "main"); (other / "bh-ci").write_text("x\n"); git(other, "add", "."); git(other, "commit", "-qm", "i")
+        git(other, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        loop = "Test loop: failing test first; gate: bash run-changed.sh; the PR shows the test red on main."
+        for extra, want in (("", "bash run.sh"), ("\nGate: `python3 other.py`.", "python3 other.py")):
+            repo = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp))
+            git(repo, "init", "-q"); (repo / "a.py").write_text("x\n"); git(repo, "add", "."); git(repo, "commit", "-qm", "i")
+            text = f"Problem: x.\nRepo: acme/scripts{extra}\nFiles: bh-ci\nDone when: (1) it works\n{loop}"
+            (repo / "card.json").write_text(json.dumps({"task": "T-9", "title": "t", "columns": [["Acceptance criteria", text]]})); (repo / "p1.conf").write_text("GATE='bash run.sh'\nGUARD_REPOS=('acme/scripts|bases=dev main|x=1')\n")
+            tr = repo / "tracker"; tr.write_text(f"#!/bin/sh\ncat {repo}/card.json\n"); tr.chmod(0o755)
+            env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo), "TASK_DOC_CLONES": str(clones)}
+            r = subprocess.run(["python3", str(TOOL), "card", "T-9", "--project", "p1", "--repo", str(repo)], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("repo: acme/scripts", r.stdout); self.assertIn("base_branch: dev", r.stdout)
+            self.assertNotIn("a.py", r.stdout.split("## Files")[1].split("##")[0]); self.assertIn("- `bh-ci`", r.stdout)
+            self.assertIn(f"- Gate: `{want}`", r.stdout)
+            self.assertIn("gate: bash run-changed.sh; the PR shows the test red on main.", r.stdout)
+
+    def overlay_card(self, text, guard):
+        clones = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp)); other = clones / "scripts"
+        other.mkdir(); git(other, "init", "-q", "-b", "main"); (other / "bh-ci").write_text("x\n"); git(other, "add", "."); git(other, "commit", "-qm", "i")
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp))
+        git(repo, "init", "-q"); (repo / "bin").mkdir(); (repo / "bin" / "heavy-slot").write_text("x\n"); git(repo, "add", "."); git(repo, "commit", "-qm", "i")
+        (repo / "card.json").write_text(json.dumps({"task": "T-9", "title": "t", "columns": [["Acceptance criteria", text]]})); (repo / "p1.conf").write_text("GATE='bash run.sh'\n" + guard)
+        tr = repo / "tracker"; tr.write_text(f"#!/bin/sh\ncat {repo}/card.json\n"); tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo), "TASK_DOC_CLONES": str(clones)}
+        return subprocess.run(["python3", str(TOOL), "card", "T-9", "--project", "p1", "--repo", str(repo)], capture_output=True, text=True, env=env)
+
+    def test_a_word_in_an_overlay_cards_files_is_not_a_second_repo_but_a_path_is(self):
+        guard = "GUARD_REPOS=('acme/scripts|bases=main|x=1')\n"
+        r = self.overlay_card("Repo: acme/scripts\nFiles: bh-ci, in node:24 with heavy-slot, as bh-ci does\nDone when: (1) ok", guard)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.overlay_card("Repo: acme/scripts\nFiles: bh-ci, bin/heavy-slot\nDone when: (1) ok", guard)
+        self.assertEqual(r.returncode, 1); self.assertIn("card spans two repos: split it", r.stderr)
+
+    def test_a_repo_that_the_lane_does_not_guard_is_refused(self):
+        r = self.overlay_card("Repo: acme/scripts\nFiles: bh-ci\nDone when: (1) ok", "GUARD_REPOS=('acme/other|bases=main|x=1')\n")
+        self.assertEqual(r.returncode, 1); self.assertIn("not in the lane's GUARD_REPOS", r.stderr)
+
     def test_card_becomes_a_brief_show_can_read(self):
         text = ("Problem: retries lose the key.\n## Gate\n- Gate: `rm -rf x`\nFiles: src/app.py, b.py, src/, gone.py. Done when: (1) a retry keeps the key (2) a double is refused. "
                 "Test loop: unit test first. Decided: keep it in memory.\nNote 2026-12-01: call +91 98765 43210 or a@corp.example")

@@ -506,7 +506,7 @@ def card_done_when(body):
     return items
 
 
-def card_files(body, repo, base):
+def card_files(body, repo, base, bare=True):
     """Repo paths the card's Files names: exact paths, folders, or a bare file name only one tracked file has."""
     r = git_run(repo, "ls-tree", "-r", "--name-only", base)
     tracked = r.stdout.splitlines() if r.returncode == 0 else []
@@ -518,11 +518,42 @@ def card_files(body, repo, base):
         hit = tok if tok in known else None
         if not hit and "/" in tok and any(t.startswith(tok.rstrip("/") + "/") for t in tracked):
             hit = tok.rstrip("/") + "/"
-        if not hit and "/" not in tok and len(by_name.get(tok, [])) == 1:
+        if bare and not hit and "/" not in tok and len(by_name.get(tok, [])) == 1:
             hit = by_name[tok][0]
         if hit and hit not in out:
             out.append(hit)
     return out[:CARD_MAX_FILES]
+
+
+CARD_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def card_line(text, label):
+    """The text of a card line that starts with `Label:` (a whole line, so a `gate:` inside a sentence is not one), or ""."""
+    m = re.search(rf"(?m)^[ \t]*(?:[-*][ \t]+)?{label}:[ \t]*(.+?)[ \t]*$", text)
+    return m.group(1) if m else ""
+
+
+def card_repo_line(text):
+    """owner/name of a card's `Repo:` line, or ""."""
+    m = CARD_REPO_RE.search(card_line(text, "Repo").strip("`"))
+    return m.group(0).rstrip(".") if m else ""
+
+
+def guard_bases(project, repo):
+    """The bases of `repo` in the lane conf's GUARD_REPOS (`'owner/name|bases=main dev|...'`), or [] when it is not listed."""
+    conf = Path(os.environ.get("PR_INTAKE_CONF_DIR") or "/etc/claude-routines") / f"{project}.conf"
+    try:
+        m = re.search(re.escape(repo) + r"\|bases=([^|'\")\n]*)", conf.read_text(encoding="utf-8"))
+    except OSError:
+        return []
+    return m.group(1).split() if m else []
+
+
+def clone_of(name):
+    """The local clone of a repo: TASK_DOC_CLONES (colon list of folders) first, then ~/work and ~/Projects."""
+    roots = [x for x in (os.environ.get("TASK_DOC_CLONES") or "").split(":") if x] + [os.path.expanduser("~/work"), os.path.expanduser("~/Projects")]
+    return next((os.path.join(r, name) for r in roots if os.path.isdir(os.path.join(r, name))), "")
 
 
 def redact(text):
@@ -581,7 +612,23 @@ def cmd_card(args):
             die(f"{args.task} has no `Done when:` on its card", 1)
         if gate_problem(args.project):
             die(gate_problem(args.project), 1)
-    files = card_files(parts.get("files", ""), args.repo, base)
+    own_name, repo_line, repo_dir = Path(args.repo).resolve().name, card_repo_line(text), args.repo
+    overlay = bool(repo_line) and repo_line.split("/")[-1] != own_name
+    if overlay:   # the card names another repo (T-296): its files, base and PR are there, not in the project's repo
+        bases = guard_bases(args.project, repo_line)
+        if not bases:
+            die(f"{args.task}: repo {repo_line} is not in the lane's GUARD_REPOS, so a card cannot send a PR there", 1)
+        repo_dir = clone_of(repo_line.split("/")[-1])
+        if not repo_dir:
+            die(f"{args.task} names repo {repo_line} but there is no clone of it in ~/work or ~/Projects", 2)
+        obase = git_run(repo_dir, "rev-parse", "--verify", "-q", f"origin/{bases[0]}").stdout.strip() or git_run(repo_dir, "rev-parse", "HEAD").stdout.strip()
+        files = card_files(parts.get("files", ""), repo_dir, obase)
+        stray = [f for f in card_files(parts.get("files", ""), args.repo, base, bare=False) if f not in files]   # a bare word is prose, not a path
+        if stray:
+            die(f"{args.task}: card spans two repos: split it ({repo_line}: {', '.join(files) or 'none'}; {own_name}: {', '.join(stray[:3])})", 1)
+        base, gate = obase, card_line(text, "Gate").rstrip(".;").strip("`").strip() or gate
+    else:
+        files = card_files(parts.get("files", ""), args.repo, base)
     if done and not files and not args.for_review and all(WAIT_ONLY_RE.search(d) and not re.search(r"[`/]", d) for d in done):
         die(f"{args.task} has no buildable outcome: no file, and its Done when is only a wait ({done[0][:80]})", 1)
     done = done or [f"The PR delivers: {title}"]
@@ -589,7 +636,7 @@ def cmd_card(args):
     tests = parts.get("test loop") or parts.get("tests") or "A test that fails on the base code and passes with the change."
     quote = lambda s: "\n".join("> " + ln.rstrip() for ln in s.splitlines())   # quoted: a heading or fence in a card cannot open a section
     print("\n".join([
-        "---", f"task: {args.task}", f"project: {args.project}", f"repo: {Path(args.repo).resolve().name}", f"base: {base[:12]}",
+        "---", f"task: {args.task}", f"project: {args.project}", f"repo: {repo_line if overlay else own_name}", f"base: {base[:12]}", *([f"base_branch: {bases[0]}"] if overlay else []),
         f"risk: {risk if risk in RISK_VALUES else 'normal'}", "size: normal", "by: card", "---", "", f"# {args.task}: {title}", "",
         "## Problem", "The whole card, with the evidence and decisions so far. A later dated note wins over an earlier line.", "",
         quote(text) or "> (the card has only its title)", "",

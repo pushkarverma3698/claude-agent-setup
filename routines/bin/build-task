@@ -352,6 +352,8 @@ def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: 
             back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no buildable outcome, only a wait (add one: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
         if cr.returncode == 1 and "no `Done when:`" in cr.stderr:
             back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no `Done when:` (add it: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
+        if cr.returncode == 1 and "card spans two repos" in cr.stderr:
+            back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300], Path("none"), st, None)
         dp.write_text(must(cr, task, "doc", st, "card not usable").stdout, encoding="utf-8")
         return dp, f"{CARD_REF}{task}"
     t_repo = "/".join((proj_meta.get("tracker") or "").split("/")[:2])
@@ -460,6 +462,16 @@ def main() -> None:
     fm = doc_json["front_matter"]
     risk, size, files, gates = fm.get("risk", "normal"), fm.get("size", "normal"), parse_doc_paths(doc_json.get("files") or []), doc_json.get("gate") or []
     code_repo, base_branch = proj_meta.get("code_repo") or fm.get("repo") or "", proj_meta.get("base") or "main"
+    overlay = ""   # a card's `Repo:` line names another repo (T-296): the worktree, the branch base and the PR are there
+    if doc_ref.startswith(CARD_REF) and "/" in fm.get("repo", "") and fm["repo"] != code_repo:
+        overlay = code_repo = fm["repo"]; base_branch = fm.get("base_branch") or "main"
+        rn = overlay.split("/")[-1]
+        roots = [Path(x) for x in (os.environ.get("TASK_DOC_CLONES") or "").split(":") if x] + [Path.home() / "work", Path.home() / "Projects"]   # the folders task-doc looks in
+        check_repo = next((r / rn for r in roots if (r / rn).is_dir()), check_repo)
+        if not state_path and not args.shadow and not args.dry_run:   # a killed overlay build left its state in that repo's worktree
+            found_st, found_sp = find_existing_state(check_repo, task, project)
+            if found_st:
+                state, state_path = found_st, found_sp
     # doc_ref, not doc_path: a killed build leaves its temp card file, and the resume checked that as a hand-written doc (T-274)
     state.update({"doc_path": doc_ref, "repo": code_repo, "base_branch": base_branch})
     rc_mf, route, err_mf = call_model_for(risk, size, files)
@@ -479,7 +491,7 @@ def main() -> None:
         must(git(check_repo, "worktree", "add", "--detach", str(wt), ref), task, "claim", state, "shadow worktree failed")
         state["worktree"], state["shas"]["base"] = str(wt), git(wt, "rev-parse", "HEAD").stdout.strip()
     elif not step_done(state, "claim"):
-        cr = run_cmd(find_bin("TRACKER_BIN", "tracker") + ["claim", task, "--project", project])
+        cr = run_cmd(find_bin("TRACKER_BIN", "tracker") + ["claim", task, "--project", project] + (["--repo", overlay, "--base", base_branch] if overlay else []))
         if cr.returncode != 0:
             msg = (cr.stderr or cr.stdout).strip()
             if msg:
