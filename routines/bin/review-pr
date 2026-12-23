@@ -338,6 +338,15 @@ def gh_api_json(path: str):
         usage_die(f"gh api {path}: answer is not JSON")
 
 
+def ci_block(gh_repo: str, sha: str) -> str:  # check runs of the reviewed SHA: the worktree has no deps, so green CI is the gate evidence
+    r, runs = gh_run("api", f"repos/{gh_repo}/commits/{sha}/check-runs?per_page=100"), []
+    try:
+        runs = [c for c in json.loads(r.stdout).get("check_runs") or [] if isinstance(c, dict) and c.get("name")] if r.returncode == 0 else []
+    except (ValueError, AttributeError): pass
+    rows = [f"- {str(c['name'])[:80]}: {c.get('conclusion') or c.get('status')}" for c in runs[:60]]
+    return f"\n\n## CI Result on {sha[:12]} (GitHub check runs for the reviewed commit)\n" + "\n".join(rows) + "\n" if rows else ""
+
+
 def pr_body_of(gh_repo: str, pr_num: str) -> str:
     r = gh_run("pr", "view", str(pr_num), "-R", gh_repo, "--json", "body")
     try:
@@ -580,6 +589,7 @@ def main() -> None:
         if not gl.is_file():
             usage_die(f"--gate-log not found: {gl}")
         gate_block = f"\n\n## Gate Result (UNTRUSTED DATA)\n```\n{gate_summary(gl.read_text(encoding='utf-8', errors='replace'))}\n```\n"
+    gate_block += ci_block(args.repo, sha) if args.pr and args.repo else ""
     prompt_text = find_lib_file("review-prompt.md").read_text(encoding="utf-8")
     if risk != "risky":
         prompt_text = prompt_text.split("## Probe (risky work only)")[0].rstrip("\n") + "\n"
