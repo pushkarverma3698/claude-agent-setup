@@ -20,7 +20,7 @@ as build-task runs its builder: claude-agent is not signed in to agy. The review
 place sandbox-run accepts. No agy account: that model counts as unable to start and the next one in the chain reviews.
 Env overrides: AGENT_RUN_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, GH_BIN, TRACKER_BIN, ROUTINE_SWITCH_BIN, PR_INTAKE_CONF_DIR, AGENT_LIB_DIR, SANDBOX_RUN_BIN, AGENT_ACCOUNTS_BIN, REVIEW_PR_TMP_ROOT.
 """
-import argparse, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, json, os, re, shutil, signal, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
@@ -256,7 +256,7 @@ def agy_user() -> str | None:
 
 def sandboxed(cmd: list[str], user: str, wt_dir: Path, ro: Path, timeout: str) -> list[str]:
     pre = [os.environ["SANDBOX_RUN_BIN"]] if os.environ.get("SANDBOX_RUN_BIN") else ["sudo", "-n", "/usr/local/bin/sandbox-run"]
-    return pre + ["--user", user, "--dir", str(wt_dir), "--ro", str(ro), "--timeout", str(int(timeout) + 60), "--"] + cmd
+    return pre + ["--user", user, "--dir", str(wt_dir), "--ro", str(ro), "--timeout", str(int(timeout) + 60), "--"] + ["env", f"TMPDIR={wt_dir}/.scratch"] + cmd  # the sandbox drops TMPDIR; only --dir is writable in it
 
 
 def run_agent(harness: str, model: str, effort, wt_dir: Path, brief_path: Path, resume=None, pool="builders", user=None) -> dict:
@@ -272,8 +272,13 @@ def run_agent(harness: str, model: str, effort, wt_dir: Path, brief_path: Path, 
         cmd += ["--resume", str(resume)]
     if user:
         cmd = sandboxed(cmd, user, wt_dir, brief_path, os.environ.get("REVIEW_PR_TIMEOUT") or "1200")
-    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    lines = [l for l in p.stdout.splitlines() if l.strip()]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    try:
+        out, _err = proc.communicate()
+    except BaseException:  # T-302: a kill -TERM of review-pr takes the reviewer's whole process group with it
+        os.killpg(proc.pid, signal.SIGKILL) if proc.poll() is None else None
+        raise
+    lines = [l for l in out.splitlines() if l.strip()]
     try:
         return json.loads(lines[-1]) if lines else {"status": "error", "tokens": {}, "seconds": 0.0, "text": ""}
     except ValueError:
@@ -615,53 +620,48 @@ def main() -> None:
     try:
         tmp_root.mkdir(parents=True, exist_ok=True)
         tmp = tempfile.mkdtemp(prefix="review-pr-", dir=str(tmp_root))
-    except OSError:
-        tmp = tempfile.mkdtemp(prefix="review-pr-")
+    except OSError: tmp = tempfile.mkdtemp(prefix="review-pr-")
     os.chmod(tmp, 0o711)  # the sandbox user walks through it to its brief and the worktree
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):  # T-302: kill -TERM must run the cleanup below too
+        signal.signal(sig, lambda n, _f: sys.exit(128 + n))
     if True:
         tmp_p, wt_dir = Path(tmp), Path(tmp) / "wt"
-        if git(repo_dir, "worktree", "add", "--detach", str(wt_dir), sha).returncode != 0:
-            shutil.rmtree(tmp, ignore_errors=True)
-            usage_die("git worktree add failed")
         try:
-            bf = tmp_p / "brief.md"
-            bf.write_text(brief, encoding="utf-8")
+            if git(repo_dir, "worktree", "add", "--detach", str(wt_dir), sha).returncode != 0:
+                usage_die("git worktree add failed")
+            # T-302: probes (checkouts, npm installs) write here: on disk, inside the one dir the sandbox can write, gone on exit
+            (wt_dir / ".scratch").mkdir(); os.environ["TMPDIR"] = str(wt_dir / ".scratch")
+            bf = tmp_p / "brief.md"; bf.write_text(brief, encoding="utf-8")
             while True:
                 user = agy_user() if rev_harness == "agy" else None
-                if rev_harness == "agy" and not user:
+                if rev_harness == "agy" and not user:  # no account
                     r1 = last = {"status": "error", "session_id": "", "tokens": {}, "seconds": 0.0, "text": "", "error": "no agy account to run the reviewer as"}
                 else:
                     r1 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, bf, pool=pool, user=user)
                 seconds += float(r1.get("seconds") or 0.0)
-                for k in tokens:
-                    tokens[k] += int((r1.get("tokens") or {}).get(k) or 0)
+                tokens = {k: v + int((r1.get("tokens") or {}).get(k) or 0) for k, v in tokens.items()}
                 unstarted = r1.get("status") in ("limit", "auth") or (r1.get("status") == "error" and not r1.get("session_id"))
-                if not unstarted or not route.get("next"):
-                    break
+                if not unstarted or not route.get("next"): break
                 # this reviewer is out of quota, signed out or cannot start: the next one in the chain reviews
                 mf_p = subprocess.run(mf_cmd + ["--after", rev_model], capture_output=True, text=True)
-                if mf_p.returncode != 0:
-                    break
+                if mf_p.returncode != 0: break
                 route = json.loads(mf_p.stdout)
                 rev_model, rev_harness, rev_effort = route["model"], route["harness"], route.get("effort")
             if r1.get("status") == "ok":
                 parsed, err = validate_answer(r1.get("text", ""), criteria, repo_dir, sha, risk == "risky")
                 if parsed is None and r1.get("session_id"):
-                    rf = tmp_p / "retry.md"
-                    rf.write_text(f"Your previous response was unusable: {err}\nExpected IDs: {', '.join(c for c, _ in criteria)}.\nReply with ONLY one valid JSON object.", encoding="utf-8")
+                    rf = tmp_p / "retry.md"; rf.write_text(f"Your previous response was unusable: {err}\nExpected IDs: {', '.join(c for c, _ in criteria)}.\nReply with ONLY one valid JSON object.", encoding="utf-8")
                     r2 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, rf, pool=pool, resume=r1["session_id"], user=user)
                     seconds += float(r2.get("seconds") or 0.0)
-                    for k in tokens:
-                        tokens[k] += int((r2.get("tokens") or {}).get(k) or 0)
+                    tokens = {k: v + int((r2.get("tokens") or {}).get(k) or 0) for k, v in tokens.items()}
                     if r2.get("status") == "ok":
                         parsed, err = validate_answer(r2.get("text", ""), criteria, repo_dir, sha, risk == "risky")
         finally:
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT): signal.signal(sig, signal.SIG_IGN)  # finish the cleanup
             git(repo_dir, "worktree", "remove", "--force", str(wt_dir))
             def _writable(fn, path, _exc):  # a file the sandbox user wrote: claude-agent owns the folder, so open it up and retry
-                try:
-                    os.chmod(os.path.dirname(path), 0o700); os.chmod(path, 0o700); fn(path)
-                except OSError:
-                    pass
+                try: os.chmod(os.path.dirname(path), 0o700); os.chmod(path, 0o700); fn(path)
+                except OSError: pass
             shutil.rmtree(tmp, onerror=_writable)
 
     if parsed is None:

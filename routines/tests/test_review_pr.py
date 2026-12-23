@@ -5,10 +5,12 @@ Usage: python3 routines/tests/test_review_pr.py"""
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import textwrap
 import unittest
 from pathlib import Path
@@ -126,7 +128,8 @@ class ReviewPrTest(unittest.TestCase):
                 with open({str(self.t / "sandbox.jsonl")!r}, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(args) + "\\n")
                 i = args.index("--")
-                os.execv(args[i + 1], args[i + 1:])
+                env = {{k: v for k, v in os.environ.items() if k != "TMPDIR"}}  # like the real one: it sets its own environment
+                os.execvpe(args[i + 1], args[i + 1:], env)
             """),
         )
 
@@ -432,6 +435,29 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(runs[0]["opts"]["harness"], "agy")
         self.assertFalse(Path(wt).exists())
         self.assertEqual(list((self.t / "wtroot").iterdir()), [], "the review folder is removed")
+
+    def test_scratch_dir_is_on_disk_for_the_reviewer_and_gone_after_sigterm(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "sb-term")
+        seen = self.t / "seen.txt"
+        agent = write_exe(self.bin / "hang-agent", f"#!/bin/sh\necho \"$TMPDIR\" >{seen}\nsleep 60 &\nwait\n")
+        env = os.environ.copy()
+        env.update(TASK_DOC_BIN=str(TASK_DOC), MODEL_FOR_BIN=str(MODEL_FOR), AGENT_RUN_BIN=str(agent),
+                   SANDBOX_RUN_BIN=str(self.make_fake_sandbox()), AGENT_ACCOUNTS_BIN=str(self.make_fake_accounts(["agy-1"])),
+                   REVIEW_PR_TMP_ROOT=str(self.t / "wtroot"))
+        env.pop("MODEL_FOR_HARNESS", None)
+        proc = subprocess.Popen(["python3", str(REVIEW_PR), "--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet"],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(100):
+            if seen.exists() and seen.read_text().strip():
+                break
+            time.sleep(0.1)
+        scratch = seen.read_text().strip()
+        self.assertTrue(scratch.startswith(str(self.t / "wtroot") + "/") and scratch.endswith("/wt/.scratch"), f"TMPDIR must be on disk inside the review worktree, got {scratch!r}")
+        self.assertTrue(Path(scratch).is_dir())
+        proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=30)
+        self.assertFalse(Path(scratch).exists(), "the scratch dir is gone after kill -TERM")
+        self.assertEqual(list((self.t / "wtroot").iterdir()), [], "the review folder is removed after kill -TERM")
 
     def test_the_retry_keeps_the_same_sandbox_user_and_reads_retry_md(self):
         repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "sb-retry")
