@@ -54,7 +54,7 @@ EOS
 chmod +x "$T/bin/"*
 cat >"$T/routing.json" <<'EOS'
 {"risky_paths": ["payment", "^db/migrations/"],
- "models": {"opus": {"harness": "claude", "model": "opus", "family": "opus"}, "sonnet": {"harness": "claude", "model": "sonnet", "family": "sonnet"},
+ "models": {"helium-high": {"harness": "agy", "model": "gemini-helium-high", "family": "helium"}, "opus": {"harness": "claude", "model": "opus", "family": "opus"}, "sonnet": {"harness": "claude", "model": "sonnet", "family": "sonnet"},
             "neon-high": {"harness": "agy", "model": "gemini-4-neon-high", "family": "neon"}, "agy-opus": {"harness": "agy", "model": "claude-opus-5-5-high", "family": "opus"}}}
 EOS
 mkdir -p "$T/confs"; printf 'TRACKER_REPO=acme/tracker\nCODE_REPO=acme/app\n' >"$T/confs/acme-app.conf"
@@ -287,6 +287,10 @@ fresh ownfam; pr 71; echo "[$(st x 'review-pr: pass (sonnet; built by claude/son
 [ ! -f "$FAKE/merged" ] && grep -q "by the builder's own family (sonnet)" "$FAKE/out" && ok "reviewer of the builder's own family: refused" || bad "ownfam: $(cat "$FAKE/out")"
 fresh agyfam; pr 72; echo "[$(st x 'review-pr: pass (opus; built by agy/gemini-4-neon-high)')]" >"$FAKE/statuses.json"; run acme/app
 [ "$(merged 72)" = 1 ] && ok "other family: merges" || bad "agyfam: $(cat "$FAKE/out")"
+for by in agy/helium-high@x agy/helium-high@x,claude/sonnet@x; do
+fresh gemgem; pr 94; echo "[$(st x "review-pr: pass (gemini-4-neon-high; built by $by)")]" >"$FAKE/statuses.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "own family (gemini)" "$FAKE/out" && ok "Gemini reviewed work built by $by: refused (T-304)" || bad "gemgem $by: $(cat "$FAKE/out")"
+done
 fresh agyopus; pr 73; echo "[$(st x 'review-pr: pass (opus; built by agy/claude-opus-5-5-high)')]" >"$FAKE/statuses.json"; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "own family (opus)" "$FAKE/out" && ok "same family on another harness: refused" || bad "agyopus: $(cat "$FAKE/out")"
 fresh legacy; pr 74; echo "[$(st x 'review-pr: pass (opus)')]" >"$FAKE/statuses.json"; run acme/app

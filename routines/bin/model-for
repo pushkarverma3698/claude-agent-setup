@@ -147,6 +147,16 @@ def matches_one(built_by: str, spec: dict) -> bool:
     return False
 
 
+def is_gemini(spec: dict) -> bool:
+    return spec["model"].lower().startswith("gemini")
+
+
+def gemini_built(built_by: str, models: dict) -> bool:
+    """True when any of the builders is a Gemini model (T-304: Claude judges what Gemini builds)."""
+    return any("gemini" in normalize_model(b) or any(is_gemini(s) and matches_one(b, s) for s in models.values())
+               for b in built_by.split(","))
+
+
 def resolve_entry(entry: str, models: dict, steps: dict) -> tuple[dict, str]:
     """Return (model_spec, next_label) for a chain entry."""
     if entry.startswith("step:"):
@@ -209,10 +219,12 @@ def main() -> None:
     fallback = rule.get("fallback_if_excluded") or step_cfg.get("fallback_if_excluded") or []
 
     def usable(entries):
-        """Resolved (spec, label) of `entries`, minus the builder's family and, on a claude-only lane, minus other tools."""
+        """Resolved (spec, label) of `entries`, minus the builder's family (every Gemini model when Gemini built it) and, on a claude-only lane, minus other tools."""
         out = [resolve_entry(e, models, steps) for e in entries]
         if step_cfg.get("exclude_built_by") and args.built_by:
             out = [r for r in out if not matches_built_by(args.built_by, r[0])]
+            if gemini_built(args.built_by, models):
+                out = [r for r in out if not is_gemini(r[0])]
         return [r for r in out if not only or r[0]["harness"] == only]
 
     resolved = usable(rule["chain"])

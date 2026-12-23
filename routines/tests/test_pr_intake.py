@@ -513,7 +513,7 @@ class PrIntakeTests(unittest.TestCase):
         while r.returncode == 0:  # walk the chain as review-pr does when a reviewer is out
             seen.append(json.loads(r.stdout)["model"])
             r = subprocess.run(mf + ["--after", seen[-1]], capture_output=True, text=True, env=env)
-        self.assertEqual(seen, ["gemini-4-hydrogen-high", "sonnet"])
+        self.assertEqual(seen, ["sonnet"])
 
     def test_pr_intake_has_no_merge_call(self):
         src = PR_INTAKE.read_text()

@@ -253,6 +253,19 @@ class ReviewPrTest(unittest.TestCase):
         self.assertEqual(p.returncode, 2)
         self.assertEqual(self.read_jsonl(self.calls_log), [])
 
+    def test_refuses_a_reviewer_that_matches_any_of_several_builders(self):
+        repo, base_sha, _head, doc_path, _meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "mixed")
+        fake_mf = write_exe(self.bin / "fake-model-for-mixed", """#!/usr/bin/env python3
+import json
+print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": None}))
+""")
+        for built_by in ("gemini-4-neon-high,sonnet", "gemini-helium-high,sonnet"):  # same model, then same family
+            with self.subTest(built_by=built_by):
+                p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", built_by,
+                                    model_for=fake_mf, agent_run=self.make_fake_agent_run([{"text": "{}"}]))
+                self.assertEqual(p.returncode, 2)
+                self.assertEqual(self.read_jsonl(self.calls_log), [])
+
     def test_throwaway_worktree_and_brief_contents(self):
         repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "wt")
         gate_log = self.t / "gate.log"
@@ -405,7 +418,7 @@ class ReviewPrTest(unittest.TestCase):
         repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "sb")
         ans = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
         agent = self.make_fake_agent_run([{"text": ans}])
-        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent)
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet", agent_run=agent)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         calls, runs = self.sandbox_calls(), self.read_jsonl(self.calls_log)
         self.assertEqual(len(calls), 1, calls)
@@ -424,7 +437,7 @@ class ReviewPrTest(unittest.TestCase):
         repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "sb-retry")
         good = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
         agent = self.make_fake_agent_run([{"text": "not json", "session_id": "s7"}, {"text": good, "session_id": "s7"}])
-        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent)
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet", agent_run=agent)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         calls, runs = self.sandbox_calls(), self.read_jsonl(self.calls_log)
         self.assertEqual(len(calls), 2)
@@ -438,7 +451,7 @@ class ReviewPrTest(unittest.TestCase):
         good = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
         agent = self.make_fake_agent_run([{"text": good}])
         env = {"AGENT_ACCOUNTS_BIN": str(self.make_fake_accounts([], "no-accounts"))}
-        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent, extra_env=env)
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet", agent_run=agent, extra_env=env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         runs = self.read_jsonl(self.calls_log)
         self.assertEqual([r["opts"]["harness"] for r in runs], ["claude"], "no agy reviewer ran: neon and hydrogen are skipped at once")
@@ -466,7 +479,7 @@ class ReviewPrTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         status = self.read_jsonl(self.gh_log)[2]
         desc = next(a for a in status if a.startswith("description="))
-        self.assertEqual(desc, "description=review-pr: pass (gemini-4-neon-high; built by gemini-helium-high)")
+        self.assertEqual(desc, "description=review-pr: pass (opus; built by gemini-helium-high)")
 
     def test_description_is_cut_to_140_characters(self):
         repo, base_sha, head_sha, doc_path, _meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "desc140")
@@ -663,6 +676,12 @@ class ReviewPrTest(unittest.TestCase):
         self.assertIn("Add divide helper with zero check", brief, "the row's own Doc is used")
         self.assertIn("built by gemini-helium-high", " ".join(next(c for c in self.read_jsonl(self.gh_log) if any(x.startswith("description=") for x in c))))
 
+    def test_one_command_names_an_earlier_gemini_builder_from_the_card(self):
+        p, _clone, _sha = self.one_command("oc-mixed", self.one_command_answer(), agent_col="agy/helium-high@vps, claude/sonnet@vps")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"claude"})
+        self.assertIn("built by agy/helium-high@vps,claude/sonnet@vps", str(self.read_jsonl(self.gh_log)))
+
     def test_one_command_marks_risky_paths_risky(self):
         p, clone, head_sha = self.one_command("oc4", self.one_command_answer(), risky_file=True)
         self.assertEqual(p.returncode, 1, "risky work with no probe is not a pass: " + p.stdout + p.stderr)
@@ -722,7 +741,7 @@ class ReviewPrTest(unittest.TestCase):
     def test_a_build_task_lane_may_use_agy(self):
         repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "bt")
         agent = self.make_fake_agent_run([{"text": (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")}])
-        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet",
                             "--pr", "17", "--repo", "acme/demo", "--project", "demo", agent_run=agent, gh=self.make_fake_gh(head_sha))
         self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"agy"}, p.stdout + p.stderr)
 

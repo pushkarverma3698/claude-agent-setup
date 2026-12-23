@@ -3330,7 +3330,8 @@ def cmd_note(cfg, a):
         if f": {text}" in t.get(rec, col):
             return False, (False, None)
         append_note(t, rec, label, text)
-        touch_queued(t, rec)
+        if not a.quiet:
+            touch_queued(t, rec)
         # T-108: an Answer is the reply a Blocked row waits for, so it unblocks in the same write
         if label.lower() == "answer" and t.status(rec) == "Blocked":
             return True, (True, requeue(t, rec))
@@ -3928,6 +3929,7 @@ def main(argv=None):
     rv.add_argument("--sha", required=True, help="7 to 40 hex commit sha (stored as 7)")
     nt = add("note")
     nt.add_argument("task"), nt.add_argument("text"), nt.add_argument("--label")
+    nt.add_argument("--quiet", action="store_true", help="a counter's note, not a correction: a card handed back to the planner keeps waiting")
     for name in ("park", "cancel"):
         x = add(name)
         x.add_argument("task"), x.add_argument("--note", required=True)
