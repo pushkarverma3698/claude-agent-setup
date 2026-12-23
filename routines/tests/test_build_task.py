@@ -807,10 +807,22 @@ class BuildTaskTest(unittest.TestCase):
             gd = (wt / gd).resolve()
         self.assertTrue((gd / "build-task.json").is_file())
 
-    def test_risky_gets_no_pr_watch(self):
+    def test_risky_pass_by_opus_goes_to_pr_watch(self):
+        # T-290: Opus passed the pushed head, so pr-watch merges it on green instead of waiting for the hourly pr-automerge
         self.doc_path.write_text(make_doc(self.base_sha, risk="risky"), encoding="utf-8")
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        revs = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "reviewer"]
+        self.assertTrue(revs and "opus" in revs[-1].lower(), f"a risky review must run on Opus: {revs}")
+        self.assertEqual(len(self.read_jsonl(self.pr_watch_log)), 1, "risky + Opus pass must call pr-watch add")
+
+    def test_risky_pass_by_another_reviewer_gets_no_pr_watch(self):
+        self.doc_path.write_text(make_doc(self.base_sha, risk="risky"), encoding="utf-8")
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        # the real review-pr, but its verdict line names a non-Opus reviewer
+        rv = write_exe(self.bin / "rv-notopus", f"#!/bin/sh\n{REVIEW_PR} \"$@\" | sed 's/\"model\": \"[^\"]*\"/\"model\": \"gemini-helium-high\"/'\nexit 0\n")
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent, extra_env={"REVIEW_PR_BIN": str(rv)})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.read_jsonl(self.pr_watch_log), [], "risky task must NOT call pr-watch")
         tcalls = self.read_jsonl(self.tracker_log)

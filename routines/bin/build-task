@@ -415,7 +415,11 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         must(run_cmd(rcmd), task, "pr", state, "review-pr --post failed")
         state["review_posted"] = True; save_state(state_path, state)
     if not step_done(state, "handover"):
-        if eff_risk == "risky":
+        rr = state.get("review_result") or {}
+        # T-290: a risky PR that an Opus reviewer passed on the pushed head goes to pr-watch too; any other reviewer keeps the old path
+        opus_pass = (rr.get("verdict") == "pass" and "opus" in str(rr.get("model") or "").lower()
+                     and state["shas"].get("reviewed_tree") == git(wt, "rev-parse", f"{state['shas']['pushed']}^{{tree}}").stdout.strip())
+        if eff_risk == "risky" and not opus_pass:
             warn_call("tracker beat", find_bin("TRACKER_BIN", "tracker") + ["beat", task, "--project", project, "--status", "In review", "--pr", str(state["pr"]), "--next", "waits for the Opus review"])
             reason = "waits for the Opus review"
         else:
