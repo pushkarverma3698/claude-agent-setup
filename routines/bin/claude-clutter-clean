@@ -19,6 +19,26 @@ if [ $dry = 0 ]; then
   docker builder prune -f --filter until=168h >/dev/null 2>&1 || true
   docker image prune -f >/dev/null 2>&1 || true
 fi
+# Scratch dirs in /tmp (T-302): /tmp/x-* made by probes and builders, once nothing was written in 24 h and no process has its cwd
+# or an open file inside (a review's npm install once filled the 3.8G RAM disk). Dirs of other users are left alone.
+tmp_x_busy() { # tmp_x_busy <dir>: true when a process works in or holds a file of it
+  local d=$1 p l
+  for p in "${PROC_DIR:-/proc}"/[0-9]*; do
+    case "$(readlink "$p/cwd" 2>/dev/null)/" in "$d"/*) return 0;; esac
+    for l in "$p"/fd/*; do case "$(readlink "$l" 2>/dev/null)/" in "$d"/*) return 0;; esac; done
+  done
+  return 1
+}
+tmp_x_clean() { # tmp_x_clean [<tmp root>]
+  local r=${1:-/tmp} d
+  for d in "$r"/x-*; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ "$(stat -c %U "$d")" = "${TMP_X_USER:-claude-agent}" ] || continue
+    [ -z "$(find "$d" -mmin -1440 -print -quit 2>/dev/null)" ] || continue
+    tmp_x_busy "$d" && continue
+    if [ $dry = 1 ]; then echo "would remove scratch $d ($(du -sm "$d" | cut -f1)M)"; else rm -r -- "$d" && echo "removed scratch $d"; fi
+  done
+}
+tmp_x_clean /tmp
 # Worktrees (2026-10-27): the routines' fixed-path ones (~/work/wt/*) and any session's own
 # (~/work/*/.claude/worktrees/*). Removed when idle for WT_IDLE_HOURS (T-72: 12, was 2 days) and `worktree-holds --clean` says nothing in
 # them exists only on this disk (clean, every commit on a remote branch or in a PR head: a squash-merged
