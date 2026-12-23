@@ -300,6 +300,9 @@ def find_existing_state(repo_dir: Path | None, task: str, project: str):
                     pass
     return None, None
 
+def built_by(state: dict) -> str:
+    return ",".join(state.get("builders") or [state["model"]])  # every model with work on the branch, the last one last (T-304)
+
 def run_review(wt: Path, base_ref: str, doc_path: Path, built_by: str, risk: str, gate_log: Path, clean_tree: bool, cand_sha: str) -> tuple[int, dict]:
     cmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by, "--risk", risk] + (["--gate-log", str(gate_log)] if gate_log.is_file() else [])
     if clean_tree:
@@ -377,7 +380,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
                 finish(task, "fail", "commit", state, "gate failed after merge", 1)
         c_sha, c_tree = git(wt, "rev-parse", "HEAD").stdout.strip(), git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
         if c_tree != state["shas"].get("reviewed_tree"):
-            rev_rc, rev2 = run_review(wt, ob if has_ob else base_ref, doc_path, state["model"], eff_risk, gd / "gate-post-merge.log", True, c_sha)
+            rev_rc, rev2 = run_review(wt, ob if has_ob else base_ref, doc_path, built_by(state), eff_risk, gd / "gate-post-merge.log", True, c_sha)
             if rev_rc != 2 and rev2.get("verdict") not in ("pass", "fail"):
                 stop_without_review(task, state, state_path, rev2)
             if rev_rc != 0 or rev2.get("verdict") != "pass":
@@ -411,7 +414,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         if p_tree == state["shas"].get("reviewed_tree"):
             rf = gd / "review-result.json"; rf.write_text(json.dumps(state["review_result"]), encoding="utf-8"); rcmd += ["--result", str(rf)]
         else:
-            rcmd += ["--base", base_ref, "--doc", str(doc_path), "--built-by", state["model"], "--risk", eff_risk]
+            rcmd += ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by(state), "--risk", eff_risk]
         must(run_cmd(rcmd), task, "pr", state, "review-pr --post failed")
         state["review_posted"] = True; save_state(state_path, state)
     if not step_done(state, "handover"):
@@ -565,6 +568,7 @@ def main() -> None:
                     finish(task, ares["status"], "build", state, reason, 6)
                 state["lead"], state["worked"], state["worked_harness"] = state.get("lead") or mn, mn, h
                 if not only_review:
+                    state["builders"] = [b for b in state.get("builders") or [] if b != mn] + [mn]
                     state["round"], state["session_id"], state["step"] = int(state.get("round") or 0) + 1, ares.get("session_id") or state.get("session_id"), "build"
                     save_state(state_path, state)
                     record_run(args.shadow, project, task, "build", harness=h, model=mn, rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if ares.get("status") == "ok" else "fail", seconds=float(ares.get("seconds") or 0), tokens=ares.get("tokens"), effort=eff)
@@ -598,7 +602,7 @@ def main() -> None:
                         fail_msg = proof_msg
                     else:
                         state["step"] = "gate"; save_state(state_path, state)
-                        rev_rc, rev = run_review(wt, base_ref, doc_path, mn, eff_risk, gate_log, not git(wt, "status", "--porcelain").stdout.strip(), cand_sha)
+                        rev_rc, rev = run_review(wt, base_ref, doc_path, built_by(state), eff_risk, gate_log, not git(wt, "status", "--porcelain").stdout.strip(), cand_sha)
                         rv_v = rev.get("verdict") or "unusable"
                         if rev_rc == 2:
                             back_to_planner(args.shadow, task, project, f"cannot be reviewed: {rev.get('error') or 'usage error'}", gate_log, state, state_path)
@@ -631,7 +635,8 @@ def main() -> None:
             v = state["review_result"]["verdict"]; print(f"verdict: {v}"); finish(task, v, "review", state, "shadow", 0 if v == "pass" else 1)
         if not state.get("recorded"):  # the tracker gets the outcome once; every round is in the runs ledger
             rv, tr = state["review_result"], find_bin("TRACKER_BIN", "tracker")
-            warn_call("tracker built", tr + ["built", task, "--project", project, "--agent", agent_tag(state["harness"], state["model"]), "--round", str(state["round"])])
+            for b in built_by(state).split(","):  # the last builder last; review-pr reads the card when it reviews alone
+                warn_call("tracker built", tr + ["built", task, "--project", project, "--agent", agent_tag(state["harness"] if b == state["model"] else "agy" if b.startswith("gemini") else "claude", b), "--round", str(state["round"])])
             warn_call("tracker reviewed", tr + ["reviewed", task, "--project", project, "--agent", agent_tag(rv.get("harness") or "agy", rv.get("model") or "reviewer"), "--verdict", "pass", "--sha", state["shas"]["reviewed"]])
             state["recorded"] = True; save_state(state_path, state)
         ship_pr(task, project, wt, gd, state, state_path, doc_path, doc_json, doc_ref, base_ref, base_branch, code_repo, gates, eff_risk)

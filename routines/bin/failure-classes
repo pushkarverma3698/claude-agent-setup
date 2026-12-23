@@ -133,7 +133,7 @@ def main(argv):
         dup = re.search(r"possible duplicate of (T-\d+) \((.*?); ", p.stderr) if p.returncode == 5 and args[0] == "add" else None
         if dup and dup.group(1) not in args:  # the tracker matches on similar words; here one class is one card
             if dup.group(2) == args[-1]:  # this class's own card, which the state file no longer knows
-                run("note", dup.group(1), f"repeat: {args[-1]}")
+                run("note", dup.group(1), f"repeat: {args[-1]}", "--quiet")
                 return dup.group(1)
             return run("add", "--not-duplicate-of", dup.group(1), "failure-classes counts each class on its own card", *args[1:])
         if p.returncode:
@@ -175,7 +175,7 @@ def main(argv):
                 if not c.get("dw"):   # a card filed before done_when(): a later Done when note wins, so it can be built
                     run("note", c["task"], "--label", "Done when", done_when(fm.group(1) if fm else None, cls))
                     c["dw"] = True
-                run("note", c["task"], f"repeat {day}: {n} in 7 d ({cls}): {line[:200]}")
+                run("note", c["task"], f"repeat {day}: {n} in 7 d ({cls}): {line[:200]}", "--quiet")  # a hand-back must not re-queue its own card (T-304)
                 if n >= top_n and not c["p0"]:
                     run("set", c["task"], "--field", "Priority", "--value", "P1" if fm else "P0")
                     c["p0"] = True

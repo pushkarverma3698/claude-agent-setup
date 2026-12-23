@@ -156,9 +156,10 @@ def fams(text):
     for part in text.replace("+", ",").split(","):
         n = norm(part)
         if not n: continue
+        if "gemini" in n: out.add("gemini")  # T-304: every Gemini model is one family
         for spec in d["models"].values():
             f = (spec.get("family") or "").lower()
-            if n == spec["model"].lower() or (f and f in n): out.add(f or spec["model"].lower())
+            if n == spec["model"].lower() or (f and f in n): out.add("gemini" if spec["model"].lower().startswith("gemini") else f or spec["model"].lower())
     return out
 print(",".join(sorted(fams(sys.argv[2]) & fams(sys.argv[3]))))
 PY

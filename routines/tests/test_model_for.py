@@ -150,23 +150,20 @@ class ModelForTest(unittest.TestCase):
             self.pick("--step", "review", "--risk", "normal", "--size", "normal"),
             {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "gemini-4-hydrogen-high"},
         )
-        # Built by Helium -> Neon reviews
-        self.assertEqual(
-            self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "gemini-helium-high"),
-            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "gemini-4-hydrogen-high"},
-        )
-        # Built by any Neon model -> Hydrogen reviews
-        for neon in ("gemini-4-neon-high", "gemini-4-neon-medium", "agy/gemini-4-neon-high"):
-            with self.subTest(built_by=neon):
-                self.assertEqual(
-                    self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", neon),
-                    {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": "opus"},
-                )
-        # Built by Hydrogen -> Neon reviews, next is null (never Hydrogen)
-        self.assertEqual(
-            self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "gemini-4-hydrogen-high"),
-            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "opus"},
-        )
+        # T-304: built by any Gemini model -> Claude reviews, never another Gemini, at every risk and size and after a fallback
+        for gem in ("gemini-helium-high", "gemini-4-neon-high", "gemini-4-neon-medium", "agy/gemini-4-neon-high", "gemini-4-hydrogen-high",
+                    "agy/neon-high@vps", "agy/helium-high", "gemini-5-new", "gemini-4-neon-high,sonnet"):
+            for risk in ("small", "normal", "risky"):
+                for size in ("small", "normal", "large"):
+                    with self.subTest(built_by=gem, risk=risk, size=size):
+                        base = ("--step", "review", "--risk", risk, "--size", size, "--built-by", gem)
+                        got = self.pick(*base)
+                        self.assertEqual((got["harness"], got["model"]), ("claude", "opus"))
+                        self.assertNotIn("gemini", str(got["next"]))
+                        if got["next"]:
+                            self.assertNotIn("gemini", self.pick(*base, "--after", "opus")["model"])
+        # Claude-built normal work still goes to Gemini first
+        self.assertEqual(self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "sonnet")["model"], "gemini-4-neon-high")
         # Risky review -> opus
         self.assertEqual(
             self.pick("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "sonnet"),
@@ -223,8 +220,7 @@ class ModelForTest(unittest.TestCase):
         base = ("--step", "review", "--risk", "normal", "--size", "small")
         two = base + ("--built-by", "agy/gemini-4-neon-high@vps,claude/opus-5-5@vps")
         got = self.pick(*two)
-        self.assertEqual((got["model"], got["next"]), ("gemini-4-hydrogen-high", "sonnet"))
-        self.assertEqual(self.pick(*two, "--after", "gemini-4-hydrogen-high")["model"], "sonnet")  # never opus, a builder's
+        self.assertEqual((got["model"], got["next"]), ("sonnet", None))  # never opus, a builder's, nor a Gemini model
         risky = self.pick("--step", "review", "--risk", "risky", "--size", "small", "--built-by", "gemini-4-neon-high,opus")
         self.assertEqual((risky["model"], risky["next"]), ("sonnet", None))
         self.assert_exit2_plain(self.run_mf(*base, "--built-by", "claude/sonnet-5-5,claude/opus-5-5", env={"MODEL_FOR_HARNESS": "claude"}))

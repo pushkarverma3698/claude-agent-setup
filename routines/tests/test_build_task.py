@@ -450,7 +450,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertTrue(built_calls, f"missing tracker built: {tcalls}")
         self.assertIn("agy/helium-high@", built_calls[0][built_calls[0].index("--agent") + 1])
         self.assertTrue(rev_calls, f"missing tracker reviewed: {tcalls}")
-        self.assertIn("agy/neon-high@", rev_calls[0][rev_calls[0].index("--agent") + 1])
+        self.assertIn("claude/opus@", rev_calls[0][rev_calls[0].index("--agent") + 1])
         runs_rows = self.read_jsonl(self.runs_file)
         steps = {r.get("step") for r in runs_rows}
         self.assertTrue({"build", "gate", "review"}.issubset(steps), f"runs steps={steps}")
@@ -620,7 +620,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertIn("AssertionError", neon_calls[0]["brief_tail"], "the next model must be told what failed")
         self.assertGreater(neon_calls[0]["brief_len"], helium_calls[0]["brief_len"], "and get the whole task")
         writes = [c[0] for c in self.read_jsonl(self.tracker_log) if c[0] in ("built", "reviewed", "note", "beat")]
-        self.assertEqual(writes, ["built", "reviewed", "beat"], "the tracker gets the outcome once, not every round, then the hand-over beat")
+        self.assertEqual(writes, ["built", "built", "reviewed", "beat"], "the tracker gets the outcome once, one entry per model that built, then the hand-over beat")
 
     def test_all_models_exhausted_goes_back_to_planner(self):
         bad_code = textwrap.dedent("""\
@@ -876,6 +876,17 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual([c["role"] for c in calls], ["builder", "builder", "reviewer"])
         self.assertIn("without changing any file", calls[1]["brief_tail"])
         self.assertTrue(all(float(c["opts"]["timeout"]) > 0 for c in calls))
+
+    def test_the_reviewer_is_told_every_model_that_worked_on_the_branch(self):
+        # T-304: Sonnet finishing Gemini's work was reviewed as Sonnet's alone, so Gemini could judge its own code
+        code = "if model.startswith('gemini'):\n    (d / 'app.py').write_text('broken(')\nelse:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    ")
+        p = self.build42(self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = self.read_jsonl(self.agent_log)
+        self.assertEqual([c["opts"]["model"] for c in calls if c["role"] == "builder"][-1], "sonnet")
+        self.assertEqual({c["opts"]["harness"] for c in calls if c["role"] == "reviewer"}, {"claude"})
+        built = [c[c.index("--agent") + 1] for c in self.read_jsonl(self.tracker_log) if c and c[0] == "built"]
+        self.assertTrue(any(b.startswith("agy/") for b in built) and "sonnet" in built[-1], built)
 
     def test_a_retry_without_a_session_gets_the_whole_brief(self):
         agent = self.make_fake_agent_run("if call_num == 1:\n    status = 'timeout'\nelse:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    "))

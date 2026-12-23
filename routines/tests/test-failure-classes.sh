@@ -62,6 +62,7 @@ l 1 | python3 "$FC" >/dev/null; [ ! -s "$CALLS" ] && ok "1st: no card" || no "1s
 l 2 | python3 "$FC" >/dev/null; [ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q "P1" "$CALLS" && ok "2nd: one P1 card" || no "2nd: $(cat "$CALLS")"
 l 2 | python3 "$FC" >/dev/null; [ "$(grep -cE "^(add|note)" "$CALLS")" = 1 ] && ok "same line again: ignored" || no "dup counted"
 l 3 | python3 "$FC" >/dev/null; [ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q '^note --project agent-setup T-900 repeat 2026-12-03: 3 in 7 d' "$CALLS" && ok "3rd: note, no new card" || no "3rd: $(cat "$CALLS")"
+grep '^note .*T-900 repeat' "$CALLS" | grep -q -- '--quiet$' && ok "repeat note is quiet: the card is not re-queued (T-304)" || no "loud repeat note: $(cat "$CALLS")"
 { l 4; l 5; } | python3 "$FC" >/dev/null; [ "$(grep -c '^set .*P0' "$CALLS")" = 1 ] && ok "5th: P0 once" || no "5th: $(cat "$CALLS")"
 l 6 | python3 "$FC" >/dev/null; [ "$(grep -c '^set' "$CALLS")" = 1 ] && ok "6th: no 2nd P0 set" || no "6th"
 : >"$CALLS"; printf '2026-11-20T01:00:00 x commitlint failed\n2026-12-07T01:00:00 x commitlint failed\n' | python3 "$FC" >/dev/null

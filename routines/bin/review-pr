@@ -86,8 +86,8 @@ def family_of(name: str, models: dict) -> str | None:
     for spec in models.values():
         fam = (spec.get("family") or "").lower()
         if n and (n == spec["model"].lower() or (fam and fam in n)):
-            return fam or spec["model"].lower()
-    return None
+            return "gemini" if spec["model"].lower().startswith("gemini") else fam or spec["model"].lower()
+    return "gemini" if "gemini" in n else None  # all Gemini models are one family: Claude judges what Gemini builds (T-304)
 
 
 def extract_items(body: str) -> list[str]:
@@ -427,7 +427,8 @@ def prepare_one_command(args, tmp_root: Path) -> Path:
         agents = [x.strip() for x in (cols.get("Agent") or "").split(",") if x.strip()]
         trail = [f"{m.group(1).split()[0].lower()}/{'-'.join(m.group(1).split()[1:]).lower() or 'unknown'}" for c in commits
                  for m in [re.search(r"(?mi)^Co-Authored-By:\s*([^<\n]+?)\s*<", ((c or {}).get("commit") or {}).get("message") or "")] if m]
-        args.built_by = agents[-1] if agents else (trail[-1] if trail else "external")
+        who = agents or trail or ["external"]  # the last builder, plus any Gemini one before it (T-304)
+        args.built_by = ",".join(list(dict.fromkeys(a for a in who[:-1] if a != who[-1] and a.lower().startswith(("agy/", "gemini")))) + who[-1:])
     args.pr_body = str(pr.get("body") or "")
     risky_rx = [re.compile(x, re.I) for x in json.loads(find_lib_file("routing.json").read_text(encoding="utf-8")).get("risky_paths") or []]
     risk = args.risk or ("risky" if any(rx.search(f) for f in files for rx in risky_rx) else None)
@@ -568,11 +569,10 @@ def main() -> None:
         usage_die(f"model-for failed: {(mf_p.stderr or mf_p.stdout).strip()}")
     route = json.loads(mf_p.stdout)
     rev_model, rev_harness, rev_effort = route["model"], route["harness"], route.get("effort")
-    if same_model(rev_model, args.built_by):
+    if any(same_model(rev_model, b) for b in args.built_by.split(",")):
         usage_die(f"refusing self-review: reviewer {rev_model!r} matches --built-by {args.built_by!r}")
     models = json.loads(find_lib_file("routing.json").read_text(encoding="utf-8")).get("models") or {}
-    fam = family_of(rev_model, models)
-    if fam and fam == family_of(args.built_by, models):
+    if (fam := family_of(rev_model, models)) and fam in [family_of(b, models) for b in args.built_by.split(",")]:
         usage_die(f"refusing same-family review: reviewer {rev_model!r} and builder {args.built_by!r} are both {fam}")
 
     diff_r = git(repo_dir, "diff", f"{args.base}...{sha}")

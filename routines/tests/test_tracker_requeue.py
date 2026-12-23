@@ -69,6 +69,15 @@ class TestRequeue(AuditSandbox):
         self.assertEqual(self.run_tracker(*note).returncode, 0)
         self.assertEqual(self.read_rows()["T-239"]["Updated"], old, "a held row's Updated is its lease")
 
+    def test_a_quiet_note_leaves_a_handed_back_card_waiting(self):
+        # T-304: failure-classes' repeat note re-queued T-293 after each hand-back, 4 builds on the same finding
+        old = ago(1)
+        self.put_csv([row("T-239", status="Not started", Updated=old)])
+        self.assertEqual(self.run_tracker("note", "T-239", "repeat 2026-12-23: 6 in 7 d", "--quiet", "--project", "proj-a").returncode, 0)
+        r = self.read_rows()["T-239"]
+        self.assertEqual(r["Updated"], old)
+        self.assertIn("6 in 7 d", " ".join(v or "" for v in r.values()))
+
     def test_06_usage_lists_requeue(self):
         with open(os.path.join(os.path.dirname(__file__), "..", "bin", "tracker")) as f:
             self.assertIn("tracker requeue T-NNN", f.read())
