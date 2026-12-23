@@ -143,6 +143,9 @@ class ReviewPrTest(unittest.TestCase):
                 #!/usr/bin/env python3
                 import json, sys
                 args = sys.argv[1:]
+                if args and "/check-runs" in args[-1]:  # the CI lookup is not part of what these tests count
+                    print(json.dumps({{"check_runs": []}}))
+                    sys.exit(0)
                 with open({str(self.gh_log)!r}, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(args) + "\\n")
                 if len(args) >= 2 and args[0] == "pr" and args[1] == "view":
@@ -582,6 +585,8 @@ class ReviewPrTest(unittest.TestCase):
                 print(json.dumps({{"headRefOid": r["pr"]["head"]["sha"], "body": ""}}))
             elif a[0] == "api" and "contents/" in a[-1]:
                 print(r["doc"])
+            elif a[0] == "api" and "/check-runs" in a[-1]:
+                print(json.dumps({{"check_runs": [{{"name": "lint-build-test", "status": "completed", "conclusion": "success"}}]}}))
             elif a[0] == "api" and a[-1].endswith("/files?per_page=100"):
                 print(json.dumps(r["files"]))
             elif a[0] == "api" and a[-1].endswith("/commits?per_page=100"):
@@ -631,6 +636,14 @@ class ReviewPrTest(unittest.TestCase):
 
     def one_command_answer(self):
         return json.dumps({"lines": [{"id": "D1", "status": "met", "evidence": "calc.py:5"}, {"id": "D2", "status": "met", "evidence": "calc.py:6"}], "findings": []})
+
+    def test_one_command_brief_carries_the_green_ci_check_of_the_reviewed_sha(self):
+        p, clone, head_sha = self.one_command("oc-ci", self.one_command_answer())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        brief = self.read_jsonl(self.calls_log)[0]["brief"]
+        self.assertIn("## CI Result on " + head_sha[:12], brief)
+        self.assertIn("- lint-build-test: success", brief)
+        self.assertIn("a `success` check", brief)
 
     def test_one_command_posts_the_review_and_status(self):
         p, clone, head_sha = self.one_command("oc2", self.one_command_answer())
