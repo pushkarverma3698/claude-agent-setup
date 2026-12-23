@@ -123,6 +123,21 @@ elif rc == 6 and last.get("step") == "claim":
     status, result = "done", "skipped:cap"
 else:
     status, result = "dead", "failed:died"
+# The lane state file is shared: the next build overwrites it. The build's own result goes where nothing overwrites it.
+try:
+    os.makedirs(os.path.join(os.path.dirname(sf), "results"), exist_ok=True)
+    with open(sf, encoding="utf-8") as f:
+        cur = json.load(f)
+    pr = last.get("pr")
+    run = cur.get("run")
+    if run and cur.get("pid") is not None:
+        res_path = os.path.join(os.path.dirname(sf), "results", f"{run}.json")
+        with open(res_path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"run": run, "result": result, "status": status, "ended_at": now_s,
+                       "prs": [f"https://github.com/{cur['repo']}/pull/{pr}"] if pr and cur.get("repo") else []}, f)
+        os.replace(res_path + ".tmp", res_path)
+except Exception:
+    pass
 update({
     "status": status,
     "state": "done" if status == "done" and rc != 5 else "failed",   # 5 = no PR and no work: `runs close` would call a done state with no PR idle

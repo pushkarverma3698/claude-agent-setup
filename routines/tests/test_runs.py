@@ -209,6 +209,26 @@ class Ledger(unittest.TestCase):
         self.runs("close")
         self.assertEqual([r["run"] for r in self.rows() if r["end"] is None], ["b3"])
 
+    def test_a_finished_build_keeps_its_result_when_a_newer_build_takes_the_lane_file(self):
+        # 2026-12-23: 23 merged builds were written as failed:unknown "a newer build holds its state file"
+        sf = Path(self.job("lane2", state="working", idle=1, run="n2", started_at=iso(1)))
+        res = sf.parent / "results"
+        res.mkdir()
+        (res / "m1.json").write_text(json.dumps({"run": "m1", "result": "done", "ended_at": iso(30),
+                                                 "prs": ["https://github.com/o/r/pull/1"]}))
+        (res / "m2.json").write_text(json.dumps({"run": "m2", "result": "done", "ended_at": iso(20),
+                                                 "prs": ["https://github.com/o/r/pull/2"]}))
+        for jid in ("m1", "m2", "m3"):
+            self.start(jid, str(sf))
+        self.runs("close")
+        by = {r["run"]: r for r in self.rows()}
+        self.assertEqual(by["m1"]["result"], "merged")
+        self.assertEqual(by["m2"]["result"], "pr-open")
+        self.assertEqual(by["m3"]["result"], "failed:unknown", "no result file: still the guess")
+        (self.t / "merged-now").write_text("")
+        self.runs("close")
+        self.assertEqual({r["run"]: r["result"] for r in self.rows()}["m2"], "merged", "a pr-open build is re-checked")
+
     def test_live_run_stays_open_until_final(self):
         self.start("d1", self.job("d1", state="working", idle=1))
         self.runs("close")

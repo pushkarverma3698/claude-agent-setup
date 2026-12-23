@@ -311,6 +311,17 @@ def before_stop(st, state_file):
     return {**st, "state": seen[-1]["state"], "detail": seen[-1].get("detail")}
 
 
+def own_result(row):
+    """The result file build-dispatch's runner wrote for this run next to the lane state file, or None."""
+    sf, run = row.get("state_file"), row.get("run")
+    if not sf or not run:
+        return None
+    with contextlib.suppress(OSError, ValueError):
+        d = json.loads((Path(sf).parent / "results" / f"{run}.json").read_text())
+        return d if isinstance(d, dict) and d.get("run") == run else None
+    return None
+
+
 def evaluate(row, final):
     """The fields to change on this row, or None."""
     sf = row.get("state_file")
@@ -322,6 +333,19 @@ def evaluate(row, final):
     # build-dispatch keeps one state file per lane, so it may hold a newer build. 2026-12-22: read as this run's, it
     # reopened every earlier build of the lane, and 21 dead runs held the slots the other lanes needed.
     if isinstance(st, dict) and st.get("run") and st["run"] != row.get("run"):
+        own = own_result(row)
+        if own:   # 2026-12-23: 23 merged builds read as failed:unknown here; the build wrote its own result file
+            prs = own.get("prs") or []
+            states = [pr_state(u) for u in prs]
+            if "MERGED" in states or row.get("result") == "merged":
+                result = "merged"
+            elif prs:
+                result = "pr-open"
+            else:
+                result = own.get("result") or "done"
+            if closed:
+                return {"result": result} if row.get("result") == "pr-open" and result == "merged" else None
+            return {"end": own.get("ended_at") or iso(now()), "result": result, "prs": prs}
         return None if closed else {"end": st.get("started_at") or iso(now()), "result": "failed:unknown",
                                     "why": "ended unrecorded; a newer build holds its state file"}
 
