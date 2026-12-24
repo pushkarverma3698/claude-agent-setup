@@ -3330,7 +3330,7 @@ def cmd_note(cfg, a):
         if f": {text}" in t.get(rec, col):
             return False, (False, None)
         append_note(t, rec, label, text)
-        if not a.quiet:
+        if not a.quiet and label.lower() not in ("evidence", "claim"):   # T-304: triage evidence is not a planner's correction
             touch_queued(t, rec)
         # T-108: an Answer is the reply a Blocked row waits for, so it unblocks in the same write
         if label.lower() == "answer" and t.status(rec) == "Blocked":
