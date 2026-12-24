@@ -186,6 +186,25 @@ class TaskDocTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("new rule", str(d["done_when"])); self.assertNotIn("old", str(d["done_when"]))
 
+    def test_a_new_file_the_card_names_is_listed_as_new(self):
+        r, d = self.card("Files: src/app.py, new src/new_mod.py, src/sub/deep.py (the helper), new PRODUCT.md, read/write, https://example.com/src/x.md\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py` - `src/new_mod.py` (new) - `src/sub/deep.py` (new) - `PRODUCT.md` (new)")
+
+    def test_a_card_with_no_files_label_takes_them_from_its_text(self):
+        r, _ = self.card("Problem: app.py and src/b.py drop the key.\nOut of scope: card.json\nMust not change: src/c.py\nDone when: (1) ok\n"
+                         "Note 2026-12-24: back to the planner: outside_files: src/secret_stuff.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py` - `src/b.py`")
+
+    def test_prose_that_forbids_a_file_or_climbs_out_does_not_list_it(self):
+        r, _ = self.card("Problem: src/app.py drops the key. Do not touch src/b.py. Leave src/c.py unchanged.\nThe helper goes in new src/x/../../../out.sh\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py`")
+
     def test_gate_subcommand_is_the_shared_check(self):
         d = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp))
         env = {**os.environ, "PR_INTAKE_CONF_DIR": str(d)}
