@@ -171,6 +171,7 @@ echo Avail; cat "$DG/free"
 X
 cat >"$D/bin/docker" <<'X'
 #!/bin/bash
+case "$1" in ps) [ -z "${DG_MOUNT:-}" ] || echo c1; exit ;; inspect) echo "$DG_MOUNT"; exit ;; esac
 echo "docker $*" >>"$DG/calls"; case "$*" in "builder prune -af") add=${DG_BUILDER:-0};; "image prune -af --filter until=72h") add=${DG_IMAGE:-0};; *) add=0;; esac
 echo $(( $(cat "$DG/free") + add )) >"$DG/free"
 X
@@ -206,8 +207,37 @@ sleep 1; dgrun 1000 DG_HELD=1 WT_IDLE_MIN=0 >/dev/null
 [ ! -e "$S/pytest-of-x" ] && [ ! -e "$S/x-1/lib" ] && [ -f "$S/x-1/notes.md" ] && [ -f "$S/x-4/notes.md" ] && [ -d "$S/lib" ] && ok "disk-guard: removes an idle venv and pytest folder, keeps files beside them" || bad "disk-guard scratch: $(cat "$D/calls" "$D/out"; find "$S")"
 [ -f "$S/x-2/venv/pyvenv.cfg" ] && [ -f "$S/x-3/v/pyvenv.cfg" ] && ok "disk-guard: keeps a venv a process runs from or works in" || bad "disk-guard removed a venv in use: $(cat "$D/calls")"
 rm "$D/proc/8/cwd"
-grep -q 'image prune -af --filter until=6h' "$D/calls" && ok "disk-guard: below the critical mark, unused images over 6h go" || bad "disk-guard critical: $(cat "$D/calls")"
-dgrun 7000 DG_HELD=1 >/dev/null; ! grep -q 'until=6h' "$D/calls" && ok "disk-guard: above the critical mark, newer images stay" || bad "disk-guard critical too early: $(cat "$D/calls")"
+grep -q 'image prune -af --filter until=6h' "$D/calls" && ok "disk-guard: unused images over 6h go" || bad "disk-guard images: $(cat "$D/calls")"
+# rehearsal images stayed for days at 6-10G free: 6h-old unused images go whenever nothing cheaper reached the threshold
+[ "$(dgrun 7000 DG_HELD=1 WT_IDLE_MIN=999999)" = 1 ] && grep -q 'until=6h' "$D/calls" && ok "disk-guard: above 6G free but under the threshold, unused images over 6h still go" || bad "disk-guard images: $(cat "$D/calls")"
+# T-317: build output goes from every idle worktree, also one with unsaved work; source, .env and a symlinked node_modules stay
+[ ! -e "$D/work" ] || mv "$D/work" "$D/work.before-t317"
+mkdir -p "$D/proc/7" "$D/home/.npm/_npx/a" "$D/home/.cache/uv" "$D/home/.cache/selenium" "$D/shared"
+dirty="$D/work/r/.claude/worktrees/dirty"; routine="$D/work/wt/app"; live="$D/work/wt/live"; link="$D/work/wt/link"; rv="$D/work/wt/review-pr-abc"; rvlive="$D/work/wt/review-pr-run"
+for w in "$dirty" "$routine" "$live"; do mkdir -p "$w/node_modules/x" "$w/apps/web/.next" "$w/src/generated"; touch "$w/.git" "$w/work.ts" "$w/.env"; done
+mkdir -p "$link/apps/web" "$rv/wt/node_modules" "$rvlive/wt"; ln -s "$D/shared" "$link/node_modules"; touch "$link/.git"
+mkdir -p "$D/proc/77"; ln -s "$live/apps" "$D/proc/77/cwd"; printf 'node\0%s/x.js\0' "$rvlive" >"$D/proc/7/cmdline"
+printf '7f00 r-xp 0 0 0 %s/.cache/selenium/drv\n' "$D/home" >"$D/proc/7/maps"
+dgrun 1000 DG_HELD=1 DRY_RUN=1 WT_IDLE_MIN=0 AGENT_HOME="$D/home" >/dev/null
+[ -d "$dirty/node_modules" ] && [ -d "$rv" ] && [ -d "$D/home/.npm/_npx" ] && ok "disk-guard: dry run keeps build output, review folders and caches" || bad "dry run removed: $(cat "$D/calls" "$D/out")"
+sleep 1; dgrun 1000 DG_HELD=1 WT_IDLE_MIN=0 AGENT_HOME="$D/home" >/dev/null
+[ ! -e "$dirty/node_modules" ] && [ ! -e "$dirty/apps/web/.next" ] && [ ! -e "$routine/node_modules" ] && ok "disk-guard: removes build output from idle worktrees, unsaved work or not" || bad "build output stayed: $(cat "$D/calls" "$D/out")"
+[ -f "$dirty/work.ts" ] && [ -f "$dirty/.env" ] && [ -d "$dirty/src/generated" ] && [ -L "$link/node_modules" ] && [ -d "$D/shared" ] && ok "disk-guard: keeps source, .env, generated code and a symlinked node_modules" || bad "removed too much: $(find "$D/work" "$D/shared")"
+[ -d "$live/node_modules" ] && [ -d "$rvlive" ] && [ -d "$D/home/.cache/selenium" ] && ok "disk-guard: keeps what a process works in, runs from or has mapped" || bad "removed something in use: $(cat "$D/out")"
+[ ! -e "$rv" ] && [ ! -e "$D/home/.npm/_npx" ] && [ ! -e "$D/home/.cache/uv" ] && ok "disk-guard: removes leftover review folders and idle download caches" || bad "leftovers stayed: $(cat "$D/calls" "$D/out")"
+# found by the independent check: a hand-made review worktree, a source folder named coverage, a cache a container mounts, pnpm mid-install
+mkdir -p "$D/work/wt/review-pr-hand" "$dirty/src/app/coverage" "$D/home/.npm/_npx"; touch "$D/work/wt/review-pr-hand/.git"; sleep 1
+printf 'pnpm\0install\0' >"$D/proc/77/cmdline"
+sed -i.bak "s#'!! node_modules/#'!! src/app/coverage/\\\\n!! node_modules/#" "$D/bin/sudo"
+dgrun 1000 DG_HELD=1 WT_IDLE_MIN=0 AGENT_HOME="$D/home" DG_MOUNT="$D/home/.npm" >/dev/null
+[ -d "$D/work/wt/review-pr-hand" ] && ok "disk-guard: keeps a review folder that is a git worktree itself" || bad "removed a hand-made worktree: $(cat "$D/out")"
+[ -d "$dirty/src/app/coverage" ] && ok "disk-guard: keeps a folder named coverage" || bad "removed coverage: $(cat "$D/out")"
+[ -d "$D/home/.npm/_npx" ] && ok "disk-guard: keeps a cache a container has mounted" || bad "removed a mounted cache: $(cat "$D/out")"
+! grep -q 'pnpm store prune' "$D/calls" && ok "disk-guard: no pnpm prune while pnpm runs" || bad "pruned under pnpm: $(cat "$D/calls")"
+: >"$D/proc/77/cmdline"; dgrun 1000 DG_HELD=1 AGENT_HOME="$D/home" >/dev/null
+grep -q 'pnpm store prune' "$D/calls" && ok "disk-guard: prunes the pnpm store when no pnpm runs" || bad "no pnpm prune: $(cat "$D/calls")"
+mkdir -p "$dirty/node_modules" "$rv"; dgrun 1000 DG_HELD=1 AGENT_HOME="$D/home" >/dev/null
+[ -d "$dirty/node_modules" ] && [ -d "$rv" ] && ok "disk-guard: keeps a worktree and review folder changed within the idle time" || bad "removed fresh: $(cat "$D/out")"
 # claude-remote-update: a daemon started before its token was installed is restarted, only when it has no run
 U="$T/ru"; mkdir -p "$U/bin" "$U/tokens" "$U/proc/50"; echo t >"$U/tokens/main"; printf 'HOME=/x\0' >"$U/proc/50/environ"
 printf '#!/bin/bash\ncase "$*" in "show -p MainPID"*) echo 49;; "restart "*) echo "$*" >>"$RU/calls";; esac\n' >"$U/bin/systemctl"
