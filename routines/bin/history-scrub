@@ -1,0 +1,49 @@
+#!/bin/bash
+# history-scrub: T-137. Rewrite a MIRROR of a repo so no commit message carries a claude.ai/code/session link and the
+# listed paths are gone from every branch and tag, then rescan with gitleaks if installed. The source is never touched.
+# Default is a dry run. Pushing rewritten history is irreversible: it needs --push, --remote <url> and FOUNDER_APPROVED_PUSH=1
+# (set only when the founder asked for that push). GitHub keeps refs/pull/* read-only, so those copies stay; only heads and tags are pushed.
+# Usage: history-scrub --source <repo path|url> --work <empty dir> [--path <file>]... [--push --remote <url>]
+set -uo pipefail
+source= work= remote= push=0 paths=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --source) source=$2; shift 2 ;; --work) work=$2; shift 2 ;; --remote) remote=$2; shift 2 ;;
+    --path) paths+=("$2"); shift 2 ;; --push) push=1; shift ;;
+    *) echo "history-scrub: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$source" ] && [ -n "$work" ] || { echo "usage: history-scrub --source <repo> --work <dir> [--path <f>]... [--push --remote <url>]" >&2; exit 2; }
+if [ "$push" = 1 ]; then
+  [ "${FOUNDER_APPROVED_PUSH:-}" = 1 ] || { echo "history-scrub: refusing --push without FOUNDER_APPROVED_PUSH=1 (the founder must ask for this push)" >&2; exit 3; }
+  [ -n "$remote" ] || { echo "history-scrub: --push needs --remote <url>" >&2; exit 2; }
+fi
+[ ! -e "$work" ] || [ -z "$(ls -A "$work" 2>/dev/null)" ] || { echo "history-scrub: --work must be empty or new" >&2; exit 2; }
+# Resolve local paths now: the script cd's into the mirror before it pushes.
+mkdir -p "$work" && work=$(cd "$work" && pwd) || exit 1
+[ -d "$source" ] && source=$(cd "$source" && pwd)
+[ -n "$remote" ] && [ -d "$remote" ] && remote=$(cd "$remote" && pwd)
+git clone -q --mirror "$source" "$work" || exit 1
+cd "$work" || exit 1
+# A mirror copies every ref (refs/pull/* on GitHub). Keep heads and tags only, so the rewrite and the rescan see all that is left.
+git for-each-ref --format='%(refname)' | grep -vE '^refs/(heads|tags)/' | while read -r r; do git update-ref -d "$r"; done
+export FILTER_BRANCH_SQUELCH_WARNING=1
+msgf='sed -E -e "/^Claude-Session:.*claude\.ai\/code\/session/d" -e "s# ?https://claude\.ai/code/session_[A-Za-z0-9_]+##g" | awk "{l[NR]=\$0} END{n=NR; while(n>0 && l[n]==\"\") n--; for(i=1;i<=n;i++) print l[i]}"'
+idx=
+for p in "${paths[@]}"; do idx="$idx git rm -r -q --cached --ignore-unmatch -- $(printf %q "$p");"; done
+args=(--msg-filter "$msgf" --tag-name-filter cat)
+[ -n "$idx" ] && args+=(--index-filter "$idx")
+git filter-branch -f "${args[@]}" -- --branches --tags >/dev/null 2>&1 || { echo "history-scrub: rewrite failed" >&2; exit 1; }
+git for-each-ref --format='%(refname)' refs/original | while read -r r; do git update-ref -d "$r"; done
+git reflog expire --expire=now --all && git gc -q --prune=now
+left=$(git log --branches --tags --format=%B | grep -c 'claude.ai/code/session')
+echo "history-scrub: session links left in heads and tags: $left"
+[ "$left" = 0 ] || exit 1
+if command -v gitleaks >/dev/null; then
+  gitleaks git --redact --no-banner . >/dev/null 2>&1 && echo "history-scrub: gitleaks clean" || { echo "history-scrub: gitleaks reports findings (see: gitleaks git --redact $work); not pushing" >&2; exit 4; }
+elif [ "$push" = 1 ]; then echo "history-scrub: gitleaks not installed: no clean rescan, not pushing" >&2; exit 5
+else echo "history-scrub: gitleaks not installed, rescan NOT run"; fi
+if [ "$push" = 1 ]; then
+  git push --force "$remote" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*' || exit 1
+  echo "history-scrub: pushed heads and tags to $remote"
+else echo "history-scrub: dry run, nothing pushed. Rewritten mirror: $work"; fi
