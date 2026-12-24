@@ -455,7 +455,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertTrue(built_calls, f"missing tracker built: {tcalls}")
         self.assertIn("agy/helium-high@", built_calls[0][built_calls[0].index("--agent") + 1])
         self.assertTrue(rev_calls, f"missing tracker reviewed: {tcalls}")
-        self.assertIn("claude/opus@", rev_calls[0][rev_calls[0].index("--agent") + 1])
+        self.assertIn("agy/claude-opus-5-5-high@", rev_calls[0][rev_calls[0].index("--agent") + 1])
         runs_rows = self.read_jsonl(self.runs_file)
         steps = {r.get("step") for r in runs_rows}
         self.assertTrue({"build", "gate", "review"}.issubset(steps), f"runs steps={steps}")
@@ -889,7 +889,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         calls = self.read_jsonl(self.agent_log)
         self.assertEqual([c["opts"]["model"] for c in calls if c["role"] == "builder"][-1], "sonnet")
-        self.assertEqual({c["opts"]["harness"] for c in calls if c["role"] == "reviewer"}, {"claude"})
+        self.assertEqual({c["opts"]["model"] for c in calls if c["role"] == "reviewer"}, {"claude-opus-5-5-high"})
         built = [c[c.index("--agent") + 1] for c in self.read_jsonl(self.tracker_log) if c and c[0] == "built"]
         self.assertTrue(any(b.startswith("agy/") for b in built) and "sonnet" in built[-1], built)
 

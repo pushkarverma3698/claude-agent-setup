@@ -680,7 +680,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(p.returncode, 0, p.stderr)
         status = self.read_jsonl(self.gh_log)[2]
         desc = next(a for a in status if a.startswith("description="))
-        self.assertEqual(desc, "description=review-pr: pass (opus; built by gemini-helium-high)")
+        self.assertEqual(desc, "description=review-pr: pass (claude-opus-5-5-high; built by gemini-helium-high)")
 
     def test_description_is_cut_to_140_characters(self):
         repo, base_sha, head_sha, doc_path, _meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "desc140")
@@ -880,7 +880,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
     def test_one_command_names_an_earlier_gemini_builder_from_the_card(self):
         p, _clone, _sha = self.one_command("oc-mixed", self.one_command_answer(), agent_col="agy/helium-high@vps, claude/sonnet@vps")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"claude"})
+        self.assertEqual({c["opts"]["model"] for c in self.read_jsonl(self.calls_log)}, {"claude-opus-5-5-high"})
         self.assertIn("built by agy/helium-high@vps,claude/sonnet@vps", str(self.read_jsonl(self.gh_log)))
 
     def test_one_command_marks_risky_paths_risky(self):
