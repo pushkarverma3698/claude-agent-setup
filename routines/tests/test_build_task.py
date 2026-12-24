@@ -652,6 +652,49 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual((st["model"], st["feedback"], st["tries"]), (None, None, 0), "a revised doc starts over")
         self.assertTrue(rel_calls)
 
+    def test_a_secret_hit_gets_one_retry_and_the_next_build_can_pass(self):
+        code = textwrap.dedent("""\
+            tok = "gh" + "p_" + "A" * 36
+            seen = (d / "app.py").read_text()
+            (d / "app.py").write_text((f"TOKEN = '{tok}'\\n" if "TOKEN" not in seen else "") + "def add(a, b): return a + b\\ndef multiply(a, b): return a * b\\n")
+            (d / "test_app.py").write_text("import unittest\\nfrom app import add, multiply\\nclass AppTest(unittest.TestCase):\\n    def test_add(self): self.assertEqual(add(1, 2), 3)\\n    def test_multiply(self): self.assertEqual(multiply(3, 4), 12)\\n")
+        """)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 0, f"{p.stdout}\n{p.stderr}")
+        self.assertEqual(len([c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]), 2)
+
+    def test_a_secret_the_builder_committed_stops_even_after_the_tree_is_clean(self):
+        code = textwrap.dedent("""\
+            import subprocess
+            tok = "gh" + "p_" + "A" * 36
+            g = lambda *a: subprocess.run(["git", "-C", str(d), *a], check=True)
+            (d / "leak.txt").write_text(tok + "\\n"); g("add", "leak.txt"); g("commit", "-qm", "wip"); g("rm", "-q", "leak.txt"); g("commit", "-qm", "undo")
+        """) + self.GOOD_BUILD_CODE
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 5, f"{p.stdout}\n{p.stderr}")
+        self.assertIn("secret", self.parse_last_json(p)["reason"])
+
+    def test_a_secret_in_a_merge_commit_or_a_commit_message_stops(self):
+        for hide in ('g("checkout","-qb","side"); g("commit","-qm","s","--allow-empty"); g("checkout","-q","-"); g("merge","-q","--no-ff","--no-commit","side"); (d/"leak.txt").write_text(tok); g("add","leak.txt"); g("commit","-qm","m"); g("rm","-q","leak.txt"); g("commit","-qm","undo")',
+                     'g("commit","-qm",tok,"--allow-empty")'):
+            self.worktrees_reset()
+            code = 'import subprocess\ntok = "gh" + "p_" + "A" * 36\ng = lambda *a: subprocess.run(["git", "-C", str(d), *a], check=True)\n' + hide + "\n" + self.GOOD_BUILD_CODE
+            p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+            self.assertIn("secret", self.parse_last_json(p)["reason"], p.stdout + p.stderr)
+
+    def test_the_failure_line_copies_no_log_text_but_the_command_and_test_names(self):
+        log = self.t / "gate.log"
+        log.write_text("Error: password=hunter2 for a@b.co\nFAIL: test_login (x.Y)\nAssertionError: 'hunter2'\n", encoding="utf-8")
+        line = self.load_build_task().last_failure(False, log, "Gate failed.", [("python3 t.py", 1)])
+        self.assertIn("test_login", line); self.assertIn("python3 t.py", line)
+        self.assertNotIn("hunter2", line); self.assertNotIn("a@b.co", line)
+        self.assertNotIn("hunter2", self.load_build_task().last_failure(True, log, 'Review fail. Findings: [{"problem": "hunter2"}]', []))
+
+    def test_the_exhausted_note_says_which_check_failed_last(self):
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run("pass\n"))
+        self.assertEqual(p.returncode, 5, f"{p.stdout}\n{p.stderr}")
+        self.assertIn("changing any file", self.parse_last_json(p)["reason"])
+
     def test_own_checks_stop_weakened_secret_deleted_outside(self):
         # 1. Weakened test (fewer assertions / new skip)
         weak_code = textwrap.dedent("""\
@@ -1038,7 +1081,7 @@ class BuildTaskTest(unittest.TestCase):
             p = self.build42(self.make_fake_agent_run(code, reviewer_json=rev))
         self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
         note = next(" ".join(c) for c in self.read_jsonl(self.tracker_log) if c and c[0] == "note")
-        self.assertIn("all models exhausted after sonnet, log ", note)
+        self.assertIn("all models exhausted after sonnet; last check - gate failed - ", note)
 
     def test_a_restart_on_the_last_model_never_lets_the_planner_build(self):
         bad = "if call_num == 1 or call_num > 3:\n    status = 'limit' if model.startswith('gemini') else 'ok'\n"
