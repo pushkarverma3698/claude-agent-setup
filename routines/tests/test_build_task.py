@@ -5,6 +5,7 @@ Usage: python3 routines/tests/test_build_task.py"""
 import json
 import time
 import os
+import re
 import runpy
 import shutil
 import stat
@@ -70,7 +71,13 @@ def make_doc(base_sha: str, *, task="T-42", project="demo", repo="acme/demo", ri
         f"## Decisions\n"
         f"- Keep helpers in `app.py`.\n\n"
         f"## Out of scope\n"
-        f"- Matrix multiplication.\n"
+        f"- Matrix multiplication.\n\n"
+        f"## Output format\n"
+        f"- One PR with the change and its test.\n\n"
+        f"## Tools and sources\n"
+        f"- The code named under Files.\n\n"
+        f"## Evidence\n"
+        f"- Seen on the real run.\n"
     )
 
 
@@ -135,7 +142,7 @@ class BuildTaskTest(unittest.TestCase):
             self.assertIn(k, data)
         return data
 
-    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply", card="", overlay_clone=None) -> Path:
+    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply", card="", overlay_clone=None, member="") -> Path:
         wt_path = self.worktrees / "t42"
         return write_exe(
             self.bin / "fake-tracker",
@@ -149,6 +156,9 @@ class BuildTaskTest(unittest.TestCase):
                 cmd = args[0] if args else ""
                 if cmd == "list":
                     print(json.dumps([{{"task": "T-42", "title": "Add multiply helper", "status": "Not started", "doc": {doc_col!r}, "branch": ""}}]))
+                    sys.exit(0)
+                if cmd == "show" and args[1] != "T-42":
+                    print(json.dumps({{"task": args[1], "title": "Zero case", "status": "Not started", "columns": [["Acceptance criteria", {member!r}]]}}))
                     sys.exit(0)
                 if cmd == "show":
                     edited = Path({str(self.t / "card-edited")!r})
@@ -1160,6 +1170,30 @@ exec {real} "$@"
         conf = self.t / "conf"; conf.mkdir(exist_ok=True)
         (conf / "demo.conf").write_text(gate)
         return {"PR_INTAKE_CONF_DIR": str(conf), "BUILD_TASK_STATE_DIR": str(self.t / "bts")}
+
+    def test_a_bundled_pair_is_one_pr_that_closes_both_cards(self):
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2", "D3")], "findings": []}
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, rev),
+                           tracker=self.make_fake_tracker(doc_col="", card=self.CARD + "\nBundle: T-43", member="Done when: (1) multiply(0, 4) returns 0"),
+                           extra_env=self.card_env())
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        body = json.loads(self.pr_state_file.read_text())["prs"][0]["body"]
+        self.assertTrue(body.startswith("Closes T-42\nCloses T-43\n"), body[:80])
+
+    def test_agy_and_claude_builders_get_the_same_brief(self):
+        briefs = []
+        for harness, model in (("agy", "gemini-test"), ("claude", "sonnet")):
+            self.setUp()
+            build = json.dumps({"harness": harness, "model": model, "effort": "low"})
+            review = json.dumps({"harness": "claude", "model": "opus", "effort": "low"})   # never the model that built it
+            route = write_exe(self.bin / "route", "#!/bin/sh\ncase \"$*\" in *'--step review'*) echo '" + review + "';; *) echo '" + build + "';; esac\n")
+            p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}),
+                               tracker=self.make_fake_tracker(doc_col="", card=self.CARD), model_for=route, extra_env=self.card_env())
+            self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+            brief = (Path(git(self.worktrees / "t42", "rev-parse", "--absolute-git-dir")) / "build-brief.md").read_text()
+            briefs.append(re.sub(r"base: \w+", "base: X", brief))
+        self.assertEqual(briefs[0], briefs[1])
+        self.assertIn("## Boundaries", briefs[0])
 
     def test_a_row_without_a_doc_is_built_from_its_card(self):
         (self.clone / "AGENTS.md").write_text("# rules\nsecret-sauce line\n"); git(self.clone, "add", "AGENTS.md")

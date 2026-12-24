@@ -5,6 +5,7 @@
   tracker block T-NNN "<question>" --needs founder|stakeholder --default "<what happens with no answer>" --reversible|--why REASON [--cause KEY]
   tracker needs [--send] [--all]   the Blocked rows the digest shows (--all: every one) of every project (or --project), oldest first, with its age and default | done T-NNN --pr N [--proof ID] [--cwd DIR] [--check TXT] | prove T-NNN [--cwd DIR] [--timeout S] -- CMD... | release T-NNN | check [T-NNN] | migrate
   tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--not-duplicate-of T-NNN WHY] [--dry-run]   queue a new task (a new row)
+  tracker bundle T-lead T-NNN [T-NNN]   the planner: related queued cards are built in the lead's one PR (members wait for it)
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker requeue T-NNN --note TXT   a row with no live holder (leftover, or In review past its lease) back in the queue on its branch; exit 2 for Done, Cancelled, Parked, Blocked or held
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
@@ -863,7 +864,11 @@ class Table:
         text = self.get(rec, self.cfg["DEPS_COL"])
         xrefs = XREF.findall(text)
         local = re.findall(self.cfg["ID_RE"], XREF.sub(" ", text))
-        return [d for d in local if d not in done] + [f"{p}:{i}" for p, i in xrefs if i not in done_elsewhere(p)]
+        unmet = [d for d in local if d not in done] + [f"{p}:{i}" for p, i in xrefs if i not in done_elsewhere(p)]
+        if unmet:   # T-316: a cancelled lead takes no bundled work with it
+            me = self.get(rec, self.cfg["ID_COL"])
+            unmet = [d for d in unmet if not ((lead := self.find(d)) is not None and self.status(lead) == "Cancelled" and me in bundle_of(self, lead))]
+        return unmet
 
     def blocked_by(self, rec):
         c = self.cfg
@@ -1591,6 +1596,7 @@ def apply_sync(t, prs):
     old Done rows are untouched. A `Part of T-1` line (+ `Left: ...`) makes it a leftover."""
     changes = []
     best_part = {}
+    bundled = {m for rec in t.rows() for m in bundle_of(t, rec)}
     epoch = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     for pr in prs:
         n, raw_at = pr["number"], parse_ts(pr.get("mergedAt") or "")
@@ -1642,7 +1648,7 @@ def apply_sync(t, prs):
     for task, (_, n, left, live_at) in best_part.items():
         rec = t.find(task)
         st = t.status(rec) if rec is not None else ""
-        if live_at and st in ACTIVE:   # T-274: only the live check is left; the row kept a one-builder lane's slot with nothing to build
+        if live_at and (st in ACTIVE or (st == "Not started" and task in bundled)):   # T-274: only the live check is left; the row kept a one-builder lane's slot with nothing to build
             step = f"{VERIFY_NEXT}from {stamp(live_at)[:10]}: {left}"
             if st == "Waiting" and t.get(rec, "PR") == f"#{n}" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
                 continue
@@ -1664,6 +1670,13 @@ def apply_sync(t, prs):
             if left:
                 t.set(rec, "Next step", left)
     return changes
+
+
+def bundle_of(t, rec):
+    """The ids this row's `Bundle:` line merges into its build (T-316)."""
+    col = t.criteria_col()
+    m = re.search(r"(?m)^Bundle:(.*)$", t.get(rec, col) if col else "")
+    return ids(t.cfg, m.group(1)) if m else []
 
 
 def pr_refs(cfg, body):
@@ -3308,6 +3321,41 @@ def cmd_reviewed(cfg, a):
     print(f"reviewed {a.task}: {entry}")
 
 
+BUNDLE_MAX = 3   # the lead and two more: past that the diff is rarely under the 800-line review limit
+
+
+def cmd_bundle(cfg, a):
+    """`bundle <lead> <member>...`: the members' work is built in the lead's one PR (T-316). The lead judges that they share
+    files or an outcome and fit the size limit; this refuses any that is not free and ready, and holds the members until the lead is Done."""
+    members = list(dict.fromkeys(a.members))
+    if a.lead in members or not 1 <= len(members) < BUNDLE_MAX:
+        raise Fail(2, f"a bundle is a lead and 1 to {BUNDLE_MAX - 1} other tasks")
+
+    def fn(t):
+        col, dep = t.criteria_col(), t.cfg["DEPS_COL"]
+        if not col:
+            raise Fail(2, "this tracker has no criteria column")
+        t.add_cols([dep])
+        taken = {m for rec in t.rows() for m in bundle_of(t, rec)}
+        recs = [need_row(t, x) for x in (a.lead, *members)]
+        for tid, rec in zip((a.lead, *members), recs):
+            why = (f"is {t.status(rec)}" if t.status(rec) != "Not started" else
+                   "is claimed or has a PR" if any(t.index(c) >= 0 and t.get(rec, c) for c in ("Holder", "Branch", "PR")) else
+                   "is P0: it is built alone" if t.index("Priority") >= 0 and t.get(rec, "Priority").strip().upper() == "P0" else
+                   "is already in a bundle" if tid in taken or bundle_of(t, rec) else notready_reason(t, rec))
+            if why:
+                raise Fail(2, f"{tid} {why}")
+        lead = recs[0]
+        t.set(lead, col, f"{t.get(lead, col).rstrip()}\nBundle: {' '.join(members)}")
+        for rec in recs[1:]:
+            t.set(rec, dep, ", ".join(x for x in (t.get(rec, dep).strip(" -"), a.lead) if x))
+        for rec in recs:
+            touch_queued(t, rec)
+        return True, None
+    mutate(cfg, f"tracker: bundle {a.lead} ({identity(cfg)[2]})", fn)
+    print(f"bundled {', '.join(members)} into {a.lead}")
+
+
 def cmd_note(cfg, a):
     """`<label> <date>: <text>` appended to the row's notes, inside the compare-and-swap: new evidence for a task already filed
     (telegram-triage, 2026-11-30), without a read-then-overwrite that loses a write made in between. A line already there is skipped."""
@@ -3871,6 +3919,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="tracker", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     add = lambda name: sub.add_parser(name, parents=[common])
+    bn = add("bundle")
+    bn.add_argument("lead"), bn.add_argument("members", nargs="+")
     add("sync")
     add("migrate")
     add("next").add_argument("--json", action="store_true")
