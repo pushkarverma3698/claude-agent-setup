@@ -520,7 +520,7 @@ def run_eval(fixtures_dir: Path) -> int:
 REVIEW_CAP = 4  # T-306: judged failed reviews one card may cost, over all its PRs and rebuilds, before its text has to change
 TASK_LINE_RE = re.compile(r"\s*(?:Closes|Part of)\s+(T-\d+)\b", re.I)
 # lines a script adds to a card: they must not look like a planner's change, or every failed review would start the count over
-MACHINE_NOTE_RE = re.compile(r"^\s*(?:Review \S+:|(?:Note|Evidence|Claim) \S+: (?:repeat\b|back to the planner:|Fix red check |GitHub Actions billing outage|"
+MACHINE_NOTE_RE = re.compile(r"^\s*(?:Review \S+:|(?:Note|Evidence|Claim|Requeued) \S+: (?:repeat\b|back to the planner:|Fix red check |GitHub Actions billing outage|"
                              r"PR \S+ red after one rerun|main is still red|lane \S+ finished nothing|\S+ T-\d+ build died))", re.I)
 
 

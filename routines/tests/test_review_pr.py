@@ -406,7 +406,8 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         p, calls = self.ledger_review("seed", *self.CARD, seed=[(50, self.CARD_ROW)] * 4, card=card)
         self.assertEqual((p.returncode, calls), (5, 0), p.stderr)
         for k, note in enumerate(("Note 2026-12-23: repeat 2026-12-23: 3 in 7 d (auth): x", "Note 2026-12-23: back to the planner: 4 failed reviews",
-                                  "Review 2026-12-23: pr-intake: review of PR acme/demo#9 failed at abc1234: x", "Note 2026-12-23: Fix red check test on abc1234: x")):
+                                  "Review 2026-12-23: pr-intake: review of PR acme/demo#9 failed at abc1234: x", "Requeued 2026-12-23: Fix red check test on abc1234: x",
+                                  "Requeued 2026-12-23: GitHub Actions billing outage on demo; blocking on cause demo-ci-billing")):
             card += "\n" + note
             p, calls = self.ledger_review(f"machine{k}", *self.CARD, card=card)
             self.assertEqual((p.returncode, calls), (5, 0), note)
