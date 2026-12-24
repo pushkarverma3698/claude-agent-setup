@@ -585,7 +585,7 @@ def fmt_seconds(v):
     return str(int(v)) if float(v).is_integer() else f"{v:.1f}"
 
 
-NOT_JUDGED = ("limit", "auth", "error", "unusable")  # a review call that gave no verdict (T-306): it is a row, but not a failed review
+NOT_JUDGED = ("limit", "auth", "error", "unusable", "reused")  # a review call that gave no verdict (T-306), or an earlier verdict handed back (T-310): a row, but not a failed review
 
 
 def failed_reviews(a):

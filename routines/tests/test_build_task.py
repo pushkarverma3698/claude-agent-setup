@@ -338,6 +338,8 @@ class BuildTaskTest(unittest.TestCase):
         env["AGENT_ACCOUNTS_BIN"] = str(write_exe(self.bin / "rv-accounts", "#!/bin/sh\necho agy-1\n"))
         env["REVIEW_PR_TMP_ROOT"] = str(self.t / "rv-wt")
         env["REVIEW_PR_STATE_DIR"] = str(self.t / "rv-state")
+        (self.t / "no-reuse").write_text("a file, not a folder: no verdict is kept, so every review here is a new one (T-310)")
+        env["REVIEW_PR_VERDICT_DIR"] = str(self.t / "no-reuse")
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -1251,7 +1253,7 @@ exec {real} "$@"
 
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
-        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 830)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75)
+        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 870)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45)
         self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 700)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap
 
 

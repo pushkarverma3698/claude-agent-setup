@@ -170,6 +170,7 @@ class ReviewPrTest(unittest.TestCase):
         env["RUNS_BIN"] = str(RUNS)
         env["RUNS_FILE"] = str(self.t / "runs.jsonl")
         env["REVIEW_PR_STATE_DIR"] = str(self.t / "review-state")
+        env["REVIEW_PR_VERDICT_DIR"] = tempfile.mkdtemp(prefix="verdicts-", dir=self.t)  # a fresh one per run: T-310 tests share one on purpose
         env["TRACKER_BIN"] = str(write_exe(self.bin / "tracker-default", "#!/usr/bin/env python3\nimport json, pathlib\n"
                                            f"f = pathlib.Path({str(self.t / 'card.txt')!r})\n"
                                            "print(json.dumps({'columns': [['Acceptance criteria', f.read_text() if f.exists() else 'x']]}))\n"))
@@ -428,6 +429,70 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         p, calls = self.ledger_review("noruns", *self.CARD, seed=[(60, self.CARD_ROW)] * 4, extra_env={"RUNS_BIN": "/bin/false"})
         self.assertEqual((p.returncode, calls), (0, 1), p.stderr)
         self.assertIn("review cap was not checked", p.stderr)
+
+    def reviewed(self, name, fixture="01-clean", *flags, empty_commit=False, card_extra="", gate=None, answer=None, status="ok", gh_head=None):
+        """One review run of a fixture in its own clone, sharing the verdict state of the test. Returns (proc, model calls, head sha)."""
+        repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / fixture, self.t / name)
+        if empty_commit:  # a new head with the same diff against its base
+            git(repo, "commit", "-q", "--allow-empty", "-m", "rebuilt")
+            head = git(repo, "rev-parse", "HEAD")
+        if card_extra:
+            doc_path.write_text(doc_path.read_text(encoding="utf-8") + card_extra, encoding="utf-8")
+        extra = []
+        if gate is not None:
+            g = self.t / f"{name}-gate.log"
+            g.write_text(gate, encoding="utf-8")
+            extra = ["--gate-log", str(g)]
+        before = len(self.read_jsonl(self.calls_log))
+        agent = self.make_fake_agent_run([{"text": answer or (FIXTURES / fixture / "answer.json").read_text(encoding="utf-8"), "status": status}])
+        kw = {"gh": self.make_fake_gh(gh_head or head)} if "--post" in flags else {}
+        kw["extra_env"] = {"REVIEW_PR_VERDICT_DIR": str(self.t / "kept")}
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], *self.CARD, *extra, *flags, agent_run=agent, **kw)
+        return p, len(self.read_jsonl(self.calls_log)) - before, head
+
+    def test_the_same_diff_card_and_builder_gets_its_verdict_back_without_a_model_call(self):  # T-310
+        p1, calls1, head1 = self.reviewed("first", "01-clean")
+        self.assertEqual((p1.returncode, calls1), (0, 1), p1.stderr)
+        first = json.loads(p1.stdout)
+        p2, calls2, head2 = self.reviewed("second", "01-clean", "--pr", "17", "--repo", "acme/demo", "--post", empty_commit=True)
+        self.assertNotEqual(head1, head2)
+        self.assertEqual((p2.returncode, calls2), (0, 0), p2.stdout + p2.stderr)
+        again = json.loads(p2.stdout)
+        self.assertEqual((again["verdict"], again["lines"], again["findings"], again["sha"]), (first["verdict"], first["lines"], first["findings"], head2))
+        self.assertEqual(again["tokens"], {"in": 0, "out": 0, "cached": 0})
+        status = [c for c in self.read_jsonl(self.gh_log) if c[:1] == ["api"]]
+        self.assertEqual(len(status), 1)
+        self.assertEqual(status[0][1], f"repos/acme/demo/statuses/{head2}")
+        self.assertIn("state=success", " ".join(status[0]))
+
+    def test_a_changed_diff_card_or_gate_log_is_a_new_review(self):  # T-310
+        self.assertEqual(self.reviewed("a", "01-clean", gate="ok 1\n")[1], 1)
+        self.assertEqual(self.reviewed("b", "01-clean", gate="ok 1\n")[1], 0)
+        self.assertEqual(self.reviewed("c", "01-clean", gate="FAIL 1\n")[1], 1, "another gate log")
+        self.assertEqual(self.reviewed("d", "01-clean", gate="ok 1\n", card_extra="\nNote: Decided: x\n")[1], 1, "another card text")
+        self.assertEqual(self.reviewed("e", "02-missing-refuse", gate="ok 1\n")[1], 1, "another diff")
+        self.assertEqual(self.reviewed("f", "01-clean", "--no-ledger", gate="ok 1\n")[1], 1, "--no-ledger (eval) always calls the model")
+
+    def test_a_review_that_gave_no_verdict_is_never_kept(self):  # T-310
+        for k, st in enumerate(("limit", "auth", "error")):
+            p, calls, _ = self.reviewed(f"bad{k}", "01-clean", status=st)
+            self.assertGreaterEqual(calls, 1, (st, p.stderr))
+        p, calls, _ = self.reviewed("junk", "01-clean", answer="not json at all")
+        self.assertEqual((p.returncode, calls), (3, 2), p.stdout)  # the call and its retry
+        self.assertEqual(list((self.t / "kept").glob("*.json")), [])
+        p, calls, _ = self.reviewed("good", "01-clean")
+        self.assertEqual((p.returncode, calls), (0, 1), "nothing was kept from the failures")
+
+    def test_a_reuse_is_its_own_row_with_no_tokens_and_is_not_a_failed_review(self):  # T-310
+        self.reviewed("one", "02-missing-refuse")
+        self.reviewed("two", "02-missing-refuse")
+        rows = self.ledger_rows()
+        self.assertEqual([r.get("result") for r in rows], [None, "reused"], rows)
+        self.assertEqual((rows[0]["verdict"], rows[1]["verdict"]), ("fail", "fail"))
+        self.assertEqual((rows[1].get("tokens_in"), rows[1].get("tokens_out")), (0, 0))
+        n = subprocess.run(["python3", str(RUNS), "reviews", "--project", "demo", "--task", "T-101"], capture_output=True, text=True,
+                           env={**os.environ, "RUNS_FILE": str(self.t / "runs.jsonl")})
+        self.assertEqual(n.stdout.strip(), "1", "the reuse is not a failed review of its own")
 
     def test_missing_and_unknown_id_become_unusable_after_retry(self):
         repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "bad-ids")
