@@ -52,6 +52,8 @@ else:  # card mode: no checkout, the PR's head sha is told by the test
     sha = open(F + "/headsha-" + a[a.index("--pr") + 1]).read().strip()
 n = int(open(F + "/rp-runs").read()) + 1 if os.path.exists(F + "/rp-runs") else 1
 open(F + "/rp-runs", "w").write(str(n))
+if os.path.exists(F + "/rp-capped"):
+    print(json.dumps({"verdict": "capped", "error": "4 failed reviews on proj T-5"})); sys.exit(5)
 if os.path.exists(F + "/rp-fail"):  # the first N runs give no verdict
     if n <= int(open(F + "/rp-fail").read()):
         why = open(F + "/rp-why").read() if os.path.exists(F + "/rp-why") else "boom stderr"
@@ -189,7 +191,7 @@ class PrIntakeTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         rev = self.calls("review-pr")
         self.assertEqual(len(rev), 1, rev)
-        for part in ("--pr 7", "--repo acme/code", "--post", "--built-by", "--doc"):
+        for part in ("--pr 7", "--repo acme/code", "--post", "--built-by", "--doc", "--ledger-project", "--ledger-task"):
             self.assertIn(part, rev[0])
         mf = self.calls("model-for")
         self.assertTrue(all("--step review" in c and "--built-by claude/sonnet-5-5@vps" in c for c in mf), mf)
@@ -397,6 +399,13 @@ class PrIntakeTests(unittest.TestCase):
         (self.fake / "rp-exit3").write_text("1")
         self.stopped_pr("no usable model: all excluded")
         self.assertIn("no usable model: all excluded", self.calls("tracker note")[0])
+
+    def test_a_card_at_its_review_cap_is_noted_once_and_not_asked_every_tick(self):  # T-306
+        (self.fake / "rp-capped").write_text("1")
+        self.stopped_pr()
+        self.assertEqual(len(self.calls("review-pr")), 1)
+        self.assertEqual(len(self.calls("tracker note")), 1)
+        self.assertIn("4 failed reviews on proj T-5", self.calls("tracker note")[0])
 
     def test_stopped_sha_is_retried_once_per_six_hours_without_a_new_note(self):
         self.stopped_pr()

@@ -303,8 +303,20 @@ def find_existing_state(repo_dir: Path | None, task: str, project: str):
 def built_by(state: dict) -> str:
     return ",".join(state.get("builders") or [state["model"]])  # every model with work on the branch, the last one last (T-304)
 
-def run_review(wt: Path, base_ref: str, doc_path: Path, built_by: str, risk: str, gate_log: Path, clean_tree: bool, cand_sha: str) -> tuple[int, dict]:
-    cmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by, "--risk", risk] + (["--gate-log", str(gate_log)] if gate_log.is_file() else [])
+def ledger_flags(shadow: bool, project: str, task: str, rnd: int) -> list[str]:
+    """T-306: review-pr writes one review step row per model call, for this card and round (not in --shadow)."""
+    return ["--no-ledger"] if shadow else ["--ledger-project", project, "--ledger-task", task, "--ledger-round", str(max(1, min(99, rnd)))]
+
+def stop_at_review_cap(shadow: bool, project: str, task: str, said: str, log_path: Path, st: dict, sp, rc: int | None = None) -> None:
+    """T-306: hand the card to the planner once review-pr buys no more reviews for it. Asked before a build is paid for; rc 5 is a review it refused."""
+    if rc is None and not shadow:
+        rc = run_cmd(find_bin("REVIEW_PR_BIN", "review-pr") + ["--cap-check", "--ledger-project", project, "--ledger-task", task]).returncode
+    if rc == 5:
+        said = " ".join(said.replace(":", " ").split())[:600]  # no colons: the card parser reads `Files:` as a label
+        back_to_planner(shadow, task, project, "4 failed reviews on this card, no more reviews until its text changes" + (f"; the last said - {said}" if said else ""), log_path, st, sp)
+
+def run_review(wt: Path, base_ref: str, doc_path: Path, built_by: str, risk: str, gate_log: Path, clean_tree: bool, cand_sha: str, ledger: list[str] = ()) -> tuple[int, dict]:
+    cmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by, "--risk", risk] + (["--gate-log", str(gate_log)] if gate_log.is_file() else []) + list(ledger)
     if clean_tree:
         r = run_cmd(cmd + ["--dir", str(wt)])
     else:
@@ -355,7 +367,7 @@ def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: 
             back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no buildable outcome, only a wait (add one: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
         if cr.returncode == 1 and "no `Done when:`" in cr.stderr:
             back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no `Done when:` (add it: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
-        if cr.returncode == 1 and "card spans two repos" in cr.stderr:
+        if cr.returncode == 1 and ("card spans two repos" in cr.stderr or "card names files outside" in cr.stderr):
             back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300], Path("none"), st, None)
         dp.write_text(must(cr, task, "doc", st, "card not usable").stdout, encoding="utf-8")
         return dp, f"{CARD_REF}{task}"
@@ -410,12 +422,14 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         state["step"] = "pr"; save_state(state_path, state)
     if not state.get("review_posted"):
         p_tree = git(wt, "rev-parse", f"{state['shas']['pushed']}^{{tree}}").stdout.strip()
-        rcmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--dir", str(wt), "--pr", str(state["pr"]), "--repo", code_repo, "--post"]
+        rcmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--dir", str(wt), "--pr", str(state["pr"]), "--repo", code_repo, "--post"] + ledger_flags(False, project, task, int(state.get("round") or 1))
         if p_tree == state["shas"].get("reviewed_tree"):
             rf = gd / "review-result.json"; rf.write_text(json.dumps(state["review_result"]), encoding="utf-8"); rcmd += ["--result", str(rf)]
         else:
             rcmd += ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by(state), "--risk", eff_risk]
-        must(run_cmd(rcmd), task, "pr", state, "review-pr --post failed")
+        posted = run_cmd(rcmd)
+        stop_at_review_cap(False, project, task, "", gd / "gate.log", state, state_path, rc=posted.returncode)
+        must(posted, task, "pr", state, "review-pr --post failed")
         state["review_posted"] = True; save_state(state_path, state)
     if not step_done(state, "handover"):
         rr = state.get("review_result") or {}
@@ -529,6 +543,7 @@ def main() -> None:
                 cur = route  # the model it stopped on cannot run here
             if cur.get("step") == "doc":
                 back_to_planner(args.shadow, task, project, "routing returned step doc", gate_log, state, state_path)
+            stop_at_review_cap(args.shadow, project, task, str(state.get("feedback") or ""), gate_log, state, state_path)
             # tries and feedback outlive a restart; the session does not (the next run may be another account)
             out_retried, check_asked, start_retried, feedback, state["session_id"], out_resets = False, False, False, state.get("feedback"), None, []
             while True:
@@ -602,11 +617,11 @@ def main() -> None:
                         fail_msg = proof_msg
                     else:
                         state["step"] = "gate"; save_state(state_path, state)
-                        rev_rc, rev = run_review(wt, base_ref, doc_path, built_by(state), eff_risk, gate_log, not git(wt, "status", "--porcelain").stdout.strip(), cand_sha)
+                        rev_rc, rev = run_review(wt, base_ref, doc_path, built_by(state), eff_risk, gate_log, not git(wt, "status", "--porcelain").stdout.strip(), cand_sha, ledger_flags(args.shadow, project, task, state["round"]))
                         rv_v = rev.get("verdict") or "unusable"
                         if rev_rc == 2:
                             back_to_planner(args.shadow, task, project, f"cannot be reviewed: {rev.get('error') or 'usage error'}", gate_log, state, state_path)
-                        record_run(args.shadow, project, task, "review", harness=rev.get("harness") or "agy", model=rev.get("model") or "reviewer", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if rv_v == "pass" else "fail", seconds=float(rev.get("seconds") or 0), tokens=rev.get("tokens"), sha=rev.get("sha") or cand_sha)
+                        stop_at_review_cap(args.shadow, project, task, str(state.get("feedback") or ""), gate_log, state, state_path, rc=rev_rc)
                         if rev_rc == 0 and rv_v == "pass":
                             state["review_result"], state["step"] = rev, "review"
                             state["shas"].update({"reviewed": rev.get("sha") or cand_sha, "reviewed_tree": tree_sha}); save_state(state_path, state); break
@@ -614,6 +629,7 @@ def main() -> None:
                             state["review_waiting"] = True
                             stop_without_review(task, state, state_path, rev)
                         why = " | ".join(str(f.get("problem")) for f in rev.get("findings") or [] if f.get("severity") != "minor")
+                        stop_at_review_cap(args.shadow, project, task, why, gate_log, state, state_path)
                         fail_msg = f"Review {rv_v}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
                 # two tries for the first model (three when no other model follows), one for each after it; what failed goes along
                 feedback = state["feedback"] = fail_msg

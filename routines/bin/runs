@@ -11,6 +11,7 @@
                                             (a step line; omitted from table, where and close)
   runs add --step friction --project P [--task T-n --harness H --model M] --kind doc|tool|guard|test|flaky|env --why TEXT
                                             a builder's slowdown (T-238); other kinds are stored as 'other', --why is cut to 300
+  runs reviews (--project P --task T-n | --pr URL) [--since ISO]   print how many judged reviews failed since then (T-306)
   runs fault --project P --task T-n --why TEXT   charge the task's latest build and review models
   runs score [--since 7d] [--before 7d] [--json]
                                             per harness/model and step: runs, first-time pass,
@@ -584,6 +585,25 @@ def fmt_seconds(v):
     return str(int(v)) if float(v).is_integer() else f"{v:.1f}"
 
 
+NOT_JUDGED = ("limit", "auth", "error", "unusable")  # a review call that gave no verdict (T-306): it is a row, but not a failed review
+
+
+def failed_reviews(a):
+    """T-306: how many judged, failed review rows one card (or one PR) has since --since (ISO time), across every rebuild. Prints the number."""
+    since = parse_iso(a.since) if a.since else None
+    n = 0
+    for r in rows():
+        if r.get("step") != "review" or r.get("verdict") != "fail" or r.get("result") in NOT_JUDGED:
+            continue
+        if (r.get("pr") != a.pr) if a.pr else (r.get("project") != a.project or r.get("task") != a.task):
+            continue
+        t = parse_iso(r.get("start"))
+        if since and (t is None or t <= since):
+            continue
+        n += 1
+    print(n)
+
+
 def fault(a):
     why = a.why.strip()
     if not why:
@@ -682,7 +702,7 @@ def score(a):
         if st == "build" and rnd == 1 and r.get("task"):
             t_rows = by_task.get((r.get("project"), r["task"]), [])
             r1_gates = [x for x in t_rows if x.get("step") == "gate" and (x.get("round") or 1) == 1]
-            r1_reviews = [x for x in t_rows if x.get("step") == "review" and (x.get("round") or 1) == 1]
+            r1_reviews = [x for x in t_rows if x.get("step") == "review" and (x.get("round") or 1) == 1 and x.get("result") not in NOT_JUDGED]
             if (r1_gates and r1_reviews
                     and all(x.get("verdict") == "pass" for x in r1_gates)
                     and all(x.get("verdict") == "pass" for x in r1_reviews)):
@@ -780,6 +800,11 @@ def main():
     s.add_argument("--project", required=True)
     s.add_argument("--task", required=True, type=parse_regex(TASK_ID_RE, "task must look like T-123"))
     s.add_argument("--why", required=True)
+    s = sub.add_parser("reviews")
+    s.add_argument("--project")
+    s.add_argument("--task", type=parse_regex(TASK_ID_RE, "task must look like T-123"))
+    s.add_argument("--pr", type=parse_pr)
+    s.add_argument("--since")
     s = sub.add_parser("score")
     s.add_argument("--since", default="7d")
     s.add_argument("--before")
@@ -815,6 +840,10 @@ def main():
         append(row)
     elif a.cmd == "fault":
         fault(a)
+    elif a.cmd == "reviews":
+        if not a.pr and not (a.project and a.task):
+            p.error("reviews needs --project and --task, or --pr")
+        failed_reviews(a)
     elif a.cmd == "score":
         score(a)
     elif a.cmd == "close":
