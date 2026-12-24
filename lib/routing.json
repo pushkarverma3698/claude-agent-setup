@@ -40,18 +40,14 @@
       "by_risk": {
         "risky": {"chain": ["sonnet", "step:doc"], "extra": {"review": "opus"}}
       },
-      "by_size": {
-        "small": {"chain": ["helium-high", "neon-high", "sonnet", "step:doc"]},
-        "normal": {"chain": ["helium-high", "neon-high", "sonnet", "step:doc"]},
-        "large": {"chain": ["neon-high", "sonnet", "step:doc"]}
-      }
+      "chain": ["helium-high", "neon-high", "sonnet", "step:doc"]
     },
     "review": {
       "exclude_built_by": true,
       "by_risk": {
-        "risky": {"chain": ["opus", "agy-opus"], "fallback_if_excluded": ["sonnet-high"]}
+        "risky": {"chain": ["agy-opus", "opus"], "fallback_if_excluded": ["sonnet-high"]}
       },
-      "chain": ["neon-high", "hydrogen-high", "opus", "sonnet-high"]
+      "chain": ["agy-opus", "opus", "sonnet-high", "neon-high", "hydrogen-high"]
     }
   }
 }

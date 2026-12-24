@@ -60,8 +60,8 @@ class ModelForTest(unittest.TestCase):
             {"harness": "agy", "model": "gemini-helium-low", "effort": None, "next": None},
         )
 
-    def test_build_small_and_normal_chain(self):
-        for size in ("small", "normal"):
+    def test_build_one_chain_for_every_size(self):
+        for size in ("small", "normal", "large"):
             for risk in ("small", "normal"):
                 with self.subTest(risk=risk, size=size):
                     base = ("--step", "build", "--risk", risk, "--size", size)
@@ -82,22 +82,6 @@ class ModelForTest(unittest.TestCase):
                         {"harness": "claude", "model": "opus", "effort": "high", "next": None},
                     )
                     self.assert_exit2_plain(self.run_mf(*base, "--after", "opus"))
-
-    def test_build_large_chain(self):
-        base = ("--step", "build", "--risk", "normal", "--size", "large")
-        self.assertEqual(
-            self.pick(*base),
-            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "sonnet"},
-        )
-        self.assertEqual(
-            self.pick(*base, "--after", "gemini-4-neon-high"),
-            {"harness": "claude", "model": "sonnet", "effort": "medium", "next": "doc"},
-        )
-        self.assertEqual(
-            self.pick(*base, "--after", "sonnet"),
-            {"harness": "claude", "model": "opus", "effort": "high", "next": None},
-        )
-        self.assert_exit2_plain(self.run_mf(*base, "--after", "gemini-helium-high"))
 
     def test_build_risky_any_size(self):
         for size in ("small", "normal", "large"):
@@ -135,7 +119,7 @@ class ModelForTest(unittest.TestCase):
                 self.assertEqual(got_build["model"], "sonnet")
                 self.assertEqual(got_build["review"], "opus")
                 got_rev = self.pick("--step", "review", "--risk", "small", "--size", "small", "--paths", path)
-                self.assertEqual(got_rev, {"harness": "claude", "model": "opus", "effort": "high", "next": "claude-opus-5-5-high"})
+                self.assertEqual(got_rev, {"harness": "agy", "model": "claude-opus-5-5-high", "effort": None, "next": "opus"})
 
         # Non-risky path does not escalate; explicit --risk risky still wins over safe path
         safe = self.pick("--step", "build", "--risk", "small", "--size", "small", "--paths", "README.md", "docs/guide.md")
@@ -145,12 +129,12 @@ class ModelForTest(unittest.TestCase):
         self.assertEqual(still_risky["review"], "opus")
 
     def test_review_step_and_never_same_as_builder(self):
-        # Normal review defaults to Neon, fallback Hydrogen
-        self.assertEqual(
-            self.pick("--step", "review", "--risk", "normal", "--size", "normal"),
-            {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "gemini-4-hydrogen-high"},
-        )
-        # T-304: built by any Gemini model -> Claude reviews, never another Gemini, at every risk and size and after a fallback
+        # Reviews start on agy-opus (Claude on the Google account), so they leave the Gemini quota to builds
+        agy_opus = {"harness": "agy", "model": "claude-opus-5-5-high", "effort": None, "next": "opus"}
+        for risk in ("normal", "risky"):
+            with self.subTest(default=risk):
+                self.assertEqual(self.pick("--step", "review", "--risk", risk, "--size", "normal"), agy_opus)
+        # T-304: built by any Gemini model -> a Claude model reviews, never another Gemini, at every risk and size and after a fallback
         for gem in ("gemini-helium-high", "gemini-4-neon-high", "gemini-4-neon-medium", "agy/gemini-4-neon-high", "gemini-4-hydrogen-high",
                     "agy/neon-high@vps", "agy/helium-high", "gemini-5-new", "gemini-4-neon-high,sonnet"):
             for risk in ("small", "normal", "risky"):
@@ -158,27 +142,18 @@ class ModelForTest(unittest.TestCase):
                     with self.subTest(built_by=gem, risk=risk, size=size):
                         base = ("--step", "review", "--risk", risk, "--size", size, "--built-by", gem)
                         got = self.pick(*base)
-                        self.assertEqual((got["harness"], got["model"]), ("claude", "opus"))
+                        self.assertEqual((got["harness"], got["model"]), ("agy", "claude-opus-5-5-high"))
                         self.assertNotIn("gemini", str(got["next"]))
-                        if got["next"]:
-                            self.assertNotIn("gemini", self.pick(*base, "--after", "opus")["model"])
-        # Claude-built normal work still goes to Gemini first
-        self.assertEqual(self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "sonnet")["model"], "gemini-4-neon-high")
-        # Risky review -> opus
-        self.assertEqual(
-            self.pick("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "sonnet"),
-            {"harness": "claude", "model": "opus", "effort": "high", "next": "claude-opus-5-5-high"},
-        )
-        # Risky review when built by opus -> never returns opus
+                        self.assertNotIn("gemini", self.pick(*base, "--after", "claude-opus-5-5-high")["model"])
+        for risk in ("normal", "risky"):
+            self.assertEqual(self.pick("--step", "review", "--risk", risk, "--size", "normal", "--built-by", "sonnet"), agy_opus)
+        # built by Opus -> no Opus reviewer on either tool
         alt = self.pick("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "opus")
-        self.assertNotEqual(alt["model"], "opus")
-        self.assertEqual(alt["model"], "sonnet")
-        self.assertEqual(alt["harness"], "claude")
-        self.assertEqual(alt["effort"], "high")
-        # Review --after fallback
+        self.assertEqual((alt["harness"], alt["model"], alt["effort"]), ("claude", "sonnet", "high"))
+        # out of quota on agy-opus -> the next Claude reviewer
         self.assertEqual(
-            self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--after", "gemini-4-neon-high"),
-            {"harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": "opus"},
+            self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--after", "claude-opus-5-5-high"),
+            {"harness": "claude", "model": "opus", "effort": "high", "next": "sonnet"},
         )
 
     def test_claude_only_review_of_opus_work_is_sonnet_high(self):
@@ -198,9 +173,9 @@ class ModelForTest(unittest.TestCase):
         # never the builder's own family
         p = self.run_mf("--step", "review", "--risk", "risky", "--size", "normal", "--built-by", "sonnet-high", env=env)
         self.assertEqual(json.loads(p.stdout)["model"], "opus")
-        # the normal chain ends in sonnet at high effort: Opus-built work with the Gemini links used up
-        out = self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "opus", "--after", "gemini-4-hydrogen-high")
-        self.assertEqual((out["harness"], out["model"], out["effort"], out["next"]), ("claude", "sonnet", "high", None))
+        # Gemini links are the last resort, after every Claude reviewer
+        out = self.pick("--step", "review", "--risk", "normal", "--size", "normal", "--built-by", "opus", "--after", "gemini-4-neon-high")
+        self.assertEqual((out["harness"], out["model"]), ("agy", "gemini-4-hydrogen-high"))
         # sonnet-built work never gets sonnet, whatever the chain position
         for risk in ("normal", "risky"):
             for e in (None, env):
