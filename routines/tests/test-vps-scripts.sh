@@ -171,6 +171,7 @@ echo Avail; cat "$DG/free"
 X
 cat >"$D/bin/docker" <<'X'
 #!/bin/bash
+case "$1" in ps) [ -z "${DG_MOUNT:-}" ] || echo c1; exit ;; inspect) echo "$DG_MOUNT"; exit ;; esac
 echo "docker $*" >>"$DG/calls"; case "$*" in "builder prune -af") add=${DG_BUILDER:-0};; "image prune -af --filter until=72h") add=${DG_IMAGE:-0};; *) add=0;; esac
 echo $(( $(cat "$DG/free") + add )) >"$DG/free"
 X
@@ -224,6 +225,17 @@ sleep 1; dgrun 1000 DG_HELD=1 WT_IDLE_MIN=0 AGENT_HOME="$D/home" >/dev/null
 [ -f "$dirty/work.ts" ] && [ -f "$dirty/.env" ] && [ -d "$dirty/src/generated" ] && [ -L "$link/node_modules" ] && [ -d "$D/shared" ] && ok "disk-guard: keeps source, .env, generated code and a symlinked node_modules" || bad "removed too much: $(find "$D/work" "$D/shared")"
 [ -d "$live/node_modules" ] && [ -d "$rvlive" ] && [ -d "$D/home/.cache/selenium" ] && ok "disk-guard: keeps what a process works in, runs from or has mapped" || bad "removed something in use: $(cat "$D/out")"
 [ ! -e "$rv" ] && [ ! -e "$D/home/.npm/_npx" ] && [ ! -e "$D/home/.cache/uv" ] && ok "disk-guard: removes leftover review folders and idle download caches" || bad "leftovers stayed: $(cat "$D/calls" "$D/out")"
+# found by the independent check: a hand-made review worktree, a source folder named coverage, a cache a container mounts, pnpm mid-install
+mkdir -p "$D/work/wt/review-pr-hand" "$dirty/src/app/coverage" "$D/home/.npm/_npx"; touch "$D/work/wt/review-pr-hand/.git"; sleep 1
+printf 'pnpm\0install\0' >"$D/proc/77/cmdline"
+sed -i.bak "s#'!! node_modules/#'!! src/app/coverage/\\\\n!! node_modules/#" "$D/bin/sudo"
+dgrun 1000 DG_HELD=1 WT_IDLE_MIN=0 AGENT_HOME="$D/home" DG_MOUNT="$D/home/.npm" >/dev/null
+[ -d "$D/work/wt/review-pr-hand" ] && ok "disk-guard: keeps a review folder that is a git worktree itself" || bad "removed a hand-made worktree: $(cat "$D/out")"
+[ -d "$dirty/src/app/coverage" ] && ok "disk-guard: keeps a folder named coverage" || bad "removed coverage: $(cat "$D/out")"
+[ -d "$D/home/.npm/_npx" ] && ok "disk-guard: keeps a cache a container has mounted" || bad "removed a mounted cache: $(cat "$D/out")"
+! grep -q 'pnpm store prune' "$D/calls" && ok "disk-guard: no pnpm prune while pnpm runs" || bad "pruned under pnpm: $(cat "$D/calls")"
+: >"$D/proc/77/cmdline"; dgrun 1000 DG_HELD=1 AGENT_HOME="$D/home" >/dev/null
+grep -q 'pnpm store prune' "$D/calls" && ok "disk-guard: prunes the pnpm store when no pnpm runs" || bad "no pnpm prune: $(cat "$D/calls")"
 mkdir -p "$dirty/node_modules" "$rv"; dgrun 1000 DG_HELD=1 AGENT_HOME="$D/home" >/dev/null
 [ -d "$dirty/node_modules" ] && [ -d "$rv" ] && ok "disk-guard: keeps a worktree and review folder changed within the idle time" || bad "removed fresh: $(cat "$D/out")"
 # claude-remote-update: a daemon started before its token was installed is restarted, only when it has no run

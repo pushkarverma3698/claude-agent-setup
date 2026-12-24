@@ -13,7 +13,7 @@
 # stayed. So it also removes the agent user's pytest folders and Python venvs in /tmp once idle that long (never a file beside
 # them), and last images no container uses that are older than 6h.
 # T-317 (2026-12-24): 1.9G free while 9.7G of node_modules and .next sat in worktrees kept for their unsaved files. So in every
-# idle worktree, unsaved work or not, it removes the ignored node_modules, .next, .turbo and coverage folders (nothing else:
+# idle worktree, unsaved work or not, it removes the ignored node_modules, .next and .turbo folders (nothing else:
 # source and .env stay) and prunes the pnpm store.
 # --dry-run (or DRY_RUN=1): print free space and what would run, change nothing.
 set -uo pipefail
@@ -37,12 +37,17 @@ if command -v docker >/dev/null 2>&1; then
   step "unused docker images older than 72h" docker image prune -af --filter until=72h
 fi
 step "npm cache" sudo -u claude-agent -i npm cache clean --force
-# in_use <dir>: a process works in it, was started from it or has a file of it mapped.
+# in_use <dir>: a process works in it, was started from it or has a file of it mapped, or a container mounts it (its
+# processes show their own paths, not these).
 in_use() {
   local used p=${DISK_GUARD_PROC:-/proc}
   # captured first: in a pipe, one process that just ended (readlink exits 1) would read as "not in use"
   used=$({ readlink "$p"/[0-9]*/cwd; cat "$p"/[0-9]*/cmdline | tr '\0' '\n'; cat "$p"/[0-9]*/maps | sed -n 's#^[^/]*/#/#p'; } 2>/dev/null || true)
-  [[ $'\n'"$used"$'\n' == *"$1"[$'\n'/]* ]]
+  [[ $'\n'"$used"$'\n' != *"$1"[$'\n'/]* ]] || return 0
+  local m ids; ids=$(docker ps -q 2>/dev/null) && [ -n "$ids" ] || return 1
+  while IFS= read -r m; do [[ -n "$m" && ( "$1/" == "$m"/* || "$m" == "$1"/* ) ]] && return 0; done \
+    < <(docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' $ids 2>/dev/null)
+  return 1
 }
 download_caches() {
   local d h=${AGENT_HOME:-/home/claude-agent}
@@ -55,7 +60,7 @@ step "download caches" download_caches
 review_leftovers() {
   local d
   for d in "${WORK_DIR:-/home/claude-agent/work}"/wt/review-pr-*; do
-    [ -d "$d" ] && [ -z "$(find "$d" -newerct "-${WT_IDLE_MIN:-180} minutes" -print -quit)" ] || continue
+    [ -d "$d" ] && [ ! -e "$d/.git" ] && [ -z "$(find "$d" -newerct "-${WT_IDLE_MIN:-180} minutes" -print -quit)" ] || continue
     in_use "$d" || sudo -H -u claude-agent rm -rf -- "$d" </dev/null
   done
 }
@@ -89,11 +94,16 @@ build_output() {
     while IFS= read -r t; do   # only whole folders git calls ignored: nothing tracked is in them
       t="$w/${t%/}"
       [ -d "$t" ] && [ ! -L "$t" ] && $A rm -rf -- "$t" </dev/null && echo "disk-guard: removed $t" >&3
-    done < <(sed -n 's#^!! \([^"]*/\)$#\1#p' <<<"$ignored" | grep -E '(^|/)(node_modules|\.next|\.turbo|coverage)/$')
+    done < <(sed -n 's#^!! \([^"]*/\)$#\1#p' <<<"$ignored" | grep -E '(^|/)(node_modules|\.next|\.turbo)/$')
   done < <(ls -1dtr "$work"/*/.claude/worktrees/*/ "$work"/wt/*/ "$work"/wt/*/.claude/worktrees/*/ 2>/dev/null | sed 's#/$##')
 }
 step "build output in idle worktrees" build_output
-step "unused pnpm packages" sudo -u claude-agent -i pnpm store prune
+# not during an install: a package fetched but not yet linked looks unused
+pnpm_prune() {
+  local used; used=$(cat "${DISK_GUARD_PROC:-/proc}"/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n' || true)
+  [[ "$used" == *pnpm* ]] || sudo -u claude-agent -i pnpm store prune
+}
+step "unused pnpm packages" pnpm_prune
 # idle_scratch: ctime, because an unpacked package keeps its old mtime. In use: a process works in it or was started from it.
 idle_scratch() {
   local d t used p=${DISK_GUARD_PROC:-/proc} u=${SCRATCH_USER:-claude-agent} s=${SCRATCH_DIR:-/tmp}
