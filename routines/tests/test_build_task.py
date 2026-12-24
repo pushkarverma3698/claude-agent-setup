@@ -1161,6 +1161,14 @@ exec {real} "$@"
         self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
         self.assertFalse(self.agent_log.exists())
 
+    def test_a_card_naming_files_outside_the_repo_is_handed_back_before_any_model_runs(self):
+        card = self.OVERLAY_CARD.replace("Repo: acme/scripts\n", "").replace("Files: app.py", "Files: app.py, /etc/claude-routines/demo.conf")
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                           tracker=self.make_fake_tracker(doc_col="", card=card), extra_env=self.card_env("GATE='python3 -V'\n"))
+        self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stderr)
+        self.assertIn("card names files outside", self.parse_last_json(p)["reason"])
+        self.assertFalse(self.agent_log.exists())
+
     def load_build_task(self):
         from importlib.machinery import SourceFileLoader
         return SourceFileLoader("build_task_mod", str(BUILD_TASK)).load_module()

@@ -525,6 +525,27 @@ def card_files(body, repo, base, bare=True):
     return out[:CARD_MAX_FILES]
 
 
+CARD_OUTSIDE_RE = re.compile(r"(?<![\w./:~@()\[\]-])(/?[A-Za-z0-9_.@-]+(?:/[A-Za-z0-9_.@-]+)+/?|/[A-Za-z0-9_.@-]+/?)")
+CARD_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,6}$")
+
+
+def card_outside(body, repo, base):
+    """Paths the card's Files names that no worktree of `repo` holds: an absolute path, or one whose first folder is not a top-level folder
+    there. A slash word with no file extension ("and/or") is prose."""
+    r = git_run(repo, "ls-tree", "--name-only", base)
+    top = set(r.stdout.splitlines()) if r.returncode == 0 else set()
+    out = []
+    for tok in CARD_OUTSIDE_RE.findall(body):
+        tok = tok.rstrip(".,;:")
+        if tok.startswith("/") and tok != "/":
+            bad = True
+        else:
+            bad = tok.split("/")[0] not in top and bool(CARD_EXT_RE.search(tok))
+        if bad and tok not in out:
+            out.append(tok)
+    return out
+
+
 CARD_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -629,6 +650,9 @@ def cmd_card(args):
         base, gate = obase, card_line(text, "Gate").rstrip(".;").strip("`").strip() or gate
     else:
         files = card_files(parts.get("files", ""), args.repo, base)
+        outside = [] if args.for_review else card_outside(parts.get("files", ""), args.repo, base)
+        if outside:   # the builder works in this repo only: the planner moves the rest to its own card or a Needs you line
+            die(f"{args.task}: card names files outside {own_name}: {', '.join(outside[:5])}", 1)
     if done and not files and not args.for_review and all(WAIT_ONLY_RE.search(d) and not re.search(r"[`/]", d) for d in done):
         die(f"{args.task} has no buildable outcome: no file, and its Done when is only a wait ({done[0][:80]})", 1)
     done = done or [f"The PR delivers: {title}"]

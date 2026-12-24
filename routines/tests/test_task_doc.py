@@ -153,6 +153,18 @@ class TaskDocTests(unittest.TestCase):
         r = self.overlay_card("Repo: acme/scripts\nFiles: bh-ci, bin/heavy-slot\nDone when: (1) ok", guard)
         self.assertEqual(r.returncode, 1); self.assertIn("card spans two repos: split it", r.stderr)
 
+    def test_a_card_naming_an_absolute_path_is_refused(self):
+        r, _ = self.card("Files: src/app.py, /etc/claude-routines/<name>.conf\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 1); self.assertIn("card names files outside", r.stderr); self.assertIn("/etc/claude-routines/", r.stderr)
+
+    def test_a_card_naming_a_folder_the_repo_lacks_is_refused(self):
+        r, _ = self.card("Files: src/app.py, ai-tools/agent-overlay/skills/x/SKILL.md\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 1); self.assertIn("card names files outside", r.stderr); self.assertIn("ai-tools/agent-overlay/skills/x/SKILL.md", r.stderr)
+
+    def test_a_new_file_under_an_existing_folder_and_prose_slashes_pass(self):
+        r, _ = self.card("Files: src/app.py, src/new_mod.py (new), read/write and/or https://example.com/a/b.md\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_a_repo_that_the_lane_does_not_guard_is_refused(self):
         r = self.overlay_card("Repo: acme/scripts\nFiles: bh-ci\nDone when: (1) ok", "GUARD_REPOS=('acme/other|bases=main|x=1')\n")
         self.assertEqual(r.returncode, 1); self.assertIn("not in the lane's GUARD_REPOS", r.stderr)
