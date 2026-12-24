@@ -407,7 +407,7 @@ expect("deny", run_cmd_payload("rm -R ~/Documents"), "deny rm -R home dir")
 expect("deny", run_cmd_payload(f"rm -r -f {T}/outside"), "deny split rm -r -f outside Cwd")
 expect("deny", run_cmd_payload("rm -r ."), "deny rm -r workspace root itself")
 expect("allow", run_cmd_payload("rm -r sub"), "allow rm -r inside workspace Cwd (without -f)")
-expect("deny", run_cmd_payload("rm -rf sub"), "deny rm -rf inside workspace (via guard-bash.sh)")
+expect("deny", run_cmd_payload("rm -rf ~/sub"), "deny rm -rf outside scratch (via guard-bash.sh; a /tmp workspace is scratch since T-129)")
 
 expect("deny", run_cmd_payload("git push origin main"), "deny git push origin main")
 expect("deny", run_cmd_payload("git push origin HEAD:refs/heads/main"), "deny git push HEAD:refs/heads/main")

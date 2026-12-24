@@ -92,8 +92,48 @@ def recursive_force(args):
     return r, f, False
 
 
+ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
+VARREF = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+
+
+def job_tmp():
+    """The session's own scratch dir, $CLAUDE_JOB_DIR/tmp, or None."""
+    j = os.environ.get("CLAUDE_JOB_DIR", "")
+    return os.path.realpath(os.path.join(j, "tmp")) if os.path.isabs(j) else None
+
+
+def assigned(seg, env):
+    """Record `V=/tmp/name` words of a plain assignment command into env; a value with `$`, a backtick or a
+    substitution is recorded as None so a later use is refused."""
+    words = seg[1:] if seg and seg[0] in ("export", "local", "declare", "typeset", "readonly") else seg
+    if not words or not all(ASSIGN.match(w) for w in words):
+        return
+    for w in words:
+        k, v = ASSIGN.match(w).groups()
+        env[k] = None if any(c in v for c in "`") else VARREF.sub(lambda m: env.get(m.group(1) or m.group(2)) or "\0", v)
+
+
+def expand(arg, env):
+    """Replace $V / ${V} by the /tmp value assigned in this same command, and $CLAUDE_JOB_DIR by its value."""
+    def sub(m):
+        n = m.group(1) or m.group(2)
+        if n in env and env[n]:
+            return env[n]
+        if n == "CLAUDE_JOB_DIR" and os.path.isabs(os.environ.get(n, "")):
+            return os.environ[n]
+        return m.group(0)
+    return VARREF.sub(sub, arg)
+
+
 def allowed(path):
     """None if path is scratch, else why not."""
+    if "\0" in path:
+        return "a variable or command substitution (only $$ is allowed)"
+    jt = job_tmp()
+    if jt and ".." not in path.split("/") and not any(c in path for c in "$`*?["):
+        real = os.path.realpath(path)
+        if real.startswith(jt + "/") and len(real) > len(jt) + 1:
+            return None
     if any(c in path for c in "$`"):
         return "a variable or command substitution (only $$ is allowed)"
     if ".." in path.split("/"):
@@ -126,7 +166,7 @@ def check_rm(cmd, cwd, depth=0):
     toks = tokens(cmd)
     if toks is None:
         return
-    here, stack, prev_cd = cwd, [], False
+    here, stack, prev_cd, env = cwd, [], False, {}
     for op, seg in segments(toks):
         if "(" in op and not seg:
             stack.append(here); continue
@@ -134,6 +174,7 @@ def check_rm(cmd, cwd, depth=0):
             here = stack.pop() if stack else None; continue
         if prev_cd and op == "||":
             here = None  # the cd may have failed: rm then runs where it started
+        assigned(seg, env)
         base = os.path.basename(seg[0])
         prev_cd = base in ("cd", "pushd")
         if prev_cd:
@@ -163,6 +204,7 @@ def check_rm(cmd, cwd, depth=0):
                 continue
             if a.startswith("-") and not seen_dd:
                 continue
+            a = expand(a, env)
             if not os.path.isabs(os.path.expanduser(a)) and here is None:
                 deny(f"rm -rf {a}: relative to a directory this guard cannot work out. " + HELP)
             p = a if os.path.isabs(os.path.expanduser(a)) else os.path.join(here, a)
