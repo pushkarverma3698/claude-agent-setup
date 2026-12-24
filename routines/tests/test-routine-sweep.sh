@@ -178,6 +178,16 @@ echo '[{"task":"T-99","title":"Lane proj finished nothing in 24 h","status":"Bui
 fresh w11; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 60 done "T-4" >"$FAKE/runs.jsonl"
 echo '[{"task":"T-99","title":"Lane proj finished nothing in 24 h","status":"Not started","type":"bug","notes":""}]' >"$FAKE/list.json"; wsweep --dry-run
 ! grep -q '^cancel ' "$FAKE/tracker.log" && grep -q 'would close T-99' "$FAKE/out" && ok "--dry-run: says it would close, closes nothing" || bad "dry close: $(cat "$FAKE/tracker.log") $(cat "$FAKE/out")"
+fresh w13; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; printf '{"run":"live","routine":"proj","project":"demo","start":"%s","end":null,"result":null}\n' "$(date -u -d '-20 min' +%FT%TZ)"; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 0 ] && ok "a run 20 min old is still open: no card (T-307)" || bad "live run: $(cat "$FAKE/tracker.log")"
+fresh w14; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; printf '{"run":"old","routine":"proj","project":"demo","start":"%s","end":null,"result":null}\n' "$(date -u -d '-8 hour' +%FT%TZ)"; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 1 ] && ok "an open row 8 h old is no live run: card filed" || bad "old open row: $(cat "$FAKE/tracker.log")"
+fresh w15; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; lrow 90 idle "precheck: no work"; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 0 ] && ok "last row idle within 24 h: the card turned ready after it, no card (T-307)" || bad "idle lane: $(cat "$FAKE/tracker.log")"
+fresh w17; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; lrow 90 idle "session ran, nothing produced"; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 1 ] && ok "idle row from a session that produced nothing is a stall: card filed (T-307)" || bad "idle non-precheck: $(cat "$FAKE/tracker.log")"
+fresh w16; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 1700 idle "precheck: no work"; lrow 300 failed:stalled x; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 1 ] && ok "idle row is not the latest: card filed" || bad "idle not latest: $(cat "$FAKE/tracker.log")"
 fresh w5; sw_json x on; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep
 [ "$(adds)" = 0 ] && ok "no ready card: no card" || bad "no ready card: $(cat "$FAKE/tracker.log")"
 fresh w6; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 300 blocked:github "email_unverified"; lrow 100 blocked:github "email_unverified"; } >"$FAKE/runs.jsonl"
