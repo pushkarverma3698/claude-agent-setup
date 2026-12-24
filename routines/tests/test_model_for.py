@@ -23,6 +23,7 @@ class ModelForTest(unittest.TestCase):
     def run_mf(self, *args, env=None, script=None):
         e = dict(os.environ)
         e.pop("MODEL_FOR_ROUTING", None)
+        e.pop("MODEL_FOR_OUT_GROUPS", None)
         e.pop("AGENT_LIB_DIR", None)
         if env:
             e.update(env)
@@ -71,10 +72,12 @@ class ModelForTest(unittest.TestCase):
                     )
                     self.assertEqual(
                         self.pick(*base, "--after", "gemini-helium-high"),
-                        {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "sonnet"},
+                        {"harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": "claude-sonnet-5-5-medium"},
                     )
                     self.assertEqual(
-                        self.pick(*base, "--after", "gemini-4-neon-high"),
+                        self.pick(*base, "--after", "gemini-4-neon-high")["model"], "claude-sonnet-5-5-medium")
+                    self.assertEqual(
+                        self.pick(*base, "--after", "claude-sonnet-5-5-medium"),
                         {"harness": "claude", "model": "sonnet", "effort": "medium", "next": "doc"},
                     )
                     self.assertEqual(
@@ -82,6 +85,19 @@ class ModelForTest(unittest.TestCase):
                         {"harness": "claude", "model": "opus", "effort": "high", "next": None},
                     )
                     self.assert_exit2_plain(self.run_mf(*base, "--after", "opus"))
+
+    def test_out_quota_group_is_skipped_for_builds_only(self):
+        base = ("--step", "build", "--risk", "normal", "--size", "normal")
+        env = {"MODEL_FOR_OUT_GROUPS": "gemini"}
+        got = self.pick(*base, env=env)
+        self.assertEqual((got["harness"], got["model"], got["next"]), ("agy", "claude-sonnet-5-5-medium", "sonnet"))
+        # a build stopped on a model that is now out still finds what comes after it
+        self.assertEqual(self.pick(*base, "--after", "gemini-helium-high", env=env)["model"], "claude-sonnet-5-5-medium")
+        both = {"MODEL_FOR_OUT_GROUPS": "gemini,claude"}
+        self.assertEqual(self.pick(*base, env=both)["harness"], "claude")
+        # reviews use the reserve: never filtered
+        review = self.pick("--step", "review", "--risk", "normal", "--size", "normal", env=both)
+        self.assertEqual(review["model"], "claude-opus-5-5-high")
 
     def test_build_risky_any_size(self):
         for size in ("small", "normal", "large"):

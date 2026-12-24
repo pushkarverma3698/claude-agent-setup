@@ -642,7 +642,7 @@ class BuildTaskTest(unittest.TestCase):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
         self.assertEqual(p.returncode, 5, f"expected exit 5 back to planner: {p.stdout} {p.stderr}")
         models = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
-        self.assertEqual(models, ["gemini-helium-high"] * 2 + ["gemini-4-neon-high", "sonnet"], "four builds at most")
+        self.assertEqual(models, ["gemini-helium-high"] * 2 + ["gemini-4-neon-high", "claude-sonnet-5-5-medium", "sonnet"], "one more build per extra model in the chain")
         tcalls = self.read_jsonl(self.tracker_log)
         self.assertFalse(any(c and c[0] == "block" for c in tcalls), "tracker block must NOT be called")
         note_calls = [c for c in tcalls if c and c[0] == "note"]
@@ -888,10 +888,10 @@ class BuildTaskTest(unittest.TestCase):
         p = self.build42(self.make_fake_agent_run(code))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         calls = self.read_jsonl(self.agent_log)
-        self.assertEqual([c["opts"]["model"] for c in calls if c["role"] == "builder"][-1], "sonnet")
+        self.assertEqual([c["opts"]["model"] for c in calls if c["role"] == "builder"][-1], "claude-sonnet-5-5-medium")
         self.assertEqual({c["opts"]["model"] for c in calls if c["role"] == "reviewer"}, {"claude-opus-5-5-high"})
         built = [c[c.index("--agent") + 1] for c in self.read_jsonl(self.tracker_log) if c and c[0] == "built"]
-        self.assertTrue(any(b.startswith("agy/") for b in built) and "sonnet" in built[-1], built)
+        self.assertTrue(built[-1].startswith("agy/") and "sonnet" in built[-1], built)   # agy's Claude model is still agy
 
     def test_a_retry_without_a_session_gets_the_whole_brief(self):
         agent = self.make_fake_agent_run("if call_num == 1:\n    status = 'timeout'\nelse:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    "))
@@ -957,7 +957,7 @@ class BuildTaskTest(unittest.TestCase):
         p = self.build42(self.make_fake_agent_run(code))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         b = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
-        self.assertEqual(b, ["gemini-helium-high", "gemini-4-neon-high", "sonnet", "sonnet"], "Sonnet leads now, so it gets two tries")
+        self.assertEqual(b, ["gemini-helium-high", "gemini-4-neon-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-medium"], "agy Sonnet leads now, so it gets two tries")
         self.assertEqual(self.parse_last_json(p)["rounds"], 2)
 
     def test_claude_only_run_asks_no_gemini_and_opus_reviews(self):
@@ -1074,7 +1074,7 @@ exec {real} "$@"
         built = [c["opts"]["harness"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
         self.assertEqual(built, ["claude"])
         starts = log.read_text().split()
-        self.assertEqual(len(starts), 4, "each Gemini model is tried twice")
+        self.assertEqual(len(starts), 6, "each agy model is tried twice")
 
     def test_tests_that_pass_on_base_are_sent_back_and_the_base_run_uses_the_sandbox(self):
         code = "if call_num == 1:\n" + textwrap.indent(self.PASS_ON_BASE, "    ") + "else:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    ")

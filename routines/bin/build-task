@@ -652,7 +652,7 @@ def main() -> None:
         if not state.get("recorded"):  # the tracker gets the outcome once; every round is in the runs ledger
             rv, tr = state["review_result"], find_bin("TRACKER_BIN", "tracker")
             for b in built_by(state).split(","):  # the last builder last; review-pr reads the card when it reviews alone
-                warn_call("tracker built", tr + ["built", task, "--project", project, "--agent", agent_tag(state["harness"] if b == state["model"] else "agy" if b.startswith("gemini") else "claude", b), "--round", str(state["round"])])
+                warn_call("tracker built", tr + ["built", task, "--project", project, "--agent", agent_tag(state["harness"] if b == state["model"] else "agy" if b.startswith(("gemini", "claude-")) else "claude", b), "--round", str(state["round"])])
             warn_call("tracker reviewed", tr + ["reviewed", task, "--project", project, "--agent", agent_tag(rv.get("harness") or "agy", rv.get("model") or "reviewer"), "--verdict", "pass", "--sha", state["shas"]["reviewed"]])
             state["recorded"] = True; save_state(state_path, state)
         ship_pr(task, project, wt, gd, state, state_path, doc_path, doc_json, doc_ref, base_ref, base_branch, code_repo, gates, eff_risk)
