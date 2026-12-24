@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """`tracker bundle` (T-316): the lead merges related queued cards into one build."""
+import json
+import os
 import unittest
 
-from test_tracker_audit import HEADER, AuditSandbox, row
+from test_tracker_audit import HEADER, AuditSandbox, ago, row, writef
 
 
 class BundleTest(AuditSandbox):
@@ -37,6 +39,24 @@ class BundleTest(AuditSandbox):
             self.assertEqual(self.read_rows()["T-1"]["Acceptance criteria"], "Done when: (1) a")
         self.rows()
         self.assertNotEqual(self.bundle("T-1", "T-1").returncode, 0)
+
+    def test_a_finished_lead_does_not_hold_its_member_forever(self):
+        self.rows()
+        lead = row("T-9", "old lead", status="Cancelled"); lead["Acceptance criteria"] = "Done when: (1) z\nBundle: T-2"
+        got = self.read_rows()
+        self.put_csv([got["T-1"], got["T-2"], lead], header=self.header())
+        r = self.bundle("T-1", "T-2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_one_merged_pr_with_two_closes_lines_closes_both(self):
+        self.rows()
+        self.assertEqual(self.bundle("T-1", "T-2").returncode, 0)
+        writef(os.path.join(self.fake, "prs.json"), json.dumps(
+            [{"number": 7, "state": "MERGED", "mergedAt": ago(1), "headRefName": "feat/t1-lead", "body": "Closes T-1\nCloses T-2\n"}]))
+        r = self.run_tracker("sync", "--project", "proj-a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.read_rows()
+        self.assertEqual([(got[t]["Status"], got[t]["PR"]) for t in ("T-1", "T-2")], [("Done", "#7")] * 2)
 
 
 if __name__ == "__main__":

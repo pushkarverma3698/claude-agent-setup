@@ -3336,7 +3336,7 @@ def cmd_bundle(cfg, a):
         if not col:
             raise Fail(2, "this tracker has no criteria column")
         t.add_cols([dep])
-        taken = {m for rec in t.rows() for m in bundle_of(t, rec)}
+        taken = {m for rec in t.rows() if not t.status(rec).startswith(("Done", "Cancel")) for m in bundle_of(t, rec)}
         recs = [need_row(t, x) for x in (a.lead, *members)]
         for tid, rec in zip((a.lead, *members), recs):
             why = (f"is {t.status(rec)}" if t.status(rec) != "Not started" else
