@@ -78,6 +78,13 @@ class TestRequeue(AuditSandbox):
         self.assertEqual(r["Updated"], old)
         self.assertIn("6 in 7 d", " ".join(v or "" for v in r.values()))
 
+    def test_an_evidence_note_leaves_a_handed_back_card_waiting(self):
+        # T-304 verify 2026-12-24: telegram-triage's Evidence line re-queued T-292, which build-dispatch then rebuilt twice
+        old = ago(1)
+        self.put_csv([row("T-239", status="Not started", Updated=old)])
+        self.assertEqual(self.run_tracker("note", "T-239", "seen again in Telegram, run 1ed9c02c", "--label", "Evidence", "--project", "proj-a").returncode, 0)
+        self.assertEqual(self.read_rows()["T-239"]["Updated"], old)
+
     def test_06_usage_lists_requeue(self):
         with open(os.path.join(os.path.dirname(__file__), "..", "bin", "tracker")) as f:
             self.assertIn("tracker requeue T-NNN", f.read())
