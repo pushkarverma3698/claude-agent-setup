@@ -423,8 +423,9 @@ class BuildDispatchTests(unittest.TestCase):
         self.add_lane("alpha", runner="build-task", task="T-1")
         self.set_groups("g1", (0, 0), (0, 0))
         self.set_groups("g2", (0, 0), (0, 0))
-        out = self.run_build()
-        self.assertFalse(any("--user" in b for b in self.builds()), out)
+        out = self.run_build("--dry-run")  # a real tick starts its build detached and late: its absence proves nothing
+        self.assertNotIn("on g1", out)
+        self.assertNotIn("on g2", out)
 
     def test_gemini_with_quota_stays_first_choice(self):
         self.add_lane("alpha", runner="build-task", task="T-1")

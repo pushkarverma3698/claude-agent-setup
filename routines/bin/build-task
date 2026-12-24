@@ -30,7 +30,7 @@ SECRET_RES = tuple(re.compile(p) for p in (
 ))
 CLAIMED_RE = re.compile(r"^CLAIMED\s+\S+\s+branch\s+(\S+)\s+claim\s+([0-9a-fA-F]{7,40})\s+worktree=(\S+)")
 ENV_SECRET_RE = re.compile(r"(?:^GH_TOKEN$|^GITHUB_TOKEN$|_TOKEN$|_KEY$|_SECRET$)", re.I)
-DISPATCH_ENV = ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")  # build-dispatch's choice of builder, not for a repo's own tests
+DISPATCH_ENV = ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST", "MODEL_FOR_OUT_GROUPS")  # build-dispatch's choice of builder, not for a repo's own tests
 
 def find_bin(env_key: str, name: str) -> list[str]:
     val = os.environ.get(env_key)
