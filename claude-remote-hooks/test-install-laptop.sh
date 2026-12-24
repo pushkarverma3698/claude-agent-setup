@@ -166,4 +166,36 @@ rc=$(inst_path "$NO_AGY_BIN" "$H")
   && [ "$(cat "$H/.gemini/antigravity-cli/settings.json")" = '{broken' ] \
   && ok "invalid agy settings.json: stops, says why, changes neither file" || bad "agybadsettings rc=$rc: $(cat "$T/out")"
 
+# Global pre-commit (T-136): a fresh HOME gets core.hooksPath set and the hook installed; a hooksPath you set is kept;
+# --check writes nothing; a second run changes nothing.
+H="$T/pc"; mkdir -p "$H"
+[ "$(inst "$H" --check)" = 1 ] && [ -z "$(HOME="$H" git config --global --get core.hooksPath)" ] && [ ! -e "$H/.config/git/hooks" ] \
+  && ok "--check: reports the pre-commit, sets and writes nothing" || bad "pc check: $(cat "$T/out")"
+[ "$(inst "$H")" = 0 ] && [ "$(HOME="$H" git config --global --get core.hooksPath)" = "$H/.config/git/hooks" ] \
+  && cmp -s "$REPO/claude-remote-hooks/git-pre-commit" "$H/.config/git/hooks/pre-commit" && [ -x "$H/.config/git/hooks/pre-commit" ] \
+  && ok "fresh HOME: hooksPath set, pre-commit installed" || bad "pc install: $(cat "$T/out")"
+[ "$(inst "$H")" = 0 ] && grep -q 'done (0 change' "$T/out" && ok "pre-commit: second run changes nothing" || bad "pc rerun: $(cat "$T/out")"
+H="$T/pcown"; mkdir -p "$H/own"; HOME="$H" git config --global core.hooksPath "$H/own"
+[ "$(inst "$H")" = 0 ] && [ "$(HOME="$H" git config --global --get core.hooksPath)" = "$H/own" ] && [ -x "$H/own/pre-commit" ] && [ ! -e "$H/.config/git/hooks" ] \
+  && ok "an existing hooksPath is kept and gets the pre-commit" || bad "pc own: $(cat "$T/out")"
+
+# the shims keep a repo's own hooks working under the new global hooksPath; the pre-commit refuses a fake key (stub gitleaks)
+H="$T/pc"; R="$T/pcrepo"; git init -q "$R"; mkdir -p "$R/.git/hooks"
+printf '#!/bin/sh\necho ran >"%s/pushed"\n' "$T" >"$R/.git/hooks/pre-push"; chmod +x "$R/.git/hooks/pre-push"
+(cd "$R" && HOME="$H" "$H/.config/git/hooks/pre-push" origin url </dev/null) && [ -f "$T/pushed" ] \
+  && ok "forwarding shim runs the repo's own pre-push" || bad "pc shim"
+printf '#!/bin/sh\ngit diff --cached | grep -q AKIA && exit 1\nexit 0\n' >"$T/stubgl"; chmod +x "$T/stubgl"
+G="env HOME=$H GIT_CONFIG_NOSYSTEM=1 GITLEAKS_BIN=$T/stubgl git -C $R -c user.name=t -c user.email=t@t"
+echo "k=AKIAABCDEFGHIJKLMNOP" >"$R/f"; git -C "$R" add f
+$G commit -qm x >/dev/null 2>&1 && bad "installed hook let a fake key commit" || ok "installed hook refuses a fake-key commit"
+echo hello >"$R/f"; git -C "$R" add f; $G commit -qm y >/dev/null 2>&1 && ok "a clean commit passes" || bad "clean commit refused"
+if command -v gitleaks >/dev/null 2>&1; then
+  printf 'aws_access_key_id = AKIAIOSFODNN7EXAMPLF\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n' >"$R/g"; git -C "$R" add g
+  env HOME="$H" git -C "$R" -c user.name=t -c user.email=t@t commit -qm z >/dev/null 2>&1 && bad "real gitleaks let a fake AWS key commit" || ok "real gitleaks refuses a fake AWS key commit"
+else echo "skip real gitleaks fake-key commit (not installed)"; fi
+# a different pre-commit already in your hooksPath is backed up; no shims go into a hooksPath you own
+H="$T/pcown"; printf '#!/bin/sh\necho mine\n' >"$H/own/pre-commit"; chmod +x "$H/own/pre-commit"
+[ "$(inst "$H")" = 0 ] && ls "$H/own"/pre-commit.bak-* >/dev/null 2>&1 && grep -q mine "$H/own"/pre-commit.bak-* \
+  && [ ! -e "$H/own/pre-push" ] && ok "own pre-commit backed up; no shims in your hooksPath" || bad "pc backup: $(ls "$H/own")"
+
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }

@@ -7,6 +7,7 @@
 #   ~/.local/bin/           tracker, claim-branch, worktree-holds, pr-watch, runs, task-doc (links into this clone)
 #   ~/.claude/settings.json the hooks registered; an existing file keeps every other key and hook, and a backup
 #                           settings.json.bak-<time> is written before the first change
+#   ~/.config/git/hooks/pre-commit   gitleaks scan of staged changes (global core.hooksPath, set only when unset)
 #   ~/.config/claude-agent-setup/env   from examples/agent-setup.env when missing (fill in AGENT_RULES_HOST)
 #
 # Usage: install-laptop [--check]
@@ -15,7 +16,7 @@
 set -euo pipefail
 
 CHECK=0
-case "${1:-}" in --check) CHECK=1;; "") ;; -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; *) echo "usage: install-laptop [--check]" >&2; exit 64;; esac
+case "${1:-}" in --check) CHECK=1;; "") ;; -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0;; *) echo "usage: install-laptop [--check]" >&2; exit 64;; esac
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -275,6 +276,45 @@ PY
     [ "$CHECK" = 1 ] || { mkdir -p "$CLAUDE_DIR/hooks"; cp "$cfg_src" "$cfg_dst.new"; mv -f "$cfg_dst.new" "$cfg_dst"; }
   fi
 fi
+
+echo "== git pre-commit (gitleaks) -> global core.hooksPath"
+# The hook scans staged changes with gitleaks and then runs the repo's own pre-commit (T-136). It goes into the global
+# core.hooksPath directory; when none is set, ~/.config/git/hooks is created and set. A hooksPath you set is kept.
+# A global hooksPath makes git ignore every repo's .git/hooks, so in the directory we create, a forwarding shim per
+# other hook name hands control to the repo's own hook (git-lfs pre-push, commit-msg, ...). A hooksPath you set is yours: no shims.
+default_hp="$HOME/.config/git/hooks"
+hp="$(git config --global --get core.hooksPath 2>/dev/null || true)"
+case "$hp" in "~/"*) hp="$HOME/${hp#\~/}";; esac
+if [ -z "$hp" ]; then
+  hp="$default_hp"
+  would "set global core.hooksPath to ${hp/#$HOME/~}"
+  [ "$CHECK" = 1 ] || git config --global core.hooksPath "$hp"
+fi
+shim='#!/bin/sh
+# Forwards to the repo own hook of the same name: a global core.hooksPath hides .git/hooks from git (install-laptop, T-136).
+own="$(git rev-parse --git-common-dir)/hooks/$(basename "$0")"
+if [ -x "$own" ]; then exec "$own" "$@"; fi
+exit 0'
+if [ "$hp" = "$default_hp" ]; then
+  for h in applypatch-msg pre-applypatch post-applypatch commit-msg prepare-commit-msg post-commit pre-rebase post-checkout post-merge pre-push pre-auto-gc post-rewrite post-update push-to-checkout reference-transaction; do
+    dst="$hp/$h"
+    if [ -x "$dst" ] && grep -q 'install-laptop, T-136' "$dst" 2>/dev/null; then continue; fi
+    if [ -e "$dst" ]; then say "$h exists in ${hp/#$HOME/~}: left alone"; continue; fi
+    would "install forwarding hook $h"
+    [ "$CHECK" = 1 ] || { mkdir -p "$hp"; printf '%s\n' "$shim" >"$dst.new"; chmod 755 "$dst.new"; mv -f "$dst.new" "$dst"; }
+  done
+fi
+src="$HERE/claude-remote-hooks/git-pre-commit"; dst="$hp/pre-commit"
+if ! (cmp -s "$src" "$dst" && [ -x "$dst" ]); then
+  would "install git pre-commit in ${hp/#$HOME/~}"
+  if [ "$CHECK" = 0 ]; then
+    mkdir -p "$hp"
+    # a different pre-commit of yours is kept as pre-commit.bak-<time>
+    if [ -e "$dst" ]; then cp -p "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)"; say "kept your old pre-commit as pre-commit.bak-*"; fi
+    cp "$src" "$dst.new"; chmod 755 "$dst.new"; mv -f "$dst.new" "$dst"
+  fi
+fi
+command -v gitleaks >/dev/null 2>&1 || say "gitleaks is not on PATH: the hook only warns until it is installed (brew install gitleaks)"
 
 if [ "$CHECK" = 1 ]; then
   [ "$changes" = 0 ] && { echo "install-laptop --check: up to date"; exit 0; }
