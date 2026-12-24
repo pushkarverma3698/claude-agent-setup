@@ -118,7 +118,7 @@ lane_card() {
 }
 # Lane watchdog (T-240): see the header. Cards only, once per lane per UTC day (marker); nothing while the switch holds the lane off (all off, paused).
 lane_watchdog() {
-  local R=${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl} SW=${ROUTINE_SWITCH:-routine-switch} c n off orc json since day notes cause card title cards why
+  local R=${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl} SW=${ROUTINE_SWITCH:-routine-switch} c n off orc json since day notes cause card title cards why skip
   since=$(date -u -d '-24 hour' +%FT%TZ 2>/dev/null || date -u -v-24H +%FT%TZ); day=$(date -u +%F)
   for c in "$D"/*.conf; do
     n=$(basename "$c" .conf)
@@ -138,6 +138,11 @@ lane_watchdog() {
       continue
     fi
     [ ! -e "$S/lane-stalled-$n-$day" ] || continue
+    # T-307: a lane that runs once a day and whose last row is an idle "no work" row within 24 h has not yet had a chance at a card
+    # that turned ready after that run (the 19:17 sweep filed a card 2 h before the 21:34 run); a run still open (under 6 h) is working
+    skip=$(jq -rs --arg n "$n" --arg s "$since" --arg l "$(date -u -d '-6 hour' +%FT%TZ 2>/dev/null || date -u -v-6H +%FT%TZ)" '[.[] | objects | select(.routine == $n)] | sort_by(.start) | last // {}
+      | if (.end == null and .result == null and (.start // "") >= $l) then "open run" elif (.result == "idle" and ((.why // "") | test("^precheck: no work")) and (.end // "") >= $s) then "no card was ready at its last run" else empty end' "$R" 2>/dev/null)
+    [ -z "$skip" ] || { say "lane watchdog: $n: $skip; not judged yet"; continue; }
     json=$(tracker next --json --conf "$c" 2>/dev/null) && [ "$(jq -r '.next.kind // "NONE"' <<<"$json" 2>/dev/null)" != NONE ] || continue
     notes=$(jq -r --arg n "$n" 'select(.routine == $n and (.result // "") != "") | "\(.end // .start) \(.result): \(.why // "")"' "$R" 2>/dev/null | tail -5)
     cause=$(jq -r --arg n "$n" --arg s "$since" 'select(.routine == $n and (.end // "") >= $s and (.result // "") != "") | .result' "$R" 2>/dev/null | sort -u)
