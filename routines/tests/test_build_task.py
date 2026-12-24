@@ -3,6 +3,7 @@
 No network, no real models.
 Usage: python3 routines/tests/test_build_task.py"""
 import json
+import time
 import os
 import runpy
 import shutil
@@ -150,8 +151,9 @@ class BuildTaskTest(unittest.TestCase):
                     print(json.dumps([{{"task": "T-42", "title": "Add multiply helper", "status": "Not started", "doc": {doc_col!r}, "branch": ""}}]))
                     sys.exit(0)
                 if cmd == "show":
+                    edited = Path({str(self.t / "card-edited")!r})
                     print(json.dumps({{"task": "T-42", "title": "Add multiply helper", "status": "Not started", "ready": True,
-                                       "columns": [["Task ID", "T-42"], ["Risk", ""], ["Acceptance criteria", {card!r}]]}}))
+                                       "columns": [["Task ID", "T-42"], ["Risk", ""], ["Acceptance criteria", {card!r} + (edited.read_text() if edited.exists() else "")]]}}))
                     sys.exit(0)
                 if cmd == "projects":
                     print(json.dumps([{{"project": "demo", "code_repo": "acme/demo", "base": "main", "tracker": "acme/tracker/tasks.csv", "paused": False}}]))
@@ -335,6 +337,7 @@ class BuildTaskTest(unittest.TestCase):
         env["SANDBOX_RUN_BIN"] = str(write_exe(self.bin / "rv-sandbox", "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n"))
         env["AGENT_ACCOUNTS_BIN"] = str(write_exe(self.bin / "rv-accounts", "#!/bin/sh\necho agy-1\n"))
         env["REVIEW_PR_TMP_ROOT"] = str(self.t / "rv-wt")
+        env["REVIEW_PR_STATE_DIR"] = str(self.t / "rv-state")
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -978,6 +981,53 @@ class BuildTaskTest(unittest.TestCase):
         self.assertNotIn("a small thing", note)
         self.assertLess(len(note.split("the reviewer said - ")[1].split(", log ")[0]), 601)
 
+    def seed_failed_reviews(self, n, task="T-42", project="demo"):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+        rows = [{"run": f"old{i}", "start": stamp, "end": stamp, "project": project, "task": task, "step": "review",
+                 "harness": "claude", "model": "opus", "round": 1, "verdict": "fail", "result": None} for i in range(n)]
+        self.runs_file.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    FAILING_REVIEW = {"lines": [{"id": "D1", "status": "not_met", "evidence": "app.py:5"}, *({"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D2", "R1", "C1"))],
+                      "findings": [{"severity": "blocker", "file": "app.py", "line": 5, "problem": "Multiply ignores the sign", "scenario": "x"}]}
+
+    def test_the_fourth_failed_review_on_a_card_across_rebuilds_goes_to_the_planner_with_the_findings(self):
+        self.seed_failed_reviews(3)
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=self.FAILING_REVIEW)
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        roles = [c["role"] for c in self.read_jsonl(self.agent_log)]
+        self.assertEqual(roles.count("reviewer"), 1, roles)  # one more review, not the usual three tries
+        self.assertEqual(roles.count("builder"), 1, roles)
+        note = next(" ".join(c) for c in self.read_jsonl(self.tracker_log) if c and c[0] == "note")
+        self.assertIn("4 failed reviews", note)
+        self.assertIn("Multiply ignores the sign", note)
+
+    def test_only_an_edited_card_starts_the_review_count_over(self):
+        self.seed_failed_reviews(3)
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=self.FAILING_REVIEW)
+        count = lambda role: [c["role"] for c in self.read_jsonl(self.agent_log)].count(role)
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            self.assertEqual(self.build42(agent).returncode, 5)  # the 4th failure: handed back
+            builders, reviewers = count("builder"), count("reviewer")
+            p = self.build42(agent)  # the same card again (by hand, or any caller but build-dispatch): refused, nothing bought
+            self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+            self.assertEqual((count("builder"), count("reviewer")), (builders, reviewers))
+            (self.t / "card-edited").write_text("\nNote 2026-12-23: Decided: multiply keeps the sign", encoding="utf-8")  # the planner answers
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertGreater(count("builder"), builders, "an edited card gets a fresh count")
+        self.assertGreater(count("reviewer"), reviewers)
+
+    def test_no_review_is_bought_once_the_card_has_four_failed_reviews(self):
+        self.seed_failed_reviews(4)
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=self.FAILING_REVIEW)
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertEqual([c["role"] for c in self.read_jsonl(self.agent_log) if c["role"] == "reviewer"], [])
+        self.assertTrue(any(c and c[0] == "note" and "4 failed reviews" in " ".join(c) for c in self.read_jsonl(self.tracker_log)))
+
     def test_a_last_try_that_fails_the_gate_shows_no_older_review(self):
         rev = {"lines": [{"id": i, "status": "not_met", "evidence": "app.py:5"} for i in ("D1", "D2", "R1", "C1")],
                "findings": [{"severity": "blocker", "file": "app.py", "line": 5, "problem": "an older fault", "scenario": "x"}]}
@@ -1193,8 +1243,8 @@ exec {real} "$@"
 
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
-        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 700)  # T-259: one-command mode, sandbox user, probe
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 650)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20
+        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 830)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 700)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap
 
 
 if __name__ == "__main__":
