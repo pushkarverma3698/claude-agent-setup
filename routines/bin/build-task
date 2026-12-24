@@ -146,6 +146,10 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
     ns = [l for l in git(wt, "diff", "--cached", "--name-status", base_ref, env=idx_env).stdout.splitlines() if l.strip()]
     if not ns:
         return "no_change", "no change at all"
+    # a secret the builder committed and later removed is still in the branch it would push
+    for ln in git(wt, "log", "-p", "--no-color", "--format=", "HEAD", "--not", base_ref, "--remotes").stdout.splitlines():
+        if ln.startswith("+") and any(rx.search(ln[1:]) for rx in SECRET_RES):
+            return "secret", "secret-looking string in a commit of this branch"
     cur_file = ""
     for ln in git(wt, "diff", "--cached", base_ref, env=idx_env).stdout.splitlines():
         if ln.startswith("+++ b/"):
@@ -217,6 +221,17 @@ def run_gates(wt: Path, gates: list[str], log_path: Path) -> tuple[bool, list[tu
 
 DOC_EXTS = {".md", ".mdx", ".rst", ".txt", ".adoc"}
 TESTS_NONE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:failing first:\s*)?none:\s*(\S.{14,})$", re.I | re.M)
+
+def last_failure(gate_ok: bool, gate_log: Path, fail_msg: str) -> str:
+    """One line on what failed last, for the planner's note. No colons: the card parser reads `Files:` as a label."""
+    if gate_ok:
+        line = fail_msg.splitlines()[0]
+    else:
+        lines = [ln.strip() for ln in gate_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        line = "gate failed - " + next((ln for ln in reversed(lines) if re.search(r"FAIL|Error|assert|TIMEOUT|not found", ln, re.I)), lines[-1] if lines else "no output")
+    for rx in SECRET_RES:
+        line = rx.sub("[redacted]", line)
+    return " ".join(line.replace(":", " ").split())[:300]
 
 def base_proof(wt: Path, base_ref: str, name_status: str, gates: list[str], doc_json: dict, gd: Path, rnd: int) -> str | None:
     """T-261: None when the proof holds, was skipped or could not be run; else the reason to hand the builder."""
@@ -545,7 +560,7 @@ def main() -> None:
                 back_to_planner(args.shadow, task, project, "routing returned step doc", gate_log, state, state_path)
             stop_at_review_cap(args.shadow, project, task, str(state.get("feedback") or ""), gate_log, state, state_path)
             # tries and feedback outlive a restart; the session does not (the next run may be another account)
-            out_retried, check_asked, start_retried, feedback, state["session_id"], out_resets = False, False, False, state.get("feedback"), None, []
+            out_retried, secret_retried, check_asked, start_retried, feedback, state["session_id"], out_resets = False, False, False, False, state.get("feedback"), None, []
             while True:
                 h, mn, eff = cur["harness"], cur["model"], cur.get("effort")
                 state.update({"harness": h, "model": mn, "effort": eff}); save_state(state_path, state); why = ""
@@ -605,6 +620,9 @@ def main() -> None:
                         if cname == "outside_files" and not out_retried:
                             out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert the risky files outside the card's Files, or leave them and stop so the planner adds them to the card."
                             continue
+                        if cname == "secret" and not secret_retried:
+                            secret_retried, feedback = True, f"Own check failed ({cname}): {creason}. Remove it. A test that needs a fake key builds it at runtime from parts; never write a key-shaped literal."
+                            continue
                         print(f"build-task: stopped ({cname}: {creason})", file=sys.stderr); back_to_planner(args.shadow, task, project, f"{cname}: {creason}", gate_log, state, state_path)
                     new_code = new_code_files(name_status)
                     if not cname and new_code and not (only_review or check_asked or state.get("checked_first")):
@@ -639,7 +657,7 @@ def main() -> None:
                 if mn == state["lead"] and state["tries"] < (3 if last else 2):
                     continue
                 if last:
-                    said = f"; the reviewer said - {' '.join(why.replace(':', ' ').split())[:600]}" if why else ""  # no colons: the card parser reads `Files:` as a label
+                    said = f"; the reviewer said - {' '.join(why.replace(':', ' ').split())[:600]}" if why else f"; last check - {last_failure(g_ok, gate_log, fail_msg)}"  # no colons: the card parser reads `Files:` as a label
                     back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}{said}", gate_log, state, state_path)
                 cur, state["session_id"], state["tries"] = nxt, None, 0
         if args.shadow:
