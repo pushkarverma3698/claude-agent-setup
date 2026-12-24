@@ -529,13 +529,16 @@ CARD_FENCE_LABELS = {"must not change", "out of scope", "must refuse"}
 CARD_HANDBACK_RE = re.compile(r"back to the planner:[^\n]*")
 
 
+CARD_FORBID_RE = re.compile(r"\b(?:do not|don't|never|must not|leave)\b.*\b(?:touch|edit|chang|modif|alone|as is)|\b(?:unchanged|untouched)\b|\b(?:touch|edit|change|modify)\s+(?:nothing|no)\b", re.I)
+
+
 def card_named_text(text):
     """A card with no `Files:` part names its files in its prose: all of it but the parts that fence work out and our own hand-back notes."""
     text = CARD_HANDBACK_RE.sub("", text)
     marks = list(CARD_LABEL_RE.finditer(text))
     keep = [text[:marks[0].start()] if marks else text]
     keep += [text[m.end():nxt.start() if nxt else len(text)] for m, nxt in zip(marks, marks[1:] + [None]) if m.group(1).lower() not in CARD_FENCE_LABELS]
-    return "\n".join(keep)
+    return "\n".join(s for s in re.split(r"(?<=[.;!?])\s+|\n", "\n".join(keep)) if not CARD_FORBID_RE.search(s))
 
 
 def card_scope(parts, text, repo, base):
@@ -550,7 +553,7 @@ def card_scope(parts, text, repo, base):
     top, names, new = {t.split("/")[0] for t in tracked if "/" in t}, {t.rsplit("/", 1)[-1] for t in tracked}, []
     for m in CARD_PATH_RE.finditer(source):
         tok = m.group().strip("()[],").rstrip(".")
-        if tok in tracked or not CARD_EXT_RE.search(tok):
+        if tok in tracked or not CARD_EXT_RE.search(tok) or ".." in tok.split("/"):
             continue
         wanted = tok.split("/")[0] in top if "/" in tok else tok not in names and re.search(r"\bnew[ `]*$", source[:m.start()], re.I)
         if wanted and tok not in new:

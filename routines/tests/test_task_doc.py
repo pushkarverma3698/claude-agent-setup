@@ -199,6 +199,12 @@ class TaskDocTests(unittest.TestCase):
         block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
         self.assertEqual(" ".join(block), "- `src/app.py` - `src/b.py`")
 
+    def test_prose_that_forbids_a_file_or_climbs_out_does_not_list_it(self):
+        r, _ = self.card("Problem: src/app.py drops the key. Do not touch src/b.py. Leave src/c.py unchanged.\nThe helper goes in new src/x/../../../out.sh\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py`")
+
     def test_gate_subcommand_is_the_shared_check(self):
         d = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp))
         env = {**os.environ, "PR_INTAKE_CONF_DIR": str(d)}

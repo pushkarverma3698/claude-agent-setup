@@ -147,9 +147,10 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
     if not ns:
         return "no_change", "no change at all"
     # a secret the builder committed and later removed is still in the branch it would push
-    for ln in git(wt, "log", "-p", "--no-color", "--format=", "HEAD", "--not", base_ref, "--remotes").stdout.splitlines():
-        if ln.startswith("+") and any(rx.search(ln[1:]) for rx in SECRET_RES):
-            return "secret", "secret-looking string in a commit of this branch"
+    unpushed = ["HEAD", "--not", base_ref, "--remotes"]
+    added = [ln[1:] for ln in git(wt, "log", "-p", "--cc", "--no-color", "--format=", *unpushed).stdout.splitlines() if ln.startswith(("+", " +"))]
+    if any(rx.search(ln) for ln in added + [git(wt, "log", "--format=%B", *unpushed).stdout] for rx in SECRET_RES):
+        return "secret", "secret-looking string in a commit of this branch"
     cur_file = ""
     for ln in git(wt, "diff", "--cached", base_ref, env=idx_env).stdout.splitlines():
         if ln.startswith("+++ b/"):
@@ -222,13 +223,15 @@ def run_gates(wt: Path, gates: list[str], log_path: Path) -> tuple[bool, list[tu
 DOC_EXTS = {".md", ".mdx", ".rst", ".txt", ".adoc"}
 TESTS_NONE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:failing first:\s*)?none:\s*(\S.{14,})$", re.I | re.M)
 
-def last_failure(gate_ok: bool, gate_log: Path, fail_msg: str) -> str:
-    """One line on what failed last, for the planner's note. No colons: the card parser reads `Files:` as a label."""
+def last_failure(gate_ok: bool, gate_log: Path, fail_msg: str, gate_results: list) -> str:
+    """One line on what failed last, for the planner's note. Never log or review text (it can hold anything): our own
+    words, the gate command and failing test names. No colons: the card parser reads `Files:` as a label."""
     if gate_ok:
-        line = fail_msg.splitlines()[0]
+        line = fail_msg.splitlines()[0].split(" Findings")[0]
     else:
-        lines = [ln.strip() for ln in gate_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-        line = "gate failed - " + next((ln for ln in reversed(lines) if re.search(r"FAIL|Error|assert|TIMEOUT|not found", ln, re.I)), lines[-1] if lines else "no output")
+        cmd, rc = gate_results[-1] if gate_results else ("gate", 1)
+        names = dict.fromkeys(re.findall(r"^(?:FAIL|ERROR):? +(test[\w./-]*)", gate_log.read_text(encoding="utf-8", errors="replace"), re.M))
+        line = f"gate failed - `{cmd}` exit {rc}" + (f" ({', '.join(list(names)[:5])})" if names else "")
     for rx in SECRET_RES:
         line = rx.sub("[redacted]", line)
     return " ".join(line.replace(":", " ").split())[:300]
@@ -620,7 +623,7 @@ def main() -> None:
                         if cname == "outside_files" and not out_retried:
                             out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert the risky files outside the card's Files, or leave them and stop so the planner adds them to the card."
                             continue
-                        if cname == "secret" and not secret_retried:
+                        if cname == "secret" and not secret_retried and "commit" not in creason:   # a builder cannot rewrite history
                             secret_retried, feedback = True, f"Own check failed ({cname}): {creason}. Remove it. A test that needs a fake key builds it at runtime from parts; never write a key-shaped literal."
                             continue
                         print(f"build-task: stopped ({cname}: {creason})", file=sys.stderr); back_to_planner(args.shadow, task, project, f"{cname}: {creason}", gate_log, state, state_path)
@@ -657,7 +660,7 @@ def main() -> None:
                 if mn == state["lead"] and state["tries"] < (3 if last else 2):
                     continue
                 if last:
-                    said = f"; the reviewer said - {' '.join(why.replace(':', ' ').split())[:600]}" if why else f"; last check - {last_failure(g_ok, gate_log, fail_msg)}"  # no colons: the card parser reads `Files:` as a label
+                    said = f"; the reviewer said - {' '.join(why.replace(':', ' ').split())[:600]}" if why else f"; last check - {last_failure(g_ok, gate_log, fail_msg, state["gate_results"])}"  # no colons: the card parser reads `Files:` as a label
                     back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}{said}", gate_log, state, state_path)
                 cur, state["session_id"], state["tries"] = nxt, None, 0
         if args.shadow:

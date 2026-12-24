@@ -674,6 +674,22 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual(p.returncode, 5, f"{p.stdout}\n{p.stderr}")
         self.assertIn("secret", self.parse_last_json(p)["reason"])
 
+    def test_a_secret_in_a_merge_commit_or_a_commit_message_stops(self):
+        for hide in ('g("checkout","-qb","side"); g("commit","-qm","s","--allow-empty"); g("checkout","-q","-"); g("merge","-q","--no-ff","--no-commit","side"); (d/"leak.txt").write_text(tok); g("add","leak.txt"); g("commit","-qm","m"); g("rm","-q","leak.txt"); g("commit","-qm","undo")',
+                     'g("commit","-qm",tok,"--allow-empty")'):
+            self.worktrees_reset()
+            code = 'import subprocess\ntok = "gh" + "p_" + "A" * 36\ng = lambda *a: subprocess.run(["git", "-C", str(d), *a], check=True)\n' + hide + "\n" + self.GOOD_BUILD_CODE
+            p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+            self.assertIn("secret", self.parse_last_json(p)["reason"], p.stdout + p.stderr)
+
+    def test_the_failure_line_copies_no_log_text_but_the_command_and_test_names(self):
+        log = self.t / "gate.log"
+        log.write_text("Error: password=hunter2 for a@b.co\nFAIL: test_login (x.Y)\nAssertionError: 'hunter2'\n", encoding="utf-8")
+        line = self.load_build_task().last_failure(False, log, "Gate failed.", [("python3 t.py", 1)])
+        self.assertIn("test_login", line); self.assertIn("python3 t.py", line)
+        self.assertNotIn("hunter2", line); self.assertNotIn("a@b.co", line)
+        self.assertNotIn("hunter2", self.load_build_task().last_failure(True, log, 'Review fail. Findings: [{"problem": "hunter2"}]', []))
+
     def test_the_exhausted_note_says_which_check_failed_last(self):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run("pass\n"))
         self.assertEqual(p.returncode, 5, f"{p.stdout}\n{p.stderr}")
