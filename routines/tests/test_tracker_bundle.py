@@ -9,8 +9,8 @@ from test_tracker_audit import HEADER, AuditSandbox, ago, row, writef
 
 class BundleTest(AuditSandbox):
     def rows(self, **extra):
-        a = row("T-1", "lead", status="Not started"); a["Acceptance criteria"] = "Done when: (1) a"
-        b = row("T-2", "member", status="Not started"); b["Acceptance criteria"] = "Done when: (1) b"
+        a = row("T-1", "lead", status="Not started"); a["Acceptance criteria"] = "Files: x/a.py. Done when: (1) a"
+        b = row("T-2", "member", status="Not started"); b["Acceptance criteria"] = "Files: x/a.py. Done when: (1) b"
         b.update(extra)
         self.put_csv([a, b], header=self.header())
 
@@ -25,7 +25,7 @@ class BundleTest(AuditSandbox):
         r = self.bundle("T-1", "T-2")
         self.assertEqual(r.returncode, 0, r.stderr)
         got = self.read_rows()
-        self.assertEqual(got["T-1"]["Acceptance criteria"], "Done when: (1) a\nBundle: T-2")
+        self.assertEqual(got["T-1"]["Acceptance criteria"], "Files: x/a.py. Done when: (1) a\nBundle: T-2")
         self.assertEqual(got["T-2"]["Depends on"], "T-1")
         r = self.bundle("T-1", "T-2")
         self.assertNotEqual(r.returncode, 0)
@@ -36,9 +36,23 @@ class BundleTest(AuditSandbox):
             r = self.bundle("T-1", "T-2")
             self.assertNotEqual(r.returncode, 0, extra)
             self.assertIn("T-2", r.stderr)
-            self.assertEqual(self.read_rows()["T-1"]["Acceptance criteria"], "Done when: (1) a")
+            self.assertEqual(self.read_rows()["T-1"]["Acceptance criteria"], "Files: x/a.py. Done when: (1) a")
         self.rows()
         self.assertNotEqual(self.bundle("T-1", "T-1").returncode, 0)
+
+    def test_bundle_refuses_cards_that_share_no_file(self):
+        self.rows(**{"Acceptance criteria": "Files: y/b.py. Done when: (1) b"})
+        r = self.bundle("T-1", "T-2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("shares no file", r.stderr)
+
+    def test_a_lead_with_a_doc_is_refused(self):
+        self.rows()
+        got = self.read_rows(); got["T-1"]["Doc"] = "docs/T-1.md"
+        self.put_csv([got["T-1"], got["T-2"]], header=[*self.header(), "Doc"])
+        r = self.bundle("T-1", "T-2")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("hand-written doc", r.stderr)
 
     def test_a_finished_lead_does_not_hold_its_member_forever(self):
         self.rows()

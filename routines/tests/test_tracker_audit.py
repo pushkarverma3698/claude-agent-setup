@@ -214,13 +214,7 @@ def valid_task_doc(base, task="T-101", risk="normal"):
         f"## Decisions\n"
         f"- Keep file format plain CSV (reversible).\n\n"
         f"## Out of scope\n"
-        f"- Multi-region sync.\n\n"
-        f"## Output format\n"
-        f"- One PR with the change and its test.\n\n"
-        f"## Tools and sources\n"
-        f"- The code named under Files.\n\n"
-        f"## Evidence\n"
-        f"- Seen on the real run.\n"
+        f"- Multi-region sync.\n"
     )
 
 

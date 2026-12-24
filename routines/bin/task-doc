@@ -45,9 +45,6 @@ REQUIRED_SECTIONS = (
     "Must not change",
     "Decisions",
     "Out of scope",
-    "Output format",
-    "Tools and sources",
-    "Evidence",
 )
 # what every builder brief states (T-316); a hand-written doc says Objective and Boundaries as Problem, Must not change and Out of scope
 BRIEF_SECTIONS = ("Objective", "Output format", "Tools and sources", "Boundaries", "Evidence", "Done when")
@@ -445,15 +442,6 @@ def cmd_new(args):
         f"TODO\n"
         f"\n"
         f"## Out of scope\n"
-        f"TODO\n"
-        f"\n"
-        f"## Output format\n"
-        f"TODO\n"
-        f"\n"
-        f"## Tools and sources\n"
-        f"TODO\n"
-        f"\n"
-        f"## Evidence\n"
         f"TODO"
     )
     return 0
@@ -746,7 +734,7 @@ def cmd_card(args):
             die(f"{args.task} has no `Done when:` on its card", 1)
         if gate_problem(args.project):
             die(gate_problem(args.project), 1)
-    members = [one_card(t, args) for t in dict.fromkeys(re.findall(r"\bT-\d+\b", parts.get("bundle", ""))) if t != args.task]
+    members = [one_card(t, args) for t in dict.fromkeys(re.findall(r"\bT-\d+\b", parts.get("bundle", "").split("\n")[0])) if t != args.task]
     cards = [lead, *[m for m in members if not m["status"].lower().startswith(("done", "cancel"))]]
     for c in cards:
         if not (c["done"] or args.for_review):

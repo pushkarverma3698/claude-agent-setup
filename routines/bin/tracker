@@ -1661,7 +1661,7 @@ def apply_sync(t, prs):
         elif st == "Not started":
             changes.append(f"{task} Not started -> Building (#{n} Part of)")
             t.setmany(rec, Status="Building", Holder="", PR=f"#{n}")
-            if left:
+            if left and task not in bundled:   # a bundle shares one Left: it is the lead's, not each member's
                 t.set(rec, "Next step", left)
         elif st in ACTIVE:
             if t.get(rec, "PR") != f"#{n}" or (left and t.get(rec, "Next step") != left):
@@ -1670,6 +1670,12 @@ def apply_sync(t, prs):
             if left:
                 t.set(rec, "Next step", left)
     return changes
+
+
+def card_paths(text):
+    """The file paths a card's `Files:` line names."""
+    m = re.search(r"(?mi)^[ \t]*(?:[-*][ \t]+)?Files[^:\n]*:(.*)$", text)
+    return set(re.findall(r"[\w@.-]+(?:/[\w@.-]+)+|[\w-]+\.\w{1,5}\b", m.group(1))) if m else set()
 
 
 def bundle_of(t, rec):
@@ -3346,6 +3352,11 @@ def cmd_bundle(cfg, a):
             if why:
                 raise Fail(2, f"{tid} {why}")
         lead = recs[0]
+        if t.index(DOC_COL) >= 0 and t.get(lead, DOC_COL).strip():
+            raise Fail(2, f"{a.lead} has a hand-written doc, which is built as written without its bundle: bundle only a card")
+        for tid, rec in zip(members, recs[1:]):
+            if not card_paths(t.get(lead, col)) & card_paths(t.get(rec, col)):
+                raise Fail(2, f"{tid} shares no file with {a.lead}: bundle only cards that name the same file under `Files:`")
         t.set(lead, col, f"{t.get(lead, col).rstrip()}\nBundle: {' '.join(members)}")
         for rec in recs[1:]:
             t.set(rec, dep, ", ".join(x for x in (t.get(rec, dep).strip(" -"), a.lead) if x))

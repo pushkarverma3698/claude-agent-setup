@@ -71,13 +71,7 @@ def make_doc(base_sha: str, *, task="T-42", project="demo", repo="acme/demo", ri
         f"## Decisions\n"
         f"- Keep helpers in `app.py`.\n\n"
         f"## Out of scope\n"
-        f"- Matrix multiplication.\n\n"
-        f"## Output format\n"
-        f"- One PR with the change and its test.\n\n"
-        f"## Tools and sources\n"
-        f"- The code named under Files.\n\n"
-        f"## Evidence\n"
-        f"- Seen on the real run.\n"
+        f"- Matrix multiplication.\n"
     )
 
 

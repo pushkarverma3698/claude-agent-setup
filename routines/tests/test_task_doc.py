@@ -46,9 +46,6 @@ def make_doc(base, **overrides):
         "Must not change": "- Existing `/health` response format stays identical.",
         "Decisions": "- Keep key storage in memory for this slice (reversible).",
         "Out of scope": "- Cross-region replication of keys.",
-        "Output format": "- One PR with the fix and its test.",
-        "Tools and sources": "- `src/app.py` and the repo rules.",
-        "Evidence": "- Log of 2026-12-20: 12 retries, 0 keys kept.",
     }
     sections.update(overrides.pop("sections", {}))
     for k in overrides.pop("drop_sections", ()):
@@ -171,6 +168,13 @@ class TaskDocTests(unittest.TestCase):
         for want in ("bundle: T-10\n", "1. app keeps it", "2. T-10: b keeps it", "- `src/app.py`", "- `src/b.py`", "risk: risky", "the docs"):
             self.assertIn(want, r.stdout)
         self.assertNotIn("already shipped", r.stdout)
+
+    def test_a_note_after_the_bundle_line_adds_no_member(self):
+        r = self.bundle("Files: src/app.py. Done when: (1) a\nBundle: T-10\nReview 2026-12-24: pr-intake: see T-77 and T-80",
+                        {"T-10": ("Files: src/b.py. Done when: (1) b keeps it", "Not started", "")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("bundle: T-10\n", r.stdout)
+        self.assertNotIn("T-77", r.stdout.split("## Problem")[0])
 
     def test_a_bundle_member_that_cannot_be_built_stops_the_bundle(self):
         r = self.bundle("Files: src/app.py. Done when: (1) a\nBundle: T-10", {"T-10": ("Files: src/b.py.", "Not started", "")})

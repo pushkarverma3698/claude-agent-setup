@@ -36,12 +36,3 @@ On 2026-12-20, 5 empty titles produced empty branch slugs.
 
 ## Out of scope
 - Unicode normalization.
-
-## Output format
-- One PR with the change and its test.
-
-## Tools and sources
-- The code named under Files.
-
-## Evidence
-- Seen on the real run.

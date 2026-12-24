@@ -35,12 +35,3 @@ On 2026-12-20, 1 CLI welcome string still said hi instead of hello.
 
 ## Out of scope
 - Localization.
-
-## Output format
-- One PR with the change and its test.
-
-## Tools and sources
-- The code named under Files.
-
-## Evidence
-- Seen on the real run.
