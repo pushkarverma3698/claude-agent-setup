@@ -19,11 +19,14 @@ Exit codes: 0 pass, 1 fail, 2 usage/precondition, 3 unusable, 4 stale PR head or
 Every model call writes one `review` step row in the run ledger (T-306): --ledger-project/--ledger-task (and --ledger-round) or --project/--task
 name the card, else the PR's lane and its body's `Closes|Part of T-NNN`. Cap: after 4 judged failed reviews of a card since its text last changed
 (lines scripts add do not count as a change), or of a PR without a card in 24 h, no model is called: {verdict: "capped", error} and exit 5.
---no-ledger (--eval, build-task --shadow): no row and no cap.
+--no-ledger (--eval, build-task --shadow): no row, no cap, and no reuse.
+Reuse (T-310): a review whose diff against the base, card text, built-by, gate log, CI checks, risk, prompt and reviewer model match an earlier judged one
+returns that verdict with no model call ({..., reused: true}, zero tokens; ledger row result `reused`, not counted by the cap or first-time pass).
+Limit, auth, error and unusable results are never kept. Verdicts live in $REVIEW_PR_VERDICT_DIR (default $REVIEW_PR_STATE_DIR/verdicts): point it at a new folder to force fresh reviews.
 A reviewer on the agy harness runs as a sandbox user (`sudo -n sandbox-run --user agy-N`, the first of `agent-accounts --harness agy`),
 as build-task runs its builder: claude-agent is not signed in to agy. The review folder is then made under ~/work/wt, the only
 place sandbox-run accepts. No agy account: that model counts as unable to start and the next one in the chain reviews.
-Env overrides: AGENT_RUN_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, GH_BIN, TRACKER_BIN, ROUTINE_SWITCH_BIN, PR_INTAKE_CONF_DIR, AGENT_LIB_DIR, SANDBOX_RUN_BIN, AGENT_ACCOUNTS_BIN, REVIEW_PR_TMP_ROOT, RUNS_BIN, REVIEW_PR_STATE_DIR.
+Env overrides: AGENT_RUN_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, GH_BIN, TRACKER_BIN, ROUTINE_SWITCH_BIN, PR_INTAKE_CONF_DIR, AGENT_LIB_DIR, SANDBOX_RUN_BIN, AGENT_ACCOUNTS_BIN, REVIEW_PR_TMP_ROOT, RUNS_BIN, REVIEW_PR_STATE_DIR, REVIEW_PR_VERDICT_DIR.
 """
 import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -610,6 +613,31 @@ def ledger_row(key, call: dict, harness: str, model: str, effort, risk: str, siz
         print(f"review-pr: warn: runs add review error: {e}", file=sys.stderr)
 
 
+def reuse_path(diff: str, doc_text: str, built_by: str, gate_block: str, risk: str, verify_line: bool, prompt_model: str) -> Path:
+    """T-310: where the verdict for this exact review input is kept. The card's front matter (it carries the base sha, which moves on a rebase)
+    is left out of the hash; the diff, the card text, the builder, the gate log and CI checks (their head sha left out), the risk, the prompt and the reviewer model are in it."""
+    card = re.sub(r"\A---\n.*?\n---\n", "", doc_text, count=1, flags=re.S)
+    h = hashlib.sha256("\0".join([diff, card, built_by, gate_block, risk, str(verify_line), prompt_model]).encode("utf-8", "replace")).hexdigest()
+    return Path(os.environ.get("REVIEW_PR_VERDICT_DIR") or Path(os.environ.get("REVIEW_PR_STATE_DIR") or Path.home() / ".local" / "state" / "review-pr") / "verdicts") / f"{h}.json"
+
+
+def load_reuse(f: Path) -> dict | None:
+    """A kept pass or fail with its lines, or None. Only judged answers are ever kept; anything unreadable is a new review."""
+    try:
+        out = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return out if isinstance(out, dict) and out.get("verdict") in ("pass", "fail") and isinstance(out.get("lines"), list) and isinstance(out.get("findings"), list) else None
+
+
+def keep_verdict(f: Path, out: dict) -> None:
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    except OSError as e:
+        print(f"review-pr: warn: the verdict was not kept for reuse: {e}", file=sys.stderr)
+
+
 def main() -> None:
     p = PlainParser(prog="review-pr")
     for flag in ("--fixtures-dir", "--dir", "--base", "--doc", "--built-by", "--risk", "--gate-log", "--pr", "--repo", "--result"):
@@ -706,6 +734,23 @@ def main() -> None:
     prompt_text = find_lib_file("review-prompt.md").read_text(encoding="utf-8")
     if risk != "risky":
         prompt_text = prompt_text.split("## Probe (risky work only)")[0].rstrip("\n") + "\n"
+    verify_line = False
+    if risk == "risky":  # a `Verify after deploy:` line in the PR body turns a probe-less risky pass: the body is part of the input
+        if getattr(args, "pr_body", None) is None and args.pr and args.repo:
+            args.pr_body = pr_body_of(args.repo, args.pr)
+        verify_line = bool(VERIFY_RE.search(getattr(args, "pr_body", None) or ""))
+    kept_f = reuse_path(diff_r.stdout, doc_path.read_text(encoding="utf-8"), args.built_by, gate_block.replace(sha[:12], ""), risk, verify_line, prompt_text + rev_model)
+    if key and (kept := load_reuse(kept_f)):  # T-310: judged before on the same input: no model call (never with --no-ledger: --eval must call the model)
+        ledger_row(key, {}, "none", "reused", None, risk, size, sha, kept["verdict"], "reused")
+        out = {**kept, "sha": sha, "seconds": 0.0, "tokens": {"in": 0, "out": 0, "cached": 0}, "reused": True}
+        if args.post:
+            rc = post_review(repo_dir, sha, args.pr, args.repo, out)
+            if rc == 4:
+                sys.exit(4)
+            print(json.dumps(out, ensure_ascii=False))
+            sys.exit(rc)
+        print(json.dumps(out, ensure_ascii=False))
+        sys.exit(0 if out["verdict"] == "pass" else 1)
     head = (
         f"{prompt_text}\n\n"
         f"## Expected Criteria IDs\n" + "\n".join(f"- {c}: {t}" for c, t in criteria) + "\n\n"
@@ -806,6 +851,8 @@ def main() -> None:
            "seconds": round(seconds, 3), "tokens": tokens}
     if risk == "risky":
         out["probe"] = parsed.get("probe")
+    if key:
+        keep_verdict(kept_f, out)
     if args.post:
         rc = post_review(repo_dir, sha, args.pr, args.repo, out)
         if rc == 4:
