@@ -206,8 +206,26 @@ sleep 1; dgrun 1000 DG_HELD=1 WT_IDLE_MIN=0 >/dev/null
 [ ! -e "$S/pytest-of-x" ] && [ ! -e "$S/x-1/lib" ] && [ -f "$S/x-1/notes.md" ] && [ -f "$S/x-4/notes.md" ] && [ -d "$S/lib" ] && ok "disk-guard: removes an idle venv and pytest folder, keeps files beside them" || bad "disk-guard scratch: $(cat "$D/calls" "$D/out"; find "$S")"
 [ -f "$S/x-2/venv/pyvenv.cfg" ] && [ -f "$S/x-3/v/pyvenv.cfg" ] && ok "disk-guard: keeps a venv a process runs from or works in" || bad "disk-guard removed a venv in use: $(cat "$D/calls")"
 rm "$D/proc/8/cwd"
-grep -q 'image prune -af --filter until=6h' "$D/calls" && ok "disk-guard: below the critical mark, unused images over 6h go" || bad "disk-guard critical: $(cat "$D/calls")"
-dgrun 7000 DG_HELD=1 >/dev/null; ! grep -q 'until=6h' "$D/calls" && ok "disk-guard: above the critical mark, newer images stay" || bad "disk-guard critical too early: $(cat "$D/calls")"
+grep -q 'image prune -af --filter until=6h' "$D/calls" && ok "disk-guard: unused images over 6h go" || bad "disk-guard images: $(cat "$D/calls")"
+# rehearsal images stayed for days at 6-10G free: 6h-old unused images go whenever nothing cheaper reached the threshold
+[ "$(dgrun 7000 DG_HELD=1 WT_IDLE_MIN=999999)" = 1 ] && grep -q 'until=6h' "$D/calls" && ok "disk-guard: above 6G free but under the threshold, unused images over 6h still go" || bad "disk-guard images: $(cat "$D/calls")"
+# T-317: build output goes from every idle worktree, also one with unsaved work; source, .env and a symlinked node_modules stay
+[ ! -e "$D/work" ] || mv "$D/work" "$D/work.before-t317"
+mkdir -p "$D/proc/7" "$D/home/.npm/_npx/a" "$D/home/.cache/uv" "$D/home/.cache/selenium" "$D/shared"
+dirty="$D/work/r/.claude/worktrees/dirty"; routine="$D/work/wt/app"; live="$D/work/wt/live"; link="$D/work/wt/link"; rv="$D/work/wt/review-pr-abc"; rvlive="$D/work/wt/review-pr-run"
+for w in "$dirty" "$routine" "$live"; do mkdir -p "$w/node_modules/x" "$w/apps/web/.next" "$w/src/generated"; touch "$w/.git" "$w/work.ts" "$w/.env"; done
+mkdir -p "$link/apps/web" "$rv/wt/node_modules" "$rvlive/wt"; ln -s "$D/shared" "$link/node_modules"; touch "$link/.git"
+mkdir -p "$D/proc/77"; ln -s "$live/apps" "$D/proc/77/cwd"; printf 'node\0%s/x.js\0' "$rvlive" >"$D/proc/7/cmdline"
+printf '7f00 r-xp 0 0 0 %s/.cache/selenium/drv\n' "$D/home" >"$D/proc/7/maps"
+dgrun 1000 DG_HELD=1 DRY_RUN=1 WT_IDLE_MIN=0 AGENT_HOME="$D/home" >/dev/null
+[ -d "$dirty/node_modules" ] && [ -d "$rv" ] && [ -d "$D/home/.npm/_npx" ] && ok "disk-guard: dry run keeps build output, review folders and caches" || bad "dry run removed: $(cat "$D/calls" "$D/out")"
+sleep 1; dgrun 1000 DG_HELD=1 WT_IDLE_MIN=0 AGENT_HOME="$D/home" >/dev/null
+[ ! -e "$dirty/node_modules" ] && [ ! -e "$dirty/apps/web/.next" ] && [ ! -e "$routine/node_modules" ] && ok "disk-guard: removes build output from idle worktrees, unsaved work or not" || bad "build output stayed: $(cat "$D/calls" "$D/out")"
+[ -f "$dirty/work.ts" ] && [ -f "$dirty/.env" ] && [ -d "$dirty/src/generated" ] && [ -L "$link/node_modules" ] && [ -d "$D/shared" ] && ok "disk-guard: keeps source, .env, generated code and a symlinked node_modules" || bad "removed too much: $(find "$D/work" "$D/shared")"
+[ -d "$live/node_modules" ] && [ -d "$rvlive" ] && [ -d "$D/home/.cache/selenium" ] && ok "disk-guard: keeps what a process works in, runs from or has mapped" || bad "removed something in use: $(cat "$D/out")"
+[ ! -e "$rv" ] && [ ! -e "$D/home/.npm/_npx" ] && [ ! -e "$D/home/.cache/uv" ] && ok "disk-guard: removes leftover review folders and idle download caches" || bad "leftovers stayed: $(cat "$D/calls" "$D/out")"
+mkdir -p "$dirty/node_modules" "$rv"; dgrun 1000 DG_HELD=1 AGENT_HOME="$D/home" >/dev/null
+[ -d "$dirty/node_modules" ] && [ -d "$rv" ] && ok "disk-guard: keeps a worktree and review folder changed within the idle time" || bad "removed fresh: $(cat "$D/out")"
 # claude-remote-update: a daemon started before its token was installed is restarted, only when it has no run
 U="$T/ru"; mkdir -p "$U/bin" "$U/tokens" "$U/proc/50"; echo t >"$U/tokens/main"; printf 'HOME=/x\0' >"$U/proc/50/environ"
 printf '#!/bin/bash\ncase "$*" in "show -p MainPID"*) echo 49;; "restart "*) echo "$*" >>"$RU/calls";; esac\n' >"$U/bin/systemctl"
