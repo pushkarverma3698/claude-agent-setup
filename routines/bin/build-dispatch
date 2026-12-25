@@ -650,7 +650,23 @@ def card_is_over(lane, task):
     return status if status.strip().lower() in ("done", "cancelled", "waiting", "parked", "blocked") else ""
 
 
-def first_buildable(td, nxt, lane, stopped):
+HELD_TRIES, HELD_HOURS = 3, 6
+
+
+def held_again(lane, task, rows, now):
+    """T-322: claim refused this card HELD_TRIES times in HELD_HOURS with no other result between: trying again changes nothing."""
+    n = 0
+    for r in reversed(rows):
+        if r.get("routine") != lane or task not in (r.get("tasks") or []):
+            continue
+        when = parse_iso(r.get("start") or "")
+        if r.get("result") != "skipped:held" or when is None or (now - when).total_seconds() > HELD_HOURS * 3600:
+            break
+        n += 1
+    return n >= HELD_TRIES
+
+
+def first_buildable(td, nxt, lane, stopped, rows=(), now=None):
     """tracker next's own pick, else the next row in its order that was not given up on."""
     order = [("LEFTOVER", r) for r in td.get("leftover") or []] + [("NEW", r) for r in td.get("new") or []]
     order.sort(key=lambda kr: kr[1].get("task") != nxt.get("task"))
@@ -662,6 +678,8 @@ def first_buildable(td, nxt, lane, stopped):
             print(f"{lane}: {task} in review on PR #{str(r.get('pr')).strip().lstrip('#')}; pr-watch owns it")
         elif waits_for_planner(lane, r):
             print(f"{lane}: {task} waits for its planner")
+        elif now and held_again(lane, task, rows, now):
+            print(f"{lane}: {task} refused by claim {HELD_TRIES} times in {HELD_HOURS} h; skipping")
         else:
             return {"kind": kind, "task": task}
     return None
@@ -1133,7 +1151,7 @@ def main(argv):
                 continue
             nxt = td.get("next") or {}
             if nxt.get("kind") in ("LEFTOVER", "NEW"):
-                nxt = first_buildable(td, nxt, name, stopped_tasks.get(name)) or {"kind": "NONE"}
+                nxt = first_buildable(td, nxt, name, stopped_tasks.get(name), rows, now) or {"kind": "NONE"}
             kind = nxt.get("kind")
             if kind not in ("LEFTOVER", "NEW"):
                 print(f"{name}: no ready row")
