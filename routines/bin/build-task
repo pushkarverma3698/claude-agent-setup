@@ -290,7 +290,8 @@ def new_code_files(name_status: str) -> list[str]:
 
 def build_pr_body(task: str, doc_json: dict, doc_ref: str, rev: dict, gate_res: list, diff_stat: str, checked: str) -> str:
     live, fm = rev.get("live_checks") or [], doc_json.get("front_matter") or {}
-    head = f"Part of {task}\nLeft: {'; '.join(live)}" if live else f"Closes {task}"
+    ids = [task, *(fm.get("bundle") or "").split()]   # a bundled brief (T-316): one PR settles every card in it
+    head = "\n".join([f"{'Part of' if live else 'Closes'} {i}" for i in ids] + ([f"Left: {'; '.join(live)}"] if live else []))
     crits = [f"- [{'x' if l['status'] == 'met' else ' '}] {l['id']} ({l['status']}): {l['evidence']}" for l in rev.get("lines") or []] or ["- [x] Criteria verified"]
     glines = [f"- `{c}` (exit `{rc}`)" for c, rc in (gate_res or [])] + [f"- `review-pr` by `{rev.get('model')}` at `{(rev.get('sha') or '')[:7]}` (`{rev.get('verdict')}`)"]
     nv = [f"- {x}" for x in live] if live else ["- None — all criteria verified locally."]
@@ -493,7 +494,7 @@ def main() -> None:
     check_repo = repo_dir or (Path(state["worktree"]) if state.get("worktree") else Path.cwd())
     base_tip = git(check_repo, "rev-parse", "--verify", "-q", f"origin/{proj_meta.get('base') or 'main'}").stdout.strip()
     doc_path, doc_ref = load_doc(args, task, project, proj_meta, state, Path(tmp_doc.name), check_repo, base_tip)
-    chk = None if doc_ref.startswith(CARD_REF) else run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)])
+    chk = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)] + (["--card"] if doc_ref.startswith(CARD_REF) else []))
     if chk and chk.returncode != 0:
         gaps = " | ".join(l.strip() for l in (chk.stdout + "\n" + chk.stderr).splitlines() if l.strip())
         print(f"build-task: doc incomplete: {gaps}", file=sys.stderr); finish(task, "fail", "doc", state, f"doc incomplete: {gaps}", 1)
