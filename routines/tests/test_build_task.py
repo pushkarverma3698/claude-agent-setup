@@ -5,6 +5,7 @@ Usage: python3 routines/tests/test_build_task.py"""
 import json
 import time
 import os
+import re
 import runpy
 import shutil
 import stat
@@ -70,7 +71,13 @@ def make_doc(base_sha: str, *, task="T-42", project="demo", repo="acme/demo", ri
         f"## Decisions\n"
         f"- Keep helpers in `app.py`.\n\n"
         f"## Out of scope\n"
-        f"- Matrix multiplication.\n"
+        f"- Matrix multiplication.\n\n"
+        f"## Output format\n"
+        f"- One PR with the change and its test.\n\n"
+        f"## Tools and sources\n"
+        f"- The code named under Files.\n\n"
+        f"## Evidence\n"
+        f"- Seen on the real run.\n"
     )
 
 
@@ -135,7 +142,7 @@ class BuildTaskTest(unittest.TestCase):
             self.assertIn(k, data)
         return data
 
-    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply", card="", overlay_clone=None) -> Path:
+    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply", card="", overlay_clone=None, member="") -> Path:
         wt_path = self.worktrees / "t42"
         return write_exe(
             self.bin / "fake-tracker",
@@ -149,6 +156,9 @@ class BuildTaskTest(unittest.TestCase):
                 cmd = args[0] if args else ""
                 if cmd == "list":
                     print(json.dumps([{{"task": "T-42", "title": "Add multiply helper", "status": "Not started", "doc": {doc_col!r}, "branch": ""}}]))
+                    sys.exit(0)
+                if cmd == "show" and args[1] != "T-42":
+                    print(json.dumps({{"task": args[1], "title": "Zero case", "status": "Not started", "columns": [["Acceptance criteria", {member!r}]]}}))
                     sys.exit(0)
                 if cmd == "show":
                     edited = Path({str(self.t / "card-edited")!r})
@@ -748,6 +758,41 @@ class BuildTaskTest(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.clone), "branch", "-D", "feat/t42-add-multiply"], capture_output=True)
         subprocess.run(["git", "-C", str(self.origin), "branch", "-D", "feat/t42-add-multiply"], capture_output=True)
 
+    def test_size_limit_counts_source_not_tests_or_locks(self):
+        """T-322: four finished builds were thrown away because their tests were counted."""
+        mod = self.load_build_task()
+        def verdict(src, tests, lock=0):
+            for name, n in (("app.py", src), ("test_big.py", tests), ("package-lock.json", lock)):
+                (self.clone / name).write_text("".join(f"x{i} = {i}\n" for i in range(n)) if name != "app.py" else
+                                               "def add(a, b):\n    return a + b\n" + "".join(f"x{i} = {i}\n" for i in range(n)))
+            return mod.check_diff(self.clone, self.base_sha, ["app.py", "package-lock.json"], mod.temp_snapshot(self.clone)[0])
+        self.assertEqual(verdict(336, 865, 9000), (None, ""))
+        self.assertEqual(verdict(801, 0), ("diff_too_large", "801 changed source lines exceeds 800"))
+        self.assertEqual(verdict(700, 1801), ("diff_too_large", "2501 changed lines with tests exceeds 2500"))
+
+    def test_a_resumed_branch_is_brought_up_to_its_base_with_its_uncommitted_work(self):
+        """T-322: T-116 failed its gate on a test the base had already fixed."""
+        mod = self.load_build_task()
+        wt = self.worktrees / "old"
+        git(self.clone, "worktree", "add", "-q", "-b", "feat/old", str(wt), "origin/main")
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b\n\nHALF = 1\n")
+        (wt / "new.py").write_text("NEW = 1\n")
+        self.assertEqual(mod.catch_up(wt, "main"), "")   # already up to date
+        (self.clone / "fixed.py").write_text("FIXED = 1\n")
+        git(self.clone, "add", "fixed.py"); git(self.clone, "commit", "-qm", "fix on base"); git(self.clone, "push", "-q", "origin", "main")
+        self.assertEqual(mod.catch_up(wt, "main"), "brought up to origin/main")
+        self.assertTrue((wt / "fixed.py").is_file())
+        self.assertIn("HALF", (wt / "app.py").read_text()); self.assertTrue((wt / "new.py").is_file())
+        # a conflict with uncommitted work, then with an untracked file: nothing in the tree changes
+        for name in ("app.py", "new.py"):
+            (self.clone / name).write_text("OTHER = 2\n")
+            git(self.clone, "add", name); git(self.clone, "commit", "-qm", f"other {name}"); git(self.clone, "push", "-q", "origin", "main")
+            head, status = git(wt, "rev-parse", "HEAD"), git(wt, "status", "--porcelain")
+            self.assertIn("not brought up to origin/main", mod.catch_up(wt, "main"))
+            self.assertEqual((git(wt, "rev-parse", "HEAD"), git(wt, "status", "--porcelain")), (head, status))
+            self.assertIn("HALF", (wt / "app.py").read_text())
+        self.assertEqual(git(self.clone, "stash", "list"), "")
+
     def test_kill_after_push_and_rerun_opens_no_second_pr(self):
         # First run fails on gh pr create (simulating kill right after push)
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
@@ -1161,6 +1206,30 @@ exec {real} "$@"
         (conf / "demo.conf").write_text(gate)
         return {"PR_INTAKE_CONF_DIR": str(conf), "BUILD_TASK_STATE_DIR": str(self.t / "bts")}
 
+    def test_a_bundled_pair_is_one_pr_that_closes_both_cards(self):
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2", "D3")], "findings": []}
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, rev),
+                           tracker=self.make_fake_tracker(doc_col="", card=self.CARD + "\nBundle: T-43", member="Done when: (1) multiply(0, 4) returns 0"),
+                           extra_env=self.card_env())
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        body = json.loads(self.pr_state_file.read_text())["prs"][0]["body"]
+        self.assertTrue(body.startswith("Closes T-42\nCloses T-43\n"), body[:80])
+
+    def test_agy_and_claude_builders_get_the_same_brief(self):
+        briefs = []
+        for harness, model in (("agy", "gemini-test"), ("claude", "sonnet")):
+            self.setUp()
+            build = json.dumps({"harness": harness, "model": model, "effort": "low"})
+            review = json.dumps({"harness": "claude", "model": "opus", "effort": "low"})   # never the model that built it
+            route = write_exe(self.bin / "route", "#!/bin/sh\ncase \"$*\" in *'--step review'*) echo '" + review + "';; *) echo '" + build + "';; esac\n")
+            p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}),
+                               tracker=self.make_fake_tracker(doc_col="", card=self.CARD), model_for=route, extra_env=self.card_env())
+            self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+            brief = (Path(git(self.worktrees / "t42", "rev-parse", "--absolute-git-dir")) / "build-brief.md").read_text()
+            briefs.append(re.sub(r"base: \w+", "base: X", brief))
+        self.assertEqual(briefs[0], briefs[1])
+        self.assertIn("## Boundaries", briefs[0])
+
     def test_a_row_without_a_doc_is_built_from_its_card(self):
         (self.clone / "AGENTS.md").write_text("# rules\nsecret-sauce line\n"); git(self.clone, "add", "AGENTS.md")
         git(self.clone, "commit", "-qm", "rules"); git(self.clone, "push", "-q", "origin", "HEAD:main")
@@ -1266,7 +1335,11 @@ exec {real} "$@"
 
     def load_build_task(self):
         from importlib.machinery import SourceFileLoader
-        return SourceFileLoader("build_task_mod", str(BUILD_TASK)).load_module()
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("build_task_mod", str(BUILD_TASK))   # load_module() is gone in Python 3.15
+        mod = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        return mod
 
     def test_the_review_snapshot_keeps_tracked_files_that_gitignore_matches(self):
         r = self.clone
@@ -1297,7 +1370,7 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 870)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 700)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 720)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28)
 
 
 if __name__ == "__main__":

@@ -829,6 +829,21 @@ class BuildDispatchTests(unittest.TestCase):
         rows[1]["answered"] = "2026-12-20T10:01Z"; write()   # tracker unblock stamps only this
         self.assertIn("would start alpha (T-2)", self.run_build("--dry-run", now="2026-12-20T23:10:00Z", env_extra=extra))
 
+    def test_a_card_claim_keeps_refusing_gives_way_to_the_next(self):
+        """T-322: T-318 was started 114 times and refused every time."""
+        rows = [{"task": t, "priority": "P1", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": f"docs/{t}.md"} for t in ("T-1", "T-2")]
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        (self.t / "next" / "alpha.json").write_text(json.dumps({"next": {"kind": "NEW", "task": "T-1"}, "new": rows, "leftover": []}))
+        def ledger(*results):
+            (self.t / "runs.jsonl").write_text("".join(json.dumps({"run": f"r{i}", "routine": "alpha", "tasks": ["T-1"], "account": "agy-1",
+                "start": f"2026-12-20T10:{i:02d}:00Z", "end": f"2026-12-20T10:{i:02d}:30Z", "result": r}) + "\n" for i, r in enumerate(results)))
+        run = lambda now="2026-12-20T10:30:00Z": self.run_build("--dry-run", now=now)
+        ledger("skipped:held", "skipped:held"); self.assertIn("would start alpha (T-1)", run())
+        ledger(*["skipped:held"] * 3)
+        out = run(); self.assertIn("T-1 refused by claim 3 times", out); self.assertIn("would start alpha (T-2)", out)
+        self.assertIn("would start alpha (T-1)", run("2026-12-20T17:00:00Z"), "tried again once the refusals are old")
+        ledger("skipped:held", "skipped:held", "done", "skipped:held"); self.assertIn("would start alpha (T-1)", run())
+
     def test_in_review_leftover_with_a_pr_is_left_to_pr_watch_but_a_requeued_one_resumes(self):
         old = {"task": "T-1", "priority": "P0", "type": "feature", "updated": "2026-12-10T09:00:00Z",
                "doc": "docs/T-1.md", "status": "In review", "pr": "77"}

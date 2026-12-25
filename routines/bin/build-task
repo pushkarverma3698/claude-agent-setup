@@ -142,6 +142,23 @@ def temp_snapshot(wt: Path) -> tuple[dict, str, str]:
     c_env = {**env, "GIT_AUTHOR_NAME": "snap", "GIT_AUTHOR_EMAIL": "snap@example.invalid", "GIT_COMMITTER_NAME": "snap", "GIT_COMMITTER_EMAIL": "snap@example.invalid"}
     return env, tree, git(wt, "commit-tree", tree, "-p", head, "-m", "review snapshot", env=c_env).stdout.strip()
 
+MAX_SRC_LINES, MAX_ALL_LINES = 800, 2500   # what one review can read well: source alone, and with its tests
+
+def catch_up(wt: Path, base_branch: str) -> str:
+    """T-322: bring a resumed branch up to its base before the build, so a test the base already fixed cannot fail this gate again.
+    The merge is tried on a snapshot first, uncommitted work included. A conflict leaves the tree untouched: ship_pr deals with it."""
+    ob = f"origin/{base_branch}"
+    git(wt, "fetch", "-q", "origin", base_branch)
+    if git(wt, "rev-parse", "--verify", ob).returncode != 0 or git(wt, "merge-base", "--is-ancestor", ob, "HEAD").returncode == 0:
+        return ""
+    if git(wt, "merge-tree", "--write-tree", temp_snapshot(wt)[2], ob).returncode != 0:
+        return f"not brought up to {ob}: it conflicts with this branch's work"
+    r = git(wt, "merge", "--no-edit", "--autostash", ob)
+    if r.returncode != 0:
+        git(wt, "merge", "--abort")   # puts the autostash back too
+        return f"not brought up to {ob}: {(r.stderr or r.stdout).strip()[:200]}"
+    return f"brought up to {ob}"
+
 def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict) -> tuple[str | None, str]:
     ns = [l for l in git(wt, "diff", "--cached", "--name-status", base_ref, env=idx_env).stdout.splitlines() if l.strip()]
     if not ns:
@@ -173,10 +190,17 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
                     return "weakened_test", f"fewer tests or assertions in {path}"
         if not (path in allowed_files or any(a.endswith("/") and path.startswith(a) for a in allowed_files) or is_test_file(path) or Path(path).name in LOCKS):
             outside.append(path)
-    total = sum(int(c[0]) + int(c[1]) for l in git(wt, "diff", "--cached", "--numstat", base_ref, env=idx_env).stdout.splitlines()
-                for c in [l.split("\t")] if len(c) >= 2 and c[0].isdigit() and c[1].isdigit())
-    if total > 800:
-        return "diff_too_large", f"{total} changed lines exceeds 800"
+    # T-322: tests are not counted against the source limit (4 finished builds were thrown away for being well tested); lock files never count
+    src = tests = 0
+    for l in git(wt, "diff", "--cached", "--numstat", "--no-renames", base_ref, env=idx_env).stdout.splitlines():
+        c = l.split("\t")
+        if len(c) >= 3 and c[0].isdigit() and c[1].isdigit() and Path(c[2]).name not in LOCKS:
+            n = int(c[0]) + int(c[1])
+            src, tests = (src, tests + n) if is_test_file(c[2]) else (src + n, tests)
+    if src > MAX_SRC_LINES:
+        return "diff_too_large", f"{src} changed source lines exceeds {MAX_SRC_LINES}"
+    if src + tests > MAX_ALL_LINES:
+        return "diff_too_large", f"{src + tests} changed lines with tests exceeds {MAX_ALL_LINES}"
     # T-254 outcome mode: doc Files is where to start, not a fence; only risky paths (routing.json) outside it stop the build
     risky = re.compile("|".join(json.loads(find_lib("routing.json").read_text()).get("risky_paths") or ["$^"]), re.I)
     out = [p for p in outside if risky.search(p)]
@@ -290,7 +314,8 @@ def new_code_files(name_status: str) -> list[str]:
 
 def build_pr_body(task: str, doc_json: dict, doc_ref: str, rev: dict, gate_res: list, diff_stat: str, checked: str) -> str:
     live, fm = rev.get("live_checks") or [], doc_json.get("front_matter") or {}
-    head = f"Part of {task}\nLeft: {'; '.join(live)}" if live else f"Closes {task}"
+    ids = [task, *(fm.get("bundle") or "").split()]   # a bundled brief (T-316): one PR settles every card in it
+    head = "\n".join([f"{'Part of' if live else 'Closes'} {i}" for i in ids] + ([f"Left: {'; '.join(live)}"] if live else []))
     crits = [f"- [{'x' if l['status'] == 'met' else ' '}] {l['id']} ({l['status']}): {l['evidence']}" for l in rev.get("lines") or []] or ["- [x] Criteria verified"]
     glines = [f"- `{c}` (exit `{rc}`)" for c, rc in (gate_res or [])] + [f"- `review-pr` by `{rev.get('model')}` at `{(rev.get('sha') or '')[:7]}` (`{rev.get('verdict')}`)"]
     nv = [f"- {x}" for x in live] if live else ["- None — all criteria verified locally."]
@@ -505,7 +530,7 @@ def main() -> None:
     check_repo = repo_dir or (Path(state["worktree"]) if state.get("worktree") else Path.cwd())
     base_tip = git(check_repo, "rev-parse", "--verify", "-q", f"origin/{proj_meta.get('base') or 'main'}").stdout.strip()
     doc_path, doc_ref = load_doc(args, task, project, proj_meta, state, Path(tmp_doc.name), check_repo, base_tip)
-    chk = None if doc_ref.startswith(CARD_REF) else run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)])
+    chk = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)] + (["--card"] if doc_ref.startswith(CARD_REF) else []))
     if chk and chk.returncode != 0:
         gaps = " | ".join(l.strip() for l in (chk.stdout + "\n" + chk.stderr).splitlines() if l.strip())
         print(f"build-task: doc incomplete: {gaps}", file=sys.stderr); finish(task, "fail", "doc", state, f"doc incomplete: {gaps}", 1)
@@ -554,6 +579,9 @@ def main() -> None:
         wt = Path(m.group(3)).resolve(); gd = git_dir_of(wt); state_path = gd / "build-task.json"
         state.update({"step": "claim", "branch": m.group(1), "worktree": str(wt)})
         planner_marker(project, task).unlink(missing_ok=True)
+        caught = catch_up(wt, base_branch)
+        if caught:
+            print(f"build-task: {caught}", file=sys.stderr)
         # the diff starts where this branch left the base, not at the doc's older base: other people's merges are not this build
         mb = git(wt, "merge-base", "HEAD", f"origin/{base_branch}").stdout.strip()
         state["shas"].update({"claim": m.group(2), "base": mb or fm["base"]}); save_state(state_path, state)

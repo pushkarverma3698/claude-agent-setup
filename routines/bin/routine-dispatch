@@ -27,7 +27,8 @@ Routines without DISPATCH=1 keep their timer; supervisor, telegram-triage and ag
      tracker changed since the last plan run ended (plan_cands). Only a run that really started counts: its ledger
      row (arg = the project) has tokens or is still open.
      A build-task lane (never started here) is planned for too, by the same rule. A card build-task sent back since the
-     last plan run is repaired after PLAN_REPAIR_HOURS, whatever the number of ready rows.
+     last plan run is repaired after PLAN_REPAIR_HOURS, one that run left unchanged after PLAN_RETRY_HOURS,
+     whatever the number of ready rows.
   7. lane-gate <lane> (T-248) is asked just before each start; exit 10 = the lane's last run ended on an outside blocker
      that is still there, so nothing starts and no model is spent.
   routine-dispatch --cooling <name> [<conf>] < `tracker next --json`: prints why the next leftover waits, exit 1; else 0.
@@ -96,7 +97,8 @@ ORG_OFF = re.compile(r"organization has disabled|org disabled (?:oauth|claude su
 COOL_HOURS = 12      # a leftover whose last run ended blocked waits this long, or until its card changes
 ACCOUNT_SIDE = ("blocked:login", "blocked:limit", "blocked:github", "blocked:merge-path")   # blocked on the account, GitHub or merge path, not on the task
 PLAN_DAYS = 3
-PLAN_REPAIR_HOURS = 20   # sooner than PLAN_DAYS when build-task sent a card back to the planner since the last plan run
+PLAN_REPAIR_HOURS = 3    # sooner than PLAN_DAYS when build-task sent a card back to the planner since the last plan run
+PLAN_RETRY_HOURS = 20    # a card the last plan run left as it was (it repairs a few per run) gets another run after this
 
 
 def age(stamp):
@@ -267,7 +269,8 @@ def ready(name, rows, code_repo):
         print(f"{name}: tracker next failed (exit {p.returncode}): {p.stderr.strip()[:160]}")
         return None
     d = json.loads(p.stdout)
-    READY_COUNT[name] = len(d.get("new") or []) + len(d.get("leftover") or [])
+    READY_ROWS[name] = [r for k in ("new", "leftover") for r in d.get(k) or [] if isinstance(r, dict)]
+    READY_COUNT[name] = len(READY_ROWS[name])
     FINGERPRINT[name] = fingerprint(d)
     nxt = d.get("next") or {}
     NEXT_KIND[name] = nxt.get("kind")
@@ -293,7 +296,7 @@ def count_for_plan(name):
         print(f"{name}: tracker next unreadable ({e})")
         return
     rows = [r for k in ("new", "leftover") for r in d.get(k) or [] if isinstance(r, dict)]
-    READY_COUNT[name] = len(rows)
+    READY_COUNT[name], READY_ROWS[name] = len(rows), rows
     FINGERPRINT[name] = fingerprint(d)
 
 
@@ -416,6 +419,7 @@ def switched_off(dry):
 
 
 READY_COUNT = {}
+READY_ROWS = {}
 FINGERPRINT = {}
 NEXT_KIND = {}
 PLAN = "project-plan"   # conf in the overlay; its skill files at most 3 cards aimed at the project's outcome metric (T-94)
@@ -423,11 +427,21 @@ PLAN_BELOW = 3
 
 
 def sent_back(name, last):
-    """Cards build-task sent back to the planner since the last plan run started (its markers, see build-task)."""
+    """Cards build-task sent back to the planner (its markers, see build-task) since the last plan run started. After
+    PLAN_RETRY_HOURS also the ready ones from before it that nobody changed since: a run repairs a few cards, and the rest
+    were never looked at again (T-322)."""
     d = Path(os.environ.get("BUILD_TASK_STATE_DIR") or Path.home() / ".local" / "state" / "build-task") / "planner"
     since = age(last.get("start")) if last else float("inf")
+    old = {}
+    if since >= PLAN_RETRY_HOURS * 3600:
+        old = {r.get("task"): min(age(r.get(k)) if r.get(k) else float("inf") for k in ("updated", "answered")) for r in READY_ROWS.get(name) or []}
+    out = []
     try:
-        return sorted(m.name[len(name) + 1:] for m in d.glob(f"{name}.*") if time.time() - m.stat().st_mtime < since)
+        for m in d.glob(f"{name}.*"):
+            task, back = m.name[len(name) + 1:], time.time() - m.stat().st_mtime
+            if back < since or (task in old and old[task] >= back):
+                out.append(task)
+        return sorted(out)
     except OSError:   # allow-failopen: a marker removed meanwhile; the normal plan rule still applies
         return []
 
