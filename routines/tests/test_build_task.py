@@ -77,7 +77,7 @@ def make_doc(base_sha: str, *, task="T-42", project="demo", repo="acme/demo", ri
 class BuildTaskTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        pin = mock.patch.dict(os.environ); pin.start(); self.addCleanup(pin.stop); os.environ.pop("MODEL_FOR_HARNESS", None)  # the caller's routing pin must not change a fixture
+        pin = mock.patch.dict(os.environ); pin.start(); self.addCleanup(pin.stop); os.environ.pop("MODEL_FOR_HARNESS", None); os.environ.pop("MODEL_FOR_OUT_GROUPS", None)  # the caller's routing pin must not change a fixture
         self.addCleanup(self.tmp.cleanup)
         self.t = Path(self.tmp.name)
         self.bin = self.t / "bin"
@@ -559,10 +559,10 @@ class BuildTaskTest(unittest.TestCase):
             self.assertEqual(tg_policy.body_missing("acme/demo", body), [])
 
     def test_gate_does_not_see_the_dispatchers_model_settings(self):
-        # With Gemini out, build-dispatch passes these two; a repo's own tests that read them then failed on good code.
-        gate = 'test -z "${MODEL_FOR_HARNESS:-}${AGENT_ACCOUNT_FIRST:-}" && python3 test_app.py'
+        # build-dispatch passes these to its builds; a repo's own tests that read them then failed on good code.
+        gate = 'test -z "${MODEL_FOR_HARNESS:-}${AGENT_ACCOUNT_FIRST:-}${MODEL_FOR_OUT_GROUPS:-}" && python3 test_app.py'
         self.doc_path.write_text(make_doc(self.base_sha, gate=gate), encoding="utf-8")
-        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude", "AGENT_ACCOUNT_FIRST": "alt2"}):
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude", "AGENT_ACCOUNT_FIRST": "alt2", "MODEL_FOR_OUT_GROUPS": "gemini"}):
             p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE))
         self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
         self.assertEqual(self.parse_last_json(p)["status"], "pass")
@@ -642,7 +642,7 @@ class BuildTaskTest(unittest.TestCase):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
         self.assertEqual(p.returncode, 5, f"expected exit 5 back to planner: {p.stdout} {p.stderr}")
         models = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
-        self.assertEqual(models, ["gemini-helium-high"] * 2 + ["gemini-4-neon-high", "sonnet"], "four builds at most")
+        self.assertEqual(models, ["gemini-helium-high"] * 2 + ["gemini-4-neon-high", "claude-sonnet-5-5-medium", "sonnet"], "one more build per extra model in the chain")
         tcalls = self.read_jsonl(self.tracker_log)
         self.assertFalse(any(c and c[0] == "block" for c in tcalls), "tracker block must NOT be called")
         note_calls = [c for c in tcalls if c and c[0] == "note"]
@@ -931,10 +931,10 @@ class BuildTaskTest(unittest.TestCase):
         p = self.build42(self.make_fake_agent_run(code))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         calls = self.read_jsonl(self.agent_log)
-        self.assertEqual([c["opts"]["model"] for c in calls if c["role"] == "builder"][-1], "sonnet")
+        self.assertEqual([c["opts"]["model"] for c in calls if c["role"] == "builder"][-1], "claude-sonnet-5-5-medium")
         self.assertEqual({c["opts"]["model"] for c in calls if c["role"] == "reviewer"}, {"claude-opus-5-5-high"})
         built = [c[c.index("--agent") + 1] for c in self.read_jsonl(self.tracker_log) if c and c[0] == "built"]
-        self.assertTrue(any(b.startswith("agy/") for b in built) and "sonnet" in built[-1], built)
+        self.assertTrue(built[-1].startswith("agy/") and "sonnet" in built[-1], built)   # agy's Claude model is still agy
 
     def test_a_retry_without_a_session_gets_the_whole_brief(self):
         agent = self.make_fake_agent_run("if call_num == 1:\n    status = 'timeout'\nelse:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    "))
@@ -1000,7 +1000,7 @@ class BuildTaskTest(unittest.TestCase):
         p = self.build42(self.make_fake_agent_run(code))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         b = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
-        self.assertEqual(b, ["gemini-helium-high", "gemini-4-neon-high", "sonnet", "sonnet"], "Sonnet leads now, so it gets two tries")
+        self.assertEqual(b, ["gemini-helium-high", "gemini-4-neon-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-medium"], "agy Sonnet leads now, so it gets two tries")
         self.assertEqual(self.parse_last_json(p)["rounds"], 2)
 
     def test_claude_only_run_asks_no_gemini_and_opus_reviews(self):
@@ -1117,7 +1117,7 @@ exec {real} "$@"
         built = [c["opts"]["harness"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
         self.assertEqual(built, ["claude"])
         starts = log.read_text().split()
-        self.assertEqual(len(starts), 4, "each Gemini model is tried twice")
+        self.assertEqual(len(starts), 6, "each agy model is tried twice")
 
     def test_tests_that_pass_on_base_are_sent_back_and_the_base_run_uses_the_sandbox(self):
         code = "if call_num == 1:\n" + textwrap.indent(self.PASS_ON_BASE, "    ") + "else:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    ")

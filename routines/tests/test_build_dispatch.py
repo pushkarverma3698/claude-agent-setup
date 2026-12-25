@@ -66,6 +66,24 @@ class AgentQuotaTests(unittest.TestCase):
         p = self.t / "calls.log"
         return p.read_text().splitlines() if p.exists() else []
 
+    GROUPS = (
+        "Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-25T00:00:00Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\tdisabled\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t30%\t2026-12-26T00:00:00Z\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\t99%\t2026-12-20T15:00:00Z\n"
+    )
+
+    def test_reports_each_model_group_and_disabled_is_zero(self):
+        self.set_out("g1", self.GROUPS)
+        p = self.run_quota("--user", "g1", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        d = json.loads(p.stdout)
+        self.assertEqual((d["weekly"], d["five_hour"]), (0, 0), d)   # top level stays Gemini, never Claude's 99%
+        self.assertEqual((d["groups"]["gemini"]["weekly"], d["groups"]["gemini"]["five_hour"]), (0, 0))
+        self.assertEqual((d["groups"]["claude"]["weekly"], d["groups"]["claude"]["five_hour"]), (30, 99))
+        text = self.run_quota("--user", "g1").stdout
+        self.assertIn("claude weekly=30% five_hour=99%", text)
+
     def test_parses_tab_lines_and_caches_10_minutes_per_user(self):
         self.set_out(
             "g1",
@@ -239,7 +257,7 @@ class BuildDispatchTests(unittest.TestCase):
 
         self.now_str = "2026-12-20T10:00:00Z"
         self.env = dict(
-            {k: v for k, v in os.environ.items() if k not in ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")},  # a builder's routing pin must not change a fixture
+            {k: v for k, v in os.environ.items() if k not in ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST", "MODEL_FOR_OUT_GROUPS")},  # a builder's routing pin must not change a fixture
             FAKE=str(t),
             BUILD_DISPATCH_CONF_DIR=str(t / "conf"),
             BUILD_DISPATCH_STATE=str(t / "state"),
@@ -372,6 +390,47 @@ class BuildDispatchTests(unittest.TestCase):
     def tracker_calls(self):
         p = self.t / "tracker.log"
         return p.read_text().splitlines() if p.exists() else []
+
+    def set_groups(self, user, gemini, claude):
+        rows = []
+        for group, (weekly, five) in (("Gemini Models", gemini), ("Claude and GPT models", claude)):
+            rows.append(f"{group}\tWeekly Limit Remaining\t{weekly}%\t2026-12-27T00:00:00Z\n")
+            rows.append(f"{group}\tFive Hour Limit Remaining\t{five}%\t2026-12-20T14:30:00Z\n")
+        (self.t / "quota" / f"{user}.out").write_text("".join(rows))
+
+    def test_gemini_out_starts_agy_with_its_claude_model(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.set_groups("g1", (0, 0), (30, 99))
+        self.set_groups("g2", (0, 0), (30, 99))
+        self.assertIn("would start alpha (T-1) on g1 (model claude-sonnet-5-5-medium)", self.run_build("--dry-run"))
+        (self.t / "bin" / "build-task").write_text('#!/bin/bash\necho "$* out=${MODEL_FOR_OUT_GROUPS:-}" >> "$FAKE/builds.log"\n')
+        self.run_build()
+        for _ in range(100):  # the detached fake build writes late on a loaded machine
+            if self.builds():
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.builds(), ["T-1 --project alpha --user g1 out=gemini"])
+
+    def test_claude_group_keeps_a_reserve_for_reviews(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.set_groups("g1", (0, 0), (19, 99))
+        self.set_groups("g2", (0, 0), (19, 99))
+        out = self.run_build("--dry-run")
+        self.assertNotIn("on g1", out)
+        self.assertNotIn("on g2", out)
+
+    def test_both_groups_out_is_no_agy_build(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.set_groups("g1", (0, 0), (0, 0))
+        self.set_groups("g2", (0, 0), (0, 0))
+        out = self.run_build("--dry-run")  # a real tick starts its build detached and late: its absence proves nothing
+        self.assertNotIn("on g1", out)
+        self.assertNotIn("on g2", out)
+
+    def test_gemini_with_quota_stays_first_choice(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.set_groups("g1", (50, 50), (0, 0))
+        self.assertIn("would start alpha (T-1) on g1 (model gemini-helium-high)", self.run_build("--dry-run"))
 
     def test_both_runners_and_rollback(self):
         self.add_lane("alpha", runner="build-task", task="T-1")
