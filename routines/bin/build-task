@@ -397,6 +397,22 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
 
 CARD_REF = "tracker card "
 
+def card_cmd(task: str, project: str, repo: Path, base: str) -> list[str]:
+    return find_bin("TASK_DOC_BIN", "task-doc") + ["card", task, "--project", project, "--repo", str(repo)] + (["--base", base] if base else [])
+
+def card_refused(args, task: str, project: str, cr, st: dict) -> None:
+    """Send the card back to its planner when `task-doc card` refused it for something only the card can fix."""
+    if cr.returncode == 1 and "no buildable outcome" in cr.stderr:  # a wait is not an outcome: the planner names the file and the test
+        back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no buildable outcome, only a wait (add one: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
+    if cr.returncode == 1 and ("card spans two repos" in cr.stderr or "card names files outside" in cr.stderr):
+        back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300], Path("none"), st, None)
+    lacks = re.search(r"(T-\d+)(?: is bundled into T-\d+ but)?(?:: the card does not state| has no `Done when:`)", cr.stderr) if cr.returncode == 1 else None
+    if lacks:  # every builder gets the whole brief, so the planner writes it first
+        card = lacks.group(1)  # may be a bundled member: only a change to the lead's own row releases the lead
+        then = "" if card == task else f', then tracker note {task} "{card} now has what it lacked" --project {project}'
+        label, text = ("Done when", "(1) ...") if "no `Done when:`" in cr.stderr else ("Objective", "<objective>. <missing part>: <text>.")
+        back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300] + f' (add it: tracker note {card} --label "{label}" "{text}" --project {project}{then})', Path("none"), st, None)
+
 def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: Path, repo: Path, base: str) -> tuple[Path, str]:
     doc_ref = args.doc or st.get("doc_path") or ""
     if doc_ref and Path(doc_ref).is_file():
@@ -405,17 +421,8 @@ def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: 
     doc_ref = (next((r for r in json.loads(lr.stdout) if r.get("task") == task), None) or {}).get("doc", "").strip()
     dp = tmp_dir / "doc.md"
     if not doc_ref:  # the card is the spec
-        cr = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["card", task, "--lead", "--project", project, "--repo", str(repo)] + (["--base", base] if base else []))
-        if cr.returncode == 1 and "no buildable outcome" in cr.stderr:  # a wait is not an outcome: the planner names the file and the test
-            back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no buildable outcome, only a wait (add one: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
-        if cr.returncode == 1 and ("card spans two repos" in cr.stderr or "card names files outside" in cr.stderr):
-            back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300], Path("none"), st, None)
-        lacks = re.search(r"(T-\d+)(?: is bundled into T-\d+ but)?(?:: the card does not state| has no `Done when:`)", cr.stderr) if cr.returncode == 1 else None
-        if lacks:  # every builder gets the whole brief, so the planner writes it first
-            card = lacks.group(1)  # may be a bundled member: only a change to the lead's own row releases the lead
-            then = "" if card == task else f', then tracker note {task} "{card} now has what it lacked" --project {project}'
-            label, text = ("Done when", "(1) ...") if "no `Done when:`" in cr.stderr else ("Objective", "<objective>. <missing part>: <text>.")
-            back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300] + f' (add it: tracker note {card} --label "{label}" "{text}" --project {project}{then})', Path("none"), st, None)
+        cr = run_cmd(card_cmd(task, project, repo, base))
+        card_refused(args, task, project, cr, st)
         dp.write_text(must(cr, task, "doc", st, "card not usable").stdout, encoding="utf-8")
         return dp, f"{CARD_REF}{task}"
     t_repo = "/".join((proj_meta.get("tracker") or "").split("/")[:2])
@@ -521,6 +528,7 @@ def main() -> None:
     tmp_doc = tempfile.TemporaryDirectory(prefix="bt-doc-")
     check_repo = repo_dir or (Path(state["worktree"]) if state.get("worktree") else Path.cwd())
     base_tip = git(check_repo, "rev-parse", "--verify", "-q", f"origin/{proj_meta.get('base') or 'main'}").stdout.strip()
+    brief_repo = check_repo
     doc_path, doc_ref = load_doc(args, task, project, proj_meta, state, Path(tmp_doc.name), check_repo, base_tip)
     chk = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)] + (["--card"] if doc_ref.startswith(CARD_REF) else []))
     if chk and chk.returncode != 0:
@@ -542,6 +550,8 @@ def main() -> None:
                 state, state_path = found_st, found_sp
     # doc_ref, not doc_path: a killed build leaves its temp card file, and the resume checked that as a hand-written doc (T-274)
     state.update({"doc_path": doc_ref, "repo": code_repo, "base_branch": base_branch})
+    if doc_ref.startswith(CARD_REF) and state["step"] == "doc":  # only a new build: one under way keeps its claim, worktree and PR
+        card_refused(args, task, project, run_cmd(card_cmd(task, project, brief_repo, base_tip) + ["--lead"]), state)
     rc_mf, route, err_mf = call_model_for(risk, size, files)
     if rc_mf != 0:
         finish(task, "fail", "doc", state, f"model-for failed: {err_mf}", 2)

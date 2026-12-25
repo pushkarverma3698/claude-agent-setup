@@ -1265,6 +1265,15 @@ exec {real} "$@"
         p = run(self.GOOD_BUILD_CODE)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
+    def test_a_build_already_running_is_not_sent_back_for_a_missing_brief_part(self):
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}
+        run = lambda code, card: self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(code, rev),
+                                                tracker=self.make_fake_tracker(doc_col="", card=card), extra_env=self.card_env())
+        p = run("status = 'limit'\n", self.CARD)
+        self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
+        p = run(self.GOOD_BUILD_CODE, self.CARD.replace("Boundaries: nothing else changes. ", ""))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
     def test_a_card_with_no_done_when_waits_for_its_planner_without_a_claim(self):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
                            tracker=self.make_fake_tracker(doc_col="", card="Problem: x is slow"), extra_env=self.card_env())
@@ -1387,7 +1396,7 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 870)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 720)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 735)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10)
 
 
 if __name__ == "__main__":
