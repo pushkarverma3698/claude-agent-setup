@@ -1282,6 +1282,7 @@ exec {real} "$@"
                                    tracker=self.make_fake_tracker(doc_col="", **kw), extra_env=self.card_env())
                 self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stdout + p.stderr)
                 self.assertIn(missing, self.parse_last_json(p)["reason"])
+                self.assertEqual("tracker note T-42 \"T-43 now" in self.parse_last_json(p)["reason"], name == "member")
                 self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
                 self.assertFalse(self.agent_log.exists())
 

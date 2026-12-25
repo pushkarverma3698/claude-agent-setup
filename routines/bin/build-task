@@ -412,8 +412,11 @@ def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: 
             back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no `Done when:` (add it: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
         if cr.returncode == 1 and ("card spans two repos" in cr.stderr or "card names files outside" in cr.stderr):
             back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300], Path("none"), st, None)
-        if cr.returncode == 1 and "the card does not state" in cr.stderr:  # every builder gets the whole brief, so the planner writes it first
-            back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300] + f' (tracker note {task} --label "<part>" "..." --project {project})', Path("none"), st, None)
+        lacks = re.search(r"(T-\d+): the card does not state", cr.stderr) if cr.returncode == 1 else None
+        if lacks:  # every builder gets the whole brief, so the planner writes it first
+            card = lacks.group(1)  # a bundled member: only a change to the lead's own row releases the lead
+            then = "" if card == task else f', then tracker note {task} "{card} now has its brief" --project {project}'
+            back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300] + f' (tracker note {card} --label "<part>" "..." --project {project}{then})', Path("none"), st, None)
         dp.write_text(must(cr, task, "doc", st, "card not usable").stdout, encoding="utf-8")
         return dp, f"{CARD_REF}{task}"
     t_repo = "/".join((proj_meta.get("tracker") or "").split("/")[:2])
