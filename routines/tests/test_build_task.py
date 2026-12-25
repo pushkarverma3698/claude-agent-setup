@@ -1198,7 +1198,9 @@ exec {real} "$@"
         doc = {"sections": {"Tests": "- Failing first: `test_x` fails.\n- Gate: `python3 test_app.py`"}}
         self.assertIn("no_tests", mod.base_proof(self.clone, self.base_sha, ns, ["python3 test_app.py"], doc, self.t, 1))
 
-    CARD = ("Problem: 3 callers multiply by hand and mail bob@corp.example about it. Files: app.py. "
+    BRIEF = ("Objective: one multiply helper. Output format: one draft PR. Tools and sources: the repo. "
+             "Boundaries: nothing else changes. Evidence: the test red then green. ")
+    CARD = (BRIEF + "Problem: 3 callers multiply by hand and mail bob@corp.example about it. Files: app.py. "
             "Done when: (1) multiply(3, 4) returns 12 (2) a string is refused with TypeError. Test loop: python3 test_app.py with a new test.")
 
     def card_env(self, gate="GATE='python3 test_app.py'\n"):
@@ -1209,7 +1211,7 @@ exec {real} "$@"
     def test_a_bundled_pair_is_one_pr_that_closes_both_cards(self):
         rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2", "D3")], "findings": []}
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, rev),
-                           tracker=self.make_fake_tracker(doc_col="", card=self.CARD + "\nBundle: T-43", member="Done when: (1) multiply(0, 4) returns 0"),
+                           tracker=self.make_fake_tracker(doc_col="", card=self.CARD + "\nBundle: T-43", member=self.BRIEF + "Done when: (1) multiply(0, 4) returns 0"),
                            extra_env=self.card_env())
         self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
         body = json.loads(self.pr_state_file.read_text())["prs"][0]["body"]
@@ -1270,9 +1272,22 @@ exec {real} "$@"
         self.assertTrue((self.t / "bts" / "planner" / "demo.T-42").exists())
         self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
 
+    def test_a_card_that_lacks_part_of_the_brief_goes_back_to_its_planner(self):
+        full = dict(card=self.CARD)
+        for name, kw, missing in (
+                ("lead", dict(card=self.CARD.replace("Boundaries: nothing else changes. ", "")), "T-42: the card does not state Boundaries"),
+                ("member", dict(full, card=self.CARD + "\nBundle: T-43", member="Done when: (1) multiply(0, 4) returns 0"), "T-43: the card does not state Objective")):
+            with self.subTest(name):
+                p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                                   tracker=self.make_fake_tracker(doc_col="", **kw), extra_env=self.card_env())
+                self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stdout + p.stderr)
+                self.assertIn(missing, self.parse_last_json(p)["reason"])
+                self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
+                self.assertFalse(self.agent_log.exists())
+
     def test_a_card_with_no_file_and_only_a_wait_goes_back_to_its_planner(self):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
-                           tracker=self.make_fake_tracker(doc_col="", card="Problem: repeats. Done when: the class does not appear for 7 days."), extra_env=self.card_env())
+                           tracker=self.make_fake_tracker(doc_col="", card=self.BRIEF + "Problem: repeats. Done when: the class does not appear for 7 days."), extra_env=self.card_env())
         self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stderr)
         self.assertIn("no buildable outcome", self.parse_last_json(p)["reason"])
         self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
@@ -1284,7 +1299,7 @@ exec {real} "$@"
         self.assertIn("no usable GATE=", self.parse_last_json(p)["reason"])
         self.assertFalse((self.t / "bts" / "planner" / "demo.T-42").exists())
 
-    OVERLAY_CARD = ("Problem: bh-ci lives in the scripts repo.\nRepo: acme/scripts\nGate: `python3 test_app.py`\nFiles: app.py\n"
+    OVERLAY_CARD = (BRIEF + "Problem: bh-ci lives in the scripts repo.\nRepo: acme/scripts\nGate: `python3 test_app.py`\nFiles: app.py\n"
                     "Done when: (1) multiply(3, 4) returns 12 (2) a string is refused with TypeError.\n"
                     "Test loop: a new test; gate: python3 -V; the PR shows it red on main.")
 
