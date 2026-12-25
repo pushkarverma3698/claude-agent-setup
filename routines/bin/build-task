@@ -408,15 +408,14 @@ def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: 
         cr = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["card", task, "--lead", "--project", project, "--repo", str(repo)] + (["--base", base] if base else []))
         if cr.returncode == 1 and "no buildable outcome" in cr.stderr:  # a wait is not an outcome: the planner names the file and the test
             back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no buildable outcome, only a wait (add one: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
-        if cr.returncode == 1 and "no `Done when:`" in cr.stderr:
-            back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no `Done when:` (add it: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
         if cr.returncode == 1 and ("card spans two repos" in cr.stderr or "card names files outside" in cr.stderr):
             back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300], Path("none"), st, None)
-        lacks = re.search(r"(T-\d+): the card does not state", cr.stderr) if cr.returncode == 1 else None
+        lacks = re.search(r"(T-\d+)(?: is bundled into T-\d+ but)?(?:: the card does not state| has no `Done when:`)", cr.stderr) if cr.returncode == 1 else None
         if lacks:  # every builder gets the whole brief, so the planner writes it first
-            card = lacks.group(1)  # a bundled member: only a change to the lead's own row releases the lead
-            then = "" if card == task else f', then tracker note {task} "{card} now has its brief" --project {project}'
-            back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300] + f' (tracker note {card} --label "<part>" "..." --project {project}{then})', Path("none"), st, None)
+            card = lacks.group(1)  # may be a bundled member: only a change to the lead's own row releases the lead
+            then = "" if card == task else f', then tracker note {task} "{card} now has what it lacked" --project {project}'
+            label, text = ("Done when", "(1) ...") if "no `Done when:`" in cr.stderr else ("Objective", "<objective>. <missing part>: <text>.")
+            back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300] + f' (add it: tracker note {card} --label "{label}" "{text}" --project {project}{then})', Path("none"), st, None)
         dp.write_text(must(cr, task, "doc", st, "card not usable").stdout, encoding="utf-8")
         return dp, f"{CARD_REF}{task}"
     t_repo = "/".join((proj_meta.get("tracker") or "").split("/")[:2])

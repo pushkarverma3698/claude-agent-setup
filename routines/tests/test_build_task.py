@@ -1276,13 +1276,14 @@ exec {real} "$@"
         full = dict(card=self.CARD)
         for name, kw, missing in (
                 ("lead", dict(card=self.CARD.replace("Boundaries: nothing else changes. ", "")), "T-42: the card does not state Boundaries"),
-                ("member", dict(full, card=self.CARD + "\nBundle: T-43", member="Done when: (1) multiply(0, 4) returns 0"), "T-43: the card does not state Objective")):
+                ("member", dict(full, card=self.CARD + "\nBundle: T-43", member="Done when: (1) multiply(0, 4) returns 0"), "T-43: the card does not state Objective"),
+                ("member without Done when", dict(full, card=self.CARD + "\nBundle: T-43", member=self.BRIEF), "T-43 is bundled into T-42")):
             with self.subTest(name):
                 p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
                                    tracker=self.make_fake_tracker(doc_col="", **kw), extra_env=self.card_env())
                 self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stdout + p.stderr)
                 self.assertIn(missing, self.parse_last_json(p)["reason"])
-                self.assertEqual("tracker note T-42 \"T-43 now" in self.parse_last_json(p)["reason"], name == "member")
+                self.assertEqual("tracker note T-42 \"T-43 now" in self.parse_last_json(p)["reason"], name.startswith("member"))
                 self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
                 self.assertFalse(self.agent_log.exists())
 
