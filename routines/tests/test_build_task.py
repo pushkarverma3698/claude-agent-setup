@@ -758,6 +758,41 @@ class BuildTaskTest(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.clone), "branch", "-D", "feat/t42-add-multiply"], capture_output=True)
         subprocess.run(["git", "-C", str(self.origin), "branch", "-D", "feat/t42-add-multiply"], capture_output=True)
 
+    def test_size_limit_counts_source_not_tests_or_locks(self):
+        """T-322: four finished builds were thrown away because their tests were counted."""
+        mod = self.load_build_task()
+        def verdict(src, tests, lock=0):
+            for name, n in (("app.py", src), ("test_big.py", tests), ("package-lock.json", lock)):
+                (self.clone / name).write_text("".join(f"x{i} = {i}\n" for i in range(n)) if name != "app.py" else
+                                               "def add(a, b):\n    return a + b\n" + "".join(f"x{i} = {i}\n" for i in range(n)))
+            return mod.check_diff(self.clone, self.base_sha, ["app.py", "package-lock.json"], mod.temp_snapshot(self.clone)[0])
+        self.assertEqual(verdict(336, 865, 9000), (None, ""))
+        self.assertEqual(verdict(801, 0), ("diff_too_large", "801 changed source lines exceeds 800"))
+        self.assertEqual(verdict(700, 1801), ("diff_too_large", "2501 changed lines with tests exceeds 2500"))
+
+    def test_a_resumed_branch_is_brought_up_to_its_base_with_its_uncommitted_work(self):
+        """T-322: T-116 failed its gate on a test the base had already fixed."""
+        mod = self.load_build_task()
+        wt = self.worktrees / "old"
+        git(self.clone, "worktree", "add", "-q", "-b", "feat/old", str(wt), "origin/main")
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b\n\nHALF = 1\n")
+        (wt / "new.py").write_text("NEW = 1\n")
+        self.assertEqual(mod.catch_up(wt, "main"), "")   # already up to date
+        (self.clone / "fixed.py").write_text("FIXED = 1\n")
+        git(self.clone, "add", "fixed.py"); git(self.clone, "commit", "-qm", "fix on base"); git(self.clone, "push", "-q", "origin", "main")
+        self.assertEqual(mod.catch_up(wt, "main"), "brought up to origin/main")
+        self.assertTrue((wt / "fixed.py").is_file())
+        self.assertIn("HALF", (wt / "app.py").read_text()); self.assertTrue((wt / "new.py").is_file())
+        # a conflict with uncommitted work, then with an untracked file: nothing in the tree changes
+        for name in ("app.py", "new.py"):
+            (self.clone / name).write_text("OTHER = 2\n")
+            git(self.clone, "add", name); git(self.clone, "commit", "-qm", f"other {name}"); git(self.clone, "push", "-q", "origin", "main")
+            head, status = git(wt, "rev-parse", "HEAD"), git(wt, "status", "--porcelain")
+            self.assertIn("not brought up to origin/main", mod.catch_up(wt, "main"))
+            self.assertEqual((git(wt, "rev-parse", "HEAD"), git(wt, "status", "--porcelain")), (head, status))
+            self.assertIn("HALF", (wt / "app.py").read_text())
+        self.assertEqual(git(self.clone, "stash", "list"), "")
+
     def test_kill_after_push_and_rerun_opens_no_second_pr(self):
         # First run fails on gh pr create (simulating kill right after push)
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
@@ -1300,7 +1335,11 @@ exec {real} "$@"
 
     def load_build_task(self):
         from importlib.machinery import SourceFileLoader
-        return SourceFileLoader("build_task_mod", str(BUILD_TASK)).load_module()
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("build_task_mod", str(BUILD_TASK))   # load_module() is gone in Python 3.15
+        mod = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        return mod
 
     def test_the_review_snapshot_keeps_tracked_files_that_gitignore_matches(self):
         r = self.clone
@@ -1331,7 +1370,7 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 870)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 700)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 720)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28)
 
 
 if __name__ == "__main__":

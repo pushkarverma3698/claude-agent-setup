@@ -65,7 +65,7 @@ Every card has:
 
 9. **The brief's labels**, for a card a lead or planner hands to a builder: `Objective:`, `Output format:`, `Tools and sources:`, `Boundaries:`, `Evidence:` and `Done when:`, each at the start of a sentence. `task-doc card T-12 --lead --project <p> --repo <clone>` refuses a card missing one.
 
-Related cards (same files or same outcome, together under the 800-changed-line review limit) are one build: `tracker bundle T-12 T-13 --project <p>`. The lead `T-12` is built with both cards' `Done when` lines and its PR says `Closes` for each. Never bundle unrelated work or a P0.
+Related cards (same files or same outcome, together under 800 changed source lines; tests are not counted, up to 2,500 lines in all) are one build: `tracker bundle T-12 T-13 --project <p>`. The lead `T-12` is built with both cards' `Done when` lines and its PR says `Closes` for each. Never bundle unrelated work or a P0.
 
 Before filing:
 - `tracker list --open --project <p>` first. If a row already covers the problem, add the new evidence to it (`tracker note T-NNN "<evidence line>" --label Evidence`, citing a proof id, PR, run id, `path:line` or `tg:<id>`; without one it is stored as `Claim`) instead of filing a second card. `tracker add` refuses likely duplicates (exit 5); pass `--not-duplicate-of T-NNN "<why>"` to file anyway.

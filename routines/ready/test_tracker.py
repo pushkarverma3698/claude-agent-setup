@@ -318,6 +318,22 @@ class Behaviour(Sandbox):
         self.assertEqual((claim["task"], claim["holder"], claim["project"]), ("T-101", got["Holder"], "proj-a"))
         self.assertEqual(self.tracker("next", who="B").stdout.splitlines()[0], "NEXT NEW T-102")
 
+    def test_04z_a_leftover_waiting_for_its_planner_does_not_refuse_another_claim(self):
+        """T-322: build-dispatch skips it, so refusing the row it picked instead stopped the whole lane."""
+        self.branch_on_remote("feat/t101-thing", 9)
+        self.put([row("T-101", status="Building", Holder="x:y:z", Branch="feat/t101-thing", Updated=ago(9)), row("T-102", "Next one")])
+        state = os.path.join(self.env["HOME"], "bts"); os.makedirs(os.path.join(state, "planner"))
+        mk = os.path.join(state, "planner", "proj-a.T-101")
+        with open(mk, "w") as fh:
+            fh.write("back")
+        env = {"BUILD_TASK_STATE_DIR": state}
+        old = time.time() - 10 * 3600; os.utime(mk, (old, old))   # the card changed after it was sent back: ready again, so first
+        c = self.tracker("claim", "T-102", env=env)
+        self.assertEqual(c.returncode, 4, c.stderr); self.assertIn("leftover first: T-101", c.stderr)
+        os.utime(mk)
+        c = self.tracker("claim", "T-102", env=env)
+        self.assertEqual(c.returncode, 0, c.stderr)
+
     def test_04a_leftover_resumes_its_branch_from_an_older_branch_format(self):
         # 2026-11-27: Oplify moved task/issue-N-* to feat/tN-*; an in-review row on the old branch must resume it, not start over
         self.branch_on_remote("task/issue-101-thing", 9)

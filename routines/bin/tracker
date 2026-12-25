@@ -2090,6 +2090,17 @@ def restore_wip(wt):
     log((r.stdout + r.stderr).strip() + ("" if r.returncode == 0 else f" (wip-save exit {r.returncode}: restore it by hand)"))
 
 
+def waits_for_planner(cfg, t, rec):
+    """build-task sent it back and nobody changed the card since (its marker, as build-dispatch reads it). Only on the build server."""
+    d = os.environ.get("BUILD_TASK_STATE_DIR") or os.path.expanduser("~/.local/state/build-task")
+    try:
+        sent_back = os.path.getmtime(os.path.join(d, "planner", f"{cfg['PROJECT']}.{t.get(rec, cfg['ID_COL'])}"))
+    except OSError:
+        return False
+    changed = [parse_ts(t.get(rec, c)) for c in ("Updated", "Answered")]
+    return not any(c and c.timestamp() > sent_back for c in changed)
+
+
 def cmd_claim(cfg, a):
     task, idc = a.task, cfg["ID_COL"]
     if a.repo:
@@ -2115,7 +2126,9 @@ def cmd_claim(cfg, a):
     waiting = waiting_ids(t, merged_prs(cfg)) if leftovers else set()
     # T-244: an In review row with a PR belongs to pr-watch and build-dispatch skips it, so it must not refuse the NEW row picked instead
     handed = {t.get(r, idc) for r in t.rows() if t.status(r) == "In review" and t.get(r, "PR")}
-    leftovers = [x for x in leftovers if x not in waiting and x not in handed]
+    # T-322: build-dispatch skips a leftover that waits for its planner, so it must not refuse the row picked instead (114 dead starts of T-318)
+    planner = {t.get(r, idc) for r in t.rows() if waits_for_planner(cfg, t, r)}
+    leftovers = [x for x in leftovers if x not in waiting and x not in handed and x not in planner]
     if st == "new" and leftovers:  # a leftover held by unpushed worktree work is someone's live task, not ours to take
         holds = worktree_held(cfg.get("REPO_DIR"))
         leftovers = [x for x in leftovers if not any(task_in_branch(x, b) for b in holds)]
@@ -3321,7 +3334,7 @@ def cmd_reviewed(cfg, a):
     print(f"reviewed {a.task}: {entry}")
 
 
-BUNDLE_MAX = 3   # the lead and two more: past that the diff is rarely under the 800-line review limit
+BUNDLE_MAX = 3   # the lead and two more: past that the diff is rarely under the 800-source-line review limit
 
 
 def cmd_bundle(cfg, a):
