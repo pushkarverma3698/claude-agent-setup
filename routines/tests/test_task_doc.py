@@ -217,6 +217,155 @@ class TaskDocTests(unittest.TestCase):
         r, _ = self.card("Files: src/app.py, /etc/claude-routines/<name>.conf\nDone when: (1) ok")
         self.assertEqual(r.returncode, 1); self.assertIn("card names files outside", r.stderr); self.assertIn("/etc/claude-routines/", r.stderr)
 
+    def installed_card(self, text, build_files, overlay_files, guard="GUARD_REPOS=('acme/scripts|bases=main|branch=^feat/t(\\d+)-')\n", extra_overlays=()):
+        clones = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        other = clones / "scripts"
+        other.mkdir(); git(other, "init", "-q", "-b", "main")
+        for rel in overlay_files:
+            p = other / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text("x\n")
+        if not overlay_files:
+            (other / "README.md").write_text("x\n")
+        git(other, "add", "."); git(other, "commit", "-qm", "i")
+        for name, files in extra_overlays:
+            ov = clones / name
+            ov.mkdir(); git(ov, "init", "-q", "-b", "main")
+            for rel in files:
+                p = ov / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text("x\n")
+            git(ov, "add", "."); git(ov, "commit", "-qm", "i")
+        repo = clones / "agent-setup"
+        repo.mkdir(); git(repo, "init", "-q", "-b", "main")
+        for rel in build_files:
+            p = repo / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text("x\n")
+        if not build_files:
+            (repo / "README.md").write_text("x\n")
+        git(repo, "add", "."); git(repo, "commit", "-qm", "i")
+        (repo / "card.json").write_text(json.dumps({"task": "T-9", "title": "t", "columns": [["Acceptance criteria", text]]}))
+        (repo / "p1.conf").write_text("GATE='bash run.sh'\n" + guard)
+        tr = repo / "tracker"; tr.write_text(f"#!/bin/sh\ncat {repo}/card.json\n"); tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo), "TASK_DOC_CLONES": str(clones)}
+        return subprocess.run(["python3", str(TOOL), "card", "T-9", "--project", "p1", "--repo", str(repo)], capture_output=True, text=True, env=env)
+
+    def test_installed_paths_resolve_to_build_repo_or_overlay(self):
+        # /usr/local/bin/<x> resolves to the build repo's routines/bin/<x> and passes
+        r = self.installed_card("Files: /usr/local/bin/review-pr\nDone when: (1) ok", ["routines/bin/review-pr"], [])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("repo: agent-setup", r.stdout)
+        self.assertIn("- `routines/bin/review-pr`", r.stdout)
+
+        # /opt/agent-rules/skills/<s>/SKILL.md resolves to the overlay and renders with repo: <overlay>
+        r = self.installed_card(
+            "Files: /opt/agent-rules/skills/builder-preflight/SKILL.md\nDone when: (1) ok",
+            [],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("repo: acme/scripts", r.stdout)
+        self.assertIn("base_branch: main", r.stdout)
+        self.assertIn("- `ai-tools/agent-overlay/skills/builder-preflight/SKILL.md`", r.stdout)
+
+        # /opt/agent-rules/skills-routines/<s>/SKILL.md resolves to overlay routines/skills/<s>/SKILL.md
+        r = self.installed_card(
+            "Files: /opt/agent-rules/skills-routines/agent-audit/SKILL.md\nDone when: (1) ok",
+            [],
+            ["ai-tools/agent-overlay/routines/skills/agent-audit/SKILL.md"],
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("repo: acme/scripts", r.stdout)
+        self.assertIn("- `ai-tools/agent-overlay/routines/skills/agent-audit/SKILL.md`", r.stdout)
+
+        # Build repo wins over overlay when both have a match
+        r = self.installed_card(
+            "Files: /usr/local/bin/review-pr\nDone when: (1) ok",
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/routines/bin/review-pr"],
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("repo: agent-setup", r.stdout)
+        self.assertIn("- `routines/bin/review-pr`", r.stdout)
+
+        # Explicit Repo: line with an installed path resolves inside that overlay repo
+        r = self.installed_card(
+            "Repo: acme/scripts\nFiles: /usr/local/bin/bh-client-qa\nDone when: (1) ok",
+            [],
+            ["ai-tools/agent-overlay/routines/bin/bh-client-qa"],
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("repo: acme/scripts", r.stdout)
+        self.assertIn("- `ai-tools/agent-overlay/routines/bin/bh-client-qa`", r.stdout)
+
+    def test_installed_path_missing_ambiguous_or_spanning_repos_is_refused(self):
+        # Missing in both repos is refused and names the path
+        r = self.installed_card("Files: /usr/local/bin/nothing-here\nDone when: (1) ok", ["routines/bin/review-pr"], ["ai-tools/agent-overlay/routines/bin/bh-client-qa"])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card names files outside", r.stderr)
+        self.assertIn("/usr/local/bin/nothing-here", r.stderr)
+
+        # Missing alongside a valid overlay path is still refused
+        r = self.installed_card(
+            "Files: /opt/agent-rules/skills/builder-preflight/SKILL.md, /usr/local/bin/nothing-here\nDone when: (1) ok",
+            [],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("/usr/local/bin/nothing-here", r.stderr)
+
+        # Ambiguous match in build repo is refused and names the path
+        r = self.installed_card("Files: /usr/local/bin/dup\nDone when: (1) ok", ["a/bin/dup", "b/bin/dup"], [])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card names files outside", r.stderr)
+        self.assertIn("/usr/local/bin/dup", r.stderr)
+
+        # Ambiguous match in overlay is refused and names the path
+        r = self.installed_card(
+            "Files: /usr/local/bin/dup\nDone when: (1) ok",
+            [],
+            ["a/bin/dup", "b/bin/dup"],
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card names files outside", r.stderr)
+        self.assertIn("/usr/local/bin/dup", r.stderr)
+
+        # Files spanning build repo and overlay (resolved from installed path) are refused as "card spans two repos"
+        r = self.installed_card(
+            "Files: /usr/local/bin/review-pr, /opt/agent-rules/skills/builder-preflight/SKILL.md\nDone when: (1) ok",
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card spans two repos", r.stderr)
+
+        # Files spanning two overlay repos in GUARD_REPOS (including regex parens in first entry) are refused
+        guard = "GUARD_REPOS=('acme/scripts|bases=main|branch=^feat/t(\\d+)-' 'acme/other|bases=main|x=1')\n"
+        r = self.installed_card(
+            "Files: /usr/local/bin/one, /usr/local/bin/two\nDone when: (1) ok",
+            [],
+            ["routines/bin/one"],
+            guard=guard,
+            extra_overlays=[("other", ["routines/bin/two"])],
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card spans two repos", r.stderr)
+
+        # Explicit Repo: line with a missing installed path is refused and names the path
+        r = self.installed_card(
+            "Repo: acme/scripts\nFiles: /usr/local/bin/nothing-here\nDone when: (1) ok",
+            [],
+            ["ai-tools/agent-overlay/routines/bin/bh-client-qa"],
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("/usr/local/bin/nothing-here", r.stderr)
+
+        # GUARD_REPOS entry with regex parens before the overlay entry still resolves the second entry
+        r = self.installed_card(
+            "Files: /opt/agent-rules/skills/builder-preflight/SKILL.md\nDone when: (1) ok",
+            [],
+            [],
+            guard=guard,
+            extra_overlays=[("other", ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"])],
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("repo: acme/other", r.stdout)
+
     def test_a_card_naming_a_folder_the_repo_lacks_is_refused(self):
         r, _ = self.card("Files: src/app.py, ai-tools/agent-overlay/skills/x/SKILL.md\nDone when: (1) ok")
         self.assertEqual(r.returncode, 1); self.assertIn("card names files outside", r.stderr); self.assertIn("ai-tools/agent-overlay/skills/x/SKILL.md", r.stderr)

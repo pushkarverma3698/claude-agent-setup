@@ -628,14 +628,113 @@ def card_repo_line(text):
     return m.group(0).rstrip(".") if m else ""
 
 
-def guard_bases(project, repo):
-    """The bases of `repo` in the lane conf's GUARD_REPOS (`'owner/name|bases=main dev|...'`), or [] when it is not listed."""
+INSTALLED_BIN_RE = re.compile(r"^/usr/local/bin/([^/]+)$")
+INSTALLED_SKILL_RE = re.compile(r"^/opt/agent-rules/skills[^/]*/([^/]+/.+)$")
+
+
+def installed_needle(tok):
+    """Source-tree suffix for an installed path (`/usr/local/bin/<n>` -> `bin/<n>`, `/opt/agent-rules/skills*/<s>/<f>` -> `skills/<s>/<f>`), or None."""
+    m = INSTALLED_BIN_RE.match(tok)
+    if m:
+        return f"bin/{m.group(1)}"
+    m = INSTALLED_SKILL_RE.match(tok)
+    if m and not m.group(1).endswith("/"):
+        return f"skills/{m.group(1)}"
+    return None
+
+
+def guard_repos(project):
+    """[(repo, bases), ...] listed in the lane conf's GUARD_REPOS (`'owner/name|bases=main dev|...'`)."""
     conf = Path(os.environ.get("PR_INTAKE_CONF_DIR") or "/etc/claude-routines") / f"{project}.conf"
     try:
-        m = re.search(re.escape(repo) + r"\|bases=([^|'\")\n]*)", conf.read_text(encoding="utf-8"))
+        text = conf.read_text(encoding="utf-8")
     except OSError:
         return []
-    return m.group(1).split() if m else []
+    out = []
+    for m in re.finditer(r"(?m)^\s*GUARD_REPOS=\(", text):
+        i, q, end = m.end(), "", len(text)
+        while i < len(text):
+            ch = text[i]
+            if ch == "\\" and q != "'" and i + 1 < len(text):
+                i += 2
+                continue
+            if q:
+                if ch == q:
+                    q = ""
+            elif ch in ("'", '"'):
+                q = ch
+            elif ch == ")":
+                end = i
+                break
+            i += 1
+        try:
+            items = shlex.split(text[m.end():end], comments=True)
+        except ValueError:
+            items = []
+        for item in items:
+            parts = item.split("|")
+            if CARD_REPO_RE.fullmatch(parts[0]):
+                bases = next((p[6:].split() for p in parts[1:] if p.startswith("bases=")), [])
+                if bases:
+                    out.append((parts[0], bases))
+    return out
+
+
+def guard_bases(project, repo):
+    """The bases of `repo` in the lane conf's GUARD_REPOS (`'owner/name|bases=main dev|...'`), or [] when it is not listed."""
+    return next((bases for r, bases in guard_repos(project) if r == repo), [])
+
+
+def repo_base(repo_dir, bases):
+    """Commit sha for origin/<bases[0]>, falling back to HEAD."""
+    return git_run(repo_dir, "rev-parse", "--verify", "-q", f"origin/{bases[0]}").stdout.strip() or git_run(repo_dir, "rev-parse", "HEAD").stdout.strip()
+
+
+def resolve_installed(body, repo, base, overlays=(), cache=None):
+    """Map installed paths in `body` to source paths: `repo` first, then `overlays` `[(repo_name, bases, dir, obase)]`.
+    Returns (new_body, picked_overlays, bad_paths). Exactly one match is required; `repo` wins over `overlays`."""
+    cache = {} if cache is None else cache
+
+    def tracked(rdir, rbase):
+        key = (str(rdir), rbase)
+        if key not in cache:
+            res = git_run(rdir, "ls-tree", "-r", "--name-only", rbase)
+            cache[key] = res.stdout.splitlines() if res.returncode == 0 else []
+        return cache[key]
+
+    picked, bad = [], []
+
+    def sub(m):
+        raw = m.group(1)
+        tok = raw.rstrip(".,;:")
+        tail = raw[len(tok):]
+        needle = installed_needle(tok)
+        if not needle:
+            return raw
+        hits = [t for t in tracked(repo, base) if t == needle or t.endswith("/" + needle)]
+        if len(hits) == 1:
+            return hits[0] + tail
+        if len(hits) > 1:
+            note = f"{tok} ({len(hits)} matches)"
+            if note not in bad:
+                bad.append(note)
+            return raw
+        ohits = [(ov, t) for ov in overlays for t in tracked(ov[2], ov[3]) if t == needle or t.endswith("/" + needle)]
+        if len(ohits) == 1:
+            ov, hit = ohits[0]
+            if ov not in picked:
+                picked.append(ov)
+            return hit + tail
+        if len(ohits) > 1:
+            note = f"{tok} ({len(ohits)} matches)"
+            if note not in bad:
+                bad.append(note)
+            return raw
+        if tok not in bad:
+            bad.append(tok)
+        return raw
+
+    return CARD_OUTSIDE_RE.sub(sub, body), picked, bad
 
 
 def clone_of(name):
@@ -766,18 +865,48 @@ def cmd_card(args):
         repo_dir = clone_of(repo_line.split("/")[-1])
         if not repo_dir:
             die(f"{args.task} names repo {repo_line} but there is no clone of it in ~/work or ~/Projects", 2)
-        obase = git_run(repo_dir, "rev-parse", "--verify", "-q", f"origin/{bases[0]}").stdout.strip() or git_run(repo_dir, "rev-parse", "HEAD").stdout.strip()
+        obase = repo_base(repo_dir, bases)
+    has_inst = any(installed_needle(tok.rstrip(".,;:")) for c in cards for tok in CARD_OUTSIDE_RE.findall(c["parts"].get("files", "")))
+    cand_overlays = []
+    if not overlay and has_inst:
+        for rname, rbases in guard_repos(args.project):
+            if rname.split("/")[-1] == own_name:
+                continue
+            rdir = clone_of(rname.split("/")[-1])
+            if rdir:
+                cand_overlays.append((rname, rbases, rdir, repo_base(rdir, rbases)))
+    cache, resolved, picked_all = {}, {}, []
+    for c in cards:
+        fbody = c["parts"].get("files", "")
+        new_body, picked, bad = resolve_installed(fbody, repo_dir, obase if overlay else base, cand_overlays, cache) if fbody else ("", [], [])
+        resolved[c["task"]] = (new_body, bad)
+        for ov in picked:
+            if ov not in picked_all:
+                picked_all.append(ov)
+    if not overlay and picked_all:
+        if len(picked_all) > 1:
+            die(f"{args.task}: card spans two repos: split it ({', '.join(ov[0] for ov in picked_all)})", 1)
+        repo_line, bases, repo_dir, obase = picked_all[0]
+        overlay = True
     lines, files = [], []
     for c in cards:
-        clines, cfiles = card_scope(c["parts"], c["text"], repo_dir, obase if overlay else base)
+        cfiles_body, bad = resolved[c["task"]]
+        cparts = {**c["parts"], "files": cfiles_body} if "files" in c["parts"] else c["parts"]
+        clines, cfiles = card_scope(cparts, c["text"], repo_dir, obase if overlay else base)
         lines += [ln for ln in clines if ln not in lines]
         files += cfiles
         if overlay:
-            stray = [f for f in card_files(c["parts"].get("files", ""), args.repo, base, bare=False) if f not in cfiles]   # a bare word is prose, not a path
+            stray = [f for f in card_files(cfiles_body, args.repo, base, bare=False) if f not in cfiles]   # a bare word is prose, not a path
             if stray:
                 die(f"{c['task']}: card spans two repos: split it ({repo_line}: {', '.join(cfiles) or 'none'}; {own_name}: {', '.join(stray[:3])})", 1)
+            if bad and not args.for_review:
+                die(f"{c['task']}: card names files outside {repo_line}: {', '.join(bad[:5])}", 1)
         else:
-            outside = [] if args.for_review else card_outside(c["parts"].get("files", ""), args.repo, base)
+            if args.for_review:
+                outside = []
+            else:
+                ambig = [b for b in bad if b.endswith("matches)")]
+                outside = ambig + [o for o in card_outside(cfiles_body, args.repo, base) if not any(b.startswith(o + " ") for b in ambig)]
             if outside:   # the builder works in this repo only: the planner moves the rest to its own card or a Needs you line
                 die(f"{c['task']}: card names files outside {own_name}: {', '.join(outside[:5])}", 1)
         if c["done"] and not (cfiles and c["parts"].get("files")) and not args.for_review and all(WAIT_ONLY_RE.search(d) and not re.search(r"[`/]", d) for d in c["done"]):
