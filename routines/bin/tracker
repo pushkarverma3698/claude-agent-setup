@@ -1281,15 +1281,19 @@ def read_claim(gd):
         return None
 
 
-def worktree_of(repo_dir, branch):
+def worktree_branches(repo_dir):
     r = subprocess.run(["git", "-C", repo_dir, "worktree", "list", "--porcelain"], capture_output=True, text=True)
-    path = None
+    found, path = [], None
     for line in r.stdout.splitlines():
         if line.startswith("worktree "):
             path = line[9:]
-        elif line == f"branch refs/heads/{branch}":
-            return path
-    return None
+        elif line.startswith("branch refs/heads/") and path:
+            found.append((path, line[len("branch refs/heads/"):]))
+    return found
+
+
+def worktree_of(repo_dir, branch):
+    return next((p for p, b in worktree_branches(repo_dir) if b == branch), None)
 
 
 def find_claim(cfg, task, table=None):
@@ -2096,6 +2100,79 @@ def claim_branch_bin():
     raise Fail(2, "claim-branch not found (set TRACKER_CLAIM_BRANCH)")
 
 
+def save_worktree_wip(wt, task):
+    """Save uncommitted edits (and any unpushed commits via HEAD parent) in `wt` to local ref
+    refs/wip/<task>/<UTC stamp> (never pushed, never on the task branch), then leave `wt` clean at @{u} (or HEAD
+    when no upstream exists). Returns the ref name, or '' when there is nothing to save or reset."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", task or ""):
+        raise RuntimeError(f"invalid task id for wip ref: {task!r}")
+    gitc = lambda *x, env=None: subprocess.run(["git", "-C", str(wt), *x], capture_output=True, text=True, env=env)
+    st = gitc("status", "--porcelain")
+    if st.returncode:
+        raise RuntimeError(f"git status failed: {(st.stderr or st.stdout).strip()}")
+    dirty = bool(st.stdout.strip())
+    up = gitc("rev-parse", "--verify", "-q", "@{u}")
+    upstream_sha = up.stdout.strip() if up.returncode == 0 else ""
+    ahead = 0
+    if upstream_sha:
+        cnt = gitc("rev-list", "--count", "@{u}..HEAD")
+        ahead = int(cnt.stdout.strip()) if cnt.returncode == 0 and cnt.stdout.strip().isdigit() else 0
+    if not dirty and not (ahead and upstream_sha):
+        return ""
+    head_r = gitc("rev-parse", "HEAD")
+    if head_r.returncode:
+        raise RuntimeError(f"git rev-parse HEAD failed: {(head_r.stderr or head_r.stdout).strip()}")
+    head = head_r.stdout.strip()
+    stamp_s = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if dirty:
+        tf = tempfile.NamedTemporaryFile(prefix="tracker-wip-idx-", delete=False)
+        idx_path = tf.name
+        tf.close()
+        os.unlink(idx_path)  # git refuses an empty pre-existing index file
+        idx_env = {**os.environ, "GIT_INDEX_FILE": idx_path}
+        try:
+            for cmd in (("read-tree", "HEAD"), ("add", "-A")):
+                r = gitc(*cmd, env=idx_env)
+                if r.returncode:
+                    raise RuntimeError(f"git {' '.join(cmd)} failed: {(r.stderr or r.stdout).strip()}")
+            wt_r = gitc("write-tree", env=idx_env)
+            if wt_r.returncode:
+                raise RuntimeError(f"git write-tree failed: {(wt_r.stderr or wt_r.stdout).strip()}")
+            tree = wt_r.stdout.strip()
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(idx_path)
+        c_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "tracker",
+            "GIT_AUTHOR_EMAIL": "wip@example.invalid",
+            "GIT_COMMITTER_NAME": "tracker",
+            "GIT_COMMITTER_EMAIL": "wip@example.invalid",
+        }
+        cr = gitc("commit-tree", tree, "-p", head, "-m", f"wip: {task} uncommitted changes ({stamp_s})", env=c_env)
+        if cr.returncode:
+            raise RuntimeError(f"git commit-tree failed: {(cr.stderr or cr.stdout).strip()}")
+        commit = cr.stdout.strip()
+    else:
+        commit = head
+    ref = f"refs/wip/{task}/{stamp_s}"
+    n = 2
+    while gitc("rev-parse", "--verify", "-q", ref).returncode == 0:
+        ref, n = f"refs/wip/{task}/{stamp_s}-{n}", n + 1
+    ur = gitc("update-ref", ref, commit)
+    if ur.returncode:
+        raise RuntimeError(f"git update-ref {ref} failed: {(ur.stderr or ur.stdout).strip()}")
+    # Clean only after the local ref is safely written. Reset to @{u} when ahead so worktree-holds clears.
+    target = upstream_sha if (ahead and upstream_sha) else "HEAD"
+    rr = gitc("reset", "-q", "--hard", target)
+    if rr.returncode:
+        raise RuntimeError(f"git reset --hard {target} failed (saved at {ref}): {(rr.stderr or rr.stdout).strip()}")
+    cl = gitc("clean", "-qfd")
+    if cl.returncode:
+        raise RuntimeError(f"git clean -fd failed (saved at {ref}): {(cl.stderr or cl.stdout).strip()}")
+    return ref
+
+
 def adopt_dirty(gitc, wt, branch, m):
     """--resume merges the base in, so a dead run's unsaved edits can block the merge and the task could never be claimed
     again (T-116, 2026-12-22). Commit them and merge; if they conflict, keep them on a wip/ branch and start from origin."""
@@ -2233,6 +2310,13 @@ def cmd_claim(cfg, a):
         if st == "leftover":
             restore_wip(wt)
     else:   # adopted: bring it up to the claim commit
+        if not g("Holder"):
+            try:
+                ref = save_worktree_wip(wt, task)
+            except RuntimeError as e:
+                raise Fail(2, f"saving uncommitted work in {wt} failed: {e}")
+            if ref:
+                log(f"saved uncommitted work to {ref} and cleaned {wt} before merge")
         m = gitc("merge", "-q", "--no-edit", f"origin/{branch}", cwd=wt)
         if m.returncode and st == "leftover":
             m = adopt_dirty(gitc, wt, branch, m)
@@ -2746,6 +2830,36 @@ def cmd_release(cfg, a):
     if gd and os.path.exists(os.path.join(gd, "tracker-claim")):
         os.remove(os.path.join(gd, "tracker-claim"))
     print(f"released {a.task}" + (": branch kept (it carries work), row is a leftover" if kept else ""))
+
+
+def cmd_save_wip(cfg, a):
+    """Save uncommitted changes of unheld task worktree(s) to local refs/wip/<task>/<UTC stamp> and clean to HEAD.
+    Never touches a worktree whose row has a holder or a live lease."""
+    if not cfg.get("REPO_DIR"):
+        raise Fail(2, "REPO_DIR is not set and no clone found in ~/work or ~/Projects")
+    t = fetch(cfg)[1]
+    rc = 0
+    for task in a.tasks:
+        rec = need_row(t, task)
+        if t.get(rec, "Holder") or t.state(rec) == "held":
+            log(f"skip {task}: held ({t.get(rec, 'Holder') or 'live lease'})")
+            rc = 3
+            continue
+        branch = t.get(rec, "Branch")
+        if branch:
+            wt = worktree_of(cfg["REPO_DIR"], branch)
+        else:
+            hits = [p for p, b in worktree_branches(cfg["REPO_DIR"]) if task_in_branch(task, b)]
+            wt = hits[0] if hits else None
+        if not wt or not os.path.isdir(wt):
+            print(f"{task}: clean (no worktree)")
+            continue
+        try:
+            ref = save_worktree_wip(wt, task)
+        except RuntimeError as e:
+            raise Fail(2, f"{task}: saving uncommitted work in {wt} failed: {e}")
+        print(f"{task}: saved {ref} and cleaned {wt}" if ref else f"{task}: clean ({wt})")
+    return rc
 
 
 def cmd_free_run(cfg, a):
@@ -4010,6 +4124,8 @@ def main(argv=None):
     pv.add_argument("task"), pv.add_argument("--cwd", help="working directory for the command")
     pv.add_argument("--timeout", default="600", help="timeout in seconds (default 600)")
     add("release").add_argument("task")
+    sw = add("save-wip")
+    sw.add_argument("tasks", nargs="+", metavar="TASK")
     fr = add("free-run")
     fr.add_argument("job"), fr.add_argument("--why")
     add("check").add_argument("task", nargs="?")

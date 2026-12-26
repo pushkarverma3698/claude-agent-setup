@@ -384,13 +384,25 @@ def planner_marker(project: str, task: str) -> Path:
     d = os.environ.get("BUILD_TASK_STATE_DIR") or str(Path.home() / ".local" / "state" / "build-task")
     return Path(d) / "planner" / f"{project}.{task}"
 
+def _save_worktree_wip(wt: str, task: str) -> str:
+    import importlib.machinery, importlib.util
+    ld = importlib.machinery.SourceFileLoader("tracker_wip_mod", str(HERE.parent / "tracker"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(mod)
+    return mod.save_worktree_wip(wt, task)
+
 def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path: Path, st: dict, sp) -> None:
-    note = f"back to the planner: {reason}, log {log_path}"
+    wip_ref, tr = "", find_bin("TRACKER_BIN", "tracker")
     if not shadow:
         mk = planner_marker(project, task); mk.parent.mkdir(parents=True, exist_ok=True)
-        warn_call("tracker note", find_bin("TRACKER_BIN", "tracker") + ["note", task, note, "--project", project])
-        warn_call("tracker release", find_bin("TRACKER_BIN", "tracker") + ["release", task, "--project", project])
+        rel = run_cmd(tr + ["release", task, "--project", project])
+        if rel.returncode != 0: print(f"build-task: warn: tracker release failed: {(rel.stderr or rel.stdout).strip()[:200]}", file=sys.stderr)
+        elif sp is not None and st.get("worktree") and Path(st["worktree"]).is_dir():
+            try: wip_ref = _save_worktree_wip(st["worktree"], task)
+            except (OSError, RuntimeError) as e: print(f"build-task: warn: save wip failed: {e}", file=sys.stderr)
+        note = f"back to the planner: {reason}, log {log_path}" + (f", wip {wip_ref}" if wip_ref else "")
+        warn_call("tracker note", tr + ["note", task, note, "--project", project])
         mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
+    else: note = f"back to the planner: {reason}, log {log_path}"
     st["step"] = "doc"
     save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None, "repair": None})  # a revised doc starts over
     finish(task, "planner", "doc", st, note, 5)
