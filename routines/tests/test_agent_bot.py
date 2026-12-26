@@ -313,6 +313,15 @@ class Cards(Base):
         self.assertIn("[agy]", ab.status_line({"profile": "agy-2", "harness": "agy", "email": None, "loggedIn": False, "loginExpiresAt": None}))
         self.assertEqual(ab.done_text({"harness": "agy", "loginExpiresAt": None, "restarted": 0, "busy": 0}), "Signed in.")
         self.assertIn("verification", ab.FAIL_TEXT["verification_required"].lower())
+        self.assertIn("already", ab.FAIL_TEXT["already_exists"].lower())
+        self.assertIn("agent-agy-provision", ab.FAIL_TEXT["needs_provision"])
+
+    def test_account_command_shows_provider_buttons(self):
+        self.bot.handle(msg("/account", mid=40))
+        self.assertIn("backup account", self.tg.sent()[-1])
+        kb = json.dumps(self.tg.calls[-1][1].get("reply_markup", {}))
+        for h in ("claude", "agy", "deepseek"):
+            self.assertIn("ac:" + h, kb)
 
 
 class FakeApi(BaseHTTPRequestHandler):

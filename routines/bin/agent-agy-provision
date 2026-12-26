@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# agent-agy-provision agy-N
+# Creates a new agy-N Linux user and minimal .gemini/config so claude-login can sign it in via sandbox-run.
+# Intended to be installed root-owned in /usr/local/bin and permitted via sudo -n for claude-agent.
+set -euo pipefail
+die() { echo "agent-agy-provision: $*" >&2; exit 64; }
+user="${1:-}"
+[[ "$user" =~ ^agy-[0-9]+$ ]] || die "user must match agy-N, got '$user'"
+if ! id -u "$user" >/dev/null 2>&1; then
+  useradd -m -s /bin/bash "$user"
+  chmod 0700 "/home/$user"
+fi
+mkdir -p "/home/$user/.gemini/config"
+chown -R "$user:$user" "/home/$user/.gemini"
+chmod 0700 "/home/$user/.gemini"
+if [ -d /home/agy-1/.gemini/config ] && [ ! -e "/home/$user/.gemini/config/settings.json" ] && [ -f /home/agy-1/.gemini/config/settings.json ]; then
+  cp /home/agy-1/.gemini/config/settings.json "/home/$user/.gemini/config/settings.json"
+  chown "$user:$user" "/home/$user/.gemini/config/settings.json"
+fi
+echo "provisioned $user"

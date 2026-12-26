@@ -18,6 +18,9 @@ from urllib.parse import parse_qs, urlsplit
 
 MAXLINE = 8192
 AGY_USER_RE = re.compile(r"^agy-[0-9]+$")
+PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+SUPPORTED_HARNESSES = ("claude", "agy", "deepseek")
+API_KEY_HARNESSES = ("deepseek",)
 
 
 def discover_agy_users():
@@ -51,7 +54,7 @@ def load_accounts():
                     parts = line.split("\t", 1)
                     name = parts[0].strip()
                     harness = parts[1].strip() if len(parts) > 1 else "claude"
-                    if name and harness in ("claude", "agy"):
+                    if name and harness in SUPPORTED_HARNESSES:
                         accounts[name] = harness
                 loaded = True
             else:
@@ -76,6 +79,9 @@ HOME = os.environ.get("CLAUDE_LOGIN_HOME", "/home/claude-agent")
 CLAUDE = os.environ.get("CLAUDE_LOGIN_CLAUDE", os.path.join(HOME, ".local/bin/claude"))
 AGY = os.environ.get("CLAUDE_LOGIN_AGY", "/usr/local/bin/agy")
 SANDBOX = shlex.split(os.environ.get("CLAUDE_LOGIN_SANDBOX", "sudo -n /usr/local/bin/sandbox-run"))
+AGY_PROVISION = shlex.split(os.environ.get("CLAUDE_LOGIN_AGY_PROVISION", "sudo -n /usr/local/bin/agent-agy-provision"))
+KEYDIR = os.environ.get("CLAUDE_LOGIN_KEYDIR", os.path.join(HOME, ".config/agent-keys"))
+ACCOUNTS_EXTRA = os.environ.get("AGENT_ACCOUNTS_EXTRA", "/var/lib/claude-routines/accounts.list")
 SYSTEMCTL = shlex.split(os.environ.get("CLAUDE_LOGIN_SYSTEMCTL", "sudo -n systemctl"))
 LOCKDIR = os.environ.get("CLAUDE_LOGIN_LOCKDIR", os.path.join(HOME, ".cache/claude-login"))
 TIMEOUT = float(os.environ.get("CLAUDE_LOGIN_TIMEOUT", "600"))
@@ -172,12 +178,60 @@ def agy_auth_status(profile):
         return {"loggedIn": False, "email": None, "loginExpiresAt": None}
 
 
+def apikey_status(profile):
+    """Check whether an API-key account has a non-empty key file."""
+    path = os.path.join(KEYDIR, profile)
+    try:
+        with open(path, encoding="utf-8") as f:
+            ok = bool(f.read().strip())
+    except OSError:
+        ok = False
+    return {"loggedIn": ok, "email": None, "loginExpiresAt": None}
+
+
+def register_account(profile, harness):
+    """Atomically append <profile>:<harness> to ACCOUNTS_EXTRA if not already listed."""
+    entry = "%s:%s" % (profile, harness)
+    parent = os.path.dirname(ACCOUNTS_EXTRA)
+    if parent:
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+    lines = []
+    try:
+        with open(ACCOUNTS_EXTRA, encoding="utf-8") as f:
+            lines = [ln.rstrip("\n") for ln in f]
+    except OSError:
+        pass
+    existing = {ln.split("#", 1)[0].strip().split(":", 1)[0] for ln in lines if ln.split("#", 1)[0].strip()}
+    if profile not in existing:
+        lines.append(entry)
+        data = ("\n".join(lines) + "\n").encode("utf-8")
+        tmp = "%s.new-%d" % (ACCOUNTS_EXTRA, os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.rename(tmp, ACCOUNTS_EXTRA)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    ACCOUNTS[profile] = harness
+
+
 def do_status():
     out = []
     for p, harness in ACCOUNTS.items():
         if harness == "agy":
             st = agy_auth_status(p)
             out.append({"profile": p, "harness": "agy", "email": st["email"], "loggedIn": bool(st["loggedIn"]),
+                        "loginExpiresAt": None})
+        elif harness in API_KEY_HARNESSES:
+            st = apikey_status(p)
+            out.append({"profile": p, "harness": harness, "email": None, "loggedIn": bool(st["loggedIn"]),
                         "loginExpiresAt": None})
         else:
             st = auth_status(live_cfg(p))
@@ -393,10 +447,10 @@ def kill_child(child):
                 pass
 
 
-def do_login(profile, client):
+def do_login(profile, client, is_new=False, register_on_done=False):
     start = time.time()
-    email = expected_email(profile)
-    if not email:
+    email = "" if is_new else expected_email(profile)
+    if not is_new and not email:
         fail(profile, "unavailable")
     os.makedirs(LOCKDIR, mode=0o700, exist_ok=True)
     lock = os.open(os.path.join(LOCKDIR, profile + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
@@ -407,7 +461,8 @@ def do_login(profile, client):
     tmp = tempfile.mkdtemp(prefix="claude-login-")
     child = None
     try:
-        child = subprocess.Popen([CLAUDE, "auth", "login", "--claudeai", "--email", email], env=claude_env(tmp), cwd="/",
+        cmd = [CLAUDE, "auth", "login", "--claudeai"] + (["--email", email] if email else [])
+        child = subprocess.Popen(cmd, env=claude_env(tmp), cwd="/",
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,   # "not the full code" comes on stderr
                                  start_new_session=True)
         fd = child.stdout.fileno()
@@ -442,8 +497,11 @@ def do_login(profile, client):
                         fail(profile, "unavailable")
                     linked, text = True, text[m.end():]
                     state = url_state(m.group(0))
-                    emit({"event": "link", "url": m.group(0), "email": email,
-                          "expiresInSec": int(start + TIMEOUT - time.time())})
+                    link_ev = {"event": "link", "url": m.group(0), "email": email,
+                               "expiresInSec": int(start + TIMEOUT - time.time())}
+                    if is_new:
+                        link_ev["profile"] = profile
+                    emit(link_ev)
                     note(profile, "link")
                 elif eof:
                     fail(profile, "unavailable")
@@ -487,12 +545,24 @@ def do_login(profile, client):
         st = auth_status(tmp)
         if not st.get("loggedIn"):
             fail(profile, "not_saved")   # the code was taken but claude shows no login: not a wrong email
-        if str(st.get("email") or "").casefold() != email.casefold():
+        if email and str(st.get("email") or "").casefold() != email.casefold():
             subprocess.run([CLAUDE, "auth", "logout"], env=claude_env(tmp), stdin=subprocess.DEVNULL, capture_output=True, timeout=30, cwd="/")
             fail(profile, "wrong_account")
         was_ended = ended(auth_status(live_cfg(profile)))
         if not save_login(profile, tmp, email):
             fail(profile, "not_saved")
+        if is_new and st.get("email"):
+            meta_path = os.path.join(cfg_dir(profile), ".claude.json")
+            if not os.path.exists(meta_path):
+                try:
+                    write_atomic(meta_path, json.dumps({"oauthAccount": {"emailAddress": st["email"]}}).encode())
+                except OSError:
+                    note(profile, "warn", "no_meta")
+        if register_on_done:
+            try:
+                register_account(profile, "claude")
+            except OSError:
+                note(profile, "warn", "no_register")
         try:   # claude-remote-update restarts, once idle, a server that started before this mark
             os.makedirs(STATE, mode=0o755, exist_ok=True)
             with open(os.path.join(STATE, profile), "w"):
@@ -502,14 +572,17 @@ def do_login(profile, client):
         restarted, busy = restart_remotes(profile, was_ended)
         exp = auth_status(live_cfg(profile)).get("loginExpiresAt")
         note(profile, "done", "restarted=%d busy=%d" % (restarted, busy))
-        emit({"event": "done", "loginExpiresAt": exp, "restarted": restarted, "busy": busy})
+        done_ev = {"event": "done", "loginExpiresAt": exp, "restarted": restarted, "busy": busy}
+        if is_new:
+            done_ev["profile"] = profile
+        emit(done_ev)
     finally:
         kill_child(child)
         shutil.rmtree(tmp, ignore_errors=True)
         os.close(lock)
 
 
-def do_login_agy(profile, client):
+def do_login_agy(profile, client, register_on_done=False):
     start = time.time()
     email = agy_auth_status(profile).get("email") or ""
     os.makedirs(LOCKDIR, mode=0o700, exist_ok=True)
@@ -556,7 +629,7 @@ def do_login_agy(profile, client):
                         fail(profile, "unavailable")
                     linked, text = True, text[m.end():]
                     emit({"event": "link", "url": m.group(0), "email": email, "harness": "agy",
-                          "expiresInSec": int(start + TIMEOUT - time.time())})
+                          "profile": profile, "expiresInSec": int(start + TIMEOUT - time.time())})
                     note(profile, "link", "harness=agy")
                 elif eof:
                     fail(profile, "unavailable")
@@ -594,11 +667,127 @@ def do_login_agy(profile, client):
             fail(profile, "rejected")
         if not agy_auth_status(profile).get("loggedIn"):
             fail(profile, "not_saved")
+        if register_on_done:
+            try:
+                register_account(profile, "agy")
+            except OSError:
+                note(profile, "warn", "no_register")
         note(profile, "done", "harness=agy")
-        emit({"event": "done", "loginExpiresAt": None, "restarted": 0, "busy": 0, "harness": "agy"})
+        emit({"event": "done", "loginExpiresAt": None, "restarted": 0, "busy": 0, "harness": "agy", "profile": profile})
     finally:
         kill_child(child)
         os.close(lock)
+
+
+def do_login_apikey(profile, harness, client, register_on_done=False):
+    start = time.time()
+    os.makedirs(LOCKDIR, mode=0o700, exist_ok=True)
+    lock = os.open(os.path.join(LOCKDIR, profile + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fail(profile, "busy")
+    try:
+        emit({"event": "key_prompt", "profile": profile, "harness": harness, "expiresInSec": int(TIMEOUT)})
+        note(profile, "key_prompt", "harness=%s" % harness)
+        while True:
+            left = start + TIMEOUT - time.time()
+            if left <= 0:
+                fail(profile, "expired")
+            if client.eof:
+                note(profile, "cancelled")
+                raise Cancel()
+            ready = select.select([0], [], [], min(left, 0.2))[0]
+            if 0 in ready:
+                client.pull()
+            req = client.line()
+            if req is None:
+                continue
+            if req is False or req.get("op") != "key" or not isinstance(req.get("key"), str):
+                fail(profile, "bad_request")
+            key = "".join(c for c in req["key"] if unicodedata.category(c) not in ("Cf", "Cc", "Zs", "Zl", "Zp")).strip("\"'`")
+            if not 8 <= len(key) <= 512 or re.search(r"[\s\x00-\x1f]", key):
+                fail(profile, "rejected")
+            try:
+                os.makedirs(KEYDIR, mode=0o700, exist_ok=True)
+                write_atomic(os.path.join(KEYDIR, profile), (key + "\n").encode("utf-8"))
+                if register_on_done:
+                    register_account(profile, harness)
+            except OSError:
+                fail(profile, "not_saved")
+            note(profile, "done", "harness=%s" % harness)
+            emit({"event": "done", "loginExpiresAt": None, "restarted": 0, "busy": 0, "harness": harness, "profile": profile})
+            return
+    finally:
+        os.close(lock)
+
+
+def next_profile_name(harness):
+    if harness == "claude":
+        n = 3
+        while f"alt{n}" in ACCOUNTS:
+            n += 1
+        return f"alt{n}"
+    if harness == "agy":
+        for u in discover_agy_users():
+            if not agy_auth_status(u).get("loggedIn"):
+                return u
+        n = 1
+        while f"agy-{n}" in ACCOUNTS:
+            n += 1
+        return f"agy-{n}"
+    n = 1
+    while f"{harness}-{n}" in ACCOUNTS:
+        n += 1
+    return f"{harness}-{n}"
+
+
+def agy_user_exists(profile):
+    if "CLAUDE_LOGIN_AGY_USERS" in os.environ:
+        return profile in discover_agy_users()
+    try:
+        pwd.getpwnam(profile)
+        return True
+    except KeyError:
+        return False
+
+
+def do_add(harness, profile, client):
+    if harness not in SUPPORTED_HARNESSES:
+        fail("-", "bad_request")
+    if not profile:
+        profile = next_profile_name(harness)
+    if not isinstance(profile, str) or not PROFILE_RE.match(profile):
+        fail("-", "bad_request")
+    if harness == "agy" and not AGY_USER_RE.match(profile):
+        fail(profile, "bad_request")
+    if profile in ACCOUNTS:
+        existing_h = ACCOUNTS[profile]
+        if existing_h != harness:
+            fail(profile, "already_exists")
+        if harness == "claude" and auth_status(live_cfg(profile)).get("loggedIn"):
+            fail(profile, "already_exists")
+        if harness == "agy" and agy_auth_status(profile).get("loggedIn"):
+            fail(profile, "already_exists")
+        if harness in API_KEY_HARNESSES and apikey_status(profile).get("loggedIn"):
+            fail(profile, "already_exists")
+    if harness == "claude":
+        try:
+            os.makedirs(cfg_dir(profile), mode=0o700, exist_ok=True)
+        except OSError:
+            fail(profile, "not_saved")
+        do_login(profile, client, is_new=True, register_on_done=True)
+    elif harness in API_KEY_HARNESSES:
+        do_login_apikey(profile, harness, client, register_on_done=True)
+    elif harness == "agy":
+        if not agy_user_exists(profile):
+            try:
+                r = subprocess.run(AGY_PROVISION + [profile], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, cwd="/")
+                if r.returncode != 0:
+                    fail(profile, "needs_provision")
+            except (OSError, subprocess.SubprocessError):
+                fail(profile, "needs_provision")
+        do_login_agy(profile, client, register_on_done=True)
 
 
 def main():
@@ -619,10 +808,18 @@ def main():
             do_status()
         elif req.get("op") == "login" and req.get("profile") in ACCOUNTS:
             profile = req["profile"]
-            if ACCOUNTS[profile] == "agy":
+            harness = ACCOUNTS[profile]
+            if harness == "agy":
                 do_login_agy(profile, client)
+            elif harness in API_KEY_HARNESSES:
+                do_login_apikey(profile, harness, client)
             else:
                 do_login(profile, client)
+        elif req.get("op") == "add":
+            harness = req.get("harness")
+            raw_p = req.get("profile") or ""
+            profile = raw_p.strip().lower() if isinstance(raw_p, str) else ""
+            do_add(harness, profile, client)
         else:
             fail(profile, "bad_request")
     except Cancel:

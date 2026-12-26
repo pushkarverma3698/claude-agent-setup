@@ -509,7 +509,7 @@ sys.exit(2)
         self.assertTrue(link["url"].startswith("https://accounts.google.com/o/oauth2/auth"))
         c.send({"op": "code", "code": "4/0Abco6UmSECRET_AGY_CODE_123456"})
         done = c.recv()
-        self.assertEqual(done, {"event": "done", "loginExpiresAt": None, "restarted": 0, "busy": 0, "harness": "agy"})
+        self.assertEqual(done, {"event": "done", "loginExpiresAt": None, "restarted": 0, "busy": 0, "harness": "agy", "profile": "agy-2"})
         err = c.finish()
         self.assertNotIn("SECRET_AGY_CODE", err)
         self.assertNotIn("agy2@example.invalid", err)
@@ -524,7 +524,8 @@ sys.exit(2)
         c.send({"op": "code", "code": cb_url})
         self.assertEqual(c.recv()["event"], "done")
         c.finish()
-        self.assertIn(cb_url, open(os.path.join(self.root, "agy-codes.log")).read())
+        with open(os.path.join(self.root, "agy-codes.log")) as f:
+            self.assertIn(cb_url, f.read())
 
         # Verification required
         c = self.conn({"op": "login", "profile": "agy-2"}, CLAUDE_PROFILES="agy-2:agy", FAKE_AGY_VERIFY="1", **extra)
@@ -539,6 +540,52 @@ sys.exit(2)
             c = self.conn({"op": "login", "profile": "agy-2"}, CLAUDE_PROFILES="agy-2:agy", FAKE_AGY_URL=bad_url, **extra)
             self.assertEqual(c.recv(), {"event": "failed", "reason": "unavailable"}, bad_url)
             c.finish()
+
+    def test_add_deepseek_claude_and_agy_backup_accounts(self):
+        extra_list = os.path.join(self.root, "accounts.list")
+        keydir = os.path.join(self.root, "keys")
+        # 1. Add deepseek backup account via key_prompt -> op:key
+        c = self.conn({"op": "add", "harness": "deepseek"}, CLAUDE_PROFILES="main",
+                      AGENT_ACCOUNTS_EXTRA=extra_list, CLAUDE_LOGIN_KEYDIR=keydir)
+        ev = c.recv()
+        self.assertEqual(ev["event"], "key_prompt")
+        self.assertEqual(ev["profile"], "deepseek-1")
+        self.assertEqual(ev["harness"], "deepseek")
+        secret_key = "sk-deepseek-SUPERSECRETKEY123"
+        c.send({"op": "key", "key": secret_key})
+        done = c.recv()
+        self.assertEqual(done, {"event": "done", "loginExpiresAt": None, "restarted": 0, "busy": 0, "harness": "deepseek", "profile": "deepseek-1"})
+        err = c.finish()
+        self.assertNotIn(secret_key, err)
+        self.assertEqual(open(os.path.join(keydir, "deepseek-1")).read().strip(), secret_key)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(keydir, "deepseek-1")).st_mode), 0o600)
+        self.assertIn("deepseek-1:deepseek", open(extra_list).read())
+
+        # Status now sees deepseek-1 as loggedIn=True
+        c = self.conn({"op": "status"}, CLAUDE_PROFILES="main", AGENT_ACCOUNTS_EXTRA=extra_list, CLAUDE_LOGIN_KEYDIR=keydir)
+        accts = {a["profile"]: a for a in c.recv()["accounts"]}
+        self.assertEqual(accts["deepseek-1"], {"profile": "deepseek-1", "harness": "deepseek", "email": None, "loggedIn": True, "loginExpiresAt": None})
+        c.finish()
+
+        # 2. Add new Claude backup account (auto-picks alt3, no prior .claude.json needed)
+        c = self.conn({"op": "add", "harness": "claude"}, CLAUDE_PROFILES="main alt alt2", AGENT_ACCOUNTS_EXTRA=extra_list)
+        link = c.recv()
+        self.assertEqual(link["event"], "link")
+        self.assertEqual(link["profile"], "alt3")
+        self.assertEqual(link["email"], "")
+        c.send({"op": "code", "code": CODE})
+        done = c.recv()
+        self.assertEqual(done["event"], "done")
+        self.assertEqual(done["profile"], "alt3")
+        c.finish()
+        self.assertIn("alt3:claude", open(extra_list).read())
+
+        # 3. Add agy-3 when user does not exist and provision helper fails -> needs_provision
+        c = self.conn({"op": "add", "harness": "agy", "profile": "agy-3"}, CLAUDE_PROFILES="main",
+                      CLAUDE_LOGIN_AGY_USERS="agy-1", CLAUDE_LOGIN_AGY_PROVISION="/bin/false",
+                      AGENT_ACCOUNTS_EXTRA=extra_list)
+        self.assertEqual(c.recv(), {"event": "failed", "reason": "needs_provision"})
+        c.finish()
 
 
 if __name__ == "__main__":
