@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""routine-promote — keep exactly ONE promotion PR (BASE into PROD_BRANCH) open and current (T-148).
+
+  routine-promote <project>   reads /etc/claude-routines/<project>.conf (REPO CODE_REPO BASE PROD_BRANCH PROMOTE)
+  routine-promote --timer     every conf whose runner is build-task and BASE differs from PROD_BRANCH (no model; routine-promote.timer)
+
+Per project: fetch; nothing to promote (BASE == PROD_BRANCH, or no commit on origin/BASE missing from origin/PROD_BRANCH): print
+"nothing to promote", exit 0. Else reuse the open PR into PROD_BRANCH whose head is chore/promote-* (merge origin/BASE into it and
+push, no force) or BASE itself; none open: cut chore/promote-<date> from origin/PROD_BRANCH, merge origin/BASE (a merge commit,
+never squash), push, gh pr create. The body is rewritten every run from the PRs merged since the last promotion: their titles and
+their Left / NOT VERIFIED lines. Prints the PR URL, exit 0. A merge conflict: `git merge --abort`, nothing pushed, exit 3.
+PROMOTE=auto|tap handling stays with the caller (the skills); only --timer does it: auto -> `pr-watch add <n> --then promote`
+(once), tap -> one notify when the PR is first opened.
+Env (tests): ROUTINE_PROMOTE_CONF_DIR, ROUTINE_PROMOTE_WORK (default ~/work, the clones), GH_BIN, ROUTINE_SWITCH_BIN,
+ROUTINE_PROMOTE_PR_WATCH, ROUTINE_PROMOTE_NOTIFY, ROUTINE_PROMOTE_BH_CI, ROUTINE_PROMOTE_STATE.
+A conf with GUARD_REPOS runner=bh-ci (BachelorHouse, no GitHub CI) also starts `bh-ci <pr>` detached on the promotion head.
+Written by setup-claude-routines; edit it in the repo.
+"""
+import datetime, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+
+CONF_DIR = Path(os.environ.get("ROUTINE_PROMOTE_CONF_DIR", "/etc/claude-routines"))
+WORK = Path(os.environ.get("ROUTINE_PROMOTE_WORK", str(Path.home() / "work")))
+GH = os.environ.get("GH_BIN", "gh")
+SWITCH = os.environ.get("ROUTINE_SWITCH_BIN", "routine-switch")
+PR_WATCH = os.environ.get("ROUTINE_PROMOTE_PR_WATCH", "pr-watch")
+STATE = Path(os.environ.get("ROUTINE_PROMOTE_STATE", str(Path.home() / ".cache" / "routine-promote")))
+NOTIFY = os.environ.get("ROUTINE_PROMOTE_NOTIFY", "claude-notify")
+KEEP = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?\s*(Left:|Left over:|NOT VERIFIED\b|Not verified:)|NOT VERIFIED")
+EMPTY = re.compile(r"^\s*(?:[-*]\s*)?(none|n/?a|nothing|no)\b[.\s]*$", re.I)
+HEADING = re.compile(r"^#{1,6}\s*(.*?)\s*$")
+MARK = re.compile(r"<!-- promo-reviewed sha=(\w+) -->")
+
+
+class Conflict(Exception):
+    pass
+
+
+def run(cmd, cwd=None, check=True):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace")
+    if check and r.returncode:
+        raise RuntimeError(f"{' '.join(map(str, cmd[:4]))}: {(r.stderr or r.stdout).strip()[-300:]}")
+    return r
+
+
+def read_conf(name):
+    f = CONF_DIR / f"{name}.conf"
+    if not f.is_file():
+        raise RuntimeError(f"no conf {f}")
+    out = run(["bash", "-c", 'set +u; source "$1" >/dev/null 2>&1; printf "%s\\n" "$REPO" "$CODE_REPO" "$BASE" "$PROD_BRANCH" "$PROMOTE" "${GUARD_REPOS[*]}"', "_", str(f)]).stdout.split("\n")
+    keys = ("REPO", "CODE_REPO", "BASE", "PROD_BRANCH", "PROMOTE", "GUARD_REPOS")
+    return dict(zip(keys, out))
+
+
+def start_ci(conf, pr):
+    """A repo whose gate is bh-ci (GUARD_REPOS runner=bh-ci) has no GitHub CI: run it on the promotion head, detached (it takes minutes)."""
+    if "runner=bh-ci" not in conf.get("GUARD_REPOS", "") or not pr or not pr.get("number") or not pr.get("changed"):
+        return
+    cmd = shlex.split(os.environ.get("ROUTINE_PROMOTE_BH_CI", "bh-ci")) + [str(pr["number"])]
+    # Launch directly in a new session (claude-agent has no systemd user manager); routine-promote.service uses KillMode=process
+    # so the detached child survives the oneshot exiting. Log stdout+stderr under STATE instead of discarding them.
+    repo_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", conf.get("REPO", "repo"))
+    log_path = STATE / f"ci-{repo_tag}-{pr['number']}.log"
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "ab") as lf:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                             stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as e:
+        print(f"routine-promote: bh-ci not started (log {log_path}): {e}", file=sys.stderr)
+
+
+def pr_numbers(log):
+    seen = []
+    for line in log.splitlines():
+        m = re.search(r"\(#(\d+)\)\s*$", line) or re.search(r"Merge pull request #(\d+)", line)
+        if m and int(m.group(1)) not in seen:
+            seen.append(int(m.group(1)))
+    return seen
+
+
+def body_for(conf, clone, head_sha, old_body):
+    base, prod, repo = conf["BASE"], conf["PROD_BRANCH"], conf["CODE_REPO"]
+    log = run(["git", "log", "--format=%s", f"origin/{prod}..origin/{base}"], clone).stdout
+    lines, left = [], []
+    for n in pr_numbers(log):
+        r = run([GH, "pr", "view", str(n), "-R", repo, "--json", "title,url,body"], check=False)
+        if r.returncode:
+            lines.append(f"- #{n} (details unavailable)")
+            continue
+        try:
+            d = json.loads(r.stdout)
+        except Exception:
+            lines.append(f"- #{n} (details unavailable)")
+            continue
+        lines.append(f"- #{n} {d.get('title', '')}")
+        section = ""
+        for ln in (d.get("body") or "").splitlines():
+            h = HEADING.match(ln)
+            if h:
+                section = h.group(1).lower()
+                continue
+            if ln.strip() and not EMPTY.match(ln) and (KEEP.search(ln) or section == "not verified"):
+                left.append(f"- #{n}: {ln.strip().lstrip('-* ').strip()}")
+    marks = [m.group(0) for m in MARK.finditer(old_body or "") if head_sha.startswith(m.group(1)) or m.group(1).startswith(head_sha[:7])]
+    body = [f"## What changed", f"Promotes `{base}` into `{prod}` (merge commit, no squash). Merged PRs since the last promotion:", *(lines or ["- (none found in the commit subjects)"]),
+            "", "## How it was verified", "Each PR above passed its own gate and review before it merged into the integration branch. This PR's checks run on the merged head.",
+            "", "## Not verified", *(left or ["- Nothing was reported as left or NOT VERIFIED by the merged PRs."]), *marks]
+    return "\n".join(body) + "\n"
+
+
+def open_promotion(conf):
+    repo, base, prod = conf["CODE_REPO"], conf["BASE"], conf["PROD_BRANCH"]
+    clone = WORK / conf["REPO"]
+    run(["git", "fetch", "-q", "origin"], clone)
+    ahead = run(["git", "rev-list", "--count", f"origin/{prod}..origin/{base}"], clone).stdout.strip()
+    if base == prod or ahead == "0":
+        return "nothing", None, False
+    r = run([GH, "pr", "list", "-R", repo, "--base", prod, "--state", "open", "--json", "number,headRefName,url,body"])
+    prs = [p for p in json.loads(r.stdout or "[]") if p["headRefName"].startswith("chore/promote-") or p["headRefName"] == base]
+    pr = prs[0] if prs else None
+    created = pr is None
+    gitdir = Path(run(["git", "rev-parse", "--git-common-dir"], clone).stdout.strip())
+    gitdir = gitdir if gitdir.is_absolute() else clone / gitdir
+    for old_dir in gitdir.glob("routine-promote-*"):   # left by a run that was killed before its finally
+        if time.time() - old_dir.stat().st_mtime > 3600:
+            run(["git", "worktree", "remove", "--force", str(old_dir / "wt")], clone, check=False)
+            shutil.rmtree(old_dir, ignore_errors=True)
+    run(["git", "worktree", "prune"], clone, check=False)
+    scratch = Path(tempfile.mkdtemp(prefix="routine-promote-", dir=gitdir))  # on disk beside the clone, not the /tmp RAM disk
+    wt = scratch / "wt"
+    try:
+        pr_changed = False
+        if pr and pr["headRefName"] == base:
+            head_sha = run(["git", "rev-parse", f"origin/{base}"], clone).stdout.strip()
+        else:
+            if pr:
+                branch = pr["headRefName"]
+                start = f"origin/{branch}"
+                before = run(["git", "rev-parse", start], clone).stdout.strip()
+            else:
+                day = datetime.date.today().isoformat()
+                branch, k = f"chore/promote-{day}", 1
+                while run(["git", "rev-parse", "-q", "--verify", f"origin/{branch}"], clone, check=False).returncode == 0:
+                    k += 1
+                    branch = f"chore/promote-{day}-{k}"
+                start = f"origin/{prod}"
+            run(["git", "worktree", "add", "-q", "--detach", str(wt), start], clone)
+            m = run(["git", "merge", "--no-edit", "--no-ff", f"origin/{base}"], wt, check=False)
+            if m.returncode:
+                unmerged = run(["git", "diff", "--name-only", "--diff-filter=U"], wt, check=False).stdout.strip()
+                msg = (m.stdout + m.stderr).strip()[-300:]
+                if unmerged or "CONFLICT" in (m.stdout + m.stderr):
+                    run(["git", "merge", "--abort"], wt, check=False)
+                    raise Conflict(msg)
+                if run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], wt, check=False).returncode == 0:
+                    run(["git", "merge", "--abort"], wt, check=False)
+                raise RuntimeError(f"git merge origin/{base}: {msg}")
+            head_sha = run(["git", "rev-parse", "HEAD"], wt).stdout.strip()
+            pr_changed = not pr or head_sha != before
+            if pr_changed:
+                run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}"], wt)
+        old = pr.get("body") if pr else ""
+        bf = scratch / "body.md"
+        bf.write_text(body_for(conf, clone, head_sha, old))
+        if pr:
+            run([GH, "pr", "edit", str(pr["number"]), "-R", repo, "--body-file", str(bf)])
+            return "updated", {**pr, "changed": pr_changed}, False
+        title = f"chore: promote {base} {datetime.date.today().isoformat()}"
+        out = run([GH, "pr", "create", "-R", repo, "--base", prod, "--head", branch, "--title", title, "--body-file", str(bf)]).stdout.strip().splitlines()
+        url = out[-1] if out else ""
+        n = re.search(r"/pull/(\d+)", url)
+        return "created", {"number": int(n.group(1)) if n else 0, "url": url, "changed": True}, True
+    finally:
+        run(["git", "worktree", "remove", "--force", str(wt)], clone, check=False)
+        run(["git", "worktree", "prune"], clone, check=False)
+        for p in sorted(scratch.rglob("*"), reverse=True):
+            p.unlink() if p.is_file() or p.is_symlink() else p.rmdir()
+        scratch.rmdir()
+
+
+def promote(name):
+    conf = read_conf(name)
+    try:
+        state, pr, created = open_promotion(conf)
+    except Conflict as e:
+        print(f"routine-promote: {name}: merge conflict between origin/{conf['BASE']} and origin/{conf['PROD_BRANCH']}, aborted: {e}", file=sys.stderr)
+        return 3, conf, None, False
+    if state == "nothing":
+        print(f"routine-promote: {name}: nothing to promote")
+        return 0, conf, None, False
+    print(pr["url"])
+    start_ci(conf, pr)
+    return 0, conf, pr, created
+
+
+def timer():
+    rc = 0
+    for f in sorted(CONF_DIR.glob("*.conf")):
+        name = f.stem
+        try:
+            c = read_conf(name)
+            if not (c["BASE"] and c["PROD_BRANCH"] and c["BASE"] != c["PROD_BRANCH"] and c["CODE_REPO"] and c["REPO"]):
+                continue
+            if run([SWITCH, "runner", name], check=False).stdout.strip() != "build-task":
+                continue
+            code, conf, pr, created = promote(name)
+        except Exception as e:
+            print(f"routine-promote: {name}: {e}", file=sys.stderr)
+            rc = rc or 1
+            continue
+        if code == 3:
+            rc = 3
+            key = "".join(run(["git", "rev-parse", f"origin/{conf[b]}"], WORK / conf["REPO"], check=False).stdout.strip() for b in ("BASE", "PROD_BRANCH"))
+            sf = STATE / f"{name}.conflict"
+            if sf.exists() and sf.read_text() == key:
+                continue   # told once for this pair of heads
+            STATE.mkdir(parents=True, exist_ok=True)
+            sf.write_text(key)
+            run(shlex.split(NOTIFY) + ["--kind", "alert", f"{name}: the promotion of {conf['BASE']} into {conf['PROD_BRANCH']} has a merge conflict. Needs a human merge."], check=False)
+            continue
+        if not pr:
+            continue
+        if conf["PROMOTE"] == "auto":
+            if run([PR_WATCH, "has", str(pr["number"]), "-R", conf["CODE_REPO"]], check=False).returncode != 0:
+                run([PR_WATCH, "add", str(pr["number"]), "-R", conf["CODE_REPO"], "--then", "promote"], check=False)
+        elif conf["PROMOTE"] == "tap" and created:
+            run(shlex.split(NOTIFY) + ["--kind", "digest", f"Promotion ready: {pr['url']}"], check=False)
+    return rc
+
+
+def main(argv):
+    if argv == ["--timer"]:
+        return timer()
+    if len(argv) != 1 or argv[0].startswith("-"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        return promote(argv[0])[0]
+    except Exception as e:
+        print(f"routine-promote: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
