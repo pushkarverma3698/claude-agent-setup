@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""brain-context: query turicks-brain over stdio MCP and print relevant memories for a build brief.
+
+Usage: brain-context --project PROJECT --query QUERY [--limit 5] [--timeout 15]
+Fail-open: exits 0 with empty stdout if the brain MCP is unavailable or times out, so builds never block.
+Test override: BRAIN_MCP_CMD (shell-split command to spawn instead of `sudo -n -u founderos /usr/local/bin/founderos-brain-mcp`).
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+DEFAULT_CMD = "sudo -n -u founderos /usr/local/bin/founderos-brain-mcp"
+MAX_CHARS = 4000
+
+
+def query_brain(project: str, query: str, limit: int = 5, timeout: float = 15.0) -> str:
+    cmd = shlex.split(os.environ.get("BRAIN_MCP_CMD") or DEFAULT_CMD)
+    if not cmd:
+        return ""
+    reqs = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "brain-context", "version": "1.0"},
+            },
+        },
+        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "search_memory",
+                "arguments": {"query": query[:500], "project": project, "limit": limit},
+            },
+        },
+    ]
+    payload = "".join(json.dumps(r) + "\n" for r in reqs)
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd="/tmp",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(msg, dict) and msg.get("id") == 2 and isinstance(msg.get("result"), dict):
+            if msg["result"].get("isError"):
+                return ""
+            content = msg["result"].get("content")
+            if isinstance(content, list):
+                parts = [c.get("text", "") for c in content if isinstance(c, dict) and isinstance(c.get("text"), str)]
+                text = "\n".join(p.strip() for p in parts if p.strip()).strip()
+                if not text or text.lower().startswith("no memories found"):
+                    return ""
+                return text[:MAX_CHARS]
+    return ""
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="brain-context")
+    p.add_argument("--project", required=True)
+    p.add_argument("--query", required=True)
+    p.add_argument("--limit", type=int, default=5)
+    p.add_argument("--timeout", type=float, default=15.0)
+    args = p.parse_args()
+    out = query_brain(args.project, args.query, limit=max(1, min(args.limit, 10)), timeout=max(1.0, args.timeout))
+    if out:
+        sys.stdout.write(out + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

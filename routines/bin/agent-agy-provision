@@ -17,4 +17,14 @@ if [ -d /home/agy-1/.gemini/config ] && [ ! -e "/home/$user/.gemini/config/setti
   cp /home/agy-1/.gemini/config/settings.json "/home/$user/.gemini/config/settings.json"
   chown "$user:$user" "/home/$user/.gemini/config/settings.json"
 fi
+if [ -r /etc/founderos/hub-http.env ] && [ -x /usr/local/bin/agy ]; then
+  hub_token=$(set +u; source /etc/founderos/hub-http.env >/dev/null 2>&1 && printf '%s' "${HUB_HTTP_BRAIN_TOKEN:-}")
+  hub_host=$(set +u; source /etc/founderos/hub-http.env >/dev/null 2>&1 && printf '%s' "${HUB_HTTP_HOST:-172.21.0.1}")
+  hub_port=$(set +u; source /etc/founderos/hub-http.env >/dev/null 2>&1 && printf '%s' "${HUB_HTTP_PORT:-3100}")
+  if [ -n "$hub_token" ]; then
+    sudo -u "$user" HOME="/home/$user" /usr/local/bin/agy mcp add --type http \
+      --header "Authorization: Bearer $hub_token" \
+      turicks-brain "http://${hub_host}:${hub_port}/mcp" >/dev/null 2>&1 || true
+  fi
+fi
 echo "provisioned $user"

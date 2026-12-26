@@ -630,7 +630,14 @@ def main() -> None:
         brief_path = gd / "build-brief.md"
         if not step_done(state, "brief"):
             facts = " and ".join(f"`{f}`" for f in ("AGENTS.md", "CLAUDE.md") if (wt / f).is_file())  # read in place, not copied
-            parts = [find_lib("builder-rules.md").read_text(encoding="utf-8"), "## The task\n" + doc_path.read_text(encoding="utf-8")] + ([f"## This repo\nIts own rules, commands and limits are in {facts}. Read them before you edit; they win over the general rules above."] if facts else []) + (["## Notes\n" + Path(args.notes).read_text(encoding="utf-8")] if args.notes else [])
+            doc_text = doc_path.read_text(encoding="utf-8")
+            q_line = next((ln.lstrip("#").strip() for ln in doc_text.splitlines() if ln.strip().startswith("#")), task)
+            try:
+                bc = subprocess.run(find_bin("BRAIN_CONTEXT_BIN", "brain-context") + ["--project", project, "--query", q_line, "--limit", "5"], capture_output=True, text=True, errors="replace", timeout=20) if not os.environ.get("BRAIN_CONTEXT_DISABLE") else None
+                brain_block = "## Relevant turicks-brain context\n" + bc.stdout.strip() if bc and bc.returncode == 0 and bc.stdout.strip() else ""
+            except (OSError, subprocess.SubprocessError):
+                brain_block = ""  # allow-failopen: missing or slow brain never blocks a build
+            parts = [find_lib("builder-rules.md").read_text(encoding="utf-8"), "## The task\n" + doc_text] + ([brain_block] if brain_block else []) + ([f"## This repo\nIts own rules, commands and limits are in {facts}. Read them before you edit; they win over the general rules above."] if facts else []) + (["## Notes\n" + Path(args.notes).read_text(encoding="utf-8")] if args.notes else [])
             brief_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8"); state["step"] = "brief"; save_state(state_path, state)
         base_ref, gate_log = state["shas"].get("base") or fm["base"], gd / "gate.log"
         if not step_done(state, "review"):
