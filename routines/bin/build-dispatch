@@ -239,12 +239,16 @@ def label_of(acct, renv):
 
 
 def load_agy_accounts():
-    bins = [
-        os.environ.get("AGENT_ACCOUNTS_BIN") or "",
-        str(HERE / "agent-accounts"),
-        shutil.which("agent-accounts") or "",
-        "/usr/local/bin/agent-accounts",
-    ]
+    override = os.environ.get("AGENT_ACCOUNTS_BIN")
+    bins = (
+        [override]
+        if override
+        else [
+            str(HERE / "agent-accounts"),
+            shutil.which("agent-accounts") or "",
+            "/usr/local/bin/agent-accounts",
+        ]
+    )
     cmd = next((b for b in bins if b and os.path.isfile(b)), None)
     if not cmd:
         print("build-dispatch: agent-accounts missing; no agy accounts", file=sys.stderr)
