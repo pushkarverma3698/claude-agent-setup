@@ -1351,7 +1351,9 @@ class SetParkReopen(Sandbox):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "set T-102 Next step")
         got = self.rows()["T-102"]
-        self.assertEqual((got["Next step"], got["Updated"], got["Status"]), ("wire the webhook, then test", "2026-11-01T10:00Z", "Not started"))
+        self.assertEqual((got["Next step"], got["Status"]), ("wire the webhook, then test", "Not started"))
+        self.assertNotEqual(got["Updated"], "2026-11-01T10:00Z")
+        self.assertRegex(got["Updated"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$")
         after = readf(os.path.join(self.fake, "tracker.csv"))
         self.assertEqual(after.split("\nT-102")[0], before.split("\nT-102")[0])  # header and T-101 byte-identical
         n = self.puts()

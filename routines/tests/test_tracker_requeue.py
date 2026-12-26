@@ -2,16 +2,22 @@
 """T-239: `tracker requeue T-n --note TEXT` puts a row with no live holder back in the queue as a leftover on its branch.
 No network, stdlib only. Usage: python3 routines/tests/test_tracker_requeue.py
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
 import subprocess
 import sys
+import time
 import unittest
+from unittest import mock
 
-from test_tracker_audit import TRACKER, AuditSandbox, ago, row, writef
+from test_tracker_audit import HEADER, TRACKER, AuditSandbox, ago, row, writef
 
-PR_WATCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "pr-watch")
+BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin")
+BUILD_DISPATCH = os.path.join(BIN, "build-dispatch")
+PR_WATCH = os.path.join(BIN, "pr-watch")
 SHA = "0123456789abcdef0123456789abcdef01234567"
 OUTAGE = "The job was not started because recent account payments have failed or your spending limit needs to be increased."
 RED = [{"__typename": "CheckRun", "name": "test", "workflowName": "test", "status": "COMPLETED", "conclusion": "FAILURE",
@@ -70,9 +76,9 @@ class TestRequeue(AuditSandbox):
         self.assertEqual(self.read_rows()["T-239"]["Updated"], old, "a held row's Updated is its lease")
 
     def test_rewriting_the_card_with_set_stamps_a_queued_row(self):
-        # T-322: project-plan corrects a card with `tracker set`, which left no stamp, so linkedin T-18 slept a day after its repair
+        # T-320/T-322: project-plan corrects a card with `tracker set`, which must wake any Not started row and leave held leases alone
         old = ago(1)
-        for field, held, woken in (("Notes", False, True), ("Next step", False, False), ("Notes", True, False)):
+        for field, held, woken in (("Notes", False, True), ("Next step", False, True), ("Notes", True, False), ("Next step", True, False)):
             with self.subTest(field=field, held=held):
                 extra = {"Status": "Building", "Holder": "vps:r1:a1b2c3", "Branch": "feat/t239-x"} if held else {"Status": "Not started"}
                 status = extra.pop("Status")
@@ -80,6 +86,84 @@ class TestRequeue(AuditSandbox):
                 r = self.run_tracker("set", "T-239", "--field", field, "--value", "Done when: (1) x", "--project", "proj-a")
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(self.read_rows()["T-239"]["Updated"] != old, woken)
+
+    def test_set_acceptance_criteria_releases_waits_for_planner(self):
+        # T-320: a tracker with both Notes and Acceptance criteria did not stamp Updated on `set --field "Acceptance criteria"`
+        loader = importlib.machinery.SourceFileLoader("build_dispatch_mod", BUILD_DISPATCH)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        bd = importlib.util.module_from_spec(spec)
+        loader.exec_module(bd)
+
+        state = os.path.join(self.d, "bt-state")
+        marker = os.path.join(state, "planner", "proj-a.T-239")
+        writef(marker, "2026-12-25T00:00Z\n")
+        marker_ts = time.time() - 3600
+        os.utime(marker, (marker_ts, marker_ts))
+
+        hdr = HEADER + ["Acceptance criteria"]
+        self.put_csv([row("T-239", status="Not started", Updated="", **{"Acceptance criteria": "old"})], header=hdr)
+        with mock.patch.dict(os.environ, {"BUILD_TASK_STATE_DIR": state}):
+            before_next = json.loads(self.run_tracker("next", "--project", "proj-a", "--json").stdout)
+            before_row = next(x for x in before_next["new"] if x["task"] == "T-239")
+            self.assertTrue(bd.waits_for_planner("proj-a", before_row))
+
+            r = self.run_tracker("set", "T-239", "--field", "Acceptance criteria", "--value", "Done when: (1) repaired", "--project", "proj-a")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            after_next = json.loads(self.run_tracker("next", "--project", "proj-a", "--json").stdout)
+            after_row = next(x for x in after_next["new"] if x["task"] == "T-239")
+            self.assertTrue(after_row["updated"], "tracker set on Acceptance criteria must stamp Updated")
+            self.assertFalse(bd.waits_for_planner("proj-a", after_row))
+
+            # Any other editable column (Milestone, Next step) and `tracker doc` also release waits_for_planner,
+            # matching project-plan step 5 ("Any change after the note puts the row back in the queue").
+            for cmd in (
+                ("set", "T-239", "--field", "Milestone", "--value", "M2", "--project", "proj-a"),
+                ("set", "T-239", "--field", "Next step", "--value", "re-run gate", "--project", "proj-a"),
+                ("doc", "T-239", "--path", "docs/t239.md", "--by", "claude/opus@vps", "--project", "proj-a"),
+            ):
+                with self.subTest(cmd=cmd[:4]):
+                    self.put_csv([row("T-239", status="Not started", Updated="", **{"Acceptance criteria": "Done when: (1) repaired"})], header=hdr)
+                    b_next = json.loads(self.run_tracker("next", "--project", "proj-a", "--json").stdout)
+                    b_row = next(x for x in b_next["new"] if x["task"] == "T-239")
+                    self.assertTrue(bd.waits_for_planner("proj-a", b_row))
+                    r = self.run_tracker(*cmd)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    a_next = json.loads(self.run_tracker("next", "--project", "proj-a", "--json").stdout)
+                    a_row = next(x for x in a_next["new"] if x["task"] == "T-239")
+                    self.assertTrue(a_row["updated"])
+                    self.assertFalse(bd.waits_for_planner("proj-a", a_row))
+
+    def test_set_card_content_columns_stamp_queued_row_and_keep_lease(self):
+        # T-320: editable columns stamp Updated on Not started, never touch Claimed/Building leases, and lease columns stay refused
+        hdr = HEADER + ["Acceptance criteria"]
+        old = ago(1)
+        fields = (
+            ("Acceptance criteria", "Done when: (1) repaired"),
+            ("Title", "Updated title"),
+            ("Priority", "P1"),
+            ("Type", "bug"),
+            ("Depends on", "T-100"),
+            ("Milestone", "M2"),
+            ("Next step", "re-run gate"),
+        )
+        for field, value in fields:
+            for status, extra, woken in (
+                ("Not started", {}, True),
+                ("Claimed", {"Holder": "vps:r1:a1b2c3"}, False),
+                ("Building", {"Holder": "vps:r1:a1b2c3", "Branch": "feat/t239-x"}, False),
+            ):
+                with self.subTest(field=field, status=status):
+                    self.put_csv([row("T-239", status=status, Updated=old, **extra)], header=hdr)
+                    r = self.run_tracker("set", "T-239", "--field", field, "--value", value, "--project", "proj-a")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(self.read_rows()["T-239"]["Updated"] != old, woken)
+        self.put_csv([row("T-239", status="Not started", Updated=old)], header=hdr)
+        for lease_col in ("Holder", "Environment", "Run", "Updated"):
+            with self.subTest(lease_col=lease_col):
+                r = self.run_tracker("set", "T-239", "--field", lease_col, "--value", "x", "--project", "proj-a")
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("claim and release", r.stderr)
+                self.assertEqual(self.read_rows()["T-239"]["Updated"], old)
 
     def test_a_quiet_note_leaves_a_handed_back_card_waiting(self):
         # T-304: failure-classes' repeat note re-queued T-293 after each hand-back, 4 builds on the same finding
