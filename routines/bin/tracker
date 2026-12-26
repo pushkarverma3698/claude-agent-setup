@@ -2145,6 +2145,7 @@ def waits_for_planner(cfg, t, rec):
 
 def cmd_claim(cfg, a):
     task, idc = a.task, cfg["ID_COL"]
+    own = cfg   # the leftovers are the project's own rows: their PRs and worktrees are in its repo, not in the card's `Repo:` (T-118)
     if a.repo:
         name = a.repo.split("/")[-1]
         roots = [x for x in (os.environ.get("TASK_DOC_CLONES") or "").split(":") if x] + [os.path.expanduser("~/work"), os.path.expanduser("~/Projects")]   # the folders task-doc and build-task use
@@ -2165,14 +2166,14 @@ def cmd_claim(cfg, a):
     if st == "notready":
         raise Fail(2, f"{task} is not ready: {notready_reason(t, rec)}")
     leftovers = [t.get(r, idc) for r in t.rows() if t.state(r) == "leftover"]
-    waiting = waiting_ids(t, merged_prs(cfg)) if leftovers else set()
+    waiting = waiting_ids(t, merged_prs(own)) if leftovers else set()
     # T-244: an In review row with a PR belongs to pr-watch and build-dispatch skips it, so it must not refuse the NEW row picked instead
     handed = {t.get(r, idc) for r in t.rows() if t.status(r) == "In review" and t.get(r, "PR")}
     # T-322: build-dispatch skips a leftover that waits for its planner, so it must not refuse the row picked instead (114 dead starts of T-318)
     planner = {t.get(r, idc) for r in t.rows() if waits_for_planner(cfg, t, r)}
     leftovers = [x for x in leftovers if x not in waiting and x not in handed and x not in planner]
     if st == "new" and leftovers:  # a leftover held by unpushed worktree work is someone's live task, not ours to take
-        holds = worktree_held(cfg.get("REPO_DIR"))
+        holds = worktree_held(own.get("REPO_DIR"))
         leftovers = [x for x in leftovers if not any(task_in_branch(x, b) for b in holds)]
     if st == "new" and leftovers:
         raise Fail(4, f"leftover first: {', '.join(leftovers)}")
