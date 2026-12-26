@@ -41,7 +41,7 @@ CLASSES = [  # (class or template with \1, pattern)
     ("commitlint", r"commitlint"),
     ("apify-token", r"apify"),
     ("auth-expired", r"signed out|login (has )?(expired|ended)|not logged in|\b401\b|invalid (api )?(key|token)|token (has )?expired"),
-    ("probe", r"probe|no (claude )?account .*answered|skipp(ing|ed) .*account"),
+    ("probe", r"(?<![/\w-])probe(?![/\w-]|\.\w)|no (claude )?account .*answered|skipp(ing|ed) .*account"),  # not inside a branch/file path like feat-t129-...-probe-to (T-325)
     ("dirty-clone", r"dirty|uncommitted changes|refus\w+ .*clone"),
     (r"ci-red:\1", r"CI red: ([A-Za-z0-9 _./-]+?)(?: on | \(|$)"),
     ("test-flaky", r"flaky|timed out|timeout"),
