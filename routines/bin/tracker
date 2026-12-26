@@ -266,11 +266,32 @@ def ago(t):
 
 
 # ---------------------------------------------------------------- GitHub
+def _log_gh_call(args, rc, err):
+    log_path = os.environ.get("GH_CALL_LOG") or ""
+    if not log_path:
+        return
+    repo = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-R", "--repo")), "")
+    entry = {
+        "ts": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "caller": os.environ.get("GH_CALLER") or "tracker",
+        "cmd": " ".join(str(a) for a in args[:2]),
+        "repo": repo,
+        "rc": rc,
+        "rate_limit": bool(rc and RATE_LIMIT_RE.search(err or "")),
+    }
+    try:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
 def gh(*args, stdin=None):
     try:
         r = subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True)
     except FileNotFoundError:
         raise Fail(2, "gh is not installed")
+    _log_gh_call(args, r.returncode, (r.stderr or "") + (r.stdout or ""))
     return r.returncode, r.stdout, r.stderr
 
 
@@ -326,18 +347,26 @@ def merged_prs_rest(repo, limit=300):
     return out
 
 
+MERGED_PRS_CACHE = {}
+
+
 def merged_prs(cfg):
+    repo = cfg["CODE_REPO"]
+    if repo in MERGED_PRS_CACHE:
+        return list(MERGED_PRS_CACHE[repo])
     try:
-        prs = json.loads(gh_out("pr", "list", "-R", cfg["CODE_REPO"], "--state", "merged", "--limit", "300",
+        prs = json.loads(gh_out("pr", "list", "-R", repo, "--state", "merged", "--limit", "300",
                                 "--json", "number,body,headRefName,mergedAt,mergeCommit") or "[]")
     except Fail as e:
         if not RATE_LIMIT_RE.search(str(e)):
             raise
         try:
-            prs = merged_prs_rest(cfg["CODE_REPO"])
+            prs = merged_prs_rest(repo)
         except Fail as e2:
             raise Fail(e.code, f"{e}; REST fallback failed: {e2}")
-    return sorted(prs, key=lambda p: p.get("mergedAt") or "")
+    res = sorted(prs, key=lambda p: p.get("mergedAt") or "")
+    MERGED_PRS_CACHE[repo] = res
+    return list(res)
 
 
 PR_MISSING_RE = re.compile(r"could not resolve to a pullrequest|pull request .*not found|no pull requests? found|http 404|\b404\b", re.I)
