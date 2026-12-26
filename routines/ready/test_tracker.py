@@ -36,6 +36,8 @@ def contents_target(args):
     if path.startswith("proofs/"):
         return os.path.join(D, path), True
     return (D + "/other.csv" if "other.csv" in url else csvp), False
+if a[:2] == ["pr", "list"] and os.path.exists(D + "/pr_list.err"):
+    sys.stderr.write(open(D + "/pr_list.err").read()); sys.exit(1)
 if a[:2] in (["pr", "list"], ["pr", "view"]) and (os.environ.get("FAKE_GH_PR_FAIL") or os.path.exists(D + "/pr.fail")):
     sys.stderr.write("error connecting to api.github.com\n"); sys.exit(1)
 if a[:2] == ["pr", "list"]:
@@ -105,6 +107,14 @@ elif a[:2] == ["pr", "view"]:
         print(json.dumps(info))
 elif a[0] == "api" and "/git/commits/" in a[-1]:
     print(json.dumps({"committer": {"date": json.load(open(D + "/commits.json"))[a[-1].rsplit("/", 1)[1]]}}))
+elif a[0] == "api" and "/pulls?" in a[-1]:
+    if os.path.exists(D + "/rest_pulls.err"):
+        sys.stderr.write(open(D + "/rest_pulls.err").read()); sys.exit(1)
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(a[-1]).query)
+    page = int((q.get("page") or ["1"])[0])
+    per_page = int((q.get("per_page") or ["100"])[0])
+    items = json.load(open(D + "/rest_pulls.json")) if os.path.exists(D + "/rest_pulls.json") else []
+    print(json.dumps(items[(page - 1) * per_page:page * per_page]))
 else:
     sys.stderr.write("fake gh: unexpected " + " ".join(a) + "\n"); sys.exit(1)
 '''
@@ -1341,7 +1351,9 @@ class SetParkReopen(Sandbox):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "set T-102 Next step")
         got = self.rows()["T-102"]
-        self.assertEqual((got["Next step"], got["Updated"], got["Status"]), ("wire the webhook, then test", "2026-11-01T10:00Z", "Not started"))
+        self.assertEqual((got["Next step"], got["Status"]), ("wire the webhook, then test", "Not started"))
+        self.assertNotEqual(got["Updated"], "2026-11-01T10:00Z")
+        self.assertRegex(got["Updated"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$")
         after = readf(os.path.join(self.fake, "tracker.csv"))
         self.assertEqual(after.split("\nT-102")[0], before.split("\nT-102")[0])  # header and T-101 byte-identical
         n = self.puts()
@@ -3088,6 +3100,76 @@ class TestT210AndT212(Sandbox):
         j_on = json.loads(self.tracker("next", "--json").stdout)
         self.assertEqual(j_on["next"]["task"], "T-102")
         self.assertEqual([x["task"] for x in j_on["needs_doc"]], ["T-101"])
+
+
+class GhRateLimit(Sandbox):
+    """T-319: GraphQL rate-limit errors from `gh pr list` must fall back to REST and never break `tracker show`."""
+    AC = HEADER + ["Acceptance criteria"]
+    GQL_LIMIT = "GraphQL: API rate limit already exceeded for user ID 168410412.\n"
+
+    def test_show_survives_when_graphql_and_rest_both_rate_limit(self):
+        self.put([row("T-101", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "pr_list.err"), self.GQL_LIMIT)
+        writef(os.path.join(self.fake, "rest_pulls.err"), "API rate limit exceeded for user ID 168410412.\n")
+        r = self.tracker("show", "T-101", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual((d["task"], d["title"], d["status"], d["prs"]), ("T-101", "Thing", "Not started", []))
+        self.assertIn(["Acceptance criteria", "works"], d["columns"])
+        self.assertIn("earlier PRs unavailable", r.stderr)
+        h = self.tracker("show", "T-101")
+        self.assertEqual(h.returncode, 0, h.stderr)
+        self.assertIn("TASK CARD T-101 | Thing", h.stdout)
+        self.assertIn("Acceptance criteria: works", h.stdout)
+        self.assertNotIn("Earlier PRs:", h.stdout)
+
+    def test_show_uses_rest_fallback_when_graphql_rate_limited(self):
+        self.put([row("T-101", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "pr_list.err"), self.GQL_LIMIT)
+        # 100 closed items on page 1 (all unmerged except one unrelated) force page 2 to be read
+        page1 = [{"number": 1000 + i, "body": "Part of T-101", "head": {"ref": f"closed-{i}"},
+                  "merged_at": None, "merge_commit_sha": None} for i in range(99)]
+        page1.append({"number": 50, "body": "Closes T-999", "head": {"ref": "feat/t999-other"},
+                      "merged_at": "2026-12-20T10:00:00Z", "merge_commit_sha": "b" * 40})
+        page2 = [{"number": 9, "body": "Part of T-101\nLeft: follow-up\n", "head": {"ref": "feat/t101-first"},
+                  "merged_at": "2026-12-24T12:00:00Z", "merge_commit_sha": "a" * 40}]
+        writef(os.path.join(self.fake, "rest_pulls.json"), json.dumps(page1 + page2))
+        r = self.tracker("show", "T-101", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual(d["prs"], [{"number": 9, "kind": "Part of", "merged": "2026-12-24",
+                                     "head": "feat/t101-first", "left": "follow-up"}])
+        gh_lines = self.log("gh.log").splitlines()
+        self.assertTrue(any("repos/acme/app/pulls?" in l and "page=1" in l for l in gh_lines), gh_lines)
+        self.assertTrue(any("repos/acme/app/pulls?" in l and "page=2" in l for l in gh_lines), gh_lines)
+
+    def test_claim_uses_rest_fallback_when_graphql_rate_limited(self):
+        self.put([row("T-101", "Thing", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "pr_list.err"), self.GQL_LIMIT)
+        writef(os.path.join(self.fake, "rest_pulls.json"), json.dumps([
+            {"number": 7, "body": "Part of T-101", "head": {"ref": "feat/t101-thing"},
+             "merged_at": "2026-12-24T12:00:00Z", "merge_commit_sha": "c" * 40},
+        ]))
+        r = self.tracker("claim", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.splitlines()[0].startswith("CLAIMED T-101 branch feat/t101-thing-2 "), r.stdout)
+
+    def test_non_rate_limit_pr_list_error_does_not_fall_back(self):
+        self.put([row("T-101", "Thing")])
+        writef(os.path.join(self.fake, "pr_list.err"), "error connecting to api.github.com\n")
+        r = self.tracker("next")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(any("repos/acme/app/pulls?" in l for l in self.log("gh.log").splitlines()))
+
+    def test_show_happy_path_does_not_call_rest_pulls(self):
+        self.put([row("T-101", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([
+            {"number": 9, "headRefName": "feat/t101-first", "mergedAt": "2026-10-30T10:00:00Z", "body": "Part of T-101\n"},
+        ]))
+        r = self.tracker("show", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Earlier PRs:", r.stdout)
+        self.assertFalse(any("repos/acme/app/pulls?" in l for l in self.log("gh.log").splitlines()))
 
 
 if __name__ == "__main__":

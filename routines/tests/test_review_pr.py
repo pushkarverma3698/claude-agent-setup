@@ -1033,6 +1033,94 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(p2.returncode, 4, f"different tree must not be posted: {p2.stdout} {p2.stderr}")
         self.assertEqual(self.read_jsonl(self.gh_log), [])
 
+    def test_card_wrong_posts_fail_and_records_why_in_ledger(self):
+        repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "02-missing-refuse", self.t / "cw-fail")
+        ans = json.loads((FIXTURES / "02-missing-refuse" / "answer.json").read_text(encoding="utf-8"))
+        reason = "The latest decision cancelled this work."
+        ans["card_wrong"] = reason
+        agent = self.make_fake_agent_run([{"text": json.dumps(ans)}])
+        p = self.run_review(*self.post_args(repo, base_sha, doc_path, meta["built_by"], *self.CARD),
+                            agent_run=agent, gh=self.make_fake_gh(head_sha))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        out = self.parse_json_stdout(p)
+        self.assertEqual(out["verdict"], "fail")
+        self.assertEqual(out["card_wrong"], reason)
+        status = [c for c in self.read_jsonl(self.gh_log) if c[:1] == ["api"]][0]
+        self.assertIn("state=failure", " ".join(status))
+        rows = self.ledger_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["why"], reason)
+
+        # Reply without card_wrong behaves as today, with first non-minor finding as why
+        self.gh_log.unlink()
+        ans_plain = json.loads((FIXTURES / "02-missing-refuse" / "answer.json").read_text(encoding="utf-8"))
+        p2 = self.run_review(*self.post_args(repo, base_sha, doc_path, meta["built_by"], *self.CARD),
+                             agent_run=self.make_fake_agent_run([{"text": json.dumps(ans_plain)}]),
+                             gh=self.make_fake_gh(head_sha))
+        self.assertEqual(p2.returncode, 1, p2.stdout + p2.stderr)
+        out2 = self.parse_json_stdout(p2)
+        self.assertNotIn("card_wrong", out2)
+        rows = self.ledger_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[1]["why"] and len(rows[1]["why"]) <= 300, rows[1])
+        first_non_minor = next(f["problem"] for f in ans_plain["findings"] if f["severity"] != "minor")
+        self.assertEqual(rows[1]["why"], " ".join(first_non_minor.split())[:300])
+
+    def test_card_wrong_on_passing_review_is_ignored_and_logged(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "cw-pass")
+        ans = json.loads((FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8"))
+        ans["card_wrong"] = "Mistaken card wrong flag on a pass."
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                            *self.CARD, agent_run=self.make_fake_agent_run([{"text": json.dumps(ans)}]))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = self.parse_json_stdout(p)
+        self.assertEqual(out["verdict"], "pass")
+        self.assertNotIn("card_wrong", out)
+        self.assertIn("card_wrong", p.stderr)
+
+    def test_every_failed_review_ledger_row_has_non_empty_why_max_300(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "why-long")
+        long_problem = "B" * 450
+        ans_long = {
+            "lines": [{"id": "D1", "status": "not_met", "evidence": "calc.py:1"}, *({"id": i, "status": "met", "evidence": "calc.py:1"} for i in ("D2", "R1", "C1"))],
+            "findings": [
+                {"severity": "minor", "file": "calc.py", "line": 1, "problem": "minor ignored", "scenario": "x"},
+                {"severity": "blocker", "file": "calc.py", "line": 1, "problem": long_problem, "scenario": "x"},
+            ],
+        }
+        p1 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                             *self.CARD, agent_run=self.make_fake_agent_run([{"text": json.dumps(ans_long)}]))
+        self.assertEqual(p1.returncode, 1, p1.stdout + p1.stderr)
+
+        # Unmet line with no non-minor findings
+        ans_unmet = {
+            "lines": [{"id": "D1", "status": "not_met", "evidence": "calc.py:1"}, *({"id": i, "status": "met", "evidence": "calc.py:1"} for i in ("D2", "R1", "C1"))],
+            "findings": [],
+        }
+        p2 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                             *self.CARD, agent_run=self.make_fake_agent_run([{"text": json.dumps(ans_unmet)}]))
+        self.assertEqual(p2.returncode, 1, p2.stdout + p2.stderr)
+
+        # Unusable response (retried once -> 2 failed rows)
+        p3 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                             *self.CARD, agent_run=self.make_fake_agent_run([{"text": "not json", "session_id": "s1"}, {"text": "still not json", "session_id": "s1"}]))
+        self.assertEqual(p3.returncode, 3, p3.stdout + p3.stderr)
+
+        # Unstarted limit response (falls back to next model which passes)
+        good_ans = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
+        p4 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                             *self.CARD, agent_run=self.make_fake_agent_run([{"status": "limit", "session_id": "", "error": "quota hit"}, {"text": good_ans}]))
+        self.assertEqual(p4.returncode, 0, p4.stdout + p4.stderr)
+
+        fails = [r for r in self.ledger_rows() if r.get("verdict") == "fail"]
+        self.assertEqual(len(fails), 5, fails)
+        for r in fails:
+            self.assertTrue(isinstance(r.get("why"), str) and r["why"].strip(), f"missing why on {r}")
+            self.assertLessEqual(len(r["why"]), 300, f"why too long on {r}")
+        self.assertEqual(fails[0]["why"], "B" * 300)
+        self.assertIn("D1", fails[1]["why"])
+        self.assertIn("quota hit", fails[4]["why"])
+
 
 if __name__ == "__main__":
     unittest.main()
