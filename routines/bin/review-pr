@@ -218,6 +218,12 @@ def validate_answer(raw_text: str, criteria: list[tuple[str, str]], repo: Path, 
             errs.append('"probe" must be {"command": "<what you ran>", "output": "<what it printed>"}, both non-empty text (or leave probe out).')
         else:
             out["probe"] = {"command": " ".join(pr["command"].split()), "output": pr["output"]}
+    if obj.get("card_wrong") is not None:
+        cw = obj["card_wrong"]
+        if not isinstance(cw, str):
+            errs.append('"card_wrong" must be a one-sentence string (or omit it).')
+        elif cw.strip():
+            out["card_wrong"] = " ".join(cw.split())
     return (None, " ".join(errs)) if errs else (out, None)
 
 
@@ -318,6 +324,8 @@ def post_review(repo_dir: Path, sha: str, pr_num: str, gh_repo: str, result: dic
     body_lines += [f"- [{'x' if ln['status'] == 'met' else ' '}] {ln['id']} ({ln['status']}): {ln['evidence']}" for ln in result.get("lines") or []]
     if result.get("findings"):
         body_lines += ["", "Findings:"] + [f"- [{f['severity']}] {f['file']}:{f['line']} — {f['problem']}" for f in result["findings"]]
+    if result.get("card_wrong"):
+        body_lines += ["", f"Card wrong: {result['card_wrong']}"]
     pr_probe = result.get("probe")
     if pr_probe:  # contract: a line `Probe: <command>`, then the output indented
         out_lines = pr_probe["output"].strip("\n").splitlines()[-40:]
@@ -592,7 +600,13 @@ def stop_at_cap(key: dict, sha: str) -> None:
         sys.exit(5)
 
 
-def ledger_row(key, call: dict, harness: str, model: str, effort, risk: str, size: str, sha: str, verdict: str, result=None) -> None:
+def fail_why(d: dict) -> str:
+    non_minor = next((str(f.get("problem") or "").strip() for f in d.get("findings") or [] if f.get("severity") != "minor" and str(f.get("problem") or "").strip()), "")
+    unmet = next((f"{l['id']} ({l['status']}): {l['evidence']}" for l in d.get("lines") or [] if l.get("status") != "met"), "")
+    return " ".join(str(d.get("card_wrong") or non_minor or unmet or "review failed").split())[:300]
+
+
+def ledger_row(key, call: dict, harness: str, model: str, effort, risk: str, size: str, sha: str, verdict: str, result=None, why=None) -> None:
     """T-306: one `review` step row in the run ledger for every reviewer model call, so the ledger counts what the transcripts show.
     key is None only with --no-ledger. A failed write is a warning, never a failed review."""
     if not key:
@@ -603,7 +617,8 @@ def ledger_row(key, call: dict, harness: str, model: str, effort, risk: str, siz
         "--risk", risk, "--size", size, "--verdict", verdict, "--seconds", f"{max(0.0, float(call.get('seconds') or 0.0)):.2f}", "--sha", sha,
         "--tokens-in", str(int(tk.get("in") or 0)), "--tokens-out", str(int(tk.get("out") or 0)), "--tokens-cached", str(int(tk.get("cached") or 0)),
     ]
-    for flag, v in (("--task", key["task"]), ("--pr", key["url"]), ("--effort", effort), ("--result", result)):
+    why_clean = " ".join(str(why).split())[:300] if why else None
+    for flag, v in (("--task", key["task"]), ("--pr", key["url"]), ("--effort", effort), ("--result", result), ("--why", why_clean)):
         cmd += [flag, str(v)] if v else []
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
@@ -741,7 +756,7 @@ def main() -> None:
         verify_line = bool(VERIFY_RE.search(getattr(args, "pr_body", None) or ""))
     kept_f = reuse_path(diff_r.stdout, doc_path.read_text(encoding="utf-8"), args.built_by, gate_block.replace(sha[:12], ""), risk, verify_line, prompt_text + rev_model)
     if key and (kept := load_reuse(kept_f)):  # T-310: judged before on the same input: no model call (never with --no-ledger: --eval must call the model)
-        ledger_row(key, {}, "none", "reused", None, risk, size, sha, kept["verdict"], "reused")
+        ledger_row(key, {}, "none", "reused", None, risk, size, sha, kept["verdict"], "reused", fail_why(kept) if kept["verdict"] != "pass" else None)
         out = {**kept, "sha": sha, "seconds": 0.0, "tokens": {"in": 0, "out": 0, "cached": 0}, "reused": True}
         if args.post:
             rc = post_review(repo_dir, sha, args.pr, args.repo, out)
@@ -796,7 +811,8 @@ def main() -> None:
                 tokens = {k: v + int((r1.get("tokens") or {}).get(k) or 0) for k, v in tokens.items()}
                 unstarted = r1.get("status") in ("limit", "auth") or (r1.get("status") == "error" and not r1.get("session_id"))
                 if r1.get("status") != "ok" and not (rev_harness == "agy" and not user):  # a call that gave no answer is a row of its own
-                    ledger_row(key, r1, rev_harness, rev_model, rev_effort, risk, size, sha, "fail", r1.get("status") if r1.get("status") in ("limit", "auth") else "error")
+                    res = r1.get("status") if r1.get("status") in ("limit", "auth") else "error"
+                    ledger_row(key, r1, rev_harness, rev_model, rev_effort, risk, size, sha, "fail", res, r1.get("error") or res)
                 if not unstarted or not route.get("next"): break
                 # this reviewer is out of quota, signed out or cannot start: the next one in the chain reviews
                 mf_p = subprocess.run(mf_cmd + ["--after", rev_model], capture_output=True, text=True)
@@ -808,7 +824,7 @@ def main() -> None:
                 if parsed is not None:
                     judged = (r1, rev_harness, rev_model, rev_effort)
                 else:
-                    ledger_row(key, r1, rev_harness, rev_model, rev_effort, risk, size, sha, "fail", "unusable")
+                    ledger_row(key, r1, rev_harness, rev_model, rev_effort, risk, size, sha, "fail", "unusable", err or "unusable")
                 if parsed is None and r1.get("session_id"):
                     rf = tmp_p / "retry.md"; rf.write_text(f"Your previous response was unusable: {err}\nExpected IDs: {', '.join(c for c, _ in criteria)}.\nReply with ONLY one valid JSON object.", encoding="utf-8")
                     r2 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, rf, pool=pool, resume=r1["session_id"], user=user)
@@ -819,7 +835,8 @@ def main() -> None:
                     if parsed is not None:
                         judged = (r2, rev_harness, rev_model, rev_effort)
                     else:
-                        ledger_row(key, r2, rev_harness, rev_model, rev_effort, risk, size, sha, "fail", r2.get("status") if r2.get("status") in ("limit", "auth", "error") else "unusable")
+                        res2 = r2.get("status") if r2.get("status") in ("limit", "auth", "error") else "unusable"
+                        ledger_row(key, r2, rev_harness, rev_model, rev_effort, risk, size, sha, "fail", res2, r2.get("error") or err or res2)
         finally:
             for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT): signal.signal(sig, signal.SIG_IGN)  # finish the cleanup
             git(repo_dir, "worktree", "remove", "--force", str(wt_dir))
@@ -835,6 +852,10 @@ def main() -> None:
         sys.exit(3)
 
     verdict, live_checks = decide_verdict(parsed, criteria)
+    cw = parsed.pop("card_wrong", None)
+    if cw and verdict == "pass":
+        print(f"review-pr: ignoring card_wrong on passing review: {cw[:200]}", file=sys.stderr)
+        cw = None
     if risk == "risky" and not parsed.get("probe"):
         # risky work needs one real-path probe from the reviewer, or the author's own `Verify after deploy:` line
         body = getattr(args, "pr_body", None)
@@ -844,13 +865,15 @@ def main() -> None:
             parsed["findings"].append({"severity": "blocker", "file": "", "line": 0, "scenario": "",
                                        "problem": "risky change with no real-path probe: the reviewer returned no `probe` and the PR body has no `Verify after deploy: <check>` line; add that line or run the review again"})
             verdict = "fail"
-    if judged:
-        ledger_row(key, judged[0], judged[1], judged[2], judged[3], risk, size, sha, "pass" if verdict == "pass" else "fail")
     out = {"verdict": verdict, "sha": sha, "model": rev_model, "harness": rev_harness, "built_by": args.built_by,
            "lines": parsed["lines"], "findings": parsed["findings"], "live_checks": live_checks,
            "seconds": round(seconds, 3), "tokens": tokens}
+    if cw:
+        out["card_wrong"] = cw
     if risk == "risky":
         out["probe"] = parsed.get("probe")
+    if judged:
+        ledger_row(key, judged[0], judged[1], judged[2], judged[3], risk, size, sha, "pass" if verdict == "pass" else "fail", why=fail_why(out) if verdict != "pass" else None)
     if key:
         keep_verdict(kept_f, out)
     if args.post:

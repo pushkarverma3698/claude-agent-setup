@@ -692,6 +692,9 @@ def main() -> None:
                             state["review_waiting"] = True
                             stop_without_review(task, state, state_path, rev)
                         why = " | ".join(str(f.get("problem")) for f in rev.get("findings") or [] if f.get("severity") != "minor")
+                        cw = " ".join(str(rev.get("card_wrong") or "").split())
+                        if cw and why:
+                            back_to_planner(args.shadow, task, project, f"card wrong: {cw.replace(':', ' ')[:600]}", gate_log, state, state_path)
                         stop_at_review_cap(args.shadow, project, task, why, gate_log, state, state_path)
                         fail_msg = f"Review {rv_v}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
                 # two tries for the first model (three when no other model follows), one for each after it; what failed goes along
