@@ -76,6 +76,7 @@ cat <<'REMOTE'
 set -uo pipefail
 R=${DOCTOR_ROUTINES:-/etc/claude-routines}; N=${DOCTOR_NOTIFY_ENV:-/etc/claude-notify.env}
 S=${DOCTOR_LOGIN_SOCK:-/run/claude-login.sock}; A=${DOCTOR_AGENT_HOME:-/home/claude-agent}
+AR=${DOCTOR_AGENT_RULES:-/opt/agent-rules}; SU=${DOCTOR_SUDOERS:-/etc/sudoers.d/claude-agent-ops}
 out() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}"; }
 if id claude-agent >/dev/null 2>&1; then out PASS "user claude-agent" "exists"
 else out FAIL "user claude-agent" "missing" "sudo useradd -m -s /bin/bash claude-agent (see docs/GETTING-STARTED.md)"; fi
@@ -83,6 +84,23 @@ id -nG claude-agent 2>/dev/null | grep -qw users && out PASS "claude-agent in gr
   || out FAIL "claude-agent in group users" "no: the bot cannot reach the sign-in socket" "sudo usermod -aG users claude-agent"
 { sudo -n test -x "$A/.local/bin/claude" 2>/dev/null || test -x "$A/.local/bin/claude"; } && out PASS "claude for claude-agent" "$A/.local/bin/claude" \
   || out FAIL "claude for claude-agent" "not installed" "sudo -iu claude-agent bash -c 'curl -fsSL https://claude.ai/install.sh | bash'"
+# setup-vps pieces (T-162)
+[ "$(systemctl show -p LoadState --value claude.slice 2>/dev/null)" = loaded ] && out PASS "claude.slice" "loaded" \
+  || out FAIL "claude.slice" "not loaded: sessions run with no memory cap" "setup-vps"
+[ -x "$AR/hooks/token-guard.py" ] && [ -f "$AR/hooks/token_guard/__init__.py" ] && out PASS "server hooks" "$AR/hooks/token-guard.py" \
+  || out FAIL "server hooks" "$AR/hooks/token-guard.py or token_guard/ missing" "setup-vps"
+{ sudo -n ls "$SU" >/dev/null 2>&1 || ls "$SU" >/dev/null 2>&1; } && out PASS "sudoers claude-agent-ops" "$SU" \
+  || out FAIL "sudoers claude-agent-ops" "$SU missing or not visible to this user" "setup-vps (as root, or with sudo access)"
+for pd in "$A/.claude" $(ls -d "$A"/.claude-* 2>/dev/null); do
+  pn=${pd##*/}; pn=${pn#.claude}; pn=${pn#-}; pn=${pn:-main}
+  sj=$( (sudo -n cat "$pd/settings.json" 2>/dev/null || cat "$pd/settings.json" 2>/dev/null) )
+  if [ -z "$sj" ]; then out FAIL "profile $pn settings" "$pd/settings.json missing or not readable by $(id -un)" "setup-vps (run agent-doctor as root if the file exists)"
+  elif printf '%s' "$sj" | python3 -c 'import json,sys
+s=json.load(sys.stdin)
+sys.exit(0 if any("token-guard.py" in str(h.get("command","")) for g in s.get("hooks",{}).get("PreToolUse",[]) if isinstance(g,dict) for h in g.get("hooks",[]) if isinstance(h,dict)) else 1)' 2>/dev/null; then
+    out PASS "profile $pn settings" "registers token-guard.py"
+  else out FAIL "profile $pn settings" "token-guard.py is not registered in $pd/settings.json" "setup-vps"; fi
+done
 n=$(ls "$R"/*.conf 2>/dev/null | wc -l | tr -d ' ')
 [ "$n" -gt 0 ] && out PASS "routine confs" "$n in $R" || out FAIL "routine confs" "none in $R" "write one (examples/claude-routines/), then setup-claude-routines; or routine-new"
 td=${DOCTOR_TASK_DOC:-$(command -v task-doc 2>/dev/null)}; rs=${DOCTOR_SWITCH:-$(command -v routine-switch 2>/dev/null)}

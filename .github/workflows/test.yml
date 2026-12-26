@@ -50,6 +50,7 @@ jobs:
       - run: python3 routines/tests/test_agent_bot.py
       - run: bash claude-remote-hooks/test-install-laptop.sh
       - run: bash routines/tests/test-agent-doctor.sh
+      - run: bash routines/tests/test-setup-vps.sh
       - run: bash routines/tests/test-account-check.sh
       - run: bash routines/tests/test-routine-worktree-mirror.sh
       - run: bash routines/tests/test-routine-worktree-hooks.sh
