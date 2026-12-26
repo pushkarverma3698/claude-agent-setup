@@ -4,7 +4,8 @@
 The bot shows the cards and writes his taps down: the FounderOS jobs bot (src/gateway/decision-*.ts, another user), or
 routines/bin/agent-bot on a server without it (AGENT_BOT=1, where decision-bridge.timer runs this instead of cron). This worker
   1. applies each new tap once with `tracker unblock` or `tracker park`, after re-reading the row: an answer to a question that
-     changed, or to a row that is no longer blocked, is refused and says so;
+     changed, or to a row that is no longer blocked, is refused and says so. A typed "not needed" parks the task, and a question
+     he types back ("why do we need it?") is noted on the row, which keeps waiting: the lead answers it (T-339);
   2. writes the waiting questions to feed.json (every REFRESH s, and right after a tap).
 
 Shared folder (DECISIONS_DIR, made here: group `users`, setgid): feed.json (worker), taps.jsonl (bot, read only here), cards.json (bot).
@@ -63,6 +64,33 @@ SECRET = re.compile(r"(?<!\S)(?=\S*\d)(?=\S*[A-Za-z])[\w:./+=-]{24,}(?!\S)")
 HIS_ONLY = {"money", "send", "irreversible", "personal"}
 # A default that means "do not build it". `unblock` would hand the task to a builder, so it is parked instead.
 NO_ACTION = re.compile(r"(?i)^(?:keep|stay|leave|wait|do nothing|don'?t|not|no)\b")
+
+
+# What he types instead of an answer (T-339, 2026-12-25: "Not needed for now" and "Why do we need it?" both went back in the queue
+# as if they were a go-ahead). A question goes to the lead. A whole message that only declines parks the task; a plain "No" may be the
+# answer to a which-way question, so it stays an answer.
+ASKS_BACK = re.compile(r"(?i)\?\s*$|^(?:why|explain|what(?:'s| is| does| do| are)|how (?:does|do|is)|tell me (?:more|why|what|how)|i don'?t understand)\b")
+DECLINES = re.compile(r"(?i)^(?:(?:it'?s |this is )?not (?:needed|required|now)|no need|(?:i |we )?don'?t need (?:it|this)|skip(?: it| this)?|later|"
+                      r"leave it|drop it|park it)(?: (?:for now|right now|now|yet|anymore|any more))?[.! ]*$")
+
+
+def typed(answer):
+    """(verb, what follows) for a typed answer."""
+    text = answer.replace("\u2019", "'")
+    return "note" if ASKS_BACK.search(text) else "park" if DECLINES.match(text) else "unblock"
+
+
+AFTER = {"park": "The task is parked; nothing is built.", "unblock": "The task is back in the queue with your answer.",
+         "note": "The task still waits. The lead reads your question and asks again with the answer in it."}
+
+
+def save(tap, verb, project, task, question, answer):
+    """The one tracker call that saves a tap or a typed answer."""
+    text = note_for(question, answer)
+    if verb == "note":
+        return tracker("note", "--project", project, task, text, "--label", "Founder asks")
+    his = ["--founder-said", answer, "--source", f"tg:{tap['tapId']}"] if verb == "park" and tap.get("key") is None else []
+    return tracker(verb, "--project", project, task, "--note=" + text, *his)   # his words: a merged row parks only with them
 
 
 def log(msg):
@@ -290,11 +318,12 @@ def apply_tap(tap, known, now, started):
     if card.get("worker"):
         return worker_tap(tap, card, now)
     if tap.get("key") is None:
-        verb, answer = "unblock", clean(tap.get("note"))
+        answer = clean(tap.get("note"))
         if not answer:
             return {"ok": False, "text": "Nothing was saved: the answer was empty."}
         if SECRET.search(answer):
             return {"ok": False, "text": "Nothing was saved: that looks like a key or password. Never send those here."}
+        verb = typed(answer)
     elif tap["key"] in card["actions"]:
         verb, answer = card["actions"][tap["key"]]
     else:
@@ -311,7 +340,7 @@ def apply_tap(tap, known, now, started):
         if card_id(card["project"], row) != tap["cardId"]:
             return {"ok": False, "text": "Nothing was saved: the question changed. The new one comes as its own message."}
         mark_started(tap["tapId"])
-        r = tracker(verb, "--project", card["project"], card["task"], "--note=" + note_for(card["question"], answer))
+        r = save(tap, verb, card["project"], card["task"], card["question"], answer)
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:
         log(f"tap {tap['tapId']}: {e}")
         return failed
@@ -320,8 +349,7 @@ def apply_tap(tap, known, now, started):
         log(f"tap {tap['tapId']}: tracker {verb} exit {r.returncode} {clean(r.stderr)[:200]}")
         return failed
     log(f"tap {tap['tapId']}: {verb} {card['project']} {card['task']}")
-    after = "The task is parked; nothing is built." if verb == "park" else "The task is back in the queue with your answer."
-    return {"ok": True, "text": f"Saved: {answer.rstrip('.')}. {after}"}
+    return {"ok": True, "text": f"Saved: {answer.rstrip('.')}. {AFTER[verb]}"}
 
 
 def cause_tap(tap, card, verb, answer, late, started):
@@ -337,13 +365,13 @@ def cause_tap(tap, card, verb, answer, late, started):
     asked = [x for x in rows if same_ask(x[1]) == (card["question"], card["default"])]
     if rows and not asked and not started and not unread:
         return {"ok": False, "text": "Nothing was saved: the question changed. The new one comes as its own message."}
-    if tap.get("key") not in (None, "done"):
+    if tap.get("key") not in (None, "done") or verb != "unblock":   # a question or a "not needed" is about the card he read
         rows = asked
     done, failed = 0, unread
     for project, row in rows:
         mark_started(tap["tapId"])
         try:
-            r = tracker(verb, "--project", project, row["task"], "--note=" + note_for(card["question"], answer))
+            r = save(tap, verb, project, row["task"], card["question"], answer)
             why = "" if r.returncode == 0 else f"exit {r.returncode} {clean(r.stderr)[:200]}"
         except (OSError, subprocess.TimeoutExpired) as e:
             why = str(e)
@@ -362,9 +390,10 @@ def cause_tap(tap, card, verb, answer, late, started):
         return {"ok": True, "text": f"Saved: {answer.rstrip('.')}."} if started else \
             {"ok": False, "text": "Nothing was saved: this task no longer waits for you."}
     if done == 1:
-        after = "The task is parked; nothing is built." if verb == "park" else "The task is back in the queue with your answer."
+        after = AFTER[verb]
     else:
-        after = f"{done} tasks are parked; nothing is built." if verb == "park" else f"{done} tasks are back in the queue."
+        after = {"park": f"{done} tasks are parked; nothing is built.", "unblock": f"{done} tasks are back in the queue.",
+                 "note": f"{done} tasks still wait. The lead reads your question and asks again with the answer in it."}[verb]
     return {"ok": True, "text": f"Saved: {answer.rstrip('.')}. {after}"}
 
 

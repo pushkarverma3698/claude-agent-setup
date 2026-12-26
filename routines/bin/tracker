@@ -974,12 +974,18 @@ QUOTED = re.compile(r"`[^`\n]*`|\"[^\"\n]*\"|\u201c[^\u201d\n]*\u201d|\u2018[^\u
                     r"|\bDone when\b.*?(?=\n|[.;] (?:Test loop|Depends on|Decisions|Evidence|Files|Repro|Why|Problem|Measured|Note)\s*:|$)", re.I)
 
 
+# a dated line that records what was said or seen is never a request for a decision (T-119: T-74 stayed out of the queue on the words
+# of its own answer, T-188 on its evidence)
+SAID = re.compile(r"^[ \t]*(?:Answer|Evidence|Claim|Founder asks) \d{4}-\d\d-\d\d:[^\n]*", re.M)
+
+
 def unready_reason(text):
     """Why a task with these done-criteria must not be built yet, or "" when it can be."""
     text = (text or "").strip()
     if not text or text == "Added with `tracker add`.":
         return "no acceptance criteria"
-    scan = QUOTED.sub(lambda m: " " * len(m.group(0)), text)
+    blank = lambda m: " " * len(m.group(0))   # same length, so a gate's position still compares with an Answer line's
+    scan = QUOTED.sub(blank, SAID.sub(blank, text))
     gates = sorted(list(GATE.finditer(scan)) + [m for m in ASKS.finditer(scan) if not NEGATED.search(scan[:m.start()].rpartition("\n")[2])], key=lambda m: m.end())
     if gates and not ANSWER.search(text, gates[-1].end()):
         return f"waits on a decision ({gates[-1].group(0)!r})"
@@ -3556,6 +3562,9 @@ def cmd_note(cfg, a):
         append_note(t, rec, label, text)
         if not a.quiet and label.lower() not in ("evidence", "claim"):   # T-304: triage evidence is not a planner's correction
             touch_queued(t, rec)
+        # T-339: he asked something back. The row keeps waiting; routine-dispatch reads the new Updated and starts the lead on it
+        if label.lower() == "founder asks" and t.status(rec) == "Blocked" and t.index("Updated") >= 0:
+            t.set(rec, "Updated", stamp())
         # T-108: an Answer is the reply a Blocked row waits for, so it unblocks in the same write
         if label.lower() == "answer" and t.status(rec) == "Blocked":
             return True, (True, requeue(t, rec))
