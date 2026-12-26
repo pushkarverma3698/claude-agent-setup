@@ -1,46 +1,81 @@
 #!/usr/bin/env python3
-"""claude-login: sign a Claude account in over a socket (claude-login.socket, one connection per attempt).
+"""claude-login: sign an agent account (Claude or Antigravity) in over a socket (claude-login.socket, one connection per attempt).
 
 Runs as claude-agent, stdin and stdout are the socket, notes go to stderr (journal). One JSON object per line, at most
-8 KB. Requests: {"op":"status"} and {"op":"login","profile":"main"}; then {"op":"code","code":"..."} after the link event.
-The login runs in a private temp config dir and is merged into the live profile only after `claude auth status` there shows
-the expected email. stderr never carries the code, the URL, a token or an email: only profile, event and reason.
-Profiles come from CLAUDE_PROFILES in /etc/claude-routines/routines.env (via agent-accounts --harness claude, default main alt alt2).
-Test overrides: CLAUDE_LOGIN_CLAUDE, CLAUDE_LOGIN_HOME, CLAUDE_LOGIN_SYSTEMCTL, CLAUDE_LOGIN_LOCKDIR, CLAUDE_LOGIN_TIMEOUT,
-CLAUDE_LOGIN_PROC, CLAUDE_LOGIN_STATE, AGENT_ACCOUNTS_BIN, AGENT_ACCOUNTS_ENV, CLAUDE_PROFILES.
+8 KB. Requests: {"op":"status"} and {"op":"login","profile":"main"|"agy-2"}; then {"op":"code","code":"..."} after the link event.
+Claude logins run in a private temp config dir and merge into the live profile only after `claude auth status` shows the
+expected email. Antigravity (agy) logins run `agy login --no-browser` inside sandbox-run as the agy-N user and verify via
+`agy login --status`. stderr never carries the code, the URL, a token or an email: only profile, event and reason.
+Profiles come from CLAUDE_PROFILES in /etc/claude-routines/routines.env (via agent-accounts, default main alt alt2) plus
+any local agy-N OS users not yet listed.
+Test overrides: CLAUDE_LOGIN_CLAUDE, CLAUDE_LOGIN_AGY, CLAUDE_LOGIN_SANDBOX, CLAUDE_LOGIN_AGY_USERS, CLAUDE_LOGIN_HOME,
+CLAUDE_LOGIN_SYSTEMCTL, CLAUDE_LOGIN_LOCKDIR, CLAUDE_LOGIN_TIMEOUT, CLAUDE_LOGIN_PROC, CLAUDE_LOGIN_STATE,
+AGENT_ACCOUNTS_BIN, AGENT_ACCOUNTS_ENV, CLAUDE_PROFILES.
 """
-import fcntl, json, os, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time, unicodedata
+import fcntl, json, os, pwd, re, select, shlex, shutil, signal, subprocess, sys, tempfile, time, unicodedata
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
 MAXLINE = 8192
+AGY_USER_RE = re.compile(r"^agy-[0-9]+$")
 
 
-def load_profiles():
+def discover_agy_users():
+    if "CLAUDE_LOGIN_AGY_USERS" in os.environ:
+        raw = os.environ["CLAUDE_LOGIN_AGY_USERS"].split()
+        return [u for u in raw if AGY_USER_RE.match(u)]
+    if "CLAUDE_PROFILES" in os.environ:
+        return []
+    try:
+        return sorted(p.pw_name for p in pwd.getpwall() if AGY_USER_RE.match(p.pw_name))
+    except OSError:
+        return []
+
+
+def load_accounts():
+    accounts = {}
     bins = [os.environ.get("AGENT_ACCOUNTS_BIN") or "",
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-accounts"),
             shutil.which("agent-accounts") or "",
             "/usr/local/bin/agent-accounts"]
     cmd = next((b for b in bins if b and os.path.isfile(b)), None)
+    loaded = False
     if cmd:
-        argv = [cmd, "--harness", "claude"] if os.access(cmd, os.X_OK) else ["bash", cmd, "--harness", "claude"]
+        argv = [cmd] if os.access(cmd, os.X_OK) else ["bash", cmd]
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
             if r.returncode == 0:
-                return tuple(p for p in r.stdout.splitlines() if p)
-            sys.stderr.write("claude-login: agent-accounts exited %d; falling back to main alt alt2\n" % r.returncode)
+                for line in r.stdout.splitlines():
+                    if not line.strip():
+                        continue
+                    parts = line.split("\t", 1)
+                    name = parts[0].strip()
+                    harness = parts[1].strip() if len(parts) > 1 else "claude"
+                    if name and harness in ("claude", "agy"):
+                        accounts[name] = harness
+                loaded = True
+            else:
+                sys.stderr.write("claude-login: agent-accounts exited %d; falling back to main alt alt2\n" % r.returncode)
         except (OSError, subprocess.SubprocessError) as e:  # allow-failopen: keep /login usable with the historical list if agent-accounts fails
             sys.stderr.write("claude-login: agent-accounts failed (%s); falling back to main alt alt2\n" % e)
     else:
         sys.stderr.write("claude-login: agent-accounts missing; falling back to main alt alt2\n")
-    sys.stderr.flush()
-    return ("main", "alt", "alt2")  # allow-failopen: agent-accounts missing or failed, fall back to main alt alt2
+    if not loaded:
+        sys.stderr.flush()
+        accounts = {"main": "claude", "alt": "claude", "alt2": "claude"}  # allow-failopen: agent-accounts missing or failed, fall back to main alt alt2
+    for u in discover_agy_users():
+        accounts.setdefault(u, "agy")
+    return accounts
 
 
-PROFILES = load_profiles()
+ACCOUNTS = load_accounts()
+PROFILES = tuple(ACCOUNTS.keys())
 HOSTS = ("claude.ai", "claude.com", "console.anthropic.com")
+AGY_HOSTS = ("accounts.google.com",)
 HOME = os.environ.get("CLAUDE_LOGIN_HOME", "/home/claude-agent")
 CLAUDE = os.environ.get("CLAUDE_LOGIN_CLAUDE", os.path.join(HOME, ".local/bin/claude"))
+AGY = os.environ.get("CLAUDE_LOGIN_AGY", "/usr/local/bin/agy")
+SANDBOX = shlex.split(os.environ.get("CLAUDE_LOGIN_SANDBOX", "sudo -n /usr/local/bin/sandbox-run"))
 SYSTEMCTL = shlex.split(os.environ.get("CLAUDE_LOGIN_SYSTEMCTL", "sudo -n systemctl"))
 LOCKDIR = os.environ.get("CLAUDE_LOGIN_LOCKDIR", os.path.join(HOME, ".cache/claude-login"))
 TIMEOUT = float(os.environ.get("CLAUDE_LOGIN_TIMEOUT", "600"))
@@ -122,12 +157,32 @@ def ended(st):
         return False
 
 
+def agy_auth_status(profile):
+    """`agy login --status` inside sandbox-run as `profile`; dict with loggedIn, email, loginExpiresAt."""
+    try:
+        r = subprocess.run(SANDBOX + ["--user", profile, "--timeout", "30", "--", AGY, "login", "--status"],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=35, cwd="/")
+        if r.returncode != 0:
+            return {"loggedIn": False, "email": None, "loginExpiresAt": None}
+        out = r.stdout.decode("utf-8", "replace")
+        m = re.search(r"Signed in as\s+([^\s(]+)", out)
+        email = m.group(1) if m else None
+        return {"loggedIn": True, "email": email, "loginExpiresAt": None}
+    except (OSError, subprocess.SubprocessError):
+        return {"loggedIn": False, "email": None, "loginExpiresAt": None}
+
+
 def do_status():
     out = []
-    for p in PROFILES:
-        st = auth_status(live_cfg(p))
-        out.append({"profile": p, "email": expected_email(p), "loggedIn": bool(st.get("loggedIn")),
-                    "loginExpiresAt": st.get("loginExpiresAt") if st.get("loggedIn") else None})
+    for p, harness in ACCOUNTS.items():
+        if harness == "agy":
+            st = agy_auth_status(p)
+            out.append({"profile": p, "harness": "agy", "email": st["email"], "loggedIn": bool(st["loggedIn"]),
+                        "loginExpiresAt": None})
+        else:
+            st = auth_status(live_cfg(p))
+            out.append({"profile": p, "email": expected_email(p), "loggedIn": bool(st.get("loggedIn")),
+                        "loginExpiresAt": st.get("loginExpiresAt") if st.get("loggedIn") else None})
     emit({"event": "status", "accounts": out})
 
 
@@ -275,10 +330,14 @@ def save_login(profile, tmp, expected):
     return False
 
 
-def host_ok(url):
+def host_ok(url, harness="claude"):
     try:
         u = urlsplit(url)
-        return u.scheme == "https" and u.hostname in HOSTS and not u.username and u.port in (None, 443)
+        if u.scheme != "https" or u.username or u.port not in (None, 443):
+            return False
+        if harness == "agy":
+            return u.hostname in AGY_HOSTS and u.path.startswith("/o/oauth2/")
+        return u.hostname in HOSTS
     except ValueError:
         return False
 
@@ -296,6 +355,12 @@ def clean_code(raw):
     quote, backtick or bracket. The code itself is only [A-Za-z0-9_-] and one #, so _ and - are never stripped."""
     s = "".join(c for c in raw if unicodedata.category(c) not in ("Cf", "Cc", "Zs", "Zl", "Zp"))
     return s.strip("\"'`<>()[]*.,;:")
+
+
+def clean_code_agy(raw):
+    """Clean a pasted Google OAuth code (4/...) or full callback URL (https://antigravity.google/oauth-callback?code=...)."""
+    s = "".join(c for c in raw if unicodedata.category(c) not in ("Cf", "Cc", "Zs", "Zl", "Zp"))
+    return s.strip("\"'`<>()[]*")
 
 
 def check_code(code, state):
@@ -377,7 +442,8 @@ def do_login(profile, client):
                         fail(profile, "unavailable")
                     linked, text = True, text[m.end():]
                     state = url_state(m.group(0))
-                    emit({"event": "link", "url": m.group(0), "email": email, "expiresInSec": int(start + TIMEOUT - time.time())})
+                    emit({"event": "link", "url": m.group(0), "email": email,
+                          "expiresInSec": int(start + TIMEOUT - time.time())})
                     note(profile, "link")
                 elif eof:
                     fail(profile, "unavailable")
@@ -443,6 +509,98 @@ def do_login(profile, client):
         os.close(lock)
 
 
+def do_login_agy(profile, client):
+    start = time.time()
+    email = agy_auth_status(profile).get("email") or ""
+    os.makedirs(LOCKDIR, mode=0o700, exist_ok=True)
+    lock = os.open(os.path.join(LOCKDIR, profile + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fail(profile, "busy")
+    child = None
+    try:
+        child = subprocess.Popen(
+            SANDBOX + ["--user", profile, "--timeout", str(max(1, int(TIMEOUT))), "--", AGY, "login", "--no-browser"],
+            cwd="/", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        fd = child.stdout.fileno()
+        text, linked, eof = "", False, False
+
+        def pump():
+            nonlocal text
+            while select.select([fd], [], [], 0)[0]:
+                d = os.read(fd, 4096)
+                if not d:
+                    return True
+                text = (text + d.decode("utf-8", "replace"))[-65536:]
+            return child.poll() is not None
+
+        while True:
+            left = start + TIMEOUT - time.time()
+            if left <= 0:
+                fail(profile, "expired")
+            want = [] if eof else [fd]
+            if not client.eof:
+                want.append(0)
+            if not want:
+                break
+            ready = select.select(want, [], [], min(left, 0.2))[0]
+            if not eof and (fd in ready or child.poll() is not None):
+                eof = pump()
+            if 0 in ready:
+                client.pull()
+            if not linked:
+                m = re.search(r"https?://[^\s]+(?=\s)", text)
+                if m:
+                    if not host_ok(m.group(0), "agy"):
+                        fail(profile, "unavailable")
+                    linked, text = True, text[m.end():]
+                    emit({"event": "link", "url": m.group(0), "email": email, "harness": "agy",
+                          "expiresInSec": int(start + TIMEOUT - time.time())})
+                    note(profile, "link", "harness=agy")
+                elif eof:
+                    fail(profile, "unavailable")
+            while linked:
+                req = client.line()
+                if req is None:
+                    break
+                if req is False or req.get("op") != "code" or not isinstance(req.get("code"), str) \
+                        or not 0 < len(req["code"].strip()) <= 4096 or re.search(r"[\x00-\x1f]", req["code"].strip()):
+                    fail(profile, "bad_request")
+                text = ""
+                code = clean_code_agy(req["code"])
+                if not code:
+                    fail(profile, "bad_request")
+                note(profile, "code", "harness=agy len=%d" % len(code))
+                try:
+                    child.stdin.write(code.encode() + b"\n")
+                    child.stdin.flush()
+                except OSError:
+                    pass
+            if client.eof and not client.buf.strip():
+                note(profile, "cancelled")
+                raise Cancel()
+            if eof and linked:
+                break
+        try:
+            rc = child.wait(timeout=10)
+        except subprocess.SubprocessError:
+            rc = 1
+        if rc != 0:
+            if "account verification is required" in text.lower():
+                note(profile, "agy_said", "verification_required")
+                fail(profile, "verification_required")
+            note(profile, "agy_said", "not_accepted")
+            fail(profile, "rejected")
+        if not agy_auth_status(profile).get("loggedIn"):
+            fail(profile, "not_saved")
+        note(profile, "done", "harness=agy")
+        emit({"event": "done", "loginExpiresAt": None, "restarted": 0, "busy": 0, "harness": "agy"})
+    finally:
+        kill_child(child)
+        os.close(lock)
+
+
 def main():
     def term(*_):
         raise Cancel()
@@ -459,9 +617,12 @@ def main():
             fail(profile, "bad_request")
         if req.get("op") == "status":
             do_status()
-        elif req.get("op") == "login" and req.get("profile") in PROFILES:
+        elif req.get("op") == "login" and req.get("profile") in ACCOUNTS:
             profile = req["profile"]
-            do_login(profile, client)
+            if ACCOUNTS[profile] == "agy":
+                do_login_agy(profile, client)
+            else:
+                do_login(profile, client)
         else:
             fail(profile, "bad_request")
     except Cancel:

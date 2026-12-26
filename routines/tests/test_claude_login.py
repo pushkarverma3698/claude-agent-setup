@@ -432,12 +432,113 @@ class T(unittest.TestCase):
         self.profile("alt")
         c = self.conn({"op": "status"}, CLAUDE_PROFILES="main g1:agy")
         ev = c.recv()
-        self.assertEqual([a["profile"] for a in ev["accounts"]], ["main"])
+        self.assertEqual([(a["profile"], a.get("harness", "claude")) for a in ev["accounts"]], [("main", "claude"), ("g1", "agy")])
         self.assert_clean(c.finish())
-        for rejected in ("alt", "alt2", "g1"):
+        for rejected in ("alt", "alt2", "nope"):
             c = self.conn({"op": "login", "profile": rejected}, CLAUDE_PROFILES="main g1:agy")
             self.assertEqual(c.recv(), {"event": "failed", "reason": "bad_request"}, rejected)
             self.assert_clean(c.finish())
+
+    def _make_fake_agy(self):
+        fake_sandbox = r'''#!%(py)s
+import os, subprocess, sys
+# Parse: --user U --timeout T -- CMD...
+args = sys.argv[1:]
+user = args[args.index("--user") + 1]
+cmd = args[args.index("--") + 1:]
+env = dict(os.environ, FAKE_AGY_USER=user)
+sys.exit(subprocess.call(cmd, env=env))
+'''
+        fake_agy = r'''#!%(py)s
+import os, sys, time
+root = os.environ["FAKE_ROOT"]
+user = os.environ["FAKE_AGY_USER"]
+state_file = os.path.join(root, "agy-state-" + user)
+a = sys.argv[1:]
+if a == ["login", "--status"]:
+    if os.path.exists(state_file):
+        email = open(state_file).read().strip()
+        sys.stdout.write("Signed in as %s (Google OAuth).\n" % email)
+        sys.exit(0)
+    sys.stdout.write("Error: not signed in; run 'agy login' to sign in\n")
+    sys.exit(1)
+if a == ["login", "--no-browser"]:
+    url = os.environ.get("FAKE_AGY_URL", "https://accounts.google.com/o/oauth2/auth?client_id=123&state=AGYSTATE")
+    sys.stdout.write("Open this URL in a browser to sign in with Google:\n\n  %s\n\nPaste the authorization code (or full callback URL) and press Enter:\n" % url)
+    sys.stdout.flush()
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(1)
+    code = line.strip()
+    open(os.path.join(root, "agy-codes.log"), "a").write(code + "\n")
+    if os.environ.get("FAKE_AGY_VERIFY"):
+        sys.stdout.write("Error: Account verification is required for your personal Antigravity plan. (https://accounts.google.com/v3/signin/continue?plt=SECRET)\n")
+        sys.exit(1)
+    if code.startswith("bad"):
+        sys.stdout.write("Error: token exchange failed: invalid_grant\n")
+        sys.exit(1)
+    if not os.environ.get("FAKE_AGY_NO_SAVE"):
+        open(state_file, "w").write(os.environ.get("FAKE_AGY_EMAIL", "agy2@example.invalid"))
+    sys.stdout.write("Signed in successfully.\n")
+    sys.exit(0)
+sys.exit(2)
+'''
+        sb = os.path.join(self.root, "sandbox-run")
+        agy = os.path.join(self.root, "agy")
+        self.put(sb, fake_sandbox.replace("%(py)s", sys.executable))
+        self.put(agy, fake_agy.replace("%(py)s", sys.executable))
+        os.chmod(sb, 0o755)
+        os.chmod(agy, 0o755)
+        return {"CLAUDE_LOGIN_SANDBOX": sb, "CLAUDE_LOGIN_AGY": agy}
+
+    def test_agy_status_and_happy_login(self):
+        extra = self._make_fake_agy()
+        self.put(os.path.join(self.root, "agy-state-agy-1"), "agy1@example.invalid")
+        c = self.conn({"op": "status"}, CLAUDE_PROFILES="main agy-1:agy", CLAUDE_LOGIN_AGY_USERS="agy-1 agy-2", **extra)
+        ev = c.recv()
+        by_p = {a["profile"]: a for a in ev["accounts"]}
+        self.assertEqual(by_p["agy-1"], {"profile": "agy-1", "harness": "agy", "email": "agy1@example.invalid", "loggedIn": True, "loginExpiresAt": None})
+        self.assertEqual(by_p["agy-2"], {"profile": "agy-2", "harness": "agy", "email": None, "loggedIn": False, "loginExpiresAt": None})
+        self.assert_clean(c.finish())
+
+        c = self.conn({"op": "login", "profile": "agy-2"}, CLAUDE_PROFILES="main agy-1:agy", CLAUDE_LOGIN_AGY_USERS="agy-2", **extra)
+        link = c.recv()
+        self.assertEqual(link["event"], "link")
+        self.assertEqual(link["harness"], "agy")
+        self.assertEqual(link["email"], "")
+        self.assertTrue(link["url"].startswith("https://accounts.google.com/o/oauth2/auth"))
+        c.send({"op": "code", "code": "4/0Abco6UmSECRET_AGY_CODE_123456"})
+        done = c.recv()
+        self.assertEqual(done, {"event": "done", "loginExpiresAt": None, "restarted": 0, "busy": 0, "harness": "agy"})
+        err = c.finish()
+        self.assertNotIn("SECRET_AGY_CODE", err)
+        self.assertNotIn("agy2@example.invalid", err)
+        self.assertNotIn("accounts.google.com", err)
+
+    def test_agy_callback_url_and_verification_required_and_foreign_url(self):
+        extra = self._make_fake_agy()
+        # Full callback URL works
+        c = self.conn({"op": "login", "profile": "agy-2"}, CLAUDE_PROFILES="agy-2:agy", **extra)
+        self.assertEqual(c.recv()["event"], "link")
+        cb_url = "https://antigravity.google/oauth-callback?code=4/0Abco6UmCALLBACK_CODE_999&state=AGYSTATE"
+        c.send({"op": "code", "code": cb_url})
+        self.assertEqual(c.recv()["event"], "done")
+        c.finish()
+        self.assertIn(cb_url, open(os.path.join(self.root, "agy-codes.log")).read())
+
+        # Verification required
+        c = self.conn({"op": "login", "profile": "agy-2"}, CLAUDE_PROFILES="agy-2:agy", FAKE_AGY_VERIFY="1", **extra)
+        self.assertEqual(c.recv()["event"], "link")
+        c.send({"op": "code", "code": "4/0Abco6UmVERIFY_CODE_12345"})
+        self.assertEqual(c.recv(), {"event": "failed", "reason": "verification_required"})
+        err = c.finish()
+        self.assertNotIn("SECRET", err)
+
+        # Foreign URL refused (even accounts.google.com outside /o/oauth2/)
+        for bad_url in ("https://evil.example/o/oauth2/auth", "https://accounts.google.com/ServiceLogin"):
+            c = self.conn({"op": "login", "profile": "agy-2"}, CLAUDE_PROFILES="agy-2:agy", FAKE_AGY_URL=bad_url, **extra)
+            self.assertEqual(c.recv(), {"event": "failed", "reason": "unavailable"}, bad_url)
+            c.finish()
 
 
 if __name__ == "__main__":

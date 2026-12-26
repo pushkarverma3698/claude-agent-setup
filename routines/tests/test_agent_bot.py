@@ -305,6 +305,15 @@ class Cards(Base):
         self.bot.handle(cb("dq:abcdef0123:yes"))
         self.assertEqual(self.tg.calls[-1][1]["text"], "That button is out of date.")
 
+    def test_agy_login_helpers(self):
+        self.assertTrue(ab.is_trusted_url("https://accounts.google.com/o/oauth2/auth?client_id=1"))
+        self.assertFalse(ab.is_trusted_url("https://accounts.google.com/ServiceLogin"))
+        self.assertTrue(ab.is_code_token("https://antigravity.google/oauth-callback?code=4/0Abc12345", "agy"))
+        self.assertFalse(ab.is_code_token("https://antigravity.google/oauth-callback?code=4/0Abc12345", "claude"))
+        self.assertIn("[agy]", ab.status_line({"profile": "agy-2", "harness": "agy", "email": None, "loggedIn": False, "loginExpiresAt": None}))
+        self.assertEqual(ab.done_text({"harness": "agy", "loginExpiresAt": None, "restarted": 0, "busy": 0}), "Signed in.")
+        self.assertIn("verification", ab.FAIL_TEXT["verification_required"].lower())
+
 
 class FakeApi(BaseHTTPRequestHandler):
     updates, got, status = [], [], 200
