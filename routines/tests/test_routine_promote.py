@@ -56,6 +56,11 @@ def arg(k):
     return a[a.index(k) + 1] if k in a else None
 if a[:2] == ["pr", "list"]:
     print(open(F + "/prs.json").read() if os.path.exists(F + "/prs.json") else "[]")
+elif a[:1] == ["api"] and "/statuses" in a[1]:
+    if os.path.exists(F + "/statuses-fail"):
+        sys.exit(1)
+    f = F + "/statuses-" + a[1].split("/commits/")[1].split("/")[0]
+    print(open(f).read() if os.path.exists(f) else "[]")
 elif a[:2] == ["pr", "view"]:
     print(open(F + "/views/" + a[2] + ".json").read())
 elif a[:2] == ["pr", "create"]:
@@ -227,6 +232,42 @@ check("start_ci runs bh-ci directly without systemd-run --user", r.returncode ==
 check("start_ci logs bh-ci output under state dir", "bh-ci-log-line:77" in ci_log_text, f"logs={ci_logs} text={ci_log_text!r}")
 unit = (BIN.resolve().parent.parent / "systemd" / "routine-promote.service").read_text()
 check("routine-promote.service sets KillMode=process", "KillMode=process" in unit, unit)
+
+# 9. T-227: a release-approved promotion head is not moved; an unreviewed, rejected or red one is updated as before
+(confs / "app.conf").write_text("REPO=app\nCODE_REPO=acme/app\nBASE=beta\nPROD_BRANCH=main\nPROMOTE=auto\n")
+(confs / "routines.env").write_text('RELEASE_REVIEW="acme/other acme/app"\n')
+branch = sh("git for-each-ref --sort=-creatordate --format='%(refname:short)' refs/heads/chore", origin).stdout.split()[0]
+(fake / "prs.json").write_text(json.dumps([{"number": 77, "headRefName": branch, "url": "https://github.com/acme/app/pull/77", "body": "old"}]))
+n = [20]
+
+
+def held(state, checks=(), merge="CLEAN", api_fails=False):
+    """Land one more commit on beta and promote with this routine/release state on the current head; True when the head stayed."""
+    n[0] += 1
+    land(n[0], f"r{n[0]}.txt", "x", f"feat: {n[0]}")
+    view(n[0], "t", "")
+    head = remote_head(branch)
+    rows = [{"id": 1, "context": "routine/release", "state": state, "created_at": "2026-12-26T18:00:00Z"}] if state else []
+    (fake / f"statuses-{head}").write_text(json.dumps(rows))
+    (fake / "views" / "77.json").write_text(json.dumps({"statusCheckRollup": list(checks), "mergeStateStatus": merge}))
+    (fake / "edit-body").unlink(missing_ok=True)
+    (fake / "statuses-fail").write_text("") if api_fails else (fake / "statuses-fail").unlink(missing_ok=True)
+    r = promote("app")
+    assert r.returncode == 0 and r.stdout.strip().endswith("/pull/77"), r.stdout + r.stderr
+    return remote_head(branch) == head and not (fake / "edit-body").exists()
+
+
+check("release approved head: base not merged in, body not rewritten", held("success", [{"context": "routine/release", "state": "SUCCESS"}]))
+check("unreviewed head: updated as before", not held(None))
+check("rejected head: updated as before", not held("failure"))
+check("approved head with a red check: updated", not held("success", [{"name": "test", "conclusion": "FAILURE"}]))
+check("approved head that conflicts with prod: updated", not held("success", merge="DIRTY"))
+check("approved head behind prod under strict protection (it could never merge): updated", not held("success", merge="BEHIND"))
+check("statuses unreadable: updated", not held("success", api_fails=True))
+(confs / "routines.env").write_text('RELEASE_REVIEW="acme/app-two"\n')
+check("repo not listed: updated", not held("success"))
+(confs / "routines.env").unlink()
+check("no routines.env: updated", not held("success"))
 
 print(f"{fails} failed" if fails else "all ok")
 sys.exit(1 if fails else 0)

@@ -6,7 +6,7 @@
 
 Per project: fetch; nothing to promote (BASE == PROD_BRANCH, or no commit on origin/BASE missing from origin/PROD_BRANCH): print
 "nothing to promote", exit 0. Else reuse the open PR into PROD_BRANCH whose head is chore/promote-* (merge origin/BASE into it and
-push, no force) or BASE itself; none open: cut chore/promote-<date> from origin/PROD_BRANCH, merge origin/BASE (a merge commit,
+push, no force; not when its head passed the release review, RELEASE_REVIEW in routines.env) or BASE itself; none open: cut chore/promote-<date> from origin/PROD_BRANCH, merge origin/BASE (a merge commit,
 never squash), push, gh pr create. The body is rewritten every run from the PRs merged since the last promotion: their titles and
 their Left / NOT VERIFIED lines. Prints the PR URL, exit 0. A merge conflict: `git merge --abort`, nothing pushed, exit 3.
 PROMOTE=auto|tap handling stays with the caller (the skills); only --timer does it: auto -> `pr-watch add <n> --then promote`
@@ -70,6 +70,27 @@ def start_ci(conf, pr):
         print(f"routine-promote: bh-ci not started (log {log_path}): {e}", file=sys.stderr)
 
 
+def release_approved(conf, pr, sha):
+    """True when this promotion's head passed its release review and can still merge: merging more of the base into it would
+    throw the review away (T-227). Only for repos in RELEASE_REVIEW (routines.env); anything unreadable is False."""
+    repo = conf["CODE_REPO"]
+    env = CONF_DIR / "routines.env"
+    listed = run(["bash", "-c", 'set +u; source "$1" >/dev/null 2>&1; echo "$RELEASE_REVIEW"', "_", str(env)]).stdout.split() if env.is_file() else []
+    if repo not in listed:
+        return False
+    try:
+        rows = json.loads(run([GH, "api", f"repos/{repo}/commits/{sha}/statuses?per_page=100"]).stdout)
+        rows = sorted((x for x in rows if x.get("context") == "routine/release"), key=lambda x: (x.get("created_at") or "", x.get("id") or 0))
+        if not rows or rows[-1].get("state") != "success":
+            return False
+        d = json.loads(run([GH, "pr", "view", str(pr["number"]), "-R", repo, "--json", "statusCheckRollup,mergeStateStatus"]).stdout)
+        red = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}   # a head that cannot merge must move
+        return d.get("mergeStateStatus") not in ("DIRTY", "BEHIND") and not any((c.get("conclusion") or c.get("state")) in red for c in d.get("statusCheckRollup") or [])
+    except (RuntimeError, ValueError, TypeError, AttributeError) as e:
+        print(f"routine-promote: cannot read the release review of {sha[:7]}, updating as usual: {e}", file=sys.stderr)
+        return False
+
+
 def pr_numbers(log):
     seen = []
     for line in log.splitlines():
@@ -120,6 +141,9 @@ def open_promotion(conf):
     prs = [p for p in json.loads(r.stdout or "[]") if p["headRefName"].startswith("chore/promote-") or p["headRefName"] == base]
     pr = prs[0] if prs else None
     created = pr is None
+    if pr and pr["headRefName"] != base and release_approved(conf, pr, run(["git", "rev-parse", f"origin/{pr['headRefName']}"], clone).stdout.strip()):
+        print(f"routine-promote: {repo}#{pr['number']} passed its release review: left as it is until it merges", file=sys.stderr)
+        return "updated", {**pr, "changed": False}, False
     gitdir = Path(run(["git", "rev-parse", "--git-common-dir"], clone).stdout.strip())
     gitdir = gitdir if gitdir.is_absolute() else clone / gitdir
     for old_dir in gitdir.glob("routine-promote-*"):   # left by a run that was killed before its finally
