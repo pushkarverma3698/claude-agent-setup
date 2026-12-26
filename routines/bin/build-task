@@ -390,6 +390,11 @@ def _save_worktree_wip(wt: str, task: str) -> str:
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(mod)
     return mod.save_worktree_wip(wt, task)
 
+def restore_saved_edits(wt: Path, base_branch: str, task: str, project: str, risk: str, size: str, model: str):
+    sys.path.insert(0, str(find_lib("wip_restore.py").parent)); import wip_restore
+    judge = find_bin("MODEL_FOR_BIN", "model-for") + ["--step", "review", "--risk", risk, "--size", size, "--built-by"]
+    return wip_restore.restore(wt, base_branch, task, planner_marker(project, task), temp_snapshot, lambda b: run_cmd(judge + [",".join([*b, model])]).returncode == 0)
+
 def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path: Path, st: dict, sp) -> None:
     wip_ref, tr = "", find_bin("TRACKER_BIN", "tracker")
     if not shadow:
@@ -401,7 +406,7 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
             except (OSError, RuntimeError) as e: print(f"build-task: warn: save wip failed: {e}", file=sys.stderr)
         note = f"back to the planner: {reason}, log {log_path}" + (f", wip {wip_ref}" if wip_ref else "")
         warn_call("tracker note", tr + ["note", task, note, "--project", project])
-        mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
+        mk.write_text(note + "\n" + (f"builders: {','.join(st['builders'])}\n" if wip_ref and st.get("builders") else ""), encoding="utf-8")  # last, so the card's own update is older
     else: note = f"back to the planner: {reason}, log {log_path}"
     st["step"] = "doc"
     save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None, "repair": None})  # a revised doc starts over
@@ -616,13 +621,15 @@ def main() -> None:
             finish(task, "fail", "claim", state, f"cannot parse CLAIMED line: {cr.stdout.strip()}", 1)
         wt = Path(m.group(3)).resolve(); gd = git_dir_of(wt); state_path = gd / "build-task.json"
         state.update({"step": "claim", "branch": m.group(1), "worktree": str(wt)})
-        planner_marker(project, task).unlink(missing_ok=True)
         caught = catch_up(wt, base_branch)
         if caught:
             print(f"build-task: {caught}", file=sys.stderr)
         # the diff starts where this branch left the base, not at the doc's older base: other people's merges are not this build
         mb = git(wt, "merge-base", "HEAD", f"origin/{base_branch}").stdout.strip()
-        state["shas"].update({"claim": m.group(2), "base": mb or fm["base"]}); save_state(state_path, state)
+        state["shas"].update({"claim": m.group(2), "base": mb or fm["base"]})
+        state["restored"] = restore_saved_edits(wt, base_branch, task, project, eff_risk, size, route["model"])   # T-337
+        state["builders"] = (state["restored"] or {}).get("builders") or state.get("builders") or []
+        save_state(state_path, state); planner_marker(project, task).unlink(missing_ok=True)   # last: a killed run restores again
     else:
         wt = Path(state["worktree"]).resolve(); gd = git_dir_of(wt)
 
@@ -630,7 +637,7 @@ def main() -> None:
         brief_path = gd / "build-brief.md"
         if not step_done(state, "brief"):
             facts = " and ".join(f"`{f}`" for f in ("AGENTS.md", "CLAUDE.md") if (wt / f).is_file())  # read in place, not copied
-            parts = [find_lib("builder-rules.md").read_text(encoding="utf-8"), "## The task\n" + doc_path.read_text(encoding="utf-8")] + ([f"## This repo\nIts own rules, commands and limits are in {facts}. Read them before you edit; they win over the general rules above."] if facts else []) + (["## Notes\n" + Path(args.notes).read_text(encoding="utf-8")] if args.notes else [])
+            parts = [find_lib("builder-rules.md").read_text(encoding="utf-8"), "## The task\n" + doc_path.read_text(encoding="utf-8")] + ([f"## This repo\nIts own rules, commands and limits are in {facts}. Read them before you edit; they win over the general rules above."] if facts else []) + (["## Notes\n" + Path(args.notes).read_text(encoding="utf-8")] if args.notes else []) + ([state["restored"]["brief"]] if state.get("restored") else [])
             brief_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8"); state["step"] = "brief"; save_state(state_path, state)
         base_ref, gate_log = state["shas"].get("base") or fm["base"], gd / "gate.log"
         if not step_done(state, "review"):

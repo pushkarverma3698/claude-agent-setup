@@ -1476,6 +1476,115 @@ exec {real} "$@"
         self.assertIsNone(mod.base_proof(self.clone, "0" * 40, "M\tapp.py\nM\ttest_app.py\n", ["python3 test_app.py"], doc, self.t, 1))
         git(self.clone, "checkout", "-q", "test_app.py")
 
+    def saved_edits(self, files: dict, *, task="T-42", stamp="20261226T000000Z") -> str:
+        """A refs/wip commit as tracker saves it: `files` (None deletes) on top of the current origin/main."""
+        wt = self.t / f"wip-{stamp}-{task}"
+        git(self.clone, "worktree", "add", "-q", "--detach", str(wt), "origin/main")
+        for name, text in files.items():
+            (wt / name).unlink() if text is None else (wt / name).write_text(text, encoding="utf-8")
+        git(wt, "add", "-A"); git(wt, "commit", "-qm", "wip")
+        ref = f"refs/wip/{task}/{stamp}"
+        git(self.clone, "update-ref", ref, git(wt, "rev-parse", "HEAD"))
+        git(self.clone, "worktree", "remove", "--force", str(wt))
+        return ref
+
+    def marker(self, reason: str, ref: str, builders="sonnet") -> Path:
+        mk = self.t / "bt-state" / "planner" / "demo.T-42"
+        mk.parent.mkdir(parents=True, exist_ok=True)
+        mk.write_text(f"back to the planner: {reason}, log /x/gate.log, wip {ref}\n" + (f"builders: {builders}\n" if builders else ""), encoding="utf-8")
+        return mk
+
+    def restore_into(self, note_reason: str, ref: str, wt: Path, has_reviewer=lambda b: True, builders="sonnet"):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("wip_restore_mod", str(REPO / "lib" / "wip_restore.py"))
+        mod = module_from_spec(spec_from_loader(loader.name, loader)); loader.exec_module(mod)
+        return mod.restore(wt, "main", "T-42", self.marker(note_reason, ref, builders), self.load_build_task().temp_snapshot, has_reviewer)
+
+    def fresh_worktree(self, name="claimed") -> Path:
+        wt = self.worktrees / name
+        git(self.clone, "worktree", "add", "-q", "-b", f"feat/{name}", str(wt), "origin/main")
+        git(wt, "commit", "-q", "--allow-empty", "-m", "chore(claim): reserve")
+        return wt
+
+    def assert_untouched(self, wt: Path):
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+        self.assertNotIn("<<<<<<<", (wt / "app.py").read_text())
+        for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD"):
+            self.assertFalse((Path(git(wt, "rev-parse", "--absolute-git-dir")) / name).exists())
+
+    def test_saved_edits_come_back_uncommitted_with_new_and_deleted_files_and_only_once(self):
+        ref = self.saved_edits({"app.py": "def add(a, b):\n    return a + b\n\nHALF = 1\n", "new.py": "NEW = 1\n", "AGENTS.md": None})
+        wt = self.fresh_worktree()
+        head = git(wt, "rev-parse", "HEAD")
+        for _ in range(2):   # a crash between the restore and the saved state runs it again
+            got = self.restore_into("all models exhausted after sonnet", ref, wt)
+            self.assertIn("HALF", (wt / "app.py").read_text())
+            self.assertEqual((wt / "new.py").read_text(), "NEW = 1\n")
+            self.assertFalse((wt / "AGENTS.md").exists())
+            self.assertEqual(git(wt, "rev-parse", "HEAD"), head)
+            self.assertEqual(git(wt, "diff", "--cached", "--name-only"), "")
+            self.assertIn("all models exhausted", got["brief"])
+        self.assertEqual((wt / "app.py").read_text().count("HALF"), 1)
+
+    def test_a_branch_that_already_has_some_of_the_edits_still_restores_the_rest(self):
+        ref = self.saved_edits({"new.py": "NEW = 1\n", "other.py": "B = 2\n"})
+        wt = self.fresh_worktree()
+        (wt / "new.py").write_text("NEW = 1\n"); git(wt, "add", "-A"); git(wt, "commit", "-qm", "half of it")
+        self.assertIsNotNone(self.restore_into("4 failed reviews on this card, no more reviews until its text changes", ref, wt))
+        self.assertEqual(git(wt, "status", "--porcelain"), "?? other.py")
+
+    def test_edits_that_are_the_problem_an_unknown_reason_or_another_cards_ref_start_clean(self):
+        ref = self.saved_edits({"new.py": "NEW = 1\n"})
+        other = self.saved_edits({"new.py": "NEW = 2\n"}, task="T-41", stamp="20261226T000001Z")
+        wt = self.fresh_worktree()
+        repair = "review failed after merging origin/main, and the repair round did not hold; last - x"
+        for why, r in (("diff_too_large: 900 changed", ref), ("outside_files: x", ref), ("secret: x", ref), ("card wrong: x", ref),
+                       ("cannot be reviewed: x", ref), ("weakened_test: x", ref), ("deleted_test: x", ref), ("something new", ref),
+                       ("card wrong: " + repair, ref), ("all models exhausted after sonnet", other),
+                       ("all models exhausted after sonnet", "refs/wip/T-42/gone")):
+            with self.subTest(why=why, ref=r):
+                self.assertIsNone(self.restore_into(why, r, wt))
+                self.assert_untouched(wt)
+        # edits whose builders are unknown could end up judged by the model that wrote them
+        self.assertIsNone(self.restore_into("all models exhausted after sonnet", ref, wt, builders=None))
+        self.assert_untouched(wt)
+        self.assertIsNotNone(self.restore_into(repair, ref, wt))
+
+    def test_saved_edits_that_conflict_or_leave_no_reviewer_start_clean(self):
+        ref = self.saved_edits({"app.py": "OLD = 1\n", "new.py": "NEW = 1\n"})
+        (self.clone / "app.py").write_text("OTHER = 2\n")
+        git(self.clone, "add", "app.py"); git(self.clone, "commit", "-qm", "base moved"); git(self.clone, "push", "-q", "origin", "main")
+        wt = self.fresh_worktree()
+        self.assertIsNone(self.restore_into("all models exhausted after sonnet", ref, wt))
+        self.assert_untouched(wt); self.assertFalse((wt / "new.py").exists())
+        ref2 = self.saved_edits({"new.py": "NEW = 1\n"}, stamp="20261226T000002Z")
+        self.assertIsNone(self.restore_into("all models exhausted after sonnet", ref2, wt, has_reviewer=lambda b: False))
+        self.assert_untouched(wt)
+
+    def test_the_next_build_starts_from_the_edits_of_the_one_sent_back(self):
+        """T-337: rebuilds started from an empty tree although the earlier edits were saved."""
+        env = {"BUILD_TASK_STATE_DIR": str(self.t / "bt-state")}
+        half = "(d / 'half.py').write_text('HALF = 1\\n')\n" + "(d / 'app.py').write_text('def add(a, b):\\n    return a + b\\n\\nHALF = 1\\n')\n"
+        args = ("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path))
+        doc = make_doc(self.base_sha, files=["app.py", "test_app.py", "half.py"])
+        self.doc_path.write_text(doc.replace("`half.py`", "`half.py` (new)"), encoding="utf-8")
+        p1 = self.run_build(*args, agent=self.make_fake_agent_run(half), extra_env=env)
+        self.assertEqual(p1.returncode, 5, p1.stdout + p1.stderr)
+        mk = (self.t / "bt-state" / "planner" / "demo.T-42").read_text()
+        self.assertIn("builders: ", mk)
+        seen = self.t / "seen.txt"
+        look = (f"s = Path({str(seen)!r})\n"   # the first call only: a later round gets its feedback, not the brief
+                f"s.exists() or s.write_text(str((d / 'half.py').is_file()) + ' ' + str('## Earlier edits' in brief))\n")
+        self.agent_log.unlink()
+        p2 = self.run_build(*args, agent=self.make_fake_agent_run(look + self.GOOD_BUILD_CODE), extra_env=env)
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertEqual(seen.read_text(), "True True")
+        self.assertIn("restored edits from refs/wip/T-42/", p2.stderr)
+        self.assertIn("half.py", git(self.origin, "ls-tree", "--name-only", "feat/t42-add-multiply"))
+        built = [c for c in self.read_jsonl(self.tracker_log) if c[0] == "built"]
+        self.assertGreater(len(built), 1, "the earlier builders are still named as builders of this work")
+
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 895)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
