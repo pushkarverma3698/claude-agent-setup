@@ -524,6 +524,8 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
             rcmd += ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by(state), "--risk", eff_risk]
         posted = run_cmd(rcmd)
         stop_at_review_cap(False, project, task, "", gd / "gate.log", state, state_path, rc=posted.returncode)
+        if posted.returncode == 3:  # no verdict yet (limit, or checks still running): the next run only reviews
+            stop_without_review(task, state, state_path, json.loads((posted.stdout.strip().splitlines() or ["{}"])[-1]))
         must(posted, task, "pr", state, "review-pr --post failed")
         state["review_posted"] = True; save_state(state_path, state)
     if not step_done(state, "handover"):

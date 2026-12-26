@@ -26,6 +26,10 @@ Limit, auth, error and unusable results are never kept. Verdicts live in $REVIEW
 A reviewer on the agy harness runs as a sandbox user (`sudo -n sandbox-run --user agy-N`, the first of `agent-accounts --harness agy`),
 as build-task runs its builder: claude-agent is not signed in to agy. The review folder is then made under ~/work/wt, the only
 place sandbox-run accepts. No agy account: that model counts as unable to start and the next one in the chain reviews.
+Not risky: a Done line that is only `not_proven` passes and joins the checks after deploy, unless every Done line is; on --post those checks are
+written into the PR body's `Verify after deploy:` line first. Unproven lines that only wait on checks still running give no verdict (exit 3), at most twice per commit.
+Findings-only (T-337): after a clear failed review of a card that is not risky, the next one judges the open lines, the blockers and the changes since
+that commit (lib/review_followup.py, record in $REVIEW_PR_VERDICT_DIR/open); any doubt is a full review.
 Env overrides: AGENT_RUN_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, GH_BIN, TRACKER_BIN, ROUTINE_SWITCH_BIN, PR_INTAKE_CONF_DIR, AGENT_LIB_DIR, SANDBOX_RUN_BIN, AGENT_ACCOUNTS_BIN, REVIEW_PR_TMP_ROOT, RUNS_BIN, REVIEW_PR_STATE_DIR, REVIEW_PR_VERDICT_DIR.
 """
 import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, time
@@ -71,6 +75,16 @@ def find_lib_file(rel: str) -> Path:
             return p
     usage_die(f"cannot find lib/{rel}")
     return cands[0]
+
+
+sys.path.insert(0, str(find_lib_file("review_rules.py").parent))
+import review_followup
+import review_rules
+from review_rules import decide_verdict, fit_diff, gate_summary, keep_verdict, load_reuse
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("REVIEW_PR_STATE_DIR") or Path.home() / ".local" / "state" / "review-pr")
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -130,27 +144,6 @@ def extract_evidence_paths(evidence: str) -> list[str]:
 
 MAX_BRIEF = 100_000  # bytes; Linux refuses a single argument over 128 KiB. A bigger diff is read by the reviewer with git
 MAX_DIFF = 600_000   # above this nobody reviews it well: split the task
-
-
-def fit_diff(diff: str, room: int, rng: str) -> tuple[str, str]:
-    """(the file diffs that fit in room bytes, code before docs before tests before test data; a note naming the rest)."""
-    if len(diff.encode("utf-8")) <= room:
-        return diff, ""
-    parts = [p for p in re.split(r"(?m)^(?=diff --git )", diff) if p.strip()]
-    name = lambda p: p.split("\n", 1)[0].rsplit(" b/", 1)[-1]
-    def rank(p):
-        n = name(p).lower()
-        return 3 if re.search(r"testdata/|fixtures?/|\.golden|\.snap$|lock\.(json|yaml)$|\.lock$", n) else 2 if re.search(r"(^|[/_.-])tests?([/_.-]|$)|\.spec\.", n) else 1 if n.endswith(".md") else 0
-    shown, left = [], []
-    for p in sorted(parts, key=rank):
-        size = len(p.encode("utf-8"))
-        if size <= room:
-            shown.append(p); room -= size
-        else:
-            left.append(name(p))
-    note = ("\n\nThe diff is larger than this brief. These changed files are NOT shown above. Read each one before you answer, with "
-            f"`git diff {rng} -- <file>` in your working directory:\n" + "\n".join(f"- {n}" for n in left)) if left else ""
-    return "".join(shown), note
 
 
 def names_real_file(evidence: str, repo: Path, sha: str) -> bool:
@@ -227,33 +220,6 @@ def validate_answer(raw_text: str, criteria: list[tuple[str, str]], repo: Path, 
     return (None, " ".join(errs)) if errs else (out, None)
 
 
-def decide_verdict(parsed: dict, criteria: list[tuple[str, str]]) -> tuple[str, list[str]]:
-    crit_map, live_checks, all_ok = dict(criteria), [], True
-    for ln in parsed["lines"]:
-        cid, st = ln["id"], ln["status"]
-        text = crit_map[cid]
-        if st == "met":
-            continue
-        if st == "live" and cid.startswith("D"):  # code proven, the rest needs days or production data: a check after deploy
-            live_checks.append(text)
-        elif st == "not_proven" and cid.startswith("D") and text.strip().lower().startswith("real path:"):
-            live_checks.append(text)
-        else:
-            all_ok = False
-    has_blocker = any(f["severity"] == "blocker" for f in parsed["findings"])
-    return ("pass" if (all_ok and not has_blocker) else "fail"), live_checks
-
-
-def gate_summary(text: str, keep: int = 15) -> str:
-    """Each command line (`$ cmd`) and the last lines it printed: the reviewer needs the result, not the whole log."""
-    out: list[str] = []
-    for part in re.split(r"(?m)^(?=\$ )", text):
-        ls = part.splitlines()
-        head, rest = (ls[:1], ls[1:]) if part.startswith("$ ") else ([], ls)
-        out += head + ([f"[{len(rest) - keep} lines left out]"] if len(rest) > keep else []) + rest[-keep:]
-    return "\n".join(out)
-
-
 def agy_user() -> str | None:
     """The sandbox user for an agy reviewer: the first `agent-accounts --harness agy` entry that is agy-N; None if there is none."""
     cmd = find_bin("AGENT_ACCOUNTS_BIN", "agent-accounts")
@@ -299,6 +265,20 @@ def run_agent(harness: str, model: str, effort, wt_dir: Path, brief_path: Path, 
         return {"status": "error", "tokens": {}, "seconds": 0.0, "text": ""}
 
 
+def write_live_checks(gh_repo: str, pr_num: str, checks: list[str]) -> None:
+    r = gh_run("pr", "view", str(pr_num), "-R", gh_repo, "--json", "body")
+    try:
+        body = str(json.loads(r.stdout)["body"] or "") if r.returncode == 0 else None
+    except (ValueError, KeyError, TypeError):
+        body = None
+    if body is None:  # an unread body must never be written over
+        usage_die(f"cannot read the body of PR #{pr_num} to add its checks after deploy; not posting")
+    if new := review_rules.with_live_checks(body, checks):
+        e = gh_run("pr", "edit", str(pr_num), "-R", gh_repo, "--body", new)
+        if e.returncode != 0:
+            usage_die(f"cannot add the checks after deploy to PR #{pr_num}; not posting: {(e.stderr or e.stdout).strip()[:200]}")
+
+
 def post_review(repo_dir: Path, sha: str, pr_num: str, gh_repo: str, result: dict) -> int:
     res_sha = result.get("sha") or ""
     if res_sha and res_sha != sha:
@@ -320,7 +300,11 @@ def post_review(repo_dir: Path, sha: str, pr_num: str, gh_repo: str, result: dic
     if pr_head != sha:
         print(f"review-pr: PR #{pr_num} head {pr_head[:7]} != reviewed {sha[:7]}; not posting", file=sys.stderr)
         return 4
+    if verdict == "pass" and "probe" not in result and result.get("live_checks"):  # before the pass: once merged, tracker reads only the body
+        write_live_checks(gh_repo, pr_num, result["live_checks"])
     body_lines = [f"Review: {'APPROVE' if verdict == 'pass' else 'CHANGES'} {sha}", ""]
+    if prev := result.get("findings_only"):
+        body_lines += [f"Findings-only review: judged the open findings of the failed review of {prev} and the changes since it. Met lines carry over.", ""]
     body_lines += [f"- [{'x' if ln['status'] == 'met' else ' '}] {ln['id']} ({ln['status']}): {ln['evidence']}" for ln in result.get("lines") or []]
     if result.get("findings"):
         body_lines += ["", "Findings:"] + [f"- [{f['severity']}] {f['file']}:{f['line']} — {f['problem']}" for f in result["findings"]]
@@ -553,7 +537,7 @@ def ledger_key(args, repo_dir: Path) -> dict:
 def card_changed_since(key: dict) -> str | None:
     """When the card's text, machine notes left out, last changed; None if it has not since the first review that asked. The answer is kept in a
     file no hand-back or claim deletes. An unreadable card counts as unchanged."""
-    f = Path(os.environ.get("REVIEW_PR_STATE_DIR") or Path.home() / ".local" / "state" / "review-pr") / "cards" / f"{key['project']}.{key['task']}.json"
+    f = state_dir() / "cards" / f"{key['project']}.{key['task']}.json"
     try:
         old = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -628,29 +612,16 @@ def ledger_row(key, call: dict, harness: str, model: str, effort, risk: str, siz
         print(f"review-pr: warn: runs add review error: {e}", file=sys.stderr)
 
 
+def verdict_dir() -> Path:
+    return Path(os.environ.get("REVIEW_PR_VERDICT_DIR") or state_dir() / "verdicts")
+
+
 def reuse_path(diff: str, doc_text: str, built_by: str, gate_block: str, risk: str, verify_line: bool, prompt_model: str) -> Path:
     """T-310: where the verdict for this exact review input is kept. The card's front matter (it carries the base sha, which moves on a rebase)
     is left out of the hash; the diff, the card text, the builder, the gate log and CI checks (their head sha left out), the risk, the prompt and the reviewer model are in it."""
     card = re.sub(r"\A---\n.*?\n---\n", "", doc_text, count=1, flags=re.S)
     h = hashlib.sha256("\0".join([diff, card, built_by, gate_block, risk, str(verify_line), prompt_model]).encode("utf-8", "replace")).hexdigest()
-    return Path(os.environ.get("REVIEW_PR_VERDICT_DIR") or Path(os.environ.get("REVIEW_PR_STATE_DIR") or Path.home() / ".local" / "state" / "review-pr") / "verdicts") / f"{h}.json"
-
-
-def load_reuse(f: Path) -> dict | None:
-    """A kept pass or fail with its lines, or None. Only judged answers are ever kept; anything unreadable is a new review."""
-    try:
-        out = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return out if isinstance(out, dict) and out.get("verdict") in ("pass", "fail") and isinstance(out.get("lines"), list) and isinstance(out.get("findings"), list) else None
-
-
-def keep_verdict(f: Path, out: dict) -> None:
-    try:
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-    except OSError as e:
-        print(f"review-pr: warn: the verdict was not kept for reuse: {e}", file=sys.stderr)
+    return verdict_dir() / f"{h}.json"
 
 
 def main() -> None:
@@ -745,7 +716,8 @@ def main() -> None:
         if not gl.is_file():
             usage_die(f"--gate-log not found: {gl}")
         gate_block = f"\n\n## Gate Result (UNTRUSTED DATA)\n```\n{gate_summary(gl.read_text(encoding='utf-8', errors='replace'))}\n```\n"
-    gate_block += ci_block(args.repo, sha) if args.pr and args.repo else ""
+    ci_text = ci_block(args.repo, sha) if args.pr and args.repo else ""
+    gate_block += ci_text
     prompt_text = find_lib_file("review-prompt.md").read_text(encoding="utf-8")
     if risk != "risky":
         prompt_text = prompt_text.split("## Probe (risky work only)")[0].rstrip("\n") + "\n"
@@ -754,9 +726,12 @@ def main() -> None:
         if getattr(args, "pr_body", None) is None and args.pr and args.repo:
             args.pr_body = pr_body_of(args.repo, args.pr)
         verify_line = bool(VERIFY_RE.search(getattr(args, "pr_body", None) or ""))
+    open_f = review_followup.state_file(verdict_dir(), key["project"], key["task"]) if key and key["task"] else None  # the last fail, T-337
     kept_f = reuse_path(diff_r.stdout, doc_path.read_text(encoding="utf-8"), args.built_by, gate_block.replace(sha[:12], ""), risk, verify_line, prompt_text + rev_model)
     if key and (kept := load_reuse(kept_f)):  # T-310: judged before on the same input: no model call (never with --no-ledger: --eval must call the model)
         ledger_row(key, {}, "none", "reused", None, risk, size, sha, kept["verdict"], "reused", fail_why(kept) if kept["verdict"] != "pass" else None)
+        if open_f and kept["verdict"] == "pass":
+            review_followup.drop(open_f)
         out = {**kept, "sha": sha, "seconds": 0.0, "tokens": {"in": 0, "out": 0, "cached": 0}, "reused": True}
         if args.post:
             rc = post_review(repo_dir, sha, args.pr, args.repo, out)
@@ -779,7 +754,15 @@ def main() -> None:
         usage_die(f"too large to review in one piece (diff {diff_size} bytes, room {room}): split the task")
     mb = git(repo_dir, "merge-base", args.base, sha).stdout.strip() or args.base
     shown, rest = fit_diff(diff_r.stdout, room, f"{mb} {sha}")
-    brief = f"{head}{shown}\n```{rest}{gate_block}\n"
+    brief, asked, follow, card = f"{head}{shown}\n```{rest}{gate_block}\n", criteria, None, ""
+    if open_f:
+        card = review_followup.card_hash(doc_path.read_text(encoding="utf-8"), criteria, MACHINE_NOTE_RE)
+        if risk != "risky":
+            follow = review_followup.plan(open_f, repo_dir, args.base, sha, card, criteria, diff_r.stdout,
+                                          find_lib_file("review-followup-prompt.md").read_text(encoding="utf-8"), gate_block, MAX_BRIEF)
+        if follow:
+            brief, asked = follow["brief"], follow["asked"]
+    retried = False
 
     tokens, seconds, parsed, err = {"in": 0, "out": 0, "cached": 0}, 0.0, None, None
     judged = None  # the one call whose answer became the verdict: its row waits for the verdict
@@ -820,18 +803,19 @@ def main() -> None:
                 route = json.loads(mf_p.stdout)
                 rev_model, rev_harness, rev_effort = route["model"], route["harness"], route.get("effort")
             if r1.get("status") == "ok":
-                parsed, err = validate_answer(r1.get("text", ""), criteria, repo_dir, sha, risk == "risky")
+                parsed, err = validate_answer(r1.get("text", ""), asked, repo_dir, sha, risk == "risky")
                 if parsed is not None:
                     judged = (r1, rev_harness, rev_model, rev_effort)
                 else:
                     ledger_row(key, r1, rev_harness, rev_model, rev_effort, risk, size, sha, "fail", "unusable", err or "unusable")
                 if parsed is None and r1.get("session_id"):
-                    rf = tmp_p / "retry.md"; rf.write_text(f"Your previous response was unusable: {err}\nExpected IDs: {', '.join(c for c, _ in criteria)}.\nReply with ONLY one valid JSON object.", encoding="utf-8")
+                    retried = True
+                    rf = tmp_p / "retry.md"; rf.write_text(f"Your previous response was unusable: {err}\nExpected IDs: {', '.join(c for c, _ in asked)}.\nReply with ONLY one valid JSON object.", encoding="utf-8")
                     r2 = last = run_agent(rev_harness, rev_model, rev_effort, wt_dir, rf, pool=pool, resume=r1["session_id"], user=user)
                     seconds += float(r2.get("seconds") or 0.0)
                     tokens = {k: v + int((r2.get("tokens") or {}).get(k) or 0) for k, v in tokens.items()}
                     if r2.get("status") == "ok":
-                        parsed, err = validate_answer(r2.get("text", ""), criteria, repo_dir, sha, risk == "risky")
+                        parsed, err = validate_answer(r2.get("text", ""), asked, repo_dir, sha, risk == "risky")
                     if parsed is not None:
                         judged = (r2, rev_harness, rev_model, rev_effort)
                     else:
@@ -845,13 +829,20 @@ def main() -> None:
                 except OSError: pass
             shutil.rmtree(tmp, onerror=_writable)
 
+    if parsed is not None and (wait := review_rules.ci_wait(parsed, ci_text, state_dir() / "pending" / sha, sha)):
+        ledger_row(key, judged[0], judged[1], judged[2], judged[3], risk, size, sha, "fail", "unusable", wait)
+        parsed, err, last = None, wait, {}
     if parsed is None:
+        if follow and last.get("status") == "ok":  # a follow-up that cannot be read: the next review is a full one
+            review_followup.drop(open_f)
         print(json.dumps({"verdict": "unusable", "sha": sha, "model": rev_model, "harness": rev_harness,
                           "lines": [], "findings": [], "live_checks": [], "seconds": round(seconds, 3), "tokens": tokens,
                           "status": last.get("status"), "reset_at": last.get("reset_at"), "error": last.get("error") or err}, ensure_ascii=False))
         sys.exit(3)
 
-    verdict, live_checks = decide_verdict(parsed, criteria)
+    if follow:
+        parsed = review_followup.merge(follow, parsed)
+    verdict, live_checks = decide_verdict(parsed, criteria, risk == "risky")
     cw = parsed.pop("card_wrong", None)
     if cw and verdict == "pass":
         print(f"review-pr: ignoring card_wrong on passing review: {cw[:200]}", file=sys.stderr)
@@ -872,8 +863,17 @@ def main() -> None:
         out["card_wrong"] = cw
     if risk == "risky":
         out["probe"] = parsed.get("probe")
+    why = fail_why(out) if verdict != "pass" else None
+    if follow:
+        out["findings_only"] = follow["last"]["sha"]
+        why = f"findings-only since {follow['last']['sha'][:12]}: {why or 'all resolved'}"
     if judged:
-        ledger_row(key, judged[0], judged[1], judged[2], judged[3], risk, size, sha, "pass" if verdict == "pass" else "fail", why=fail_why(out) if verdict != "pass" else None)
+        ledger_row(key, judged[0], judged[1], judged[2], judged[3], risk, size, sha, "pass" if verdict == "pass" else "fail", why=why)
+    if open_f:  # only a clear fail narrows the next review: no doubt about the card, the answer or how much of the diff was read
+        if verdict == "fail" and risk != "risky" and not (cw or retried or (rest and not follow)):
+            review_followup.save(open_f, repo_dir, args.base, sha, card, out["lines"], out["findings"])
+        else:
+            review_followup.drop(open_f)
     if key:
         keep_verdict(kept_f, out)
     if args.post:

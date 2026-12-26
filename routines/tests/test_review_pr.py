@@ -2,6 +2,7 @@
 """Tests for routines/bin/review-pr and routines/tests/fixtures/review/*.
 Replays recorded answers through a fake agent-run; no network, no real models.
 Usage: python3 routines/tests/test_review_pr.py"""
+import importlib.machinery
 import json
 import os
 import shutil
@@ -270,6 +271,7 @@ class ReviewPrTest(unittest.TestCase):
     def test_refuses_a_reviewer_that_matches_any_of_several_builders(self):
         repo, base_sha, _head, doc_path, _meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "mixed")
         fake_mf = write_exe(self.bin / "fake-model-for-mixed", """#!/usr/bin/env python3
+import importlib.machinery
 import json
 print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-high", "effort": None, "next": None}))
 """)
@@ -560,7 +562,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(len(out["live_checks"]), 1)
         self.assertIn("Real path:", out["live_checks"][0])
 
-        # not_proven on D1 (NOT starting with "Real path:") must FAIL
+        # the same on risky work must FAIL: only normal work moves an unproven line to after deploy
         ans_fail = json.dumps({
             "lines": [
                 {"id": "D1", "status": "not_proven", "evidence": "unclear"},
@@ -571,7 +573,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
             "findings": [],
         })
         agent2 = self.make_fake_agent_run([{"text": ans_fail}])
-        p2 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], agent_run=agent2)
+        p2 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], "--risk", "risky", agent_run=agent2)
         self.assertEqual(p2.returncode, 1)
         out2 = self.parse_json_stdout(p2)
         self.assertEqual(out2["verdict"], "fail")
@@ -588,6 +590,269 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(len(self.parse_json_stdout(p)["live_checks"]), 1)
         self.assertEqual(run("live", ev="needs a week").returncode, 3, "live must name the code that is done")
         self.assertEqual(run("met", r1="live").returncode, 3, "a refusal is proven by a test, never later")
+
+    def answered(self, name, lines, *flags, findings=(), **kw):
+        """One review of the clean fixture with the given status (or (status, evidence)) per criterion; the rest are met."""
+        repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / name)
+        rows = []
+        for cid in ("D1", "D2", "R1", "C1"):
+            st = lines.get(cid, "met")
+            st, ev = st if isinstance(st, tuple) else (st, "calc.py:5")
+            rows.append({"id": cid, "status": st, "evidence": ev})
+        ans = json.dumps({"lines": rows, "findings": list(findings)})
+        if "gh" not in kw and "--post" in flags:
+            kw["gh"] = self.make_fake_gh(head)
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], *flags,
+                            agent_run=self.make_fake_agent_run([{"text": ans}]), **kw)
+        return p, head
+
+    def test_an_unproven_done_line_on_normal_work_becomes_a_check_after_deploy(self):
+        p, _ = self.answered("moved", {"D1": "not_proven"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = self.parse_json_stdout(p)
+        self.assertEqual(len(out["live_checks"]), 1)
+        self.assertIn("divide", out["live_checks"][0])
+        blocker = {"severity": "blocker", "file": "calc.py", "line": 1, "problem": "x", "scenario": "y"}
+        for name, lines, kw in (("alldone", {"D1": "not_proven", "D2": "not_proven"}, {}),
+                                ("unmet", {"D1": "not_proven", "D2": "not_met"}, {}),
+                                ("blocked", {"D1": "not_proven"}, {"findings": [blocker]}),
+                                ("refusal", {"R1": "not_proven"}, {}),
+                                ("invariant", {"C1": "not_proven"}, {})):
+            p, _ = self.answered(name, lines, **kw)
+            self.assertEqual(p.returncode, 1, f"{name}: {p.stdout} {p.stderr}")
+
+    def gh_with_body(self, head, body, ci="completed", edit_rc=0, body_rc=0):
+        """gh whose PR has `body` and one check `test` on every commit; `pr edit` changes the body, and every write is logged."""
+        store = self.t / "pr-body.txt"
+        store.write_text(body, encoding="utf-8")
+        run = {"name": "test", "status": ci, "conclusion": "success" if ci == "completed" else None}
+        return write_exe(self.bin / "gh-body", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys, pathlib
+            args, store = sys.argv[1:], pathlib.Path({str(store)!r})
+            if args and "/check-runs" in args[-1]:
+                print(json.dumps({{"check_runs": [{run!r}]}})); sys.exit(0)
+            if args[:2] == ["pr", "view"] and args[-1] == "body":
+                print(json.dumps({{"body": store.read_text()}})); sys.exit({body_rc})
+            with open({str(self.gh_log)!r}, "a") as fh:
+                fh.write(json.dumps(args) + "\\n")
+            if args[:2] == ["pr", "edit"]:
+                if {edit_rc}:
+                    sys.exit({edit_rc})
+                store.write_text(args[args.index("--body") + 1])
+            if args[:2] == ["pr", "view"]:
+                print(json.dumps({{"headRefOid": {head!r}}})); sys.exit(0)
+            print("{{}}")
+        """))
+
+    def posted_with_body(self, name, body, **kw):
+        repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / name)
+        ans = json.dumps({"lines": [{"id": c, "status": "not_proven" if c == "D1" else "met", "evidence": "calc.py:5"} for c in ("D1", "D2", "R1", "C1")], "findings": []})
+        self.gh_log.unlink(missing_ok=True)
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], "--pr", "17", "--repo", "acme/demo",
+                            "--post", agent_run=self.make_fake_agent_run([{"text": ans}]), gh=self.gh_with_body(head, body, **kw))
+        return p, self.read_jsonl(self.gh_log), (self.t / "pr-body.txt").read_text(encoding="utf-8")
+
+    def test_checks_that_move_to_after_deploy_are_written_into_the_pr_body_before_the_pass(self):
+        tracker = importlib.machinery.SourceFileLoader("tracker_for_review", str(REVIEW_PR.parent / "tracker")).load_module()
+        for name, body in (("nobody", "Closes T-101"), ("none", "Closes T-101\n\nVerify after deploy: none"), ("own", "Closes T-101\n\n**Verify after deploy:** open /health")):
+            p, calls, new = self.posted_with_body(name, body)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("divide", tracker.verify_check_of(new), f"{name}: {new!r}")
+            self.assertTrue(new.startswith("Closes T-101"), new)
+            kinds = [c[1] if c[0] == "pr" else c[0] for c in calls]
+            self.assertLess(kinds.index("edit"), kinds.index("api"), kinds)
+        self.assertIn("open /health", new)
+        p, calls, again = self.posted_with_body("there", new)
+        self.assertEqual((p.returncode, again, [c for c in calls if c[:2] == ["pr", "edit"]]), (0, new, []), p.stderr)
+
+    def test_no_pass_is_posted_when_the_checks_cannot_be_written_down(self):
+        for name, kw in (("noedit", {"edit_rc": 1}), ("noread", {"body_rc": 1})):
+            p, calls, new = self.posted_with_body(name, "Closes T-101", **kw)
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertEqual(new, "Closes T-101")
+            self.assertFalse([c for c in calls if c[0] == "api"], calls)
+
+    def test_unproven_lines_that_wait_on_running_checks_give_no_verdict_twice_at_most(self):
+        repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "ci")
+        ans = json.dumps({"lines": [{"id": c, "status": "not_proven" if c == "R1" else "met", "evidence": "calc.py:5, check test is in_progress" if c == "R1" else "calc.py:5"}
+                                    for c in ("D1", "D2", "R1", "C1")], "findings": []})
+        def run(ci):
+            self.gh_log.unlink(missing_ok=True)
+            p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], "--pr", "17", "--repo", "acme/demo",
+                                "--post", *self.CARD, agent_run=self.make_fake_agent_run([{"text": ans}]), gh=self.gh_with_body(head, "x", ci=ci))
+            return p, [c for c in self.read_jsonl(self.gh_log) if c[0] == "api" or c[:2] == ["pr", "comment"]]
+        for _ in range(2):
+            p, posted = run("in_progress")
+            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+            out = self.parse_json_stdout(p)
+            self.assertEqual(out["verdict"], "unusable")
+            self.assertIn("still running", out["error"])
+            self.assertEqual(posted, [])
+        rows = [r for r in self.read_jsonl(self.t / "runs.jsonl") if r.get("step") == "review"]
+        self.assertEqual({r["result"] for r in rows}, {"unusable"}, "a wait must not count toward the cap")
+        p, posted = run("in_progress")
+        self.assertEqual(p.returncode, 1, "after two waits the verdict is given: " + p.stderr)
+        self.assertTrue(posted)
+
+    def test_a_done_line_waiting_on_checks_passes_once_they_are_green(self):
+        waiting = {"D1": ("not_proven", "calc.py:5, check test is queued")}
+        for ci, rc in (("queued", 3), ("completed", 0)):
+            repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / f"green-{ci}")
+            ans = json.dumps({"lines": [{"id": c, "status": waiting.get(c, ("met", ""))[0], "evidence": waiting.get(c, ("", "calc.py:5"))[1]} for c in ("D1", "D2", "R1", "C1")], "findings": []})
+            p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], "--pr", "17", "--repo", "acme/demo",
+                                agent_run=self.make_fake_agent_run([{"text": ans}]), gh=self.gh_with_body(head, "x", ci=ci))
+            self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+
+    # T-337 part 2: after a judged fail the next review of the card looks only at what was open and what changed since
+    BUG = {"severity": "blocker", "file": "calc.py", "line": 7, "problem": "ZERODIV is not refused", "scenario": "divide(1, 0)"}
+    NIT = {"severity": "minor", "file": "calc.py", "line": 1, "problem": "NITPICK no docstring", "scenario": ""}
+
+    def card_repo(self, name="again"):
+        """The clean fixture plus a large file of its own, so a small repair is far less than half of the whole change."""
+        repo, base_sha, _, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / name)
+        (repo / "big.py").write_text("".join(f"def helper_{i}():\n    return {i}\n" for i in range(60)), encoding="utf-8")
+        head = self.commit(repo, "more")
+        return {"repo": repo, "base": base_sha, "head": head, "doc": doc_path, "built_by": meta["built_by"]}
+
+    def commit(self, repo, msg):
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", msg)
+        return git(repo, "rev-parse", "HEAD")
+
+    def repair(self, c, old="must not be zero", new="must not be 0"):
+        f = c["repo"] / "calc.py"
+        f.write_text(f.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+        c["head"] = self.commit(c["repo"], "repair")
+        return c["head"]
+
+    def card_review(self, c, statuses, *flags, findings=(), raw=None, **kw):
+        """One review of the card; statuses answers exactly those ids. Returns (proc, the briefs the reviewer got)."""
+        ans = raw or json.dumps({"lines": [{"id": i, "status": st, "evidence": "calc.py:5"} for i, st in statuses.items()], "findings": list(findings)})
+        before = len(self.read_jsonl(self.calls_log))
+        if "--post" in flags:
+            kw["gh"] = self.make_fake_gh(c["head"])
+        p = self.run_review("--dir", str(c["repo"]), "--base", c["base"], "--doc", str(c["doc"]), "--built-by", c["built_by"], *self.CARD, *flags,
+                            agent_run=self.make_fake_agent_run([{"text": ans}]), extra_env={"REVIEW_PR_VERDICT_DIR": str(self.t / "kept")}, **kw)
+        return p, [x["brief"] for x in self.read_jsonl(self.calls_log)[before:]]
+
+    ALL_MET = {"D1": "met", "D2": "met", "R1": "met", "C1": "met"}
+
+    def first_fail(self, c, **kw):
+        p, briefs = self.card_review(c, {**self.ALL_MET, "D1": "not_met"}, findings=[self.BUG, self.NIT], **kw)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("def helper_59", briefs[0])
+
+    def test_the_review_after_a_fail_judges_only_what_was_open_and_what_changed(self):
+        c = self.card_repo()
+        self.first_fail(c)
+        first = c["head"]
+        self.repair(c)
+        p, briefs = self.card_review(c, {"D1": "met", "F1": "met"}, "--pr", "17", "--repo", "acme/demo", "--post")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        brief = briefs[0]
+        for want in ("ZERODIV is not refused", "`divide(a, b)` returns", "must not be 0", "big.py"):
+            self.assertIn(want, brief)
+        self.assertNotIn("def helper_59", brief)
+        out = self.parse_json_stdout(p)
+        self.assertEqual([(l["id"], l["status"]) for l in out["lines"]], [(i, "met") for i in ("D1", "D2", "R1", "C1")])
+        self.assertEqual([f["problem"] for f in out["findings"]], ["NITPICK no docstring"])
+        self.assertEqual(out["findings_only"], first)
+        comment = next(c_[c_.index("--body") + 1] for c_ in self.read_jsonl(self.gh_log) if c_[:2] == ["pr", "comment"])
+        self.assertIn("Findings-only review", comment)
+        self.assertIn(first[:12], comment)
+        self.assertIn(f"findings-only since {first[:12]}", self.ledger_rows()[-1]["why"])
+
+    def test_a_findings_only_fail_keeps_what_is_open_and_the_next_compares_with_it(self):
+        c = self.card_repo()
+        self.first_fail(c)
+        second = self.repair(c)
+        p, _ = self.card_review(c, {"D1": "met", "F1": "not_met"})
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual({f["problem"] for f in self.parse_json_stdout(p)["findings"]}, {"ZERODIV is not refused", "NITPICK no docstring"})
+        self.repair(c, "must not be 0", "must be nonzero")
+        p, briefs = self.card_review(c, {"F1": "met"})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.parse_json_stdout(p)["findings_only"], second)
+        self.assertNotIn("def helper_59", briefs[0])
+        rows = [r for r in self.ledger_rows() if r["verdict"] == "fail"]
+        self.assertEqual([r.get("result") for r in rows], [None, None])  # both count against REVIEW_CAP
+
+    def test_a_moved_base_is_left_out_of_what_changed(self):
+        c = self.card_repo()
+        self.first_fail(c)
+        git(c["repo"], "checkout", "-q", c["base"])
+        (c["repo"] / "theirs.py").write_text("SOMEONE_ELSE = 1\n", encoding="utf-8")
+        new_base = self.commit(c["repo"], "their change")
+        git(c["repo"], "checkout", "-q", c["head"])
+        git(c["repo"], "rebase", "-q", new_base)
+        c["base"], c["head"] = new_base, git(c["repo"], "rev-parse", "HEAD")
+        self.repair(c)
+        p, briefs = self.card_review(c, {"D1": "met", "F1": "met"})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("SOMEONE_ELSE", briefs[0])
+        self.assertNotIn("def helper_59", briefs[0])
+
+    def full_after(self, name, change, first=None, flags=()):
+        """A first review, then `change`, then a review that must read the whole diff again."""
+        c = self.card_repo(name)
+        shutil.rmtree(self.t / "kept", ignore_errors=True)
+        (self.t / "runs.jsonl").unlink(missing_ok=True)  # each case starts under the review cap
+        if first:
+            first(c)
+        else:
+            self.first_fail(c)
+        change(c)
+        p, briefs = self.card_review(c, self.ALL_MET, *flags)
+        self.assertIn("def helper_59", briefs[0], name)
+        self.assertNotIn("findings_only", self.parse_json_stdout(p), name)
+
+    def test_anything_in_doubt_is_a_full_review(self):
+        def card(c):
+            self.repair(c)
+            c["doc"].write_text(c["doc"].read_text(encoding="utf-8").replace("Complex numbers.", "Matrices."), encoding="utf-8")
+
+        def gone(c):
+            self.repair(c)
+            f = self.t / "kept" / "open" / "demo.T-101.json"
+            f.write_text(json.dumps({**json.loads(f.read_text()), "sha": "0" * 40}), encoding="utf-8")
+
+        def garbled(c):
+            self.repair(c)
+            (self.t / "kept" / "open" / "demo.T-101.json").write_text('{"sha": 1}', encoding="utf-8")
+
+        def rewritten(c):
+            (c["repo"] / "big.py").write_text("".join(f"def helper_{i}():\n    return {i} * 2\n" for i in range(60)), encoding="utf-8")
+            c["head"] = self.commit(c["repo"], "rewrite")
+
+        def clashes(c):
+            git(c["repo"], "checkout", "-q", c["base"])
+            (c["repo"] / "calc.py").write_text("def add(a, b):\n    return b + a\n\n\ndef theirs():\n    pass\n", encoding="utf-8")
+            new_base = self.commit(c["repo"], "their change")
+            git(c["repo"], "checkout", "-q", "-B", "rebuilt", new_base)
+            git(c["repo"], "checkout", c["head"], "--", "big.py", "test_calc.py")
+            (c["repo"] / "calc.py").write_text("def add(a, b):\n    return b + a\n\n\ndef divide(a, b):\n    return a / b\n", encoding="utf-8")
+            c["base"], c["head"] = new_base, self.commit(c["repo"], "rebuilt")
+
+        def unsure(c):
+            p, _ = self.card_review(c, {}, raw=json.dumps({"lines": [{"id": i, "status": "not_met", "evidence": "calc.py:5"} for i in self.ALL_MET],
+                                                          "findings": [self.BUG], "card_wrong": "cannot be met"}))
+            self.assertEqual(p.returncode, 1, p.stderr)
+
+        def passed_since(c):
+            self.first_fail(c)
+            self.repair(c)
+            p, _ = self.card_review(c, {"D1": "met", "F1": "met"})
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+        self.full_after("card", card)
+        self.full_after("gone", gone)
+        self.full_after("garbled", garbled)
+        self.full_after("rewritten", rewritten)
+        self.full_after("clashes", clashes)
+        self.full_after("unsure", self.repair, first=unsure)
+        self.full_after("passed", lambda c: self.repair(c, "must not be 0", "is zero"), first=passed_since)
+        self.full_after("risky", self.repair, flags=("--risk", "risky"))
 
     def sandbox_calls(self) -> list:
         return self.read_jsonl(self.t / "sandbox.jsonl")

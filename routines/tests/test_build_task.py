@@ -220,7 +220,12 @@ class BuildTaskTest(unittest.TestCase):
                     num = int(args[2])
                     pr = next((p for p in st["prs"] if p["number"] == num), None)
                     head_sha = subprocess.check_output(["git", "-C", {str(self.origin)!r}, "rev-parse", f"refs/heads/{{pr['head']}}"], text=True).strip() if pr else ""
-                    print(json.dumps({{"headRefOid": head_sha}}))
+                    print(json.dumps({{"headRefOid": head_sha, "body": pr["body"] if pr else ""}}))
+                    sys.exit(0)
+                if len(args) >= 2 and args[0] == "pr" and args[1] == "edit" and "--body" in args:
+                    pr = next(p for p in st["prs"] if p["number"] == int(args[2]))
+                    pr["body"] = args[args.index("--body") + 1]
+                    st_p.write_text(json.dumps(st), encoding="utf-8")
                     sys.exit(0)
                 if len(args) >= 2 and args[0] == "api" and "/contents/" in args[-1]:
                     print(Path({str(self.doc_path)!r}).read_text(encoding="utf-8"))
@@ -330,6 +335,7 @@ class BuildTaskTest(unittest.TestCase):
     def run_build(self, *args, tracker=None, gh=None, agent=None, pr_watch=None, model_for=None, extra_env=None):
         env = os.environ.copy()
         env["AGENT_RUN_BIN"] = str(agent)
+        env["BUILD_TASK_STATE_DIR"] = str(self.t / "bt-state")  # a planner marker must not outlive its test
         env["BUILD_TASK_RETRY_WAIT"] = "0"
         env["MODEL_FOR_BIN"] = str(model_for or MODEL_FOR)
         env["TASK_DOC_BIN"] = str(TASK_DOC)
@@ -565,6 +571,8 @@ class BuildTaskTest(unittest.TestCase):
         self.assertTrue(body.startswith("Part of T-42"))
         self.assertIn("Left:", body)
         self.assertIn("Real path:", body)
+        self.assertEqual(body.count("Verify after deploy:"), 1)  # already named by build-task: not written twice
+        self.assertIn("Verify after deploy: Real path:", body)
         with mock.patch.object(tg_policy, "TASK_LINE_REPOS", ("acme/demo",)):
             self.assertEqual(tg_policy.body_missing("acme/demo", body), [])
 
@@ -969,6 +977,17 @@ class BuildTaskTest(unittest.TestCase):
         joined = " ".join(beat_calls[-1])
         self.assertIn("In review", joined)
         self.assertIn("waits for the Opus review", joined)
+
+    def test_a_post_that_gets_no_verdict_yet_keeps_the_build_for_a_later_run(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        rv = write_exe(self.bin / "rv-wait", f"""#!/bin/sh
+case " $* " in *" --post "*) echo '{{"verdict": "unusable", "lines": [], "findings": [], "error": "no verdict yet, 1 check(s) still running"}}'; exit 3;; esac
+exec {REVIEW_PR} "$@"
+""")
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent, extra_env={"REVIEW_PR_BIN": str(rv)})
+        self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
+        self.assertIn("still running", p.stdout + p.stderr)
+        self.assertEqual(self.read_jsonl(self.pr_watch_log), [])
 
     def test_handover_moves_the_row_to_in_review_with_the_pr(self):
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
