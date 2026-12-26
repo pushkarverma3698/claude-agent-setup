@@ -292,9 +292,51 @@ def json_stream(text):  # `gh api --paginate` prints one JSON array per page, ba
     return out
 
 
+RATE_LIMIT_RE = re.compile(r"API rate limit|secondary rate limit|rate limit exceeded|\bhttp 429\b", re.I)
+
+
+def merged_prs_rest(repo, limit=300):
+    """Merged PRs via GitHub's REST API (separate quota from GraphQL), shaped like `gh pr list --json`."""
+    out, seen = [], set()
+    for page in range(1, 6):  # cap at 500 closed PRs so unmerged closures don't starve merged ones
+        raw = gh_out("api", f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}") or "[]"
+        try:
+            batch = json.loads(raw)
+        except ValueError:
+            raise Fail(2, f"unexpected gh api pulls output for {repo}")
+        if not isinstance(batch, list):
+            raise Fail(2, f"unexpected gh api pulls response for {repo}")
+        for p in batch:
+            num = p.get("number")
+            if not p.get("merged_at") or num in seen:
+                continue
+            seen.add(num)
+            mc = p.get("merge_commit_sha")
+            out.append({
+                "number": num,
+                "body": p.get("body") or "",
+                "headRefName": (p.get("head") or {}).get("ref") or "",
+                "mergedAt": p["merged_at"],
+                "mergeCommit": {"oid": mc} if mc else None,
+            })
+            if len(out) >= limit:
+                return out
+        if len(batch) < 100:
+            break
+    return out
+
+
 def merged_prs(cfg):
-    prs = json.loads(gh_out("pr", "list", "-R", cfg["CODE_REPO"], "--state", "merged", "--limit", "300",
-                            "--json", "number,body,headRefName,mergedAt,mergeCommit") or "[]")
+    try:
+        prs = json.loads(gh_out("pr", "list", "-R", cfg["CODE_REPO"], "--state", "merged", "--limit", "300",
+                                "--json", "number,body,headRefName,mergedAt,mergeCommit") or "[]")
+    except Fail as e:
+        if not RATE_LIMIT_RE.search(str(e)):
+            raise
+        try:
+            prs = merged_prs_rest(cfg["CODE_REPO"])
+        except Fail as e2:
+            raise Fail(e.code, f"{e}; REST fallback failed: {e2}")
     return sorted(prs, key=lambda p: p.get("mergedAt") or "")
 
 
@@ -2255,7 +2297,12 @@ def card(cfg, t, task):
          "work": [(a, t.get(rec, a)) for a in ("Branch", "PR", "Next step", "Blocker") if t.get(rec, a)], "prs": [], "proofs": proofs}
     if d["status"] == "Not started":
         d["ready"] = notready_reason(t, rec) or "ready"
-    for pr in merged_prs(cfg):
+    try:
+        prs = merged_prs(cfg)
+    except Fail as e:  # allow-failopen: Earlier PRs are optional context; rate-limited or unreachable PR listing must not fail `tracker show`
+        log(f"earlier PRs unavailable ({e})")
+        prs = []
+    for pr in prs:
         closes, part, left = pr_refs(cfg, pr.get("body"))
         hit = [k for k, ids_ in (("Closes", closes), ("Part of", part)) if task in ids_]
         if hit:
