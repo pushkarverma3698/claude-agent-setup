@@ -461,6 +461,18 @@ def repair_after_merge(task: str, project: str, state: dict, state_path, ob: str
     save_state(state_path, state)
     raise RepairRound
 
+RATE_LIMIT_RE = re.compile(r"API rate limit|secondary rate limit|rate limit exceeded|\bhttp 429\b", re.I)
+def gh_pr_create(gh: list[str], cmd: list[str], task: str, st: dict) -> subprocess.CompletedProcess:
+    r = run_cmd(cmd)
+    if r.returncode == 0 or not RATE_LIMIT_RE.search((r.stderr or "") + (r.stdout or "")): return must(r, task, "pr", st, "gh pr create failed")
+    now_ts, pad = time.time(), float(os.environ.get("BUILD_TASK_RATE_LIMIT_PAD") or 5); rr = run_cmd(gh + ["api", "rate_limit"])
+    try: data = json.loads(rr.stdout or "{}") if rr.returncode == 0 else {}
+    except ValueError: data = {}
+    reset = next((float(b["reset"]) for b in ((data.get("resources") or {}).get("graphql"), data.get("rate"), (data.get("resources") or {}).get("core")) if isinstance(b, dict) and str(b.get("reset") or "").replace(".", "", 1).isdigit()), None)
+    wait_s = max(0.0, min(float(os.environ.get("BUILD_TASK_RATE_LIMIT_MAX_WAIT") or 3700), (max(0.0, reset - now_ts) + pad) if reset is not None and reset >= now_ts - 60 else float(os.environ.get("BUILD_TASK_RATE_LIMIT_WAIT") or 60)))
+    print(f"build-task: gh pr create hit rate limit; waiting {wait_s:.1f}s for reset before retrying once", file=sys.stderr, flush=True); time.sleep(wait_s); r = run_cmd(cmd)
+    if r.returncode != 0 and RATE_LIMIT_RE.search((r.stderr or "") + (r.stdout or "")): finish(task, "limit", "pr", st, f"gh pr create failed: {(r.stderr or r.stdout).strip()}" + (f" reset_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(reset))}" if reset else ""), 6)
+    return must(r, task, "pr", st, "gh pr create failed")
 def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path, doc_path: Path, doc_json: dict,
             doc_ref: str, base_ref: str, base_branch: str, code_repo: str, gates: list[str], eff_risk: str) -> None:
     h1 = next((l[2:].strip() for l in doc_path.read_text(encoding="utf-8").splitlines() if l.startswith("# ")), task)
@@ -504,7 +516,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
             said = state.get("checked_first") or ("" if new_code_files(git(wt, "diff", "--name-status", f"{own}...HEAD").stdout) else "this adds no new code file.")
             body = build_pr_body(task, doc_json, doc_ref, state["review_result"], state.get("gate_results") or [], git(wt, "diff", "--stat", f"{own}...HEAD").stdout,
                                  f"Checked first: {said}" if said else "- NOT STATED by the builder")
-            pr_r = must(run_cmd(gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body]), task, "pr", state, "gh pr create failed")
+            pr_r = gh_pr_create(gh, gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body], task, state)
             pm = re.search(r"/pull/(\d+)", pr_r.stdout) or re.search(r"\b(\d+)\b", pr_r.stdout)
             if not pm:
                 finish(task, "fail", "pr", state, f"cannot parse PR number: {pr_r.stdout.strip()}", 1)

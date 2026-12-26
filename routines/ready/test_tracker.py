@@ -3196,6 +3196,34 @@ class GhRateLimit(Sandbox):
         self.assertIn("Earlier PRs:", r.stdout)
         self.assertFalse(any("repos/acme/app/pulls?" in l for l in self.log("gh.log").splitlines()))
 
+    def test_claim_leftover_lists_repo_prs_at_most_once(self):
+        # A stale Building row makes cmd_claim call merged_prs for leftover filtering AND again for branch selection.
+        self.put([row("T-101", "Thing", status="Building", Holder="old:1:a", Updated=ago(10),
+                      Branch="feat/t101-old", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([
+            {"number": 7, "headRefName": "feat/t101-earlier", "mergedAt": "2026-12-24T12:00:00Z", "body": "Part of T-101\n"},
+        ]))
+        r = self.tracker("claim", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pr_lists = [l for l in self.log("gh.log").splitlines() if l.startswith("pr list -R acme/app ")]
+        self.assertEqual(len(pr_lists), 1, f"expected 1 pr list per run, got {len(pr_lists)}: {pr_lists}")
+
+    def test_gh_call_log_records_caller_and_rate_limit(self):
+        self.put([row("T-101", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "pr_list.err"), self.GQL_LIMIT)
+        writef(os.path.join(self.fake, "rest_pulls.json"), "[]")
+        log_path = os.path.join(self.tmp.name, "gh-calls.jsonl")
+        env = {"GH_CALLER": "build-dispatch", "GH_CALL_LOG": log_path}
+        r = self.tracker("show", "T-101", "--json", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        entries = [json.loads(l) for l in open(log_path, encoding="utf-8") if l.strip()]
+        self.assertTrue(entries)
+        self.assertTrue(all(e["caller"] == "build-dispatch" for e in entries), entries)
+        rl = [e for e in entries if e["cmd"] == "pr list"]
+        self.assertEqual(len(rl), 1, entries)
+        self.assertTrue(rl[0]["rate_limit"], rl[0])
+        self.assertEqual(rl[0]["repo"], "acme/app")
+
 
 if __name__ == "__main__":
     unittest.main()
