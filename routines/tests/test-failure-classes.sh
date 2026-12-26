@@ -54,6 +54,16 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "run-error|2026-12-16T01:00:00 bh-morning failed:error: tests hit the limit of 3 retries" \
          "ignored|2026-12-16T01:00:00 bh blocked:limit: hit your session limit" \
          "org-disabled|2026-12-16T09:25:41+00:00 host claude-routine[1]: skip alt2: login expired or invalid, run /login for this account (Your organization has disabled Claude subscription access for Claude Code)" \
+         "run-planner|2026-12-25T06:19:12 founderos-jobs failed:planner: build-task exited 5: back to the planner: diff_too_large: 1201 changed lines exceeds 800, log /home/claude-agent/work/FounderOS/.git/worktrees/feat-t129-cloudflare-turnstile-12-rows-7d-probe-to/gate-r" \
+         "run-died|2026-12-25T17:45:55 founderos-jobs failed:died: build-task exited 2: tracker: git merge origin/feat/t129-cloudflare-turnstile-12-rows-7d-probe-to in /home/claude-agent/work/FounderOS/.claude/worktrees/feat-t129-cloudflare-turnstile-12-rows-7d-probe" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: exception in src/probe.py" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: probe.ts threw" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: failed to read feat/t129-probe/data" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: reprobe failed" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: my_probe failed" \
+         "probe|2026-12-25T17:45:55 founderos-jobs failed:unknown: probe failed" \
+         "probe|2026-12-25T17:45:55 founderos-jobs failed:unknown: probe: no answer" \
+         "probe|2026-12-25T17:45:55 founderos-jobs failed:unknown: account probe." \
          "unclassified|something odd happened"; do
   want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"
 done
