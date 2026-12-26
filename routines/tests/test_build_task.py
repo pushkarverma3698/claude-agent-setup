@@ -1434,7 +1434,7 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 895)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 735)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 750)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
 
 
 if __name__ == "__main__":
