@@ -69,6 +69,18 @@ class TestRequeue(AuditSandbox):
         self.assertEqual(self.run_tracker(*note).returncode, 0)
         self.assertEqual(self.read_rows()["T-239"]["Updated"], old, "a held row's Updated is its lease")
 
+    def test_rewriting_the_card_with_set_stamps_a_queued_row(self):
+        # T-322: project-plan corrects a card with `tracker set`, which left no stamp, so linkedin T-18 slept a day after its repair
+        old = ago(1)
+        for field, held, woken in (("Notes", False, True), ("Next step", False, False), ("Notes", True, False)):
+            with self.subTest(field=field, held=held):
+                extra = {"Status": "Building", "Holder": "vps:r1:a1b2c3", "Branch": "feat/t239-x"} if held else {"Status": "Not started"}
+                status = extra.pop("Status")
+                self.put_csv([row("T-239", status=status, Updated=old, **extra)])
+                r = self.run_tracker("set", "T-239", "--field", field, "--value", "Done when: (1) x", "--project", "proj-a")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.read_rows()["T-239"]["Updated"] != old, woken)
+
     def test_a_quiet_note_leaves_a_handed_back_card_waiting(self):
         # T-304: failure-classes' repeat note re-queued T-293 after each hand-back, 4 builds on the same finding
         old = ago(1)
@@ -77,6 +89,13 @@ class TestRequeue(AuditSandbox):
         r = self.read_rows()["T-239"]
         self.assertEqual(r["Updated"], old)
         self.assertIn("6 in 7 d", " ".join(v or "" for v in r.values()))
+
+    def test_an_evidence_note_leaves_a_handed_back_card_waiting(self):
+        # T-304 verify 2026-12-24: telegram-triage's Evidence line re-queued T-292, which build-dispatch then rebuilt twice
+        old = ago(1)
+        self.put_csv([row("T-239", status="Not started", Updated=old)])
+        self.assertEqual(self.run_tracker("note", "T-239", "seen again in Telegram, run 1ed9c02c", "--label", "Evidence", "--project", "proj-a").returncode, 0)
+        self.assertEqual(self.read_rows()["T-239"]["Updated"], old)
 
     def test_06_usage_lists_requeue(self):
         with open(os.path.join(os.path.dirname(__file__), "..", "bin", "tracker")) as f:

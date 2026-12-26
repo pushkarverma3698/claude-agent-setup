@@ -35,3 +35,12 @@ On 2026-12-20, 2 checkout callers needed percentage discount calculation.
 
 ## Out of scope
 - Currency formatting.
+
+## Output format
+- One PR with the change and its test.
+
+## Tools and sources
+- The code named under Files.
+
+## Evidence
+- Seen on the real run.

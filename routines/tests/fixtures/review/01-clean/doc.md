@@ -36,3 +36,12 @@ On 2026-12-20, 4 callers duplicated division logic without zero checks.
 
 ## Out of scope
 - Complex numbers.
+
+## Output format
+- One PR with the change and its test.
+
+## Tools and sources
+- The code named under Files.
+
+## Evidence
+- Seen on the real run.

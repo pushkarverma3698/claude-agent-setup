@@ -3,7 +3,9 @@
 No network, no real models.
 Usage: python3 routines/tests/test_build_task.py"""
 import json
+import time
 import os
+import re
 import runpy
 import shutil
 import stat
@@ -69,14 +71,20 @@ def make_doc(base_sha: str, *, task="T-42", project="demo", repo="acme/demo", ri
         f"## Decisions\n"
         f"- Keep helpers in `app.py`.\n\n"
         f"## Out of scope\n"
-        f"- Matrix multiplication.\n"
+        f"- Matrix multiplication.\n\n"
+        f"## Output format\n"
+        f"- One PR with the change and its test.\n\n"
+        f"## Tools and sources\n"
+        f"- The code named under Files.\n\n"
+        f"## Evidence\n"
+        f"- Seen on the real run.\n"
     )
 
 
 class BuildTaskTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        pin = mock.patch.dict(os.environ); pin.start(); self.addCleanup(pin.stop); os.environ.pop("MODEL_FOR_HARNESS", None)  # the caller's routing pin must not change a fixture
+        pin = mock.patch.dict(os.environ); pin.start(); self.addCleanup(pin.stop); os.environ.pop("MODEL_FOR_HARNESS", None); os.environ.pop("MODEL_FOR_OUT_GROUPS", None)  # the caller's routing pin must not change a fixture
         self.addCleanup(self.tmp.cleanup)
         self.t = Path(self.tmp.name)
         self.bin = self.t / "bin"
@@ -134,7 +142,7 @@ class BuildTaskTest(unittest.TestCase):
             self.assertIn(k, data)
         return data
 
-    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply", card="", overlay_clone=None) -> Path:
+    def make_fake_tracker(self, *, claim_rc=0, claim_msg="", doc_col="docs/T-42.md", branch="feat/t42-add-multiply", card="", overlay_clone=None, member="") -> Path:
         wt_path = self.worktrees / "t42"
         return write_exe(
             self.bin / "fake-tracker",
@@ -149,9 +157,13 @@ class BuildTaskTest(unittest.TestCase):
                 if cmd == "list":
                     print(json.dumps([{{"task": "T-42", "title": "Add multiply helper", "status": "Not started", "doc": {doc_col!r}, "branch": ""}}]))
                     sys.exit(0)
+                if cmd == "show" and args[1] != "T-42":
+                    print(json.dumps({{"task": args[1], "title": "Zero case", "status": "Not started", "columns": [["Acceptance criteria", {member!r}]]}}))
+                    sys.exit(0)
                 if cmd == "show":
+                    edited = Path({str(self.t / "card-edited")!r})
                     print(json.dumps({{"task": "T-42", "title": "Add multiply helper", "status": "Not started", "ready": True,
-                                       "columns": [["Task ID", "T-42"], ["Risk", ""], ["Acceptance criteria", {card!r}]]}}))
+                                       "columns": [["Task ID", "T-42"], ["Risk", ""], ["Acceptance criteria", {card!r} + (edited.read_text() if edited.exists() else "")]]}}))
                     sys.exit(0)
                 if cmd == "projects":
                     print(json.dumps([{{"project": "demo", "code_repo": "acme/demo", "base": "main", "tracker": "acme/tracker/tasks.csv", "paused": False}}]))
@@ -335,6 +347,9 @@ class BuildTaskTest(unittest.TestCase):
         env["SANDBOX_RUN_BIN"] = str(write_exe(self.bin / "rv-sandbox", "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n"))
         env["AGENT_ACCOUNTS_BIN"] = str(write_exe(self.bin / "rv-accounts", "#!/bin/sh\necho agy-1\n"))
         env["REVIEW_PR_TMP_ROOT"] = str(self.t / "rv-wt")
+        env["REVIEW_PR_STATE_DIR"] = str(self.t / "rv-state")
+        (self.t / "no-reuse").write_text("a file, not a folder: no verdict is kept, so every review here is a new one (T-310)")
+        env["REVIEW_PR_VERDICT_DIR"] = str(self.t / "no-reuse")
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -450,7 +465,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertTrue(built_calls, f"missing tracker built: {tcalls}")
         self.assertIn("agy/helium-high@", built_calls[0][built_calls[0].index("--agent") + 1])
         self.assertTrue(rev_calls, f"missing tracker reviewed: {tcalls}")
-        self.assertIn("claude/opus@", rev_calls[0][rev_calls[0].index("--agent") + 1])
+        self.assertIn("agy/claude-opus-5-5-high@", rev_calls[0][rev_calls[0].index("--agent") + 1])
         runs_rows = self.read_jsonl(self.runs_file)
         steps = {r.get("step") for r in runs_rows}
         self.assertTrue({"build", "gate", "review"}.issubset(steps), f"runs steps={steps}")
@@ -554,10 +569,10 @@ class BuildTaskTest(unittest.TestCase):
             self.assertEqual(tg_policy.body_missing("acme/demo", body), [])
 
     def test_gate_does_not_see_the_dispatchers_model_settings(self):
-        # With Gemini out, build-dispatch passes these two; a repo's own tests that read them then failed on good code.
-        gate = 'test -z "${MODEL_FOR_HARNESS:-}${AGENT_ACCOUNT_FIRST:-}" && python3 test_app.py'
+        # build-dispatch passes these to its builds; a repo's own tests that read them then failed on good code.
+        gate = 'test -z "${MODEL_FOR_HARNESS:-}${AGENT_ACCOUNT_FIRST:-}${MODEL_FOR_OUT_GROUPS:-}" && python3 test_app.py'
         self.doc_path.write_text(make_doc(self.base_sha, gate=gate), encoding="utf-8")
-        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude", "AGENT_ACCOUNT_FIRST": "alt2"}):
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude", "AGENT_ACCOUNT_FIRST": "alt2", "MODEL_FOR_OUT_GROUPS": "gemini"}):
             p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE))
         self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
         self.assertEqual(self.parse_last_json(p)["status"], "pass")
@@ -637,7 +652,7 @@ class BuildTaskTest(unittest.TestCase):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
         self.assertEqual(p.returncode, 5, f"expected exit 5 back to planner: {p.stdout} {p.stderr}")
         models = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
-        self.assertEqual(models, ["gemini-helium-high"] * 2 + ["gemini-4-neon-high", "sonnet"], "four builds at most")
+        self.assertEqual(models, ["gemini-helium-high"] * 2 + ["gemini-4-neon-high", "claude-sonnet-5-5-medium", "sonnet"], "one more build per extra model in the chain")
         tcalls = self.read_jsonl(self.tracker_log)
         self.assertFalse(any(c and c[0] == "block" for c in tcalls), "tracker block must NOT be called")
         note_calls = [c for c in tcalls if c and c[0] == "note"]
@@ -646,6 +661,49 @@ class BuildTaskTest(unittest.TestCase):
         st = json.loads(next(self.clone.glob(".git/worktrees/*/build-task.json")).read_text(encoding="utf-8"))
         self.assertEqual((st["model"], st["feedback"], st["tries"]), (None, None, 0), "a revised doc starts over")
         self.assertTrue(rel_calls)
+
+    def test_a_secret_hit_gets_one_retry_and_the_next_build_can_pass(self):
+        code = textwrap.dedent("""\
+            tok = "gh" + "p_" + "A" * 36
+            seen = (d / "app.py").read_text()
+            (d / "app.py").write_text((f"TOKEN = '{tok}'\\n" if "TOKEN" not in seen else "") + "def add(a, b): return a + b\\ndef multiply(a, b): return a * b\\n")
+            (d / "test_app.py").write_text("import unittest\\nfrom app import add, multiply\\nclass AppTest(unittest.TestCase):\\n    def test_add(self): self.assertEqual(add(1, 2), 3)\\n    def test_multiply(self): self.assertEqual(multiply(3, 4), 12)\\n")
+        """)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 0, f"{p.stdout}\n{p.stderr}")
+        self.assertEqual(len([c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]), 2)
+
+    def test_a_secret_the_builder_committed_stops_even_after_the_tree_is_clean(self):
+        code = textwrap.dedent("""\
+            import subprocess
+            tok = "gh" + "p_" + "A" * 36
+            g = lambda *a: subprocess.run(["git", "-C", str(d), *a], check=True)
+            (d / "leak.txt").write_text(tok + "\\n"); g("add", "leak.txt"); g("commit", "-qm", "wip"); g("rm", "-q", "leak.txt"); g("commit", "-qm", "undo")
+        """) + self.GOOD_BUILD_CODE
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+        self.assertEqual(p.returncode, 5, f"{p.stdout}\n{p.stderr}")
+        self.assertIn("secret", self.parse_last_json(p)["reason"])
+
+    def test_a_secret_in_a_merge_commit_or_a_commit_message_stops(self):
+        for hide in ('g("checkout","-qb","side"); g("commit","-qm","s","--allow-empty"); g("checkout","-q","-"); g("merge","-q","--no-ff","--no-commit","side"); (d/"leak.txt").write_text(tok); g("add","leak.txt"); g("commit","-qm","m"); g("rm","-q","leak.txt"); g("commit","-qm","undo")',
+                     'g("commit","-qm",tok,"--allow-empty")'):
+            self.worktrees_reset()
+            code = 'import subprocess\ntok = "gh" + "p_" + "A" * 36\ng = lambda *a: subprocess.run(["git", "-C", str(d), *a], check=True)\n' + hide + "\n" + self.GOOD_BUILD_CODE
+            p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(code))
+            self.assertIn("secret", self.parse_last_json(p)["reason"], p.stdout + p.stderr)
+
+    def test_the_failure_line_copies_no_log_text_but_the_command_and_test_names(self):
+        log = self.t / "gate.log"
+        log.write_text("Error: password=hunter2 for a@b.co\nFAIL: test_login (x.Y)\nAssertionError: 'hunter2'\n", encoding="utf-8")
+        line = self.load_build_task().last_failure(False, log, "Gate failed.", [("python3 t.py", 1)])
+        self.assertIn("test_login", line); self.assertIn("python3 t.py", line)
+        self.assertNotIn("hunter2", line); self.assertNotIn("a@b.co", line)
+        self.assertNotIn("hunter2", self.load_build_task().last_failure(True, log, 'Review fail. Findings: [{"problem": "hunter2"}]', []))
+
+    def test_the_exhausted_note_says_which_check_failed_last(self):
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run("pass\n"))
+        self.assertEqual(p.returncode, 5, f"{p.stdout}\n{p.stderr}")
+        self.assertIn("changing any file", self.parse_last_json(p)["reason"])
 
     def test_own_checks_stop_weakened_secret_deleted_outside(self):
         # 1. Weakened test (fewer assertions / new skip)
@@ -699,6 +757,41 @@ class BuildTaskTest(unittest.TestCase):
             subprocess.run(["git", "-C", str(self.clone), "worktree", "remove", "--force", str(wt)], check=True)
         subprocess.run(["git", "-C", str(self.clone), "branch", "-D", "feat/t42-add-multiply"], capture_output=True)
         subprocess.run(["git", "-C", str(self.origin), "branch", "-D", "feat/t42-add-multiply"], capture_output=True)
+
+    def test_size_limit_counts_source_not_tests_or_locks(self):
+        """T-322: four finished builds were thrown away because their tests were counted."""
+        mod = self.load_build_task()
+        def verdict(src, tests, lock=0):
+            for name, n in (("app.py", src), ("test_big.py", tests), ("package-lock.json", lock)):
+                (self.clone / name).write_text("".join(f"x{i} = {i}\n" for i in range(n)) if name != "app.py" else
+                                               "def add(a, b):\n    return a + b\n" + "".join(f"x{i} = {i}\n" for i in range(n)))
+            return mod.check_diff(self.clone, self.base_sha, ["app.py", "package-lock.json"], mod.temp_snapshot(self.clone)[0])
+        self.assertEqual(verdict(336, 865, 9000), (None, ""))
+        self.assertEqual(verdict(801, 0), ("diff_too_large", "801 changed source lines exceeds 800"))
+        self.assertEqual(verdict(700, 1801), ("diff_too_large", "2501 changed lines with tests exceeds 2500"))
+
+    def test_a_resumed_branch_is_brought_up_to_its_base_with_its_uncommitted_work(self):
+        """T-322: T-116 failed its gate on a test the base had already fixed."""
+        mod = self.load_build_task()
+        wt = self.worktrees / "old"
+        git(self.clone, "worktree", "add", "-q", "-b", "feat/old", str(wt), "origin/main")
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b\n\nHALF = 1\n")
+        (wt / "new.py").write_text("NEW = 1\n")
+        self.assertEqual(mod.catch_up(wt, "main"), "")   # already up to date
+        (self.clone / "fixed.py").write_text("FIXED = 1\n")
+        git(self.clone, "add", "fixed.py"); git(self.clone, "commit", "-qm", "fix on base"); git(self.clone, "push", "-q", "origin", "main")
+        self.assertEqual(mod.catch_up(wt, "main"), "brought up to origin/main")
+        self.assertTrue((wt / "fixed.py").is_file())
+        self.assertIn("HALF", (wt / "app.py").read_text()); self.assertTrue((wt / "new.py").is_file())
+        # a conflict with uncommitted work, then with an untracked file: nothing in the tree changes
+        for name in ("app.py", "new.py"):
+            (self.clone / name).write_text("OTHER = 2\n")
+            git(self.clone, "add", name); git(self.clone, "commit", "-qm", f"other {name}"); git(self.clone, "push", "-q", "origin", "main")
+            head, status = git(wt, "rev-parse", "HEAD"), git(wt, "status", "--porcelain")
+            self.assertIn("not brought up to origin/main", mod.catch_up(wt, "main"))
+            self.assertEqual((git(wt, "rev-parse", "HEAD"), git(wt, "status", "--porcelain")), (head, status))
+            self.assertIn("HALF", (wt / "app.py").read_text())
+        self.assertEqual(git(self.clone, "stash", "list"), "")
 
     def test_kill_after_push_and_rerun_opens_no_second_pr(self):
         # First run fails on gh pr create (simulating kill right after push)
@@ -883,10 +976,10 @@ class BuildTaskTest(unittest.TestCase):
         p = self.build42(self.make_fake_agent_run(code))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         calls = self.read_jsonl(self.agent_log)
-        self.assertEqual([c["opts"]["model"] for c in calls if c["role"] == "builder"][-1], "sonnet")
-        self.assertEqual({c["opts"]["harness"] for c in calls if c["role"] == "reviewer"}, {"claude"})
+        self.assertEqual([c["opts"]["model"] for c in calls if c["role"] == "builder"][-1], "claude-sonnet-5-5-medium")
+        self.assertEqual({c["opts"]["model"] for c in calls if c["role"] == "reviewer"}, {"claude-opus-5-5-high"})
         built = [c[c.index("--agent") + 1] for c in self.read_jsonl(self.tracker_log) if c and c[0] == "built"]
-        self.assertTrue(any(b.startswith("agy/") for b in built) and "sonnet" in built[-1], built)
+        self.assertTrue(built[-1].startswith("agy/") and "sonnet" in built[-1], built)   # agy's Claude model is still agy
 
     def test_a_retry_without_a_session_gets_the_whole_brief(self):
         agent = self.make_fake_agent_run("if call_num == 1:\n    status = 'timeout'\nelse:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    "))
@@ -952,7 +1045,7 @@ class BuildTaskTest(unittest.TestCase):
         p = self.build42(self.make_fake_agent_run(code))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         b = [c["opts"]["model"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
-        self.assertEqual(b, ["gemini-helium-high", "gemini-4-neon-high", "sonnet", "sonnet"], "Sonnet leads now, so it gets two tries")
+        self.assertEqual(b, ["gemini-helium-high", "gemini-4-neon-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-medium"], "agy Sonnet leads now, so it gets two tries")
         self.assertEqual(self.parse_last_json(p)["rounds"], 2)
 
     def test_claude_only_run_asks_no_gemini_and_opus_reviews(self):
@@ -978,6 +1071,53 @@ class BuildTaskTest(unittest.TestCase):
         self.assertNotIn("a small thing", note)
         self.assertLess(len(note.split("the reviewer said - ")[1].split(", log ")[0]), 601)
 
+    def seed_failed_reviews(self, n, task="T-42", project="demo"):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+        rows = [{"run": f"old{i}", "start": stamp, "end": stamp, "project": project, "task": task, "step": "review",
+                 "harness": "claude", "model": "opus", "round": 1, "verdict": "fail", "result": None} for i in range(n)]
+        self.runs_file.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    FAILING_REVIEW = {"lines": [{"id": "D1", "status": "not_met", "evidence": "app.py:5"}, *({"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D2", "R1", "C1"))],
+                      "findings": [{"severity": "blocker", "file": "app.py", "line": 5, "problem": "Multiply ignores the sign", "scenario": "x"}]}
+
+    def test_the_fourth_failed_review_on_a_card_across_rebuilds_goes_to_the_planner_with_the_findings(self):
+        self.seed_failed_reviews(3)
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=self.FAILING_REVIEW)
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        roles = [c["role"] for c in self.read_jsonl(self.agent_log)]
+        self.assertEqual(roles.count("reviewer"), 1, roles)  # one more review, not the usual three tries
+        self.assertEqual(roles.count("builder"), 1, roles)
+        note = next(" ".join(c) for c in self.read_jsonl(self.tracker_log) if c and c[0] == "note")
+        self.assertIn("4 failed reviews", note)
+        self.assertIn("Multiply ignores the sign", note)
+
+    def test_only_an_edited_card_starts_the_review_count_over(self):
+        self.seed_failed_reviews(3)
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=self.FAILING_REVIEW)
+        count = lambda role: [c["role"] for c in self.read_jsonl(self.agent_log)].count(role)
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            self.assertEqual(self.build42(agent).returncode, 5)  # the 4th failure: handed back
+            builders, reviewers = count("builder"), count("reviewer")
+            p = self.build42(agent)  # the same card again (by hand, or any caller but build-dispatch): refused, nothing bought
+            self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+            self.assertEqual((count("builder"), count("reviewer")), (builders, reviewers))
+            (self.t / "card-edited").write_text("\nNote 2026-12-23: Decided: multiply keeps the sign", encoding="utf-8")  # the planner answers
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertGreater(count("builder"), builders, "an edited card gets a fresh count")
+        self.assertGreater(count("reviewer"), reviewers)
+
+    def test_no_review_is_bought_once_the_card_has_four_failed_reviews(self):
+        self.seed_failed_reviews(4)
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=self.FAILING_REVIEW)
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertEqual([c["role"] for c in self.read_jsonl(self.agent_log) if c["role"] == "reviewer"], [])
+        self.assertTrue(any(c and c[0] == "note" and "4 failed reviews" in " ".join(c) for c in self.read_jsonl(self.tracker_log)))
+
     def test_a_last_try_that_fails_the_gate_shows_no_older_review(self):
         rev = {"lines": [{"id": i, "status": "not_met", "evidence": "app.py:5"} for i in ("D1", "D2", "R1", "C1")],
                "findings": [{"severity": "blocker", "file": "app.py", "line": 5, "problem": "an older fault", "scenario": "x"}]}
@@ -986,7 +1126,7 @@ class BuildTaskTest(unittest.TestCase):
             p = self.build42(self.make_fake_agent_run(code, reviewer_json=rev))
         self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
         note = next(" ".join(c) for c in self.read_jsonl(self.tracker_log) if c and c[0] == "note")
-        self.assertIn("all models exhausted after sonnet, log ", note)
+        self.assertIn("all models exhausted after sonnet; last check - gate failed - ", note)
 
     def test_a_restart_on_the_last_model_never_lets_the_planner_build(self):
         bad = "if call_num == 1 or call_num > 3:\n    status = 'limit' if model.startswith('gemini') else 'ok'\n"
@@ -1022,7 +1162,7 @@ exec {real} "$@"
         built = [c["opts"]["harness"] for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]
         self.assertEqual(built, ["claude"])
         starts = log.read_text().split()
-        self.assertEqual(len(starts), 4, "each Gemini model is tried twice")
+        self.assertEqual(len(starts), 6, "each agy model is tried twice")
 
     def test_tests_that_pass_on_base_are_sent_back_and_the_base_run_uses_the_sandbox(self):
         code = "if call_num == 1:\n" + textwrap.indent(self.PASS_ON_BASE, "    ") + "else:\n" + textwrap.indent(self.GOOD_BUILD_CODE, "    ")
@@ -1058,13 +1198,39 @@ exec {real} "$@"
         doc = {"sections": {"Tests": "- Failing first: `test_x` fails.\n- Gate: `python3 test_app.py`"}}
         self.assertIn("no_tests", mod.base_proof(self.clone, self.base_sha, ns, ["python3 test_app.py"], doc, self.t, 1))
 
-    CARD = ("Problem: 3 callers multiply by hand and mail bob@corp.example about it. Files: app.py. "
+    BRIEF = ("Objective: one multiply helper. Output format: one draft PR. Tools and sources: the repo. "
+             "Boundaries: nothing else changes. Evidence: the test red then green. ")
+    CARD = (BRIEF + "Problem: 3 callers multiply by hand and mail bob@corp.example about it. Files: app.py. "
             "Done when: (1) multiply(3, 4) returns 12 (2) a string is refused with TypeError. Test loop: python3 test_app.py with a new test.")
 
     def card_env(self, gate="GATE='python3 test_app.py'\n"):
         conf = self.t / "conf"; conf.mkdir(exist_ok=True)
         (conf / "demo.conf").write_text(gate)
         return {"PR_INTAKE_CONF_DIR": str(conf), "BUILD_TASK_STATE_DIR": str(self.t / "bts")}
+
+    def test_a_bundled_pair_is_one_pr_that_closes_both_cards(self):
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2", "D3")], "findings": []}
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, rev),
+                           tracker=self.make_fake_tracker(doc_col="", card=self.CARD + "\nBundle: T-43", member=self.BRIEF + "Done when: (1) multiply(0, 4) returns 0"),
+                           extra_env=self.card_env())
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        body = json.loads(self.pr_state_file.read_text())["prs"][0]["body"]
+        self.assertTrue(body.startswith("Closes T-42\nCloses T-43\n"), body[:80])
+
+    def test_agy_and_claude_builders_get_the_same_brief(self):
+        briefs = []
+        for harness, model in (("agy", "gemini-test"), ("claude", "sonnet")):
+            self.setUp()
+            build = json.dumps({"harness": harness, "model": model, "effort": "low"})
+            review = json.dumps({"harness": "claude", "model": "opus", "effort": "low"})   # never the model that built it
+            route = write_exe(self.bin / "route", "#!/bin/sh\ncase \"$*\" in *'--step review'*) echo '" + review + "';; *) echo '" + build + "';; esac\n")
+            p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}),
+                               tracker=self.make_fake_tracker(doc_col="", card=self.CARD), model_for=route, extra_env=self.card_env())
+            self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+            brief = (Path(git(self.worktrees / "t42", "rev-parse", "--absolute-git-dir")) / "build-brief.md").read_text()
+            briefs.append(re.sub(r"base: \w+", "base: X", brief))
+        self.assertEqual(briefs[0], briefs[1])
+        self.assertIn("## Boundaries", briefs[0])
 
     def test_a_row_without_a_doc_is_built_from_its_card(self):
         (self.clone / "AGENTS.md").write_text("# rules\nsecret-sauce line\n"); git(self.clone, "add", "AGENTS.md")
@@ -1099,6 +1265,15 @@ exec {real} "$@"
         p = run(self.GOOD_BUILD_CODE)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
+    def test_a_build_already_running_is_not_sent_back_for_a_missing_brief_part(self):
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}
+        run = lambda code, card: self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(code, rev),
+                                                tracker=self.make_fake_tracker(doc_col="", card=card), extra_env=self.card_env())
+        p = run("status = 'limit'\n", self.CARD)
+        self.assertEqual(p.returncode, 6, p.stdout + p.stderr)
+        p = run(self.GOOD_BUILD_CODE, self.CARD.replace("Boundaries: nothing else changes. ", ""))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
     def test_a_card_with_no_done_when_waits_for_its_planner_without_a_claim(self):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
                            tracker=self.make_fake_tracker(doc_col="", card="Problem: x is slow"), extra_env=self.card_env())
@@ -1106,9 +1281,24 @@ exec {real} "$@"
         self.assertTrue((self.t / "bts" / "planner" / "demo.T-42").exists())
         self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
 
+    def test_a_card_that_lacks_part_of_the_brief_goes_back_to_its_planner(self):
+        full = dict(card=self.CARD)
+        for name, kw, missing in (
+                ("lead", dict(card=self.CARD.replace("Boundaries: nothing else changes. ", "")), "T-42: the card does not state Boundaries"),
+                ("member", dict(full, card=self.CARD + "\nBundle: T-43", member="Done when: (1) multiply(0, 4) returns 0"), "T-43: the card does not state Objective"),
+                ("member without Done when", dict(full, card=self.CARD + "\nBundle: T-43", member=self.BRIEF), "T-43 is bundled into T-42")):
+            with self.subTest(name):
+                p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                                   tracker=self.make_fake_tracker(doc_col="", **kw), extra_env=self.card_env())
+                self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stdout + p.stderr)
+                self.assertIn(missing, self.parse_last_json(p)["reason"])
+                self.assertEqual("tracker note T-42 \"T-43 now" in self.parse_last_json(p)["reason"], name.startswith("member"))
+                self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
+                self.assertFalse(self.agent_log.exists())
+
     def test_a_card_with_no_file_and_only_a_wait_goes_back_to_its_planner(self):
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
-                           tracker=self.make_fake_tracker(doc_col="", card="Problem: repeats. Done when: the class does not appear for 7 days."), extra_env=self.card_env())
+                           tracker=self.make_fake_tracker(doc_col="", card=self.BRIEF + "Problem: repeats. Done when: the class does not appear for 7 days."), extra_env=self.card_env())
         self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stderr)
         self.assertIn("no buildable outcome", self.parse_last_json(p)["reason"])
         self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
@@ -1120,7 +1310,7 @@ exec {real} "$@"
         self.assertIn("no usable GATE=", self.parse_last_json(p)["reason"])
         self.assertFalse((self.t / "bts" / "planner" / "demo.T-42").exists())
 
-    OVERLAY_CARD = ("Problem: bh-ci lives in the scripts repo.\nRepo: acme/scripts\nGate: `python3 test_app.py`\nFiles: app.py\n"
+    OVERLAY_CARD = (BRIEF + "Problem: bh-ci lives in the scripts repo.\nRepo: acme/scripts\nGate: `python3 test_app.py`\nFiles: app.py\n"
                     "Done when: (1) multiply(3, 4) returns 12 (2) a string is refused with TypeError.\n"
                     "Test loop: a new test; gate: python3 -V; the PR shows it red on main.")
 
@@ -1161,9 +1351,21 @@ exec {real} "$@"
         self.assertNotIn("claim", [c[0] for c in self.read_jsonl(self.tracker_log)])
         self.assertFalse(self.agent_log.exists())
 
+    def test_a_card_naming_files_outside_the_repo_is_handed_back_before_any_model_runs(self):
+        card = self.OVERLAY_CARD.replace("Repo: acme/scripts\n", "").replace("Files: app.py", "Files: app.py, /etc/claude-routines/demo.conf")
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                           tracker=self.make_fake_tracker(doc_col="", card=card), extra_env=self.card_env("GATE='python3 -V'\n"))
+        self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stderr)
+        self.assertIn("card names files outside", self.parse_last_json(p)["reason"])
+        self.assertFalse(self.agent_log.exists())
+
     def load_build_task(self):
         from importlib.machinery import SourceFileLoader
-        return SourceFileLoader("build_task_mod", str(BUILD_TASK)).load_module()
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("build_task_mod", str(BUILD_TASK))   # load_module() is gone in Python 3.15
+        mod = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        return mod
 
     def test_the_review_snapshot_keeps_tracked_files_that_gitignore_matches(self):
         r = self.clone
@@ -1193,8 +1395,8 @@ exec {real} "$@"
 
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
-        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 700)  # T-259: one-command mode, sandbox user, probe
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 650)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20
+        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 870)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 735)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10)
 
 
 if __name__ == "__main__":

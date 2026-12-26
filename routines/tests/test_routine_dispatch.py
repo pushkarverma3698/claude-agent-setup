@@ -317,11 +317,25 @@ class Dispatch(unittest.TestCase):
         self.ledger(self.plan_row(26 * 60))
         plans, out = self.plans()
         self.assertEqual(plans, ["project-plan alt a"], out)
-        self.ledger(self.plan_row(26 * 60), self.plan_row(60, run="p2"))   # just tried: not again within 20 h
+        self.ledger(self.plan_row(26 * 60), self.plan_row(60, run="p2"))   # just tried: not again within 3 h
         self.assertEqual(self.plans()[0], [])
         os.utime(mk, (time.time() - 30 * 3600,) * 2)   # sent back before the last plan run: that run has seen it
         self.ledger(self.plan_row(26 * 60))
         self.assertEqual(self.plans()[0], [])
+
+    def test_sent_back_cards_do_not_wait_a_day_and_are_never_forgotten(self):
+        """T-322: a card sent back just after a plan run waited 20 h, and one that run did not get to waited for ever."""
+        self.plan_setup_conf()
+        self.build_lane("a", 4)
+        mk = self.t / "build" / "planner" / "a.T-n1"; mk.parent.mkdir(parents=True); mk.write_text("back")
+        def planned(run_h, back_h):
+            os.utime(mk, (time.time() - back_h * 3600,) * 2)
+            self.ledger(self.plan_row(run_h * 60, run=f"p{run_h}-{back_h}"))
+            return bool(self.plans()[0])
+        self.assertFalse(planned(2, 1)); self.assertTrue(planned(4, 1))       # sent back since the run: after 3 h
+        self.assertFalse(planned(4, 30)); self.assertTrue(planned(21, 30))    # the run left it as it was: after 20 h
+        self.build_lane("a", 4, updated=iso(60))
+        self.assertFalse(planned(21, 30))                                     # its card changed since: builders have it
 
     def test_plan_only_when_the_tracker_changed(self):
         self.plan_setup()

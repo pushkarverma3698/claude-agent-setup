@@ -28,7 +28,7 @@ Each tick:
 
 Env (tests/overrides): BUILD_DISPATCH_CONF_DIR, BUILD_DISPATCH_STATE, BUILD_DISPATCH_LOG_DIR,
 BUILD_DISPATCH_LOCK, BUILD_DISPATCH_TRACKER, BUILD_DISPATCH_MERGE_PATH, BUILD_DISPATCH_CANARY,
-BUILD_DISPATCH_QUOTA, BUILD_DISPATCH_BUILD_TASK, BUILD_DISPATCH_NOTIFY, BUILD_DISPATCH_RUNS,
+BUILD_DISPATCH_QUOTA, BUILD_DISPATCH_MODEL_FOR, BUILD_DISPATCH_BUILD_TASK, BUILD_DISPATCH_NOTIFY, BUILD_DISPATCH_RUNS,
 BUILD_DISPATCH_GH, BUILD_DISPATCH_LANE_GATE, BUILD_DISPATCH_SWITCH, BUILD_DISPATCH_FREE_GB, BUILD_DISPATCH_DISK_PATH,
 BUILD_DISPATCH_MIN_FREE_GB, BUILD_DISPATCH_MAX_MACHINE, BUILD_DISPATCH_NOW, RUNS_FILE,
 AGENT_ACCOUNTS_BIN, AGENT_ACCOUNTS_ENV.
@@ -56,6 +56,7 @@ TRACKER = os.environ.get("BUILD_DISPATCH_TRACKER") or os.environ.get("DISPATCH_T
 MERGE_PATH = os.environ.get("BUILD_DISPATCH_MERGE_PATH") or os.environ.get("DISPATCH_MERGE_PATH") or "merge-path-check"
 CANARY = os.environ.get("BUILD_DISPATCH_CANARY") or os.environ.get("DISPATCH_CANARY") or "gh-push-canary"
 QUOTA = os.environ.get("BUILD_DISPATCH_QUOTA") or str(HERE / "agent-quota")
+MODEL_FOR = os.environ.get("BUILD_DISPATCH_MODEL_FOR") or str(HERE / "model-for")
 TASK_DOC = os.environ.get("BUILD_DISPATCH_TASK_DOC") or str(HERE / "task-doc")
 BUILD_TASK = os.environ.get("BUILD_DISPATCH_BUILD_TASK") or "build-task"
 NOTIFY = os.environ.get("BUILD_DISPATCH_NOTIFY") or os.environ.get("DISPATCH_NOTIFY") or "claude-notify"
@@ -68,6 +69,8 @@ MAX_MACHINE = int(os.environ.get("BUILD_DISPATCH_MAX_MACHINE") or 2)
 COOLDOWN_SECONDS = 5 * 3600
 MAX_RESUMES = 2
 MIN_QUOTA_PCT = 10
+# agy's Claude group also pays for the reviews (agy-opus): builds stop earlier there (T-315)
+GROUP_FLOORS = {"gemini": MIN_QUOTA_PCT, "claude": 20}
 NEVER = {"supervisor", "telegram-triage", "agent-audit"}
 TASK_ID_RE = re.compile(r"^T-\d+$")
 PR_URL_RE = re.compile(r"https://[^/\s]+/([^/\s]+/[^/\s]+)/pull/(\d+)")
@@ -647,7 +650,23 @@ def card_is_over(lane, task):
     return status if status.strip().lower() in ("done", "cancelled", "waiting", "parked", "blocked") else ""
 
 
-def first_buildable(td, nxt, lane, stopped):
+HELD_TRIES, HELD_HOURS = 3, 6
+
+
+def held_again(lane, task, rows, now):
+    """T-322: claim refused this card HELD_TRIES times in HELD_HOURS with no other result between: trying again changes nothing."""
+    n = 0
+    for r in reversed(rows):
+        if r.get("routine") != lane or task not in (r.get("tasks") or []):
+            continue
+        when = parse_iso(r.get("start") or "")
+        if r.get("result") != "skipped:held" or when is None or (now - when).total_seconds() > HELD_HOURS * 3600:
+            break
+        n += 1
+    return n >= HELD_TRIES
+
+
+def first_buildable(td, nxt, lane, stopped, rows=(), now=None):
     """tracker next's own pick, else the next row in its order that was not given up on."""
     order = [("LEFTOVER", r) for r in td.get("leftover") or []] + [("NEW", r) for r in td.get("new") or []]
     order.sort(key=lambda kr: kr[1].get("task") != nxt.get("task"))
@@ -659,6 +678,8 @@ def first_buildable(td, nxt, lane, stopped):
             print(f"{lane}: {task} in review on PR #{str(r.get('pr')).strip().lstrip('#')}; pr-watch owns it")
         elif waits_for_planner(lane, r):
             print(f"{lane}: {task} waits for its planner")
+        elif now and held_again(lane, task, rows, now):
+            print(f"{lane}: {task} refused by claim {HELD_TRIES} times in {HELD_HOURS} h; skipping")
         else:
             return {"kind": kind, "task": task}
     return None
@@ -701,6 +722,38 @@ def query_quota(acct):
     if not isinstance(d, dict) or d.get("state") not in ("ok", "auth", "unknown"):
         return {"state": "unknown", "weekly": None, "five_hour": None, "weekly_reset": None, "five_hour_reset": None}
     return d
+
+
+def agy_build_model(out_groups):
+    """The agy model a normal build would start on with these quota groups out; "" when the chain has none."""
+    env = dict(os.environ, MODEL_FOR_OUT_GROUPS=",".join(out_groups))
+    env.pop("MODEL_FOR_HARNESS", None)
+    try:
+        p = subprocess.run(cmd_argv(MODEL_FOR, "--step", "build", "--risk", "normal", "--size", "normal"),
+                           env=env, capture_output=True, text=True, timeout=30)
+        d = json.loads(p.stdout)
+        return d["model"] if p.returncode == 0 and d["harness"] == "agy" else ""
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        print(f"build-dispatch: {MODEL_FOR} gave no build model", file=sys.stderr)
+        return ""
+
+
+def group_quota(q):
+    """(out_groups, detail per group, earliest reset at which a group comes back) from one agent-quota answer."""
+    groups = q.get("groups") or {"gemini": q}
+    out, details, resets = [], {}, []
+    for name, floor in GROUP_FLOORS.items():
+        g = groups.get(name) or {}
+        w, f = g.get("weekly"), g.get("five_hour")
+        details[name] = f"weekly={w}%, five_hour={f}%"
+        if w is not None and f is not None and w >= floor and f >= floor:
+            continue
+        out.append(name)
+        low = [parse_iso(g.get(f"{k}_reset")) for k, v in (("weekly", w), ("five_hour", f)) if v is not None and v < floor]
+        low = [t for t in low if t]
+        if low:
+            resets.append(max(low))
+    return out, details, min(resets) if resets else None
 
 
 def evaluate_accounts(accounts, rows, renv, now, dry):
@@ -754,22 +807,12 @@ def evaluate_accounts(accounts, rows, renv, now, dry):
             info[acct] = {"usable": False, "reason": "unknown", "reset": None, "detail": "quota unknown"}
             continue
 
-        w, f = q.get("weekly"), q.get("five_hour")
-        if w is None or f is None or w < MIN_QUOTA_PCT or f < MIN_QUOTA_PCT:
-            resets = []
-            if w is not None and w < MIN_QUOTA_PCT:
-                wt = parse_iso(q.get("weekly_reset"))
-                if wt:
-                    resets.append(wt)
-            if f is not None and f < MIN_QUOTA_PCT:
-                ft = parse_iso(q.get("five_hour_reset"))
-                if ft:
-                    resets.append(ft)
-            reset_dt = max(resets) if resets else None
-            info[acct] = {
-                "usable": False, "reason": "quota", "reset": reset_dt,
-                "detail": f"quota low (weekly={w}%, five_hour={f}%)",
-            }
+        out_groups, details, reset_dt = group_quota(q)
+        model = agy_build_model(out_groups)
+        if not model:
+            claude = f"; claude {details['claude']}" if "claude" in (q.get("groups") or {}) else ""
+            info[acct] = {"usable": False, "reason": "quota", "reset": reset_dt,
+                          "detail": f"quota low ({details['gemini']}{claude})"}
             continue
 
         if cd is not None:
@@ -777,8 +820,8 @@ def evaluate_accounts(accounts, rows, renv, now, dry):
             info[acct] = {"usable": False, "reason": cd_kind, "reset": cd_reset, "detail": cd_detail}
             continue
 
-        info[acct] = {"usable": True, "reason": "ok", "reset": None,
-                      "detail": f"weekly={w}%, five_hour={f}%"}
+        info[acct] = {"usable": True, "reason": "ok", "reset": None, "model": model, "out_groups": out_groups,
+                      "detail": details["claude" if "gemini" in out_groups else "gemini"]}
     return info
 
 
@@ -896,7 +939,7 @@ def say_once_a_day(key, text, now, dry, notify=False):
             pass
 
 
-def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now, harness="agy"):
+def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now, harness="agy", out_groups=()):
     """Start `build-task T-n --project P --user U` detached via setsid, write state & ledger start line.
     On a Claude account there is no --user: agent-run signs in as the account, and only Claude models are asked."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -935,7 +978,7 @@ def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now, 
             proc = subprocess.Popen(
                 [sys.executable, "-c", RUNNER_STUB, str(state_path),
                  *cmd_argv(BUILD_TASK, task, "--project", lane, *(["--user", acct] if harness == "agy" else []))],
-                env=dict(os.environ) if harness == "agy" else dict(os.environ, MODEL_FOR_HARNESS="claude", AGENT_ACCOUNT_FIRST=acct),
+                env=dict(os.environ, MODEL_FOR_OUT_GROUPS=",".join(out_groups)) if harness == "agy" else dict(os.environ, MODEL_FOR_HARNESS="claude", AGENT_ACCOUNT_FIRST=acct),
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
@@ -1108,7 +1151,7 @@ def main(argv):
                 continue
             nxt = td.get("next") or {}
             if nxt.get("kind") in ("LEFTOVER", "NEW"):
-                nxt = first_buildable(td, nxt, name, stopped_tasks.get(name)) or {"kind": "NONE"}
+                nxt = first_buildable(td, nxt, name, stopped_tasks.get(name), rows, now) or {"kind": "NONE"}
             kind = nxt.get("kind")
             if kind not in ("LEFTOVER", "NEW"):
                 print(f"{name}: no ready row")
@@ -1192,13 +1235,15 @@ def main(argv):
                 continue
 
             if dry:
-                print(f"would start {name} ({task}) on {acct}")
+                model = acct_info[acct]["model"] if harness == "agy" else ""
+                print(f"would start {name} ({task}) on {acct}" + (f" (model {model})" if model else ""))
                 live_builds.append({"repo": canonical_repo, "user": acct, "lane": name})
                 live_repos.add(canonical_repo)
                 busy_accounts.add(acct)
                 continue
 
-            run_id, st = start_build(name, repo, canonical_repo, task, acct, attempts, resumes, now, harness)
+            run_id, st = start_build(name, repo, canonical_repo, task, acct, attempts, resumes, now, harness,
+                                  acct_info[acct]["out_groups"] if harness == "agy" else ())
             print(f"start {name} ({task}) on {acct} (run {run_id}, attempt {attempts})")
             live_builds.append(st)
             live_repos.add(canonical_repo)

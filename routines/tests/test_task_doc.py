@@ -46,6 +46,9 @@ def make_doc(base, **overrides):
         "Must not change": "- Existing `/health` response format stays identical.",
         "Decisions": "- Keep key storage in memory for this slice (reversible).",
         "Out of scope": "- Cross-region replication of keys.",
+        "Output format": "- One PR with the fix and its test.",
+        "Tools and sources": "- `src/app.py` and the repo rules.",
+        "Evidence": "- Log of 2026-12-20: 12 retries, 0 keys kept.",
     }
     sections.update(overrides.pop("sections", {}))
     for k in overrides.pop("drop_sections", ()):
@@ -117,6 +120,63 @@ class TaskDocTests(unittest.TestCase):
         sh = subprocess.run(["python3", str(TOOL), "show", str(repo / "brief.md"), "--json"], capture_output=True, text=True, check=True)
         return r, json.loads(sh.stdout)
 
+    BRIEF = ("Objective", "Output format", "Tools and sources", "Boundaries", "Evidence", "Done when")
+    FULL = ("Problem: retries lose the key. Objective: keep the key. Output format: one PR. Tools and sources: src/app.py. "
+            "Boundaries: leave the health check as it is. Evidence: log of 2026-12-20. Files: src/app.py. Done when: (1) it keeps the key")
+
+    def check_card(self, brief):
+        p = self.write_doc(brief, "brief.md")
+        return self.run_tool("check", str(p), "--repo", str(self.repo), "--card")
+
+    def test_a_card_brief_carries_every_section_and_check_refuses_one_without(self):
+        r, doc = self.card("Problem: x. Files: src/app.py. Done when: (1) it works")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in self.BRIEF:
+            self.assertTrue(doc["sections"].get(name), name)
+        brief = r.stdout.replace(doc["front_matter"]["base"], self.base[:12])
+        self.assertEqual(self.check_card(brief).returncode, 0, self.check_card(brief).stdout)
+        for name in self.BRIEF:
+            c = self.check_card(re.sub(rf"(?ms)^## {name}\n.*?(?=^## )", "", brief))
+            self.assertEqual(c.returncode, 1, name)
+            self.assertIn(f"{name}: missing section", c.stdout)
+
+    def test_the_leads_card_must_state_the_whole_brief(self):
+        r, doc = self.card(self.FULL, "--lead")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("leave the health check as it is", doc["sections"]["Boundaries"])
+        self.assertIn("keep the key", doc["sections"]["Objective"])
+        for label, name in (("Objective:", "Objective"), ("Output format:", "Output format"), ("Tools and sources:", "Tools and sources"),
+                            ("Boundaries:", "Boundaries"), ("Evidence:", "Evidence"), ("Done when:", "Done when")):
+            r, _ = self.card(self.FULL.replace(label, "Note:"), "--lead")
+            self.assertEqual(r.returncode, 1, label)
+            self.assertIn(name, r.stderr)
+
+    def bundle(self, lead, members, *extra):
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        git(repo, "init", "-q"); (repo / "src").mkdir(); (repo / "src" / "app.py").write_text("x\n"); (repo / "src" / "b.py").write_text("x\n")
+        git(repo, "add", "."); git(repo, "commit", "-qm", "i")
+        rows = {"T-9": (lead, "Not started", ""), **members}
+        for tid, (text, status, risk) in rows.items():
+            (repo / f"{tid}.json").write_text(json.dumps({"task": tid, "title": f"title {tid}", "status": status, "columns": [["Risk", risk], ["Acceptance criteria", text]]}))
+        (repo / "p1.conf").write_text("GATE='bash run.sh'\n")
+        tr = repo / "tracker"; tr.write_text(f'#!/bin/sh\ncat {repo}/"$2".json\n'); tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo)}
+        return subprocess.run(["python3", str(TOOL), "card", "T-9", "--project", "p1", "--repo", str(repo), *extra], capture_output=True, text=True, env=env)
+
+    def test_a_bundled_lead_card_is_one_brief_with_every_members_work(self):
+        r = self.bundle("Files: src/app.py. Done when: (1) app keeps it\nBundle: T-10 T-11",
+                        {"T-10": ("Files: src/b.py. Out of scope: the docs. Done when: (1) b keeps it", "Not started", "risky"),
+                         "T-11": ("Files: src/b.py. Done when: (1) already shipped", "Done", "")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for want in ("bundle: T-10\n", "1. app keeps it", "2. T-10: b keeps it", "- `src/app.py`", "- `src/b.py`", "risk: risky", "the docs"):
+            self.assertIn(want, r.stdout)
+        self.assertNotIn("already shipped", r.stdout)
+
+    def test_a_bundle_member_that_cannot_be_built_stops_the_bundle(self):
+        r = self.bundle("Files: src/app.py. Done when: (1) a\nBundle: T-10", {"T-10": ("Files: src/b.py.", "Not started", "")})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-10", r.stderr)
+
     def test_a_repo_line_picks_the_repo_and_only_a_gate_line_is_a_gate(self):
         clones = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp)); other = clones / "scripts"
         other.mkdir(); git(other, "init", "-q", "-b", "main"); (other / "bh-ci").write_text("x\n"); git(other, "add", "."); git(other, "commit", "-qm", "i")
@@ -153,6 +213,18 @@ class TaskDocTests(unittest.TestCase):
         r = self.overlay_card("Repo: acme/scripts\nFiles: bh-ci, bin/heavy-slot\nDone when: (1) ok", guard)
         self.assertEqual(r.returncode, 1); self.assertIn("card spans two repos: split it", r.stderr)
 
+    def test_a_card_naming_an_absolute_path_is_refused(self):
+        r, _ = self.card("Files: src/app.py, /etc/claude-routines/<name>.conf\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 1); self.assertIn("card names files outside", r.stderr); self.assertIn("/etc/claude-routines/", r.stderr)
+
+    def test_a_card_naming_a_folder_the_repo_lacks_is_refused(self):
+        r, _ = self.card("Files: src/app.py, ai-tools/agent-overlay/skills/x/SKILL.md\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 1); self.assertIn("card names files outside", r.stderr); self.assertIn("ai-tools/agent-overlay/skills/x/SKILL.md", r.stderr)
+
+    def test_a_new_file_under_an_existing_folder_and_prose_slashes_pass(self):
+        r, _ = self.card("Files: src/app.py, src/new_mod.py (new), read/write and/or https://example.com/a/b.md\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_a_repo_that_the_lane_does_not_guard_is_refused(self):
         r = self.overlay_card("Repo: acme/scripts\nFiles: bh-ci\nDone when: (1) ok", "GUARD_REPOS=('acme/other|bases=main|x=1')\n")
         self.assertEqual(r.returncode, 1); self.assertIn("not in the lane's GUARD_REPOS", r.stderr)
@@ -173,6 +245,25 @@ class TaskDocTests(unittest.TestCase):
         r, d = self.card("Problem: slow. Done when: old\nDone when 2026-12-21: (1) new rule")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("new rule", str(d["done_when"])); self.assertNotIn("old", str(d["done_when"]))
+
+    def test_a_new_file_the_card_names_is_listed_as_new(self):
+        r, d = self.card("Files: src/app.py, new src/new_mod.py, src/sub/deep.py (the helper), new PRODUCT.md, read/write, https://example.com/src/x.md\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py` - `src/new_mod.py` (new) - `src/sub/deep.py` (new) - `PRODUCT.md` (new)")
+
+    def test_a_card_with_no_files_label_takes_them_from_its_text(self):
+        r, _ = self.card("Problem: app.py and src/b.py drop the key.\nOut of scope: card.json\nMust not change: src/c.py\nDone when: (1) ok\n"
+                         "Note 2026-12-24: back to the planner: outside_files: src/secret_stuff.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py` - `src/b.py`")
+
+    def test_prose_that_forbids_a_file_or_climbs_out_does_not_list_it(self):
+        r, _ = self.card("Problem: src/app.py drops the key. Do not touch src/b.py. Leave src/c.py unchanged.\nThe helper goes in new src/x/../../../out.sh\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py`")
 
     def test_gate_subcommand_is_the_shared_check(self):
         d = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp))
