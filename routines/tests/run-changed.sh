@@ -13,20 +13,41 @@ for a in "$@"; do if [ "$a" = --list ]; then list=1; else base="$a"; fi; done
 mb=$(git merge-base HEAD "$base") || { echo "run-changed: no merge base with $base" >&2; exit 2; }
 changed=$( { git diff --name-only --diff-filter=d "$mb"; git ls-files --others --exclude-standard; } | sort -u)
 is_test() { case "${1##*/}" in test_*.py|test-*.sh|test_*.sh) return 0 ;; esac; return 1; }
-# A plain word ("runs", "tracker") counts only as <its folder>/<name> or the whole quoted name; as text it is in almost every test.
+# A plain word ("runs", "tracker") counts only when the file points at its repo path (not a fake $T/bin/<n> stub or JSON key "<n>").
 names() {
-  local n=${1##*/} d=${1%/*}; d=${d##*/}
-  case "$n" in *[!a-z]*) grep -qF -- "$n" "$2" ;; *) grep -qE -- "(^|[^A-Za-z0-9_-])$d/$n(\$|[^A-Za-z0-9_./-])|\"$n\"|'$n'" "$2" ;; esac
+  local n=${1##*/} d=${1%/*} p
+  case "$n" in
+    *[!a-z]*) grep -qF -- "$n" "$2" ;;
+    *)
+      case "$1" in
+        */*/*) p=${d%/*}; p=${p##*/}; d=${d##*/}
+               grep -qE -- "$p/$d/$n(\$|[^A-Za-z0-9_./-])|[\"']$p[\"'],[[:space:]]*[\"']$d[\"'],[[:space:]]*[\"']$n[\"']|[\"']$p[\"'][[:space:]]*/[[:space:]]*[\"']$d[\"'][[:space:]]*/[[:space:]]*[\"']$n[\"']|[\"']\.\.[\"'],[[:space:]]*[\"']$d[\"'],[[:space:]]*[\"']$n[\"']|parent[[:space:]]*/[[:space:]]*[\"']$d[\"'][[:space:]]*/[[:space:]]*[\"']$n[\"']|(^|[^A-Za-z0-9_])BIN[[:space:]]*/[[:space:]]*[\"']$n[\"']" "$2" ;;
+        */*)   d=${d##*/}
+               grep -qE -- "(^|[^A-Za-z0-9_-])$d/$n(\$|[^A-Za-z0-9_./-])|[\"']$d[\"'],[[:space:]]*[\"']$n[\"']|[\"']$d[\"'][[:space:]]*/[[:space:]]*[\"']$n[\"']" "$2" ;;
+        *)     grep -qE -- "\"$n\"|'$n'" "$2" ;;
+      esac ;;
+  esac
 }
-declare -A want=()
+declare -A want=() ci_cmds=()
 while read -r cmd; do
   f=$(grep -oE '[A-Za-z0-9_./-]*test[-_][A-Za-z0-9_.-]+\.(py|sh)' <<<"$cmd" | head -1); f=${f#./}
   [ -f "$f" ] || continue
+  ci_cmds[$f]="$cmd"
   while read -r c; do
     [ -n "$c" ] || continue
     if [ "$c" = "$f" ] || { ! is_test "$c" && [[ "$c" != *.md || "$c" == lib/* ]] && names "$c" "$f"; }; then want[$f]="$cmd"; break; fi
   done <<<"$changed"
 done < <(sed -nE 's/^ *(- )?run: (.*test[-_].*)$/\2/p' .github/workflows/test.yml)
+# Include CI Python tests that import a selected test module (e.g. from test_tracker_audit import ...).
+sel=$(printf '%s\n' "${!want[@]}")
+while read -r w; do
+  [[ "$w" == *.py ]] || continue
+  stem=${w##*/}; stem=${stem%.py}
+  for f in "${!ci_cmds[@]}"; do
+    [ -z "${want[$f]:-}" ] && [[ "$f" == *.py ]] || continue
+    grep -qE -- "^[[:space:]]*(from|import)[[:space:]]+${stem}([^A-Za-z0-9_]|\$)" "$f" && want[$f]="${ci_cmds[$f]}"
+  done
+done <<<"$sel"
 while read -r c; do
   is_test "$c" && [ -z "${want[$c]:-}" ] || continue
   case "$c" in *.py) want[$c]="python3 $c" ;; *) want[$c]="bash $c" ;; esac
