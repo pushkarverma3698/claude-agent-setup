@@ -34,6 +34,7 @@ Reply with **ONLY** one raw JSON object (no markdown fences, no prose before or 
 }
 ```
 Include every expected ID exactly once in `lines`, and include no unknown IDs.
+Optional field next to `lines` and `findings`: `"card_wrong": "<one-sentence reason>"`. Set it only together with a `"blocker"` finding when the card itself cannot be met as written (a `Done when` that cannot pass, work a later `Answer`/`Decided` line cancelled, or a cause the evidence disproves). Omit it otherwise.
 
 ## Probe (risky work only)
 This change is risky. Before you answer, run ONE real-path probe: a command that exercises the changed behaviour for real

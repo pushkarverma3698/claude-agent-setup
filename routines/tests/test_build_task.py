@@ -1093,6 +1093,44 @@ class BuildTaskTest(unittest.TestCase):
         self.assertIn("4 failed reviews", note)
         self.assertIn("Multiply ignores the sign", note)
 
+    def test_card_wrong_with_non_minor_finding_sends_back_after_one_review(self):
+        reason = "The only Done-when line cannot pass because the API removed that flag."
+        rev = {**self.FAILING_REVIEW, "card_wrong": reason}
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=rev)
+        p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        roles = [c["role"] for c in self.read_jsonl(self.agent_log)]
+        self.assertEqual((roles.count("builder"), roles.count("reviewer")), (1, 1), roles)
+        note = next(" ".join(c) for c in self.read_jsonl(self.tracker_log) if c and c[0] == "note")
+        self.assertIn("back to the planner: card wrong: " + reason, note)
+        self.assertIn("card wrong: " + reason, self.parse_last_json(p)["reason"])
+
+    def test_card_wrong_without_non_minor_finding_does_not_send_back_immediately(self):
+        rev = {
+            "lines": [{"id": "D1", "status": "not_met", "evidence": "app.py:5"}, *({"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D2", "R1", "C1"))],
+            "findings": [{"severity": "minor", "file": "app.py", "line": 1, "problem": "style nit", "scenario": "x"}],
+            "card_wrong": "Maybe the card is wrong.",
+        }
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=rev)
+        with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude"}):
+            p = self.build42(agent)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        roles = [c["role"] for c in self.read_jsonl(self.agent_log)]
+        self.assertEqual(roles.count("builder"), 3, "must not send back on minor-only finding")
+        note = next(" ".join(c) for c in self.read_jsonl(self.tracker_log) if c and c[0] == "note")
+        self.assertNotIn("card wrong:", note)
+
+    def test_card_wrong_on_passing_review_still_passes(self):
+        rev = {
+            "lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2", "R1", "C1")],
+            "findings": [],
+            "card_wrong": "Ignore me on a passing review.",
+        }
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=rev)
+        p = self.build42(agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.parse_last_json(p)["status"], "pass")
+
     def test_only_an_edited_card_starts_the_review_count_over(self):
         self.seed_failed_reviews(3)
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE, reviewer_json=self.FAILING_REVIEW)
@@ -1395,7 +1433,7 @@ exec {real} "$@"
 
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
-        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 870)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45)
+        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 895)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
         self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 735)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10)
 
 
