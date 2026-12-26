@@ -119,4 +119,46 @@ export DUP_TITLE="Repeated friction: env in founderos-jobs"; : >"$CALLS"; rm -f 
 export DUP_TITLE="Repeated friction: tool in founderos-jobs"; : >"$CALLS"; rm -f "$T/st.json"
 { g 1; g 2; g 3; } | python3 "$FC" >"$T/out" 2>&1; r=$?
 [ $r = 0 ] && [ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q '^note .*T-269 repeat' "$CALLS" && ok "its own open card: noted, no second one" || no "own card r=$r $(cat "$T/out" "$CALLS")"
+# T-327: every card failure-classes files passes `task-doc card --lead` with no planner edit
+TD="$HERE/../bin/task-doc"; REPO="$HERE/../.."
+mkdir -p "$T/conf"; printf "GATE='bash routines/tests/run-changed.sh'\n" >"$T/conf/agent-setup.conf"
+cat >"$T/card-tracker" <<'X'
+#!/usr/bin/env python3
+import json, os, sys
+p = os.environ["CARD_JSON"]
+if sys.argv[1] == "add":
+    notes = sys.argv[sys.argv.index("--notes") + 1]
+    title = sys.argv[-1]
+    json.dump({"task": "T-900", "title": title, "status": "Not started",
+               "columns": [["Risk", "normal"], ["Acceptance criteria", notes]]}, open(p, "w"))
+    print("added T-900")
+elif sys.argv[1] == "show":
+    sys.stdout.write(open(p).read())
+X
+chmod +x "$T/card-tracker"
+check_lead_card() {
+  local label="$1" lines="$2" want_in="${3:-}"
+  rm -f "$T/st.json" "$T/card.json"
+  printf '%s\n' "$lines" | CARD_JSON="$T/card.json" FAILURE_TRACKER="$T/card-tracker" python3 "$FC" >/dev/null
+  [ -s "$T/card.json" ] || { no "task-doc --lead ($label): no card filed"; return; }
+  out=$(CARD_JSON="$T/card.json" TRACKER_BIN="$T/card-tracker" PR_INTAKE_CONF_DIR="$T/conf" \
+        python3 "$TD" card T-900 --lead --project agent-setup --repo "$REPO" 2>&1)
+  r=$?
+  if [ $r != 0 ]; then
+    no "task-doc --lead ($label) exited $r: $out"
+  elif [ -n "$want_in" ] && ! grep -qF -- "$want_in" <<<"$out"; then
+    no "task-doc --lead ($label): missing '$want_in'"
+  else
+    ok "task-doc --lead ($label): exit 0"
+  fi
+}
+check_lead_card "unmapped run failure" \
+  $'2026-12-01T01:00:00 founderos-jobs failed:unknown: Apify token invalid (a)\n2026-12-02T01:00:00 founderos-jobs failed:unknown: Apify token invalid (b)' \
+  "Apify token invalid"
+check_lead_card "run-died maps to build-task" \
+  $'2026-12-01T01:00:00 founderos-jobs failed:died: build-task exited 2 (a)\n2026-12-02T01:00:00 founderos-jobs failed:died: build-task exited 2 (b)' \
+  "- \`routines/bin/build-task\`"
+check_lead_card "friction card" \
+  $'2026-12-01T01:00:00 agent-setup friction:guard: token-guard refused (1)\n2026-12-02T01:00:00 agent-setup friction:guard: token-guard refused (2)\n2026-12-03T01:00:00 agent-setup friction:guard: token-guard refused (3)' \
+  "token-guard refused"
 exit $fail
