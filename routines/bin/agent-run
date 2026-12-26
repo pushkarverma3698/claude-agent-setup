@@ -130,6 +130,7 @@ def main() -> None:
 
     from adapters import agy as agy_adapter
     from adapters import claude as claude_adapter
+    from adapters import deepseek as deepseek_adapter
 
     if args.selftest is not None:
         if args.selftest != "agy":
@@ -146,8 +147,8 @@ def main() -> None:
 
     if args.role not in ("builder", "reviewer"):
         usage_die(f"--role must be builder or reviewer (got {args.role!r})")
-    if args.harness not in ("agy", "claude"):
-        usage_die(f"--harness must be agy or claude (got {args.harness!r})")
+    if args.harness not in ("agy", "claude", "deepseek"):
+        usage_die(f"--harness must be agy, claude, or deepseek (got {args.harness!r})")
     if not args.model or not args.model.strip():
         usage_die("--model is required")
     if not args.work_dir:
@@ -188,6 +189,32 @@ def main() -> None:
             resume=args.resume,
             timeout=timeout_val,
         )
+    elif args.harness == "deepseek":
+        acct_bin = os.environ.get("AGENT_ACCOUNTS_BIN") or str(Path(__file__).resolve().parent / "agent-accounts")
+        ds_accounts = []
+        if os.path.isfile(acct_bin):
+            r = subprocess.run([acct_bin, "--harness", "deepseek"], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                ds_accounts = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        if not ds_accounts:
+            result = deepseek_adapter.run(
+                args.role, args.model, args.effort, work_dir, brief_text, resume=args.resume, timeout=timeout_val
+            )
+        else:
+            resets = []
+            for acct in ds_accounts:
+                result = deepseek_adapter.run(
+                    args.role, args.model, args.effort, work_dir, brief_text,
+                    resume=args.resume, timeout=timeout_val, account=acct,
+                )
+                result["account"] = acct
+                if result["status"] not in ("limit", "auth"):
+                    break
+                if result.get("reset_at"):
+                    resets.append(result["reset_at"])
+                print(f"agent-run: {acct}: {result['status']}", file=sys.stderr)
+            else:
+                result["reset_at"] = min(resets) if resets else None
     else:
         result = run_claude(
             claude_adapter,

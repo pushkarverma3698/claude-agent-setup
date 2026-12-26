@@ -47,24 +47,31 @@ MAX_NOTE = 500
 
 # ── sign-in: same rules as FounderOS src/gateway/claude-login.ts ──────────────────────────────────────────────────────
 CL = "cl:"
+AC = "ac:"
 HOSTS = ("claude.ai", "claude.com", "console.anthropic.com")
-FAIL = {"bad_request", "busy", "unavailable", "rejected", "wrong_account", "expired", "not_saved"}
-PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
+FAIL = {"bad_request", "busy", "unavailable", "rejected", "wrong_account", "expired", "not_saved", "verification_required", "already_exists", "needs_provision"}
+ADD_HARNESSES = ("claude", "agy", "deepseek")
+PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 REFUSED = "Sign-in only works in my private chat with you."
 INCOMPLETE = "That code looks cut off. Paste the whole code, including the part after the #."
 OVER = "That sign-in is over. Send /login to start a new one."
 DELETE_FAILED = "I could not delete your message with the code. Delete it yourself."
 UNKNOWN_PROFILE = "I do not know that account. Send /login to see the list."
-HELP = ("/login: sign a Claude account on the server in again\n/status: accounts and routine runs\n"
+HELP = ("/login: sign a server account (Claude, Antigravity, or DeepSeek) in\n"
+        "/account: add a new backup account (Claude, Antigravity, or DeepSeek)\n"
+        "/status: accounts and routine runs\n"
         "Questions from the trackers arrive here as cards: tap an answer, or reply to the card with your own.")
 FAIL_TEXT = {
     "busy": "Another sign-in for this account is already running. Wait a minute, then send /login again.",
-    "unavailable": "Claude did not give a sign-in link. Send /login again in a minute.",
-    "rejected": "Claude refused that code. Send /login for a new link and paste the new code.",
+    "unavailable": "The provider did not give a sign-in link. Send /login again in a minute.",
+    "rejected": "The provider refused that code or key. Send /login or /account to try again.",
     "wrong_account": "You signed in with a different email than this account uses. Nothing was changed. Send /login and use the email I show.",
+    "verification_required": "Google requires account verification for this account before Antigravity can sign in. Verify it in your browser, or use another Google account, then send /login again.",
+    "already_exists": "That account is already signed in. Use /login to re-sign it in, or pick a new name.",
+    "needs_provision": "That Antigravity Linux user does not exist on the server yet. Run `sudo /usr/local/bin/agent-agy-provision <name>` on the VPS, then try again.",
     "expired": "The 10 minutes ran out. Send /login to start again.",
-    "not_saved": "The code worked but the sign-in could not be saved. The old sign-in is still in place. Send /login to try again.",
+    "not_saved": "The sign-in could not be saved. The old sign-in is still in place. Send /login to try again.",
     "bad_request": "The server did not understand the request. Send /login to try again.",
     "not_answering": "The server's sign-in helper is not answering. Try again in a minute.",
 }
@@ -113,12 +120,18 @@ def is_trusted_url(raw):
         return False
     if u.scheme != "https" or u.username or u.password or port or not u.hostname:
         return False
+    if u.hostname == "accounts.google.com":
+        return u.path.startswith("/o/oauth2/")
     return any(u.hostname == h or u.hostname.endswith("." + h) for h in HOSTS)
 
 
-def is_code_token(text):
+def is_code_token(text, harness="claude"):
     t = text.strip()
-    return len(t) >= 20 and not re.search(r"\s", t) and not t.startswith("/") and not re.match(r"(?i)https?://", t)
+    if len(t) < 20 or re.search(r"\s", t) or t.startswith("/"):
+        return False
+    if re.match(r"(?i)https?://", t):
+        return harness == "agy" and t.lower().startswith("https://antigravity.google/oauth-callback")
+    return True
 
 
 def looks_like_code(text):
@@ -131,8 +144,10 @@ def status_line(a, now=None):
     live = bool(a.get("loggedIn")) and not (exp and exp.tzinfo and exp.timestamp() <= now)
     until = fmt_date(a.get("loginExpiresAt"))
     state = "ended" if not live else ("signed in until %s" % until if until else "signed in")
+    harness = a.get("harness")
+    tag = " [%s]" % esc(harness) if harness and harness != "claude" else ""
     email = " (%s)" % esc(a["email"]) if a.get("email") else ""
-    return "<b>%s</b>%s: %s" % (esc(a.get("profile")), email, state)
+    return "<b>%s</b>%s%s: %s" % (esc(a.get("profile")), tag, email, state)
 
 
 def plural(n, one, many):
@@ -141,7 +156,10 @@ def plural(n, one, many):
 
 def done_text(r):
     until = fmt_date(r.get("loginExpiresAt"))
-    parts = ["Signed in until %s." % until if until else "Signed in."]
+    head = "Signed in until %s." % until if until else "Signed in."
+    if r.get("harness") and r.get("harness") != "claude":
+        return head
+    parts = [head]
     restarted, busy = int(r.get("restarted") or 0), int(r.get("busy") or 0)
     if restarted:
         parts.append("%s restarted and use the new sign-in." % plural(restarted, "phone session was", "phone sessions were"))
@@ -397,30 +415,46 @@ def fetch_status():
     return None, "not_answering"
 
 
-def start_login(profile):
-    """(conn, url, email, expires_s, None) or (None, …, reason)."""
+def start_flow(req):
+    """Returns (conn, event_dict, None) or (None, None, reason)."""
     try:
         c = LoginConn()
     except OSError:
-        return None, None, None, 0, "not_answering"
+        return None, None, "not_answering"
     try:
-        c.send({"op": "login", "profile": profile})
+        c.send(req)
         m = c.recv(30)
     except OSError:
         c.close()
-        return None, None, None, 0, "not_answering"
-    if isinstance(m, dict) and m.get("event") == "link" and isinstance(m.get("url"), str) and isinstance(m.get("email"), str):
-        return c, m["url"], m["email"], int(m.get("expiresInSec") or 600), None
+        return None, None, "not_answering"
+    if isinstance(m, dict) and m.get("event") in ("link", "key_prompt"):
+        return c, m, None
     c.close()
     if isinstance(m, dict) and m.get("event") == "failed" and m.get("reason") in FAIL:
-        return None, None, None, 0, m["reason"]
-    return None, None, None, 0, "not_answering"
+        return None, None, m["reason"]
+    return None, None, "not_answering"
 
 
-def send_code(conn, code):
+def start_login(profile):
+    """(conn, url, email, expires_s, harness, None) or (None, …, reason)."""
+    c, m, reason = start_flow({"op": "login", "profile": profile})
+    if reason:
+        return None, None, None, 0, "claude", reason
+    if m.get("event") == "link" and isinstance(m.get("url"), str) and isinstance(m.get("email"), str):
+        harness = m.get("harness") if isinstance(m.get("harness"), str) else "claude"
+        return c, m["url"], m["email"], int(m.get("expiresInSec") or 600), harness, None
+    if m.get("event") == "key_prompt":
+        harness = m.get("harness") if isinstance(m.get("harness"), str) else "deepseek"
+        return c, "", "", int(m.get("expiresInSec") or 600), harness, None
+    c.close()
+    return None, None, None, 0, "claude", "not_answering"
+
+
+def send_code(conn, code, op="code"):
     """("incomplete",) | ("done", result) | ("failed", reason)."""
+    field = "key" if op == "key" else "code"
     try:
-        conn.send({"op": "code", "code": code})
+        conn.send({"op": op, field: code})
         m = conn.recv(90)
     except OSError:
         return ("failed", "not_answering")
@@ -497,6 +531,12 @@ class Bot:
             else:
                 self.on_login(chat["id"], " ".join(text.split()[1:]))
             return
+        if cmd == "/account":
+            if not mine:
+                self.send(chat.get("id"), REFUSED)
+            else:
+                self.on_account(chat["id"], text.split()[1:])
+            return
         if not mine:
             return
         if cmd == "/status":
@@ -514,6 +554,9 @@ class Bot:
         elif data.startswith(CL):
             self.toast(cq.get("id"), "Starting…")
             self.begin_login(chat["id"], data[len(CL):])
+        elif data.startswith(AC):
+            self.toast(cq.get("id"), "Starting…")
+            self.begin_add(chat["id"], data[len(AC):], "")
         elif data.startswith(DQ):
             self.toast(cq.get("id"), self.on_tap(chat["id"], data))
         else:
@@ -552,27 +595,71 @@ class Bot:
         self.send(chat, "Which account do you want to sign in?\n\n" + "\n".join(status_line(a) for a in accts),
                   {"inline_keyboard": [[{"text": a["profile"], "callback_data": CL + a["profile"]}] for a in accts]}, quiet=True)
 
-    def begin_login(self, chat, profile):
-        if not PROFILE_RE.match(profile):
-            self.send(chat, esc(UNKNOWN_PROFILE), quiet=True)
+    def on_account(self, chat, args):
+        if args and args[0].lower() == "add" and len(args) >= 2:
+            harness = args[1].lower()
+            name = args[2].lower() if len(args) >= 3 else ""
+            self.begin_add(chat, harness, name)
             return
-        self.close_login()
-        conn, url, email, expires, reason = start_login(profile)
-        if reason:
-            note("login_start_failed", profile=profile, reason=reason)
-            self.send(chat, esc(UNKNOWN_PROFILE if reason == "bad_request" else FAIL_TEXT[reason]), quiet=True)
+        if args and args[0].lower() in ADD_HARNESSES:
+            harness = args[0].lower()
+            name = args[1].lower() if len(args) >= 2 else ""
+            self.begin_add(chat, harness, name)
             return
+        self.send(chat, "Which backup account do you want to add?",
+                  {"inline_keyboard": [[{"text": "Add %s account" % h, "callback_data": AC + h}] for h in ADD_HARNESSES]}, quiet=True)
+
+    def _activate_flow(self, chat, profile, conn, m):
+        harness = m.get("harness") if isinstance(m.get("harness"), str) else "claude"
+        profile = m.get("profile") if isinstance(m.get("profile"), str) and m.get("profile") else profile
+        expires = int(m.get("expiresInSec") or 600)
+        if m.get("event") == "key_prompt":
+            with self.lock:
+                self.login = {"profile": profile, "harness": harness, "mode": "key", "chat": chat, "conn": conn, "deadline": time.monotonic() + expires + 30, "working": False}
+            note("login_key_prompt", profile=profile)
+            self.send(chat, "Add <b>%s</b> [%s]\n\nPaste the API key here within %d minutes. I will delete your message immediately."
+                            % (esc(profile), esc(harness), round(expires / 60)), quiet=True)
+            return
+        url, email = m.get("url", ""), m.get("email", "")
         if not is_trusted_url(url):
             conn.close()
             note("login_start_failed", profile=profile, reason="untrusted_link")
             self.send(chat, esc(FAIL_TEXT["unavailable"]), quiet=True)
             return
         with self.lock:
-            self.login = {"profile": profile, "chat": chat, "conn": conn, "deadline": time.monotonic() + expires + 30, "working": False}
+            self.login = {"profile": profile, "harness": harness, "mode": "code", "chat": chat, "conn": conn, "deadline": time.monotonic() + expires + 30, "working": False}
         note("login_link", profile=profile)
-        self.send(chat, "Sign in <b>%s</b> with this email: <b>%s</b>\n\n1. Tap the button and sign in.\n2. Copy the code it shows.\n"
-                        "3. Paste the code here within %d minutes." % (esc(profile), esc(email), round(expires / 60)),
+        head = ("Sign in <b>%s</b> with this email: <b>%s</b>" % (esc(profile), esc(email))) if email else ("Sign in <b>%s</b>" % esc(profile))
+        self.send(chat, "%s\n\n1. Tap the button and sign in.\n2. Copy the code it shows.\n"
+                        "3. Paste the code here within %d minutes." % (head, round(expires / 60)),
                   {"inline_keyboard": [[{"text": "Open the sign-in page", "url": url}]]}, quiet=True)
+
+    def begin_add(self, chat, harness, name):
+        if harness not in ADD_HARNESSES or (name and not PROFILE_RE.match(name)):
+            self.send(chat, "Use /account add claude|agy|deepseek [name], or just /account.", quiet=True)
+            return
+        self.close_login()
+        req = {"op": "add", "harness": harness}
+        if name:
+            req["profile"] = name
+        conn, m, reason = start_flow(req)
+        if reason:
+            note("account_add_failed", harness=harness, reason=reason)
+            self.send(chat, esc(FAIL_TEXT[reason]), quiet=True)
+            return
+        self._activate_flow(chat, name or harness, conn, m)
+
+    def begin_login(self, chat, profile):
+        if not PROFILE_RE.match(profile):
+            self.send(chat, esc(UNKNOWN_PROFILE), quiet=True)
+            return
+        self.close_login()
+        conn, m, reason = start_flow({"op": "login", "profile": profile})
+        if reason:
+            note("login_start_failed", profile=profile, reason=reason)
+            self.send(chat, esc(UNKNOWN_PROFILE if reason == "bad_request" else FAIL_TEXT[reason]), quiet=True)
+            return
+        self._activate_flow(chat, profile, conn, m)
 
     def delete(self, m):
         try:
@@ -595,7 +682,11 @@ class Bot:
             ok = self.delete(m)
             self.send(m["chat"]["id"], esc(OVER if ok else OVER + "\n\n" + DELETE_FAILED), quiet=True)
             return True
-        if not is_code_token(text):
+        if o.get("mode") == "key":
+            t = text.strip()
+            if len(t) < 8 or re.search(r"\s", t) or t.startswith("/"):
+                return False
+        elif not is_code_token(text, o.get("harness", "claude")):
             return False
         deleted = self.delete(m)
         tail = "" if deleted else "\n\n" + DELETE_FAILED
@@ -615,7 +706,7 @@ class Bot:
 
     def finish_code(self, o, code, tail):
         try:
-            r = send_code(o["conn"], code)
+            r = send_code(o["conn"], code, op="key" if o.get("mode") == "key" else "code")
         except Exception as e:  # allow-failopen: reported as "not answering"; the traceback could quote the code, so none
             note("code_failed", profile=o["profile"], err=type(e).__name__)
             r = ("failed", "not_answering")

@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ $# -gt 0 ] || die "no command after --"
-[[ "$user" =~ ^agy-[0-9]$ ]] || die "user must be agy-N, got '$user'"
+[[ "$user" =~ ^agy-[0-9]+$ ]] || die "user must be agy-N, got '$user'"
 id -u "$user" >/dev/null 2>&1 || die "no such user $user"
 [[ "$timeout" =~ ^[0-9]+$ ]] && [ "$timeout" -ge 1 ] && [ "$timeout" -le 14400 ] || die "timeout must be 1..14400 seconds"
 inside() { case "$1" in "$ROOT"/?*) ;; *) return 1 ;; esac; case "$1" in */../*|*/..) return 1 ;; esac; }
