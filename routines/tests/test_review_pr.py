@@ -141,6 +141,21 @@ class ReviewPrTest(unittest.TestCase):
             "#!/bin/sh\n" + "".join(f"echo {n}\n" for n in names),
         )
 
+    def make_fake_quota(self, left: dict, rc: int = 0, name: str = "fake-agent-quota") -> Path:
+        """agent-quota: `left` maps a user to its remaining percent in both groups (default 80); asked users are logged."""
+        return write_exe(self.bin / name, textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            user = sys.argv[sys.argv.index("--user") + 1]
+            with open({str(self.t / "quota.txt")!r}, "a") as fh:
+                fh.write(user + "\\n")
+            if {rc}:
+                sys.exit({rc})
+            left = {left!r}.get(user, 80)
+            g = {{"weekly": left, "five_hour": left}}
+            print(json.dumps({{"state": "ok", "groups": {{"gemini": g, "claude": g}}}}))
+        """))
+
     def make_fake_gh(self, pr_head: str, body: str = "") -> Path:
         return write_exe(
             self.bin / "fake-gh",
@@ -178,6 +193,7 @@ class ReviewPrTest(unittest.TestCase):
         env.pop("MODEL_FOR_HARNESS", None)
         env["SANDBOX_RUN_BIN"] = str(self.make_fake_sandbox())
         env["AGENT_ACCOUNTS_BIN"] = str(self.make_fake_accounts(["agy-1", "agy-2"]))
+        env["AGENT_QUOTA_BIN"] = str(self.make_fake_quota({}))
         env["REVIEW_PR_TMP_ROOT"] = str(self.t / "wtroot")
         conf = self.t / "lane-confs"
         conf.mkdir(exist_ok=True)
@@ -911,6 +927,31 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(calls[1][calls[1].index("--ro") + 1], runs[1]["opts"]["brief"])
         self.assertTrue(runs[1]["opts"]["brief"].endswith("retry.md"))
         self.assertEqual(runs[1]["opts"].get("resume"), "s7")
+
+    def agy_review_as(self, name: str, accounts: list, left: dict, rc: int = 0) -> tuple[str, list]:
+        """(the sandbox user the reviewer ran as, the users agent-quota was asked about)."""
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / name)
+        good = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
+        for f in ("sandbox.jsonl", "quota.txt", "runs.jsonl"):
+            (self.t / f).unlink(missing_ok=True)
+        env = {"AGENT_ACCOUNTS_BIN": str(self.make_fake_accounts(accounts, "accounts-" + name)), "AGENT_QUOTA_BIN": str(self.make_fake_quota(left, rc, "quota-" + name))}
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet",
+                            agent_run=self.make_fake_agent_run([{"text": good}]), extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        a, asked = self.sandbox_calls()[0], self.t / "quota.txt"
+        return a[a.index("--user") + 1], asked.read_text().split() if asked.exists() else []
+
+    def test_one_agy_account_is_used_without_asking_for_quota(self):
+        self.assertEqual(self.agy_review_as("q-one", ["agy-1"], {"agy-1": 0}), ("agy-1", []))
+
+    def test_an_empty_first_agy_account_gives_way_to_one_with_quota(self):
+        self.assertEqual(self.agy_review_as("q-second", ["agy-1", "agy-2"], {"agy-1": 0}), ("agy-2", ["agy-1", "agy-2"]))
+
+    def test_with_every_agy_account_empty_the_first_is_used(self):
+        self.assertEqual(self.agy_review_as("q-none", ["agy-1", "agy-2"], {"agy-1": 0, "agy-2": 0}), ("agy-1", ["agy-1", "agy-2"]))
+
+    def test_a_failing_agent_quota_keeps_the_first_agy_account(self):
+        self.assertEqual(self.agy_review_as("q-fail", ["agy-1", "agy-2"], {}, rc=2)[0], "agy-1")
 
     def test_no_agy_account_goes_straight_to_the_next_model(self):
         repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "sb-none")

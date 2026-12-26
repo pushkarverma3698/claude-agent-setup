@@ -1,6 +1,7 @@
 """Rules review-pr applies in code, never the model (T-337): the verdict, the wait for running CI, and the checks that move to after deploy."""
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -117,3 +118,21 @@ def keep_verdict(f: Path, out: dict) -> None:
         f.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
     except OSError as e:
         print(f"review-pr: warn: the verdict was not kept for reuse: {e}", file=sys.stderr)
+
+
+def pick_agy(users: list[str], model: str, routing: Path, quota_cmd: list[str]) -> str | None:
+    """The first listed account with quota left in the model's group (agent-quota reports what remains, and caches it).
+    One account, an unknown model, a failing agent-quota or none with quota: the first listed, as before."""
+    if len(users) < 2:
+        return users[0] if users else None
+    try:
+        specs = json.loads(routing.read_text(encoding="utf-8"))["models"].values()
+        group = next(s["quota"] for s in specs if s.get("model") == model and s.get("quota"))
+        for user in users:  # agent-quota exits 1 when the state is not ok, and still prints it
+            q = json.loads(subprocess.run(quota_cmd + ["--user", user, "--json"], capture_output=True, text=True, timeout=90).stdout)
+            left = (q.get("groups") or {"gemini": q}).get(group) or {}
+            if q.get("state") == "ok" and (left.get("weekly") or 0) > 0 and (left.get("five_hour") or 0) > 0:
+                return user
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration, subprocess.TimeoutExpired) as e:
+        print(f"review-pr: warn: agy quota not read, using {users[0]}: {e}", file=sys.stderr)
+    return users[0]

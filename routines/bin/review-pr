@@ -23,14 +23,14 @@ name the card, else the PR's lane and its body's `Closes|Part of T-NNN`. Cap: af
 Reuse (T-310): a review whose diff against the base, card text, built-by, gate log, CI checks, risk, prompt and reviewer model match an earlier judged one
 returns that verdict with no model call ({..., reused: true}, zero tokens; ledger row result `reused`, not counted by the cap or first-time pass).
 Limit, auth, error and unusable results are never kept. Verdicts live in $REVIEW_PR_VERDICT_DIR (default $REVIEW_PR_STATE_DIR/verdicts): point it at a new folder to force fresh reviews.
-A reviewer on the agy harness runs as a sandbox user (`sudo -n sandbox-run --user agy-N`, the first of `agent-accounts --harness agy`),
+A reviewer on the agy harness runs as a sandbox user (`sudo -n sandbox-run --user agy-N`, the first of `agent-accounts --harness agy` with quota left for the model),
 as build-task runs its builder: claude-agent is not signed in to agy. The review folder is then made under ~/work/wt, the only
 place sandbox-run accepts. No agy account: that model counts as unable to start and the next one in the chain reviews.
 Not risky: a Done line that is only `not_proven` passes and joins the checks after deploy, unless every Done line is; on --post those checks are
 written into the PR body's `Verify after deploy:` line first. Unproven lines that only wait on checks still running give no verdict (exit 3), at most twice per commit.
 Findings-only (T-337): after a clear failed review of a card that is not risky, the next one judges the open lines, the blockers and the changes since
 that commit (lib/review_followup.py, record in $REVIEW_PR_VERDICT_DIR/open); any doubt is a full review.
-Env overrides: AGENT_RUN_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, GH_BIN, TRACKER_BIN, ROUTINE_SWITCH_BIN, PR_INTAKE_CONF_DIR, AGENT_LIB_DIR, SANDBOX_RUN_BIN, AGENT_ACCOUNTS_BIN, REVIEW_PR_TMP_ROOT, RUNS_BIN, REVIEW_PR_STATE_DIR, REVIEW_PR_VERDICT_DIR.
+Env overrides: AGENT_RUN_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, GH_BIN, TRACKER_BIN, ROUTINE_SWITCH_BIN, PR_INTAKE_CONF_DIR, AGENT_LIB_DIR, SANDBOX_RUN_BIN, AGENT_ACCOUNTS_BIN, REVIEW_PR_TMP_ROOT, RUNS_BIN, REVIEW_PR_STATE_DIR, REVIEW_PR_VERDICT_DIR, AGENT_QUOTA_BIN.
 """
 import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -220,8 +220,8 @@ def validate_answer(raw_text: str, criteria: list[tuple[str, str]], repo: Path, 
     return (None, " ".join(errs)) if errs else (out, None)
 
 
-def agy_user() -> str | None:
-    """The sandbox user for an agy reviewer: the first `agent-accounts --harness agy` entry that is agy-N; None if there is none."""
+def agy_user(model: str) -> str | None:
+    """The sandbox user for an agy reviewer: an `agent-accounts --harness agy` entry that is agy-N (pick_agy); None if there is none."""
     cmd = find_bin("AGENT_ACCOUNTS_BIN", "agent-accounts")
     env = dict(os.environ)
     env.setdefault("AGENT_ACCOUNTS_ENV", "/etc/claude-routines/routines.env")
@@ -231,7 +231,8 @@ def agy_user() -> str | None:
         return None
     if p.returncode != 0:
         return None
-    return next((a.strip() for a in p.stdout.splitlines() if re.fullmatch(r"agy-[0-9]", a.strip())), None)
+    users = [a.strip() for a in p.stdout.splitlines() if re.fullmatch(r"agy-[0-9]", a.strip())]
+    return review_rules.pick_agy(users, model, find_lib_file("routing.json"), find_bin("AGENT_QUOTA_BIN", "agent-quota"))
 
 
 def sandboxed(cmd: list[str], user: str, wt_dir: Path, ro: Path, timeout: str) -> list[str]:
@@ -785,7 +786,7 @@ def main() -> None:
             (wt_dir / ".scratch").mkdir(); os.environ["TMPDIR"] = str(wt_dir / ".scratch")
             bf = tmp_p / "brief.md"; bf.write_text(brief, encoding="utf-8")
             while True:
-                user = agy_user() if rev_harness == "agy" else None
+                user = agy_user(rev_model) if rev_harness == "agy" else None
                 if rev_harness == "agy" and not user:  # no account
                     r1 = last = {"status": "error", "session_id": "", "tokens": {}, "seconds": 0.0, "text": "", "error": "no agy account to run the reviewer as"}
                 else:
