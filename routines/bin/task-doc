@@ -688,6 +688,12 @@ LEAD_LABELS = {
     "Evidence": ("evidence", "more evidence", "repro"),
     "Done when": ("done when",),
 }
+
+
+def missing_lead_labels(parts_or_text):
+    """Return brief section names missing from a card's parsed parts dict or raw card text."""
+    parts = card_parts(parts_or_text) if isinstance(parts_or_text, str) else parts_or_text
+    return [name for name, labels in LEAD_LABELS.items() if not any(parts.get(k) for k in labels)]
 BOUNDARY_LINES = (
     "- Change only this repo, in this worktree. The listed files are where to start, not a fence.",
     "- A change outside it in money, auth, schema, deploy, guard or secrets code stops the build: name it in your report instead.",
@@ -751,7 +757,7 @@ def cmd_card(args):
     for c in cards:
         if not (c["done"] or args.for_review):
             die(f"{c['task']} is bundled into {args.task} but has no `Done when:` on its card", 1)
-        missing = [name for name, labels in LEAD_LABELS.items() if not any(c["parts"].get(k) for k in labels)]
+        missing = missing_lead_labels(c["parts"])
         if args.lead and missing:
             die(f"{c['task']}: the card does not state {', '.join(missing)}: write it under that label", 1)
     own_name, repo_line, repo_dir = Path(args.repo).resolve().name, card_repo_line(text), args.repo
