@@ -103,6 +103,22 @@ def done_when(project, cls):
             f"2. That file is changed so the same friction cannot happen again, and a test fails on the old file and passes on the new one.\n" + tail)
 
 
+CLASS_FILES = {  # likeliest source in claude-agent-setup; unmapped classes are traced by the builder
+    "run-died": "routines/bin/build-task",
+    "run-planner": "routines/bin/build-task",
+    "probe": "routines/bin/claude-routine",
+    "dirty-clone": "routines/bin/routine-worktree",
+    "guard-deny:token-guard": "claude-remote-hooks/token-guard.py",
+    "guard-deny:agy-guard": "claude-remote-hooks/agy-guard",
+}
+
+
+def files_for(project, cls):
+    if not project and cls in CLASS_FILES:
+        return CLASS_FILES[cls]
+    return "traced by the builder from the Evidence lines below (not yet mapped to one file)"
+
+
 def main(argv):
     dry = "--dry-run" in argv
     project = argv[argv.index("--project") + 1] if "--project" in argv else "agent-setup"
@@ -158,11 +174,18 @@ def main(argv):
         try:
             if n >= card_n and not c["task"]:
                 raw = "\n".join(f"  {e['line']}" for e in c["events"][-5:])
-                what = f"friction class '{cls}' in {fm.group(1)}" if fm else f"run failure class '{cls}'"
+                proj = fm.group(1) if fm else None
+                what = f"friction class '{cls}' in {proj}" if fm else f"run failure class '{cls}'"
+                src = f"failure-classes ({'T-238' if fm else 'T-93'}); each further repeat adds a note here."
                 notes = (f"Problem: {what} repeated {n} times in 7 days; nothing fixes a repeat by itself.\n"
-                         f"Raw lines:\n{raw}\n"
-                         f"Done when:\n{done_when(fm.group(1) if fm else None, cls)}\n"
-                         f"Source: failure-classes ({'T-238' if fm else 'T-93'}); each further repeat adds a note here.")
+                         f"Objective: fix the cause of {what} so it stops repeating, with a test that fails before the fix and passes after.\n"
+                         f"Files: {files_for(proj, cls)}\n"
+                         f"Evidence:\n{raw}\n"
+                         f"Tools and sources: the script, config or doc that emits the lines under Evidence; {src}\n"
+                         f"Boundaries: change only what fixes {cls} in the owning repo; do not change failure-classes thresholds or rewrite old tracker rows. If the cause is in another repo, hand it back naming that repo.\n"
+                         f"Output format: one PR with the fix and a regression test that fails on base and passes with the change.\n"
+                         f"Done when:\n{done_when(proj, cls)}\n"
+                         f"Source: {src}")
                 prio = ("P1" if n >= top_n else "P2") if fm else ("P0" if n >= top_n else "P1")
                 out = run("add", "--type", "bug", "--priority", prio, "--notes", notes,
                           f"Repeated friction: {cls[9:]} in {fm.group(1)}" if fm else f"Repeated run failure: {cls}")
