@@ -3312,8 +3312,7 @@ def cmd_set(cfg, a):
         if (rec.cells[i] if i < len(rec.cells) else "") == value:
             return False, (col, False)
         t.set(rec, col, value)
-        if col == notes_col(t, "", ""):   # T-322: the planner rewrites a sent-back card with `set`; that wakes it as a note does
-            touch_queued(t, rec)
+        touch_queued(t, rec)   # T-320/T-322: any `set` change on a Not started card wakes it, matching project-plan step 5; held leases stay untouched
         return True, (col, True)
     col, changed = mutate(cfg, f"tracker: set {a.task} {a.field} ({identity(cfg)[2]})", fn)[0]
     print(f"set {a.task} {col}" if changed else f"{a.task} {col} unchanged")
