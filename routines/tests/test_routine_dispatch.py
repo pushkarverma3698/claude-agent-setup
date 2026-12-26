@@ -337,6 +337,35 @@ class Dispatch(unittest.TestCase):
         self.build_lane("a", 4, updated=iso(60))
         self.assertFalse(planned(21, 30))                                     # its card changed since: builders have it
 
+    def stuck_plan(self, last_h, group="blocked", **kw):
+        """Does a plan run start for a lane with enough ready rows and this one stuck row, `last_h` hours after the last plan run?"""
+        self.build_lane("a", 4)
+        p = self.t / "next" / "a.json"
+        d = json.loads(p.read_text())
+        d[group] = [{"task": "T-b", "status": "Blocked", "updated": "2026-12-01T00:00Z", "asked": "", "answered": "", "blocker": "", **kw}]
+        p.write_text(json.dumps(d))
+        self.ledger(*([self.plan_row(last_h * 60, run=f"p{last_h}")] if last_h else []))
+        return bool(self.plans()[0])
+
+    def test_a_stuck_row_starts_the_lead(self):
+        """T-339: nobody acted on a blocked row or on his reply until the queue ran short."""
+        self.plan_setup_conf()
+        ask = "needs founder: buy the plan?"
+        self.assertTrue(self.stuck_plan(4, blocker="the test server is down", updated=iso(60)))     # blocked since the last run
+        self.assertFalse(self.stuck_plan(2, blocker="the test server is down", updated=iso(60)))    # never twice within 3 h
+        self.assertTrue(self.stuck_plan(4, blocker=ask, updated=iso(60)))                           # he asked something back
+        self.assertFalse(self.stuck_plan(4, blocker=ask, updated=iso(4 * 60 - 5)))                  # that run asked it itself
+        self.assertFalse(self.stuck_plan(21, blocker=ask))                                          # still his to answer
+        self.assertTrue(self.stuck_plan(21, blocker="the test server is down"))                     # looked at again after 20 h
+        self.assertTrue(self.stuck_plan(0, blocker=ask))                                            # no lead has seen it yet
+
+    def test_an_answered_row_that_is_still_not_ready_starts_the_lead(self):
+        self.plan_setup_conf()
+        reason = "waits on a decision ('founder answer')"
+        self.assertTrue(self.stuck_plan(4, "notready", status="Not started", answered=iso(60), reason=reason))
+        self.assertFalse(self.stuck_plan(4, "notready", status="Not started", answered="", updated=iso(60), reason=reason))
+        self.assertFalse(self.stuck_plan(4, "notready", status="Not started", answered=iso(60), reason="depends on T-1"))
+
     def test_plan_only_when_the_tracker_changed(self):
         self.plan_setup()
         self.ledger(self.plan_row(4 * 1440))   # ended 4 days ago: the first tick records the tracker as it is now

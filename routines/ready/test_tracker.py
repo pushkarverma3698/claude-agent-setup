@@ -1311,6 +1311,18 @@ class TaskContext(Sandbox):
         for i in range(len(ready) + 1, len(ready) + len(gated) + 1):
             self.assertTrue(any(l.startswith(f"NOT READY T-{i} | waits on a decision") for l in out), (i, out))
 
+    def test_62c_a_dated_record_line_is_not_a_request_but_the_same_words_in_the_problem_are(self):
+        """T-119/T-339: T-74 waited on the words of its own answer, T-188 on its evidence, T-114 on "founder answer" inside his answer."""
+        ready = ["Problem: x. Done when: it works\nAnswer 2026-12-25: founder on Telegram: go; the founder decides nothing else",
+                 "Problem: x. Done when: it works\nEvidence 2026-12-20: the card said it needs the founder's ok",
+                 "Problem: needs the founder's ok on fees.\nAnswer 2026-12-20: yes\nEvidence 2026-12-21: it had said needs the founder's ok"]
+        gated = ["Problem: needs the founder's ok on fees.\nEvidence 2026-12-21: seen at f.txt:1",
+                 "Answer 2026-12-20: yes, start\nProblem: needs the founder's ok on fees. Done when: it works"]
+        self.put([row(f"T-{i}", **{"Acceptance criteria": t}) for i, t in enumerate(ready + gated, 1)], header=self.AC)
+        out = self.tracker("next").stdout.splitlines()
+        for i in range(1, 6):
+            self.assertEqual(any(l.startswith(f"NOT READY T-{i} | waits on a decision") for l in out), i > 3, (i, out))
+
     def test_63_claim_prints_the_card_after_the_claimed_line_and_show_reprints_it(self):
         self.put([row("T-100", status="Done"), row("T-101", **{"Acceptance criteria": "returns 200\nwrites an audit row", "Tables": "users",
                                                                 "Depends on": "T-100"})], header=self.AC)
@@ -1975,6 +1987,19 @@ class StaleBlocked(Sandbox):
         self.assertEqual(self.log("gh.log").count("-X PUT"), 1)
         self.assertEqual(self.tracker("note", "T-102", "fyi", "--label", "Answer").stdout.strip(), "noted T-102")
         self.assertEqual(self.rows()["T-102"]["Status"], "Building")
+
+    def test_339_his_question_back_keeps_the_row_blocked_and_stamps_it(self):
+        old = "2026-12-01T00:00Z"
+        self.put([row("T-101", status="Blocked", Blocker="needs founder: buy the plan?", Asked=ago(5), Updated=old, Notes="n"),
+                  row("T-102", status="Blocked", Blocker="needs founder: buy it?", Asked=ago(5), Updated=old, Notes="n")], header=self.ASK)
+        r = self.tracker("note", "T-101", "founder on Telegram: why do we need it?", "--label", "Founder asks")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.tracker("note", "T-102", "seen at f.txt:1", "--label", "Evidence").returncode, 0)
+        got = self.rows()
+        self.assertEqual((got["T-101"]["Status"], got["T-101"]["Blocker"]), ("Blocked", "needs founder: buy the plan?"))
+        self.assertRegex(got["T-101"]["Notes"], r"Founder asks \d{4}-\d\d-\d\d: founder on Telegram: why do we need it\?$")
+        self.assertGreater(got["T-101"]["Updated"], old)
+        self.assertEqual(got["T-102"]["Updated"], old)   # an ordinary note does not wake the lead
 
     def test_108d_a_check_after_a_merged_pr_goes_to_verify_after_deploy(self):
         writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z",

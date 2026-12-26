@@ -28,7 +28,8 @@ Routines without DISPATCH=1 keep their timer; supervisor, telegram-triage and ag
      row (arg = the project) has tokens or is still open.
      A build-task lane (never started here) is planned for too, by the same rule. A card build-task sent back since the
      last plan run is repaired after PLAN_REPAIR_HOURS, one that run left unchanged after PLAN_RETRY_HOURS,
-     whatever the number of ready rows.
+     whatever the number of ready rows. The same goes for a stuck row (stuck(), T-339): Blocked, asked back by the founder, or
+     answered and still not buildable. The lead that plans the cards also gets them moving again.
   7. lane-gate <lane> (T-248) is asked just before each start; exit 10 = the lane's last run ended on an outside blocker
      that is still there, so nothing starts and no model is spent.
   routine-dispatch --cooling <name> [<conf>] < `tracker next --json`: prints why the next leftover waits, exit 1; else 0.
@@ -272,6 +273,7 @@ def ready(name, rows, code_repo):
     READY_ROWS[name] = [r for k in ("new", "leftover") for r in d.get(k) or [] if isinstance(r, dict)]
     READY_COUNT[name] = len(READY_ROWS[name])
     FINGERPRINT[name] = fingerprint(d)
+    STUCK_ROWS[name] = d
     nxt = d.get("next") or {}
     NEXT_KIND[name] = nxt.get("kind")
     if nxt.get("kind") not in ("LEFTOVER", "NEW"):
@@ -298,6 +300,7 @@ def count_for_plan(name):
     rows = [r for k in ("new", "leftover") for r in d.get(k) or [] if isinstance(r, dict)]
     READY_COUNT[name], READY_ROWS[name] = len(rows), rows
     FINGERPRINT[name] = fingerprint(d)
+    STUCK_ROWS[name] = d
 
 
 def fingerprint(d):
@@ -420,6 +423,7 @@ def switched_off(dry):
 
 READY_COUNT = {}
 READY_ROWS = {}
+STUCK_ROWS = {}     # the whole `tracker next` answer, for stuck()
 FINGERPRINT = {}
 NEXT_KIND = {}
 PLAN = "project-plan"   # conf in the overlay; its skill files at most 3 cards aimed at the project's outcome metric (T-94)
@@ -446,6 +450,24 @@ def sent_back(name, last):
         return []
 
 
+def stuck(name, last):
+    """Rows no builder can move, so the lead must (T-339): every Blocked row, and an answered row the tracker still calls not ready.
+    One that changed since the last plan run ended (blocked, asked back, answered) counts at once. One that run left as it was
+    counts again after PLAN_RETRY_HOURS, but not a question that waits for a person: asking him daily moves nothing."""
+    d = STUCK_ROWS.get(name) or {}
+    rows = [r for r in d.get("blocked") or [] if isinstance(r, dict)]
+    rows += [r for r in d.get("notready") or [] if isinstance(r, dict) and r.get("answered") and str(r.get("reason")).startswith("waits on a decision")]
+    seen = (stamp(last.get("end")) or stamp(last.get("start")) or 0) if last else 0
+    retry = bool(last) and age(last.get("start")) >= PLAN_RETRY_HOURS * 3600
+    out = []
+    for r in rows:
+        changed = max(stamp(r.get(k)) or 0 for k in ("updated", "asked", "answered"))
+        waits = re.match(r"(?i)needs (?:founder|stakeholder):", (r.get("blocker") or "").strip())
+        if not last or changed > seen or (retry and not waits):
+            out.append(r.get("task") or "?")
+    return out
+
+
 def plan_cands(names, rows):
     """Projects with fewer than PLAN_BELOW ready rows get a plan run, after every task run (lowest rank), at most once per
     PLAN_DAYS and only when the tracker changed since the last plan run ended (2026-12-16 audit: 17 plan runs in 7 days
@@ -460,7 +482,7 @@ def plan_cands(names, rows):
         n = READY_COUNT.get(name)
         last = next((r for r in reversed(rows) if r.get("routine") == PLAN and r.get("arg") == name
                      and (r.get("tokens_in") or not r.get("result"))), None)
-        repair = [] if last and age(last.get("start")) < PLAN_REPAIR_HOURS * 3600 else sent_back(name, last)
+        repair = [] if last and age(last.get("start")) < PLAN_REPAIR_HOURS * 3600 else list(dict.fromkeys(sent_back(name, last) + stuck(name, last)))
         if n is None or (n >= PLAN_BELOW and not repair):
             continue
         seen = STATE / f"dispatch-plan-{name}.json"
