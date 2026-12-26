@@ -404,7 +404,7 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
         mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
     else: note = f"back to the planner: {reason}, log {log_path}"
     st["step"] = "doc"
-    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None})  # a revised doc starts over
+    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None, "repair": None})  # a revised doc starts over
     finish(task, "planner", "doc", st, note, 5)
 
 CARD_REF = "tracker card "
@@ -442,6 +442,25 @@ def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: 
     dp.write_text(fr.stdout, encoding="utf-8")
     return dp, doc_ref
 
+class RepairRound(Exception):
+    """The base merge broke a finished build: main() starts over from the saved state, which sends the feedback to a builder."""
+
+def review_feedback(rev: dict) -> str:
+    return f"Review {rev.get('verdict') or 'unusable'}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
+
+def gate_feedback(log: Path) -> str:
+    return "Gate failed. Last 80 lines:\n```\n" + "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]) + "\n```\nFix the failure."
+
+def repair_after_merge(task: str, project: str, state: dict, state_path, ob: str, base: str, feedback: str, reason: str, log: Path) -> None:
+    """T-333: one more round for a build that went red when its base was merged in, then the planner. Never an exit 1: three of those skip the row for good."""
+    if state.get("repair"):
+        back_to_planner(False, task, project, f"{state['repair']}, and the repair round did not hold; last - {reason}", log, state, state_path)
+    print(f"build-task: {reason} after merging {ob}, one repair round", file=sys.stderr)
+    state["shas"]["base"] = base or state["shas"].get("base")  # the merged-in commits are not this build
+    state.update({"step": "brief", "feedback": f"This work was finished, then {ob} was merged into it and it broke. {feedback}", "repair": f"{reason} after merging {ob}", "recorded": False})
+    save_state(state_path, state)
+    raise RepairRound
+
 def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path, doc_path: Path, doc_json: dict,
             doc_ref: str, base_ref: str, base_branch: str, code_repo: str, gates: list[str], eff_risk: str) -> None:
     h1 = next((l[2:].strip() for l in doc_path.read_text(encoding="utf-8").splitlines() if l.startswith("# ")), task)
@@ -453,16 +472,21 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         if has_ob and git(wt, "merge-base", "--is-ancestor", ob, "HEAD").returncode != 0:
             if git(wt, "merge", "--no-edit", ob).returncode != 0:
                 git(wt, "merge", "--abort"); finish(task, "fail", "commit", state, f"merge conflict with {ob}", 1)
-            g_ok, state["gate_results"], _ = run_gates(wt, gates, gd / "gate-post-merge.log")
-            if not g_ok:
-                finish(task, "fail", "commit", state, "gate failed after merge", 1)
         c_sha, c_tree = git(wt, "rev-parse", "HEAD").stdout.strip(), git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
-        if c_tree != state["shas"].get("reviewed_tree"):
-            rev_rc, rev2 = run_review(wt, ob if has_ob else base_ref, doc_path, built_by(state), eff_risk, gd / "gate-post-merge.log", True, c_sha)
-            if rev_rc != 2 and rev2.get("verdict") not in ("pass", "fail"):
+        if c_tree != state["shas"].get("reviewed_tree"):  # also when an earlier run died between the merge and here
+            pm_log, mb = gd / "gate-post-merge.log", git(wt, "merge-base", "HEAD", ob).stdout.strip() if has_ob else ""
+            g_ok, state["gate_results"], _ = run_gates(wt, gates, pm_log)
+            if not g_ok:
+                repair_after_merge(task, project, state, state_path, ob, mb, gate_feedback(pm_log), last_failure(False, pm_log, "", state["gate_results"]), pm_log)
+            rev_rc, rev2 = run_review(wt, ob if has_ob else base_ref, doc_path, built_by(state), eff_risk, pm_log, True, c_sha, ledger_flags(False, project, task, int(state.get("round") or 1)))
+            if rev_rc == 2:
+                back_to_planner(False, task, project, f"cannot be reviewed: {rev2.get('error') or 'usage error'}", pm_log, state, state_path)
+            stop_at_review_cap(False, project, task, "", pm_log, state, state_path, rc=rev_rc)
+            if rev2.get("verdict") not in ("pass", "fail"):
                 stop_without_review(task, state, state_path, rev2)
             if rev_rc != 0 or rev2.get("verdict") != "pass":
-                finish(task, "fail", "review", state, f"re-review after merge failed ({rev2.get('verdict')})", 1)
+                said = " ".join(" | ".join(str(f.get("problem")) for f in rev2.get("findings") or []).replace(":", " ").split())[:600]
+                repair_after_merge(task, project, state, state_path, ob, mb, review_feedback(rev2), f"review failed - {said}", pm_log)
             state["review_result"], state["shas"]["reviewed"], state["shas"]["reviewed_tree"] = rev2, c_sha, c_tree
         state["shas"]["committed"], state["step"] = c_sha, "commit"; save_state(state_path, state)
     if not step_done(state, "push"):
@@ -665,7 +689,7 @@ def main() -> None:
                 g_ok, state["gate_results"], g_sec = run_gates(wt, gates, gate_log)
                 record_run(args.shadow, project, task, "gate", harness="local", model="gate", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if g_ok else "fail", seconds=g_sec)
                 if not g_ok:
-                    fail_msg = "Gate failed. Last 80 lines:\n```\n" + "\n".join(gate_log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]) + "\n```\nFix the failure."
+                    fail_msg = gate_feedback(gate_log)
                 else:
                     idx_env, tree_sha, cand_sha = temp_snapshot(wt)
                     try:
@@ -708,9 +732,11 @@ def main() -> None:
                         if cw and why:
                             back_to_planner(args.shadow, task, project, f"card wrong: {cw.replace(':', ' ')[:600]}", gate_log, state, state_path)
                         stop_at_review_cap(args.shadow, project, task, why, gate_log, state, state_path)
-                        fail_msg = f"Review {rv_v}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
+                        fail_msg = review_feedback(rev)
                 # two tries for the first model (three when no other model follows), one for each after it; what failed goes along
                 feedback = state["feedback"] = fail_msg
+                if state.get("repair"):
+                    repair_after_merge(task, project, state, state_path, f"origin/{base_branch}", "", fail_msg, f"review failed - {' '.join(why.replace(':', ' ').split())[:600]}" if why else last_failure(g_ok, gate_log, fail_msg, state["gate_results"]), gate_log)
                 state["tries"] = int(state.get("tries") or 0) + 1
                 rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
                 last = rc_n != 0 or nxt.get("step") == "doc"
@@ -740,4 +766,7 @@ def main() -> None:
         tmp_doc.cleanup()
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RepairRound:
+        main()  # once: the next failure goes to the planner

@@ -832,45 +832,90 @@ class BuildTaskTest(unittest.TestCase):
         prs = json.loads(self.pr_state_file.read_text(encoding="utf-8"))["prs"]
         self.assertEqual(len(prs), 1, f"expected exactly 1 PR, got {prs}")
 
-    def test_review_of_another_tree_not_posted_triggers_rereview(self):
-        # Advance origin/main with an unrelated file right after builder runs so merge changes the tree!
+    # Moves origin/main on once, right after the first builder run, so the merge changes the reviewed tree. The gate is red
+    # while main's marker is there and the builder has not answered it.
+    MARKER_GATE = "python3 test_app.py && if [ -f main-moved ] && [ ! -f repaired.md ]; then echo RED-AFTER-MERGE; exit 1; fi"
+
+    def base_moves(self, name="main-moved", *, repair=""):
         other = self.t / "other_clone"
         subprocess.run(["git", "clone", "-q", "-b", "main", str(self.origin), str(other)], check=True)
-        git(other, "config", "user.email", "other@example.invalid")
-        git(other, "config", "user.name", "other")
-        advance_code = self.GOOD_BUILD_CODE + textwrap.dedent(f"""
+        git(other, "config", "user.email", "other@example.invalid"); git(other, "config", "user.name", "other")
+        return self.GOOD_BUILD_CODE + textwrap.dedent(f"""
             import subprocess
-            (Path({str(other)!r}) / "README.md").write_text("upstream change\\n")
-            subprocess.run(["git", "-C", {str(other)!r}, "add", "README.md"], check=True)
-            subprocess.run(["git", "-C", {str(other)!r}, "commit", "-qm", "upstream"], check=True)
-            subprocess.run(["git", "-C", {str(other)!r}, "push", "-q", "origin", "main"], check=True)
+            o = Path({str(other)!r})
+            if not (o / {name!r}).exists():
+                (o / {name!r}).write_text("upstream change\\n")
+                subprocess.run(["git", "-C", str(o), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(o), "commit", "-qm", "upstream"], check=True)
+                subprocess.run(["git", "-C", str(o), "push", "-q", "origin", "main"], check=True)
+            else:
+                {repair or "pass"}
         """)
-        # First review passes on pre-merge tree; second review (after merge changes tree) fails!
-        rev_pass = {
-            "lines": [
-                {"id": "D1", "status": "met", "evidence": "app.py:5"},
-                {"id": "D2", "status": "met", "evidence": "python3 test_app.py"},
-                {"id": "R1", "status": "met", "evidence": "app.py:6"},
-                {"id": "C1", "status": "met", "evidence": "app.py:1"},
-            ],
-            "findings": [],
-        }
-        rev_fail = {
-            "lines": [
-                {"id": "D1", "status": "not_met", "evidence": "app.py:5"},
-                {"id": "D2", "status": "met", "evidence": "python3 test_app.py"},
-                {"id": "R1", "status": "met", "evidence": "app.py:6"},
-                {"id": "C1", "status": "met", "evidence": "app.py:1"},
-            ],
-            "findings": [{"severity": "blocker", "file": "app.py", "line": 5, "problem": "broken after merge", "scenario": "x"}],
-        }
-        agent = self.make_fake_agent_run(advance_code, reviewer_json=[rev_pass, rev_fail])
-        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
-        self.assertNotEqual(p.returncode, 0)
-        rcalls = [c for c in self.read_jsonl(self.agent_log) if c["role"] == "reviewer"]
-        self.assertEqual(len(rcalls), 2, "must re-review when merge changes the tree")
+
+    def build_42(self, agent, *, gate="python3 test_app.py"):
+        self.doc_path.write_text(make_doc(self.base_sha, gate=gate), encoding="utf-8")
+        return self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+
+    def roles(self, role):
+        return [c for c in self.read_jsonl(self.agent_log) if c["role"] == role]
+
+    REV_FAIL = {
+        "lines": [{"id": "D1", "status": "not_met", "evidence": "app.py:5"}, {"id": "D2", "status": "met", "evidence": "python3 test_app.py"},
+                  {"id": "R1", "status": "met", "evidence": "app.py:6"}, {"id": "C1", "status": "met", "evidence": "app.py:1"}],
+        "findings": [{"severity": "blocker", "file": "app.py", "line": 5, "problem": "broken after merge", "scenario": "x"}],
+    }
+    REV_PASS = {"lines": [{**l, "status": "met"} for l in REV_FAIL["lines"]], "findings": []}
+
+    def test_red_gate_after_the_base_merge_gets_one_more_round_and_ships(self):
+        # T-333: this exited 1 (failed:died), three times, and the row was skipped for good
+        p = self.build_42(self.make_fake_agent_run(self.base_moves(repair="(d / 'repaired.md').write_text('x\\n')")), gate=self.MARKER_GATE)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = self.parse_last_json(p)
+        self.assertEqual((out["status"], out["rounds"], out["pr"]), ("pass", 2, 10))
+        wt = self.worktrees / "t42"
+        fb = (Path(git(wt, "rev-parse", "--path-format=absolute", "--git-dir")) / "feedback-2.md").read_text()
+        self.assertIn("RED-AFTER-MERGE", fb)
+        self.assertIn("multiply", fb, "the repair round gets the whole brief")
+        self.assertEqual(git(wt, "diff", "--name-only", "origin/main...HEAD").split(), ["app.py", "repaired.md", "test_app.py"])
+        self.assertEqual(len([l for l in p.stdout.splitlines() if l.startswith('{"task"')]), 1, "one result line")
+
+    def test_still_red_after_the_repair_round_goes_to_the_planner_not_a_death(self):
+        p = self.build_42(self.make_fake_agent_run(self.base_moves()), gate=self.MARKER_GATE)
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertIn("after merging origin/main", self.parse_last_json(p)["reason"])
+        self.assertEqual(len(self.roles("builder")), 2, "exactly one repair round")
+        self.assertFalse(any(c[:2] == ["pr", "create"] for c in self.read_jsonl(self.gh_log)))
+
+    def test_failed_review_after_the_base_merge_goes_back_with_the_findings(self):
+        p = self.build_42(self.make_fake_agent_run(self.base_moves("README.md"), reviewer_json=[self.REV_PASS, self.REV_FAIL, self.REV_PASS]))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((len(self.roles("builder")), len(self.roles("reviewer"))), (2, 3), "reviewed again when the merge changed the tree")
+        gd = Path(git(self.worktrees / "t42", "rev-parse", "--path-format=absolute", "--git-dir"))
+        self.assertIn("broken after merge", (gd / "feedback-2.md").read_text())
+
+    def test_a_review_that_fails_again_after_the_repair_posts_no_approve(self):
+        p = self.build_42(self.make_fake_agent_run(self.base_moves("README.md"), reviewer_json=[self.REV_PASS, self.REV_FAIL, self.REV_FAIL]))
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertEqual(len(self.roles("reviewer")), 3)
         gh_calls = self.read_jsonl(self.gh_log)
         self.assertFalse(any("APPROVE" in " ".join(c) for c in gh_calls), f"stale APPROVE must not be posted: {gh_calls}")
+
+    def test_a_run_killed_between_the_base_merge_and_its_gate_still_runs_that_gate(self):
+        agent = self.make_fake_agent_run(self.base_moves(repair="(d / 'repaired.md').write_text('x\\n')"))
+        self.doc_path.write_text(make_doc(self.base_sha, gate=self.MARKER_GATE), encoding="utf-8")
+        # a finished, reviewed build whose merge is in the branch already, as an older build-task left it (T-66)
+        wt = self.worktrees / "t42"
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        sp = Path(git(wt, "rev-parse", "--path-format=absolute", "--git-dir")) / "build-task.json"
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        st = json.loads(sp.read_text())
+        (wt / "repaired.md").unlink(); git(wt, "commit", "-qam", "as merged, not repaired")
+        st.update({"step": "review", "pr": None, "repair": None, "review_posted": False}); st["shas"]["reviewed_tree"] = "0" * 40
+        sp.write_text(json.dumps(st))
+        self.agent_log.unlink()
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(self.roles("builder")), 1, "the red merged tree went to a builder")
 
     def test_shadow_leaves_origin_tracker_and_gh_untouched(self):
         before_refs = git(self.origin, "show-ref")
@@ -1434,7 +1479,7 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 895)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 750)  # T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 785)  # T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
 
 
 if __name__ == "__main__":
