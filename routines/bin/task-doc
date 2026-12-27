@@ -628,14 +628,173 @@ def card_repo_line(text):
     return m.group(0).rstrip(".") if m else ""
 
 
-def guard_bases(project, repo):
-    """The bases of `repo` in the lane conf's GUARD_REPOS (`'owner/name|bases=main dev|...'`), or [] when it is not listed."""
+def guard_entries(project):
+    """[(owner/repo, [bases])] from the lane conf's GUARD_REPOS (`'owner/name|bases=main dev|...'`)."""
     conf = Path(os.environ.get("PR_INTAKE_CONF_DIR") or "/etc/claude-routines") / f"{project}.conf"
     try:
-        m = re.search(re.escape(repo) + r"\|bases=([^|'\")\n]*)", conf.read_text(encoding="utf-8"))
+        text = conf.read_text(encoding="utf-8")
     except OSError:
         return []
-    return m.group(1).split() if m else []
+    m = re.search(r"(?m)^[ \t]*GUARD_REPOS=\(", text)
+    if not m:
+        return []
+    buf, q, in_comment = [], "", False
+    for ch in text[m.end():]:
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                buf.append(ch)
+            continue
+        if q:
+            if ch == q:
+                q = ""
+        elif ch == "#":
+            in_comment = True
+            continue
+        elif ch in ("'", '"'):
+            q = ch
+        elif ch == ")":
+            break
+        buf.append(ch)
+    return [(r, b.split()) for r, b in re.findall(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\|bases=([^|'\")\n]*)", "".join(buf))]
+
+
+def guard_bases(project, repo):
+    """The bases of `repo` in the lane conf's GUARD_REPOS (`'owner/name|bases=main dev|...'`), or [] when it is not listed."""
+    return next((bases for name, bases in guard_entries(project) if name == repo), [])
+
+
+INSTALL_BIN_RE = re.compile(r"^/usr/local/bin/([^/]+)$")
+INSTALL_SKILL_RE = re.compile(r"^/opt/agent-rules/skills[^/]*/([^/]+/.+)$")
+
+
+def installed_suffix(tok):
+    """Source path suffix for an installed path, or '' when `tok` is not one."""
+    m = INSTALL_BIN_RE.match(tok)
+    if m:
+        return f"bin/{m.group(1)}"
+    m = INSTALL_SKILL_RE.match(tok)
+    if m:
+        return f"skills/{m.group(1)}"
+    return ""
+
+
+def tracked_files(repo, base):
+    r = git_run(repo, "ls-tree", "-r", "--name-only", base)
+    return r.stdout.splitlines() if r.returncode == 0 else []
+
+
+def installed_matches(suf, tracked):
+    return [t for t in tracked if t == suf or t.endswith("/" + suf)]
+
+
+def replace_installed(body, mapping):
+    if not mapping:
+        return body
+
+    def _sub(m):
+        raw = m.group(1)
+        stripped = raw.rstrip(".,;:")
+        return mapping[stripped] + raw[len(stripped):] if stripped in mapping else raw
+
+    return CARD_OUTSIDE_RE.sub(_sub, body)
+
+
+def overlay_base(repo_dir, bases):
+    return (
+        git_run(repo_dir, "rev-parse", "--verify", "-q", f"origin/{bases[0]}").stdout.strip()
+        or git_run(repo_dir, "rev-parse", "HEAD").stdout.strip()
+    )
+
+
+def resolve_installed_files(cards, args, base, own_name, repo_line, repo_dir, obase):
+    """Resolve installed paths in each card's Files section to repo source paths.
+
+    Build repo is checked first when no explicit `Repo:` overlay is set; otherwise the explicit overlay
+    is checked first and the build repo second (so cross-repo cards are caught). One match is required.
+    """
+    build_tracked = explicit_tracked = overlay_cache = None
+    files_by_task, overlay_pick, unresolved, ambiguous = [], {}, [], []
+    explicit_overlay = bool(repo_line) and repo_line.split("/")[-1] != own_name
+
+    def get_build_tracked():
+        nonlocal build_tracked
+        if build_tracked is None:
+            build_tracked = tracked_files(args.repo, base)
+        return build_tracked
+
+    def get_explicit_tracked():
+        nonlocal explicit_tracked
+        if explicit_tracked is None:
+            explicit_tracked = tracked_files(repo_dir, obase)
+        return explicit_tracked
+
+    def get_overlay_repos():
+        nonlocal overlay_cache
+        if overlay_cache is None:
+            overlay_cache = []
+            for g_repo, g_bases in guard_entries(args.project):
+                if not g_bases or g_repo.split("/")[-1] == own_name:
+                    continue
+                g_dir = clone_of(g_repo.split("/")[-1])
+                if not g_dir:
+                    continue
+                g_base = overlay_base(g_dir, g_bases)
+                overlay_cache.append((g_repo, g_dir, g_base, g_bases, tracked_files(g_dir, g_base)))
+        return overlay_cache
+
+    for c in cards:
+        body = c["parts"].get("files", "")
+        mapping, seen = {}, []
+        for tok in CARD_OUTSIDE_RE.findall(body):
+            tok = tok.rstrip(".,;:")
+            if tok not in seen and installed_suffix(tok):
+                seen.append(tok)
+        for tok in seen:
+            suf = installed_suffix(tok)
+            if explicit_overlay:
+                ohits = installed_matches(suf, get_explicit_tracked())
+                if len(ohits) == 1:
+                    mapping[tok] = ohits[0]
+                    continue
+                if len(ohits) > 1:
+                    ambiguous.append((c["task"], tok))
+                    continue
+                bhits = installed_matches(suf, get_build_tracked())
+                if len(bhits) == 1:
+                    mapping[tok] = bhits[0]
+                elif len(bhits) > 1:
+                    ambiguous.append((c["task"], tok))
+                else:
+                    unresolved.append((c["task"], tok))
+            else:
+                bhits = installed_matches(suf, get_build_tracked())
+                if len(bhits) == 1:
+                    mapping[tok] = bhits[0]
+                    continue
+                if len(bhits) > 1:
+                    ambiguous.append((c["task"], tok))
+                    continue
+                hits, too_many = [], False
+                for g_repo, g_dir, g_base, g_bases, g_tracked in get_overlay_repos():
+                    ghits = installed_matches(suf, g_tracked)
+                    if len(ghits) > 1:
+                        too_many = True
+                        break
+                    if len(ghits) == 1:
+                        hits.append((g_repo, g_dir, g_base, g_bases, ghits[0]))
+                if too_many or len(hits) > 1:
+                    ambiguous.append((c["task"], tok))
+                elif len(hits) == 1:
+                    g_repo, g_dir, g_base, g_bases, src = hits[0]
+                    mapping[tok] = src
+                    entry = overlay_pick.setdefault(g_repo, (g_dir, g_base, g_bases, []))
+                    if src not in entry[3]:
+                        entry[3].append(src)
+                else:
+                    unresolved.append((c["task"], tok))
+        files_by_task.append(replace_installed(body, mapping))
+    return files_by_task, overlay_pick, unresolved, ambiguous
 
 
 def clone_of(name):
@@ -772,18 +931,42 @@ def cmd_card(args):
         repo_dir = clone_of(repo_line.split("/")[-1])
         if not repo_dir:
             die(f"{args.task} names repo {repo_line} but there is no clone of it in ~/work or ~/Projects", 2)
-        obase = git_run(repo_dir, "rev-parse", "--verify", "-q", f"origin/{bases[0]}").stdout.strip() or git_run(repo_dir, "rev-parse", "HEAD").stdout.strip()
+        obase = overlay_base(repo_dir, bases)
+    resolved_files, overlay_pick, unresolved, ambiguous = resolve_installed_files(
+        cards, args, base, own_name, repo_line, repo_dir, obase if overlay else ""
+    )
+    auto_overlay = False
+    if not overlay and overlay_pick:
+        if len(overlay_pick) > 1:
+            (r1, v1), (r2, v2) = list(overlay_pick.items())[:2]
+            die(f"{args.task}: card spans two repos: split it ({r1}: {', '.join(v1[3])}; {r2}: {', '.join(v2[3])})", 1)
+        repo_line, (repo_dir, obase, bases, _) = next(iter(overlay_pick.items()))
+        overlay = auto_overlay = True
+    if not args.for_review:
+        if ambiguous:
+            t, _ = ambiguous[0]
+            toks = list(dict.fromkeys(tok for _, tok in ambiguous))
+            die(f"{t}: card names files outside {own_name}: {', '.join(toks[:5])} (more than one source match)", 1)
+        if unresolved and overlay:
+            t, _ = unresolved[0]
+            toks = list(dict.fromkeys(tok for _, tok in unresolved))
+            die(f"{t}: card names files outside {repo_line if auto_overlay else own_name}: {', '.join(toks[:5])}", 1)
     lines, files = [], []
-    for c in cards:
-        clines, cfiles = card_scope(c["parts"], c["text"], repo_dir, obase if overlay else base)
+    for c, c_files_body in zip(cards, resolved_files):
+        c_parts = {**c["parts"], "files": c_files_body} if c_files_body != c["parts"].get("files", "") else c["parts"]
+        clines, cfiles = card_scope(c_parts, c["text"], repo_dir, obase if overlay else base)
         lines += [ln for ln in clines if ln not in lines]
         files += cfiles
         if overlay:
-            stray = [f for f in card_files(c["parts"].get("files", ""), args.repo, base, bare=False) if f not in cfiles]   # a bare word is prose, not a path
+            stray = [f for f in card_files(c_files_body, args.repo, base, bare=False) if f not in cfiles]   # a bare word is prose, not a path
             if stray:
                 die(f"{c['task']}: card spans two repos: split it ({repo_line}: {', '.join(cfiles) or 'none'}; {own_name}: {', '.join(stray[:3])})", 1)
+            if auto_overlay and not args.for_review:
+                outside = card_outside(c_files_body, repo_dir, obase)
+                if outside:
+                    die(f"{c['task']}: card names files outside {repo_line}: {', '.join(outside[:5])}", 1)
         else:
-            outside = [] if args.for_review else card_outside(c["parts"].get("files", ""), args.repo, base)
+            outside = [] if args.for_review else card_outside(c_files_body, args.repo, base)
             if outside:   # the builder works in this repo only: the planner moves the rest to its own card or a Needs you line
                 die(f"{c['task']}: card names files outside {own_name}: {', '.join(outside[:5])}", 1)
         if c["done"] and not (cfiles and c["parts"].get("files")) and not args.for_review and all(WAIT_ONLY_RE.search(d) and not re.search(r"[`/]", d) for d in c["done"]):
