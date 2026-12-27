@@ -214,7 +214,13 @@ def valid_task_doc(base, task="T-101", risk="normal"):
         f"## Decisions\n"
         f"- Keep file format plain CSV (reversible).\n\n"
         f"## Out of scope\n"
-        f"- Multi-region sync.\n"
+        f"- Multi-region sync.\n\n"
+        f"## Output format\n"
+        f"- One PR with the change and its test.\n\n"
+        f"## Tools and sources\n"
+        f"- The code named under Files.\n\n"
+        f"## Evidence\n"
+        f"- Seen on the real run.\n"
     )
 
 
@@ -349,7 +355,10 @@ class TestCommitBodyAndLog(AuditSandbox):
         self.assertEqual(rec["task"], "T-142")
         self.assertEqual(rec["actor"], "claude/opus@vps")
         self.assertEqual(rec["run"], "run12345")
-        self.assertEqual(rec["fields"], {"Priority": {"from": "P2", "to": "P1"}})
+        self.assertEqual(set(rec["fields"]), {"Priority", "Updated"})
+        self.assertEqual(rec["fields"]["Priority"], {"from": "P2", "to": "P1"})
+        self.assertEqual(rec["fields"]["Updated"]["from"], "")
+        self.assertRegex(rec["fields"]["Updated"]["to"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$")
 
     def test_02_claim_and_sync_write_structured_json_bodies(self):
         self.put_csv([

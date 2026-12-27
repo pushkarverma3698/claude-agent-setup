@@ -507,8 +507,7 @@ class VerdictThreeFacts(unittest.TestCase):
         d = self.d = self.tmp.name
         self.defs, self.fake = f"{d}/defs", f"{d}/fake"
         write(f"{self.defs}/routines.env", "AUTHOR=bot\nPROJ_demo=Demo\n")
-        iso = lambda m: (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.iso = iso
+        self.iso = lambda m, now=None: ((now or datetime.datetime.now(datetime.timezone.utc)) - datetime.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
         write(f"{self.fake}/gh", "#!/bin/sh\ncase \"$1 $2\" in\n 'pr list') cat \"$FAKE/prs.json\" ;;\n 'issue list') echo 0 ;;\n api\\ repos/*/issues/*) f=\"$FAKE/issue-$(echo \"$2\" | tr / _).json\"; [ -f \"$f\" ] || exit 1; jq -r \"$4\" \"$f\" ;;\n *) exit 1 ;;\nesac\n", 0o755)
         write(f"{self.fake}/systemctl", "#!/bin/sh\ncase \"$*\" in\n *claude-routine@demo.service*) cat \"$FAKE/service.txt\" ;;\nesac\n", 0o755)
         write(f"{self.fake}/notify", "#!/bin/sh\n[ \"$1\" = --kind ] && { echo \"$2\" >> \"$FAKE/kinds.txt\"; shift 2; }\nprintf '%s\\n----\\n' \"$1\" >> \"$FAKE/sent.txt\"\necho logged\n", 0o755)
@@ -676,8 +675,9 @@ class VerdictThreeFacts(unittest.TestCase):
 
     def runs(self, *rows):
         """Run-ledger lines (T-91): each row is (start_min_ago, end_min_ago or None, result)."""
+        now = datetime.datetime.now(datetime.timezone.utc)  # one clock read: every row shares it (T-124)
         write(f"{self.d}/runs.jsonl", "".join(json.dumps(
-            {"run": f"r{i}", "routine": "demo", "start": self.iso(s), "end": self.iso(e) if e is not None else None,
+            {"run": f"r{i}", "routine": "demo", "start": self.iso(s, now), "end": self.iso(e, now) if e is not None else None,
              "result": res}) + "\n" for i, (s, e, res) in enumerate(rows)) + "not json\n")
 
     def test_ledger_ended_run_is_finished_whatever_the_session_state(self):

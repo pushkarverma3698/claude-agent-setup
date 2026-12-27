@@ -30,7 +30,7 @@ SECRET_RES = tuple(re.compile(p) for p in (
 ))
 CLAIMED_RE = re.compile(r"^CLAIMED\s+\S+\s+branch\s+(\S+)\s+claim\s+([0-9a-fA-F]{7,40})\s+worktree=(\S+)")
 ENV_SECRET_RE = re.compile(r"(?:^GH_TOKEN$|^GITHUB_TOKEN$|_TOKEN$|_KEY$|_SECRET$)", re.I)
-DISPATCH_ENV = ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")  # build-dispatch's choice of builder, not for a repo's own tests
+DISPATCH_ENV = ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST", "MODEL_FOR_OUT_GROUPS")  # build-dispatch's choice of builder, not for a repo's own tests
 
 def find_bin(env_key: str, name: str) -> list[str]:
     val = os.environ.get(env_key)
@@ -142,10 +142,32 @@ def temp_snapshot(wt: Path) -> tuple[dict, str, str]:
     c_env = {**env, "GIT_AUTHOR_NAME": "snap", "GIT_AUTHOR_EMAIL": "snap@example.invalid", "GIT_COMMITTER_NAME": "snap", "GIT_COMMITTER_EMAIL": "snap@example.invalid"}
     return env, tree, git(wt, "commit-tree", tree, "-p", head, "-m", "review snapshot", env=c_env).stdout.strip()
 
+MAX_SRC_LINES, MAX_ALL_LINES = 800, 2500   # what one review can read well: source alone, and with its tests
+
+def catch_up(wt: Path, base_branch: str) -> str:
+    """T-322: bring a resumed branch up to its base before the build, so a test the base already fixed cannot fail this gate again.
+    The merge is tried on a snapshot first, uncommitted work included. A conflict leaves the tree untouched: ship_pr deals with it."""
+    ob = f"origin/{base_branch}"
+    git(wt, "fetch", "-q", "origin", base_branch)
+    if git(wt, "rev-parse", "--verify", ob).returncode != 0 or git(wt, "merge-base", "--is-ancestor", ob, "HEAD").returncode == 0:
+        return ""
+    if git(wt, "merge-tree", "--write-tree", temp_snapshot(wt)[2], ob).returncode != 0:
+        return f"not brought up to {ob}: it conflicts with this branch's work"
+    r = git(wt, "merge", "--no-edit", "--autostash", ob)
+    if r.returncode != 0:
+        git(wt, "merge", "--abort")   # puts the autostash back too
+        return f"not brought up to {ob}: {(r.stderr or r.stdout).strip()[:200]}"
+    return f"brought up to {ob}"
+
 def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict) -> tuple[str | None, str]:
     ns = [l for l in git(wt, "diff", "--cached", "--name-status", base_ref, env=idx_env).stdout.splitlines() if l.strip()]
     if not ns:
         return "no_change", "no change at all"
+    # a secret the builder committed and later removed is still in the branch it would push
+    unpushed = ["HEAD", "--not", base_ref, "--remotes"]
+    added = [ln[1:] for ln in git(wt, "log", "-p", "--cc", "--no-color", "--format=", *unpushed).stdout.splitlines() if ln.startswith(("+", " +"))]
+    if any(rx.search(ln) for ln in added + [git(wt, "log", "--format=%B", *unpushed).stdout] for rx in SECRET_RES):
+        return "secret", "secret-looking string in a commit of this branch"
     cur_file = ""
     for ln in git(wt, "diff", "--cached", base_ref, env=idx_env).stdout.splitlines():
         if ln.startswith("+++ b/"):
@@ -168,10 +190,17 @@ def check_diff(wt: Path, base_ref: str, allowed_files: list[str], idx_env: dict)
                     return "weakened_test", f"fewer tests or assertions in {path}"
         if not (path in allowed_files or any(a.endswith("/") and path.startswith(a) for a in allowed_files) or is_test_file(path) or Path(path).name in LOCKS):
             outside.append(path)
-    total = sum(int(c[0]) + int(c[1]) for l in git(wt, "diff", "--cached", "--numstat", base_ref, env=idx_env).stdout.splitlines()
-                for c in [l.split("\t")] if len(c) >= 2 and c[0].isdigit() and c[1].isdigit())
-    if total > 800:
-        return "diff_too_large", f"{total} changed lines exceeds 800"
+    # T-322: tests are not counted against the source limit (4 finished builds were thrown away for being well tested); lock files never count
+    src = tests = 0
+    for l in git(wt, "diff", "--cached", "--numstat", "--no-renames", base_ref, env=idx_env).stdout.splitlines():
+        c = l.split("\t")
+        if len(c) >= 3 and c[0].isdigit() and c[1].isdigit() and Path(c[2]).name not in LOCKS:
+            n = int(c[0]) + int(c[1])
+            src, tests = (src, tests + n) if is_test_file(c[2]) else (src + n, tests)
+    if src > MAX_SRC_LINES:
+        return "diff_too_large", f"{src} changed source lines exceeds {MAX_SRC_LINES}"
+    if src + tests > MAX_ALL_LINES:
+        return "diff_too_large", f"{src + tests} changed lines with tests exceeds {MAX_ALL_LINES}"
     # T-254 outcome mode: doc Files is where to start, not a fence; only risky paths (routing.json) outside it stop the build
     risky = re.compile("|".join(json.loads(find_lib("routing.json").read_text()).get("risky_paths") or ["$^"]), re.I)
     out = [p for p in outside if risky.search(p)]
@@ -181,7 +210,7 @@ SANDBOX_USER = None  # --user agy-N: the agent and every gate go through sandbox
 INSTALL_RE = r"\b(?:pnpm|npm|yarn|bun|uv|pip3?)\s+(?:-[^\s&|;]+(?:\s+(?!(?:install|ci|sync|i|add)\b)[^\s&|;-][^\s&|;]*)?\s+)*(?:install|ci|sync|i|add)\b(?!:)"
 def gate_parts(cmd: str) -> list[tuple[str, bool]]:
     """(command, offline) parts of a sandboxed gate: its leading install gets the internet, the tests get --offline, where localhost works (T-270)."""
-    m = re.match(rf"\s*({INSTALL_RE}[^&|;]*?)\s*&&\s*(.+)$", cmd, re.S)
+    m = re.match(rf"\s*((?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*{INSTALL_RE}[^&|;]*?)\s*&&\s*(.+)$", cmd, re.S)
     parts = [(m[1], False), (m[2], True)] if m else [(cmd, True)]
     # an install anywhere else cannot be cut out safely: that gate keeps the internet, as before
     return parts if SANDBOX_USER and not re.search(INSTALL_RE, parts[-1][0]) else [(cmd, False)]
@@ -217,6 +246,19 @@ def run_gates(wt: Path, gates: list[str], log_path: Path) -> tuple[bool, list[tu
 
 DOC_EXTS = {".md", ".mdx", ".rst", ".txt", ".adoc"}
 TESTS_NONE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:failing first:\s*)?none:\s*(\S.{14,})$", re.I | re.M)
+
+def last_failure(gate_ok: bool, gate_log: Path, fail_msg: str, gate_results: list) -> str:
+    """One line on what failed last, for the planner's note. Never log or review text (it can hold anything): our own
+    words, the gate command and failing test names. No colons: the card parser reads `Files:` as a label."""
+    if gate_ok:
+        line = fail_msg.splitlines()[0].split(" Findings")[0]
+    else:
+        cmd, rc = gate_results[-1] if gate_results else ("gate", 1)
+        names = dict.fromkeys(re.findall(r"^(?:FAIL|ERROR):? +(test[\w./-]*)", gate_log.read_text(encoding="utf-8", errors="replace"), re.M))
+        line = f"gate failed - `{cmd}` exit {rc}" + (f" ({', '.join(list(names)[:5])})" if names else "")
+    for rx in SECRET_RES:
+        line = rx.sub("[redacted]", line)
+    return " ".join(line.replace(":", " ").split())[:300]
 
 def base_proof(wt: Path, base_ref: str, name_status: str, gates: list[str], doc_json: dict, gd: Path, rnd: int) -> str | None:
     """T-261: None when the proof holds, was skipped or could not be run; else the reason to hand the builder."""
@@ -272,7 +314,8 @@ def new_code_files(name_status: str) -> list[str]:
 
 def build_pr_body(task: str, doc_json: dict, doc_ref: str, rev: dict, gate_res: list, diff_stat: str, checked: str) -> str:
     live, fm = rev.get("live_checks") or [], doc_json.get("front_matter") or {}
-    head = f"Part of {task}\nLeft: {'; '.join(live)}" if live else f"Closes {task}"
+    ids = [task, *(fm.get("bundle") or "").split()]   # a bundled brief (T-316): one PR settles every card in it
+    head = "\n".join([f"{'Part of' if live else 'Closes'} {i}" for i in ids] + ([f"Left: {'; '.join(live)}"] if live else []))
     crits = [f"- [{'x' if l['status'] == 'met' else ' '}] {l['id']} ({l['status']}): {l['evidence']}" for l in rev.get("lines") or []] or ["- [x] Criteria verified"]
     glines = [f"- `{c}` (exit `{rc}`)" for c, rc in (gate_res or [])] + [f"- `review-pr` by `{rev.get('model')}` at `{(rev.get('sha') or '')[:7]}` (`{rev.get('verdict')}`)"]
     nv = [f"- {x}" for x in live] if live else ["- None — all criteria verified locally."]
@@ -300,8 +343,23 @@ def find_existing_state(repo_dir: Path | None, task: str, project: str):
                     pass
     return None, None
 
-def run_review(wt: Path, base_ref: str, doc_path: Path, built_by: str, risk: str, gate_log: Path, clean_tree: bool, cand_sha: str) -> tuple[int, dict]:
-    cmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by, "--risk", risk] + (["--gate-log", str(gate_log)] if gate_log.is_file() else [])
+def built_by(state: dict) -> str:
+    return ",".join(state.get("builders") or [state["model"]])  # every model with work on the branch, the last one last (T-304)
+
+def ledger_flags(shadow: bool, project: str, task: str, rnd: int) -> list[str]:
+    """T-306: review-pr writes one review step row per model call, for this card and round (not in --shadow)."""
+    return ["--no-ledger"] if shadow else ["--ledger-project", project, "--ledger-task", task, "--ledger-round", str(max(1, min(99, rnd)))]
+
+def stop_at_review_cap(shadow: bool, project: str, task: str, said: str, log_path: Path, st: dict, sp, rc: int | None = None) -> None:
+    """T-306: hand the card to the planner once review-pr buys no more reviews for it. Asked before a build is paid for; rc 5 is a review it refused."""
+    if rc is None and not shadow:
+        rc = run_cmd(find_bin("REVIEW_PR_BIN", "review-pr") + ["--cap-check", "--ledger-project", project, "--ledger-task", task]).returncode
+    if rc == 5:
+        said = " ".join(said.replace(":", " ").split())[:600]  # no colons: the card parser reads `Files:` as a label
+        back_to_planner(shadow, task, project, "4 failed reviews on this card, no more reviews until its text changes" + (f"; the last said - {said}" if said else ""), log_path, st, sp)
+
+def run_review(wt: Path, base_ref: str, doc_path: Path, built_by: str, risk: str, gate_log: Path, clean_tree: bool, cand_sha: str, ledger: list[str] = ()) -> tuple[int, dict]:
+    cmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by, "--risk", risk] + (["--gate-log", str(gate_log)] if gate_log.is_file() else []) + list(ledger)
     if clean_tree:
         r = run_cmd(cmd + ["--dir", str(wt)])
     else:
@@ -326,18 +384,46 @@ def planner_marker(project: str, task: str) -> Path:
     d = os.environ.get("BUILD_TASK_STATE_DIR") or str(Path.home() / ".local" / "state" / "build-task")
     return Path(d) / "planner" / f"{project}.{task}"
 
+def _save_worktree_wip(wt: str, task: str) -> str:
+    import importlib.machinery, importlib.util
+    ld = importlib.machinery.SourceFileLoader("tracker_wip_mod", str(HERE.parent / "tracker"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(mod)
+    return mod.save_worktree_wip(wt, task)
+
 def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path: Path, st: dict, sp) -> None:
-    note = f"back to the planner: {reason}, log {log_path}"
+    wip_ref, tr = "", find_bin("TRACKER_BIN", "tracker")
     if not shadow:
         mk = planner_marker(project, task); mk.parent.mkdir(parents=True, exist_ok=True)
-        warn_call("tracker note", find_bin("TRACKER_BIN", "tracker") + ["note", task, note, "--project", project])
-        warn_call("tracker release", find_bin("TRACKER_BIN", "tracker") + ["release", task, "--project", project])
+        rel = run_cmd(tr + ["release", task, "--project", project])
+        if rel.returncode != 0: print(f"build-task: warn: tracker release failed: {(rel.stderr or rel.stdout).strip()[:200]}", file=sys.stderr)
+        elif sp is not None and st.get("worktree") and Path(st["worktree"]).is_dir():
+            try: wip_ref = _save_worktree_wip(st["worktree"], task)
+            except (OSError, RuntimeError) as e: print(f"build-task: warn: save wip failed: {e}", file=sys.stderr)
+        note = f"back to the planner: {reason}, log {log_path}" + (f", wip {wip_ref}" if wip_ref else "")
+        warn_call("tracker note", tr + ["note", task, note, "--project", project])
         mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
+    else: note = f"back to the planner: {reason}, log {log_path}"
     st["step"] = "doc"
-    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None})  # a revised doc starts over
+    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None, "repair": None})  # a revised doc starts over
     finish(task, "planner", "doc", st, note, 5)
 
 CARD_REF = "tracker card "
+
+def card_cmd(task: str, project: str, repo: Path, base: str) -> list[str]:
+    return find_bin("TASK_DOC_BIN", "task-doc") + ["card", task, "--project", project, "--repo", str(repo)] + (["--base", base] if base else [])
+
+def card_refused(args, task: str, project: str, cr, st: dict) -> None:
+    """Send the card back to its planner when `task-doc card` refused it for something only the card can fix."""
+    if cr.returncode == 1 and "no buildable outcome" in cr.stderr:  # a wait is not an outcome: the planner names the file and the test
+        back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no buildable outcome, only a wait (add one: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
+    if cr.returncode == 1 and ("card spans two repos" in cr.stderr or "card names files outside" in cr.stderr):
+        back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300], Path("none"), st, None)
+    lacks = re.search(r"(T-\d+)(?: is bundled into T-\d+ but)?(?:: the card does not state| has no `Done when:`)", cr.stderr) if cr.returncode == 1 else None
+    if lacks:  # every builder gets the whole brief, so the planner writes it first
+        card = lacks.group(1)  # may be a bundled member: only a change to the lead's own row releases the lead
+        then = "" if card == task else f', then tracker note {task} "{card} now has what it lacked" --project {project}'
+        label, text = ("Done when", "(1) ...") if "no `Done when:`" in cr.stderr else ("Objective", "<objective>. <missing part>: <text>.")
+        back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300] + f' (add it: tracker note {card} --label "{label}" "{text}" --project {project}{then})', Path("none"), st, None)
 
 def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: Path, repo: Path, base: str) -> tuple[Path, str]:
     doc_ref = args.doc or st.get("doc_path") or ""
@@ -347,9 +433,8 @@ def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: 
     doc_ref = (next((r for r in json.loads(lr.stdout) if r.get("task") == task), None) or {}).get("doc", "").strip()
     dp = tmp_dir / "doc.md"
     if not doc_ref:  # the card is the spec
-        cr = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["card", task, "--project", project, "--repo", str(repo)] + (["--base", base] if base else []))
-        if cr.returncode == 1 and "no `Done when:`" in cr.stderr:
-            back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no `Done when:` (add it: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
+        cr = run_cmd(card_cmd(task, project, repo, base))
+        card_refused(args, task, project, cr, st)
         dp.write_text(must(cr, task, "doc", st, "card not usable").stdout, encoding="utf-8")
         return dp, f"{CARD_REF}{task}"
     t_repo = "/".join((proj_meta.get("tracker") or "").split("/")[:2])
@@ -357,6 +442,37 @@ def load_doc(args, task: str, project: str, proj_meta: dict, st: dict, tmp_dir: 
     dp.write_text(fr.stdout, encoding="utf-8")
     return dp, doc_ref
 
+class RepairRound(Exception):
+    """The base merge broke a finished build: main() starts over from the saved state, which sends the feedback to a builder."""
+
+def review_feedback(rev: dict) -> str:
+    return f"Review {rev.get('verdict') or 'unusable'}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
+
+def gate_feedback(log: Path) -> str:
+    return "Gate failed. Last 80 lines:\n```\n" + "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]) + "\n```\nFix the failure."
+
+def repair_after_merge(task: str, project: str, state: dict, state_path, ob: str, base: str, feedback: str, reason: str, log: Path) -> None:
+    """T-333: one more round for a build that went red when its base was merged in, then the planner. Never an exit 1: three of those skip the row for good."""
+    if state.get("repair"):
+        back_to_planner(False, task, project, f"{state['repair']}, and the repair round did not hold; last - {reason}", log, state, state_path)
+    print(f"build-task: {reason} after merging {ob}, one repair round", file=sys.stderr)
+    state["shas"]["base"] = base or state["shas"].get("base")  # the merged-in commits are not this build
+    state.update({"step": "brief", "feedback": f"This work was finished, then {ob} was merged into it and it broke. {feedback}", "repair": f"{reason} after merging {ob}", "recorded": False})
+    save_state(state_path, state)
+    raise RepairRound
+
+RATE_LIMIT_RE = re.compile(r"API rate limit|secondary rate limit|rate limit exceeded|\bhttp 429\b", re.I)
+def gh_pr_create(gh: list[str], cmd: list[str], task: str, st: dict) -> subprocess.CompletedProcess:
+    r = run_cmd(cmd)
+    if r.returncode == 0 or not RATE_LIMIT_RE.search((r.stderr or "") + (r.stdout or "")): return must(r, task, "pr", st, "gh pr create failed")
+    now_ts, pad = time.time(), float(os.environ.get("BUILD_TASK_RATE_LIMIT_PAD") or 5); rr = run_cmd(gh + ["api", "rate_limit"])
+    try: data = json.loads(rr.stdout or "{}") if rr.returncode == 0 else {}
+    except ValueError: data = {}
+    reset = next((float(b["reset"]) for b in ((data.get("resources") or {}).get("graphql"), data.get("rate"), (data.get("resources") or {}).get("core")) if isinstance(b, dict) and str(b.get("reset") or "").replace(".", "", 1).isdigit()), None)
+    wait_s = max(0.0, min(float(os.environ.get("BUILD_TASK_RATE_LIMIT_MAX_WAIT") or 3700), (max(0.0, reset - now_ts) + pad) if reset is not None and reset >= now_ts - 60 else float(os.environ.get("BUILD_TASK_RATE_LIMIT_WAIT") or 60)))
+    print(f"build-task: gh pr create hit rate limit; waiting {wait_s:.1f}s for reset before retrying once", file=sys.stderr, flush=True); time.sleep(wait_s); r = run_cmd(cmd)
+    if r.returncode != 0 and RATE_LIMIT_RE.search((r.stderr or "") + (r.stdout or "")): finish(task, "limit", "pr", st, f"gh pr create failed: {(r.stderr or r.stdout).strip()}" + (f" reset_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(reset))}" if reset else ""), 6)
+    return must(r, task, "pr", st, "gh pr create failed")
 def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path, doc_path: Path, doc_json: dict,
             doc_ref: str, base_ref: str, base_branch: str, code_repo: str, gates: list[str], eff_risk: str) -> None:
     h1 = next((l[2:].strip() for l in doc_path.read_text(encoding="utf-8").splitlines() if l.startswith("# ")), task)
@@ -368,16 +484,21 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         if has_ob and git(wt, "merge-base", "--is-ancestor", ob, "HEAD").returncode != 0:
             if git(wt, "merge", "--no-edit", ob).returncode != 0:
                 git(wt, "merge", "--abort"); finish(task, "fail", "commit", state, f"merge conflict with {ob}", 1)
-            g_ok, state["gate_results"], _ = run_gates(wt, gates, gd / "gate-post-merge.log")
-            if not g_ok:
-                finish(task, "fail", "commit", state, "gate failed after merge", 1)
         c_sha, c_tree = git(wt, "rev-parse", "HEAD").stdout.strip(), git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
-        if c_tree != state["shas"].get("reviewed_tree"):
-            rev_rc, rev2 = run_review(wt, ob if has_ob else base_ref, doc_path, state["model"], eff_risk, gd / "gate-post-merge.log", True, c_sha)
-            if rev_rc != 2 and rev2.get("verdict") not in ("pass", "fail"):
+        if c_tree != state["shas"].get("reviewed_tree"):  # also when an earlier run died between the merge and here
+            pm_log, mb = gd / "gate-post-merge.log", git(wt, "merge-base", "HEAD", ob).stdout.strip() if has_ob else ""
+            g_ok, state["gate_results"], _ = run_gates(wt, gates, pm_log)
+            if not g_ok:
+                repair_after_merge(task, project, state, state_path, ob, mb, gate_feedback(pm_log), last_failure(False, pm_log, "", state["gate_results"]), pm_log)
+            rev_rc, rev2 = run_review(wt, ob if has_ob else base_ref, doc_path, built_by(state), eff_risk, pm_log, True, c_sha, ledger_flags(False, project, task, int(state.get("round") or 1)))
+            if rev_rc == 2:
+                back_to_planner(False, task, project, f"cannot be reviewed: {rev2.get('error') or 'usage error'}", pm_log, state, state_path)
+            stop_at_review_cap(False, project, task, "", pm_log, state, state_path, rc=rev_rc)
+            if rev2.get("verdict") not in ("pass", "fail"):
                 stop_without_review(task, state, state_path, rev2)
             if rev_rc != 0 or rev2.get("verdict") != "pass":
-                finish(task, "fail", "review", state, f"re-review after merge failed ({rev2.get('verdict')})", 1)
+                said = " ".join(" | ".join(str(f.get("problem")) for f in rev2.get("findings") or []).replace(":", " ").split())[:600]
+                repair_after_merge(task, project, state, state_path, ob, mb, review_feedback(rev2), f"review failed - {said}", pm_log)
             state["review_result"], state["shas"]["reviewed"], state["shas"]["reviewed_tree"] = rev2, c_sha, c_tree
         state["shas"]["committed"], state["step"] = c_sha, "commit"; save_state(state_path, state)
     if not step_done(state, "push"):
@@ -395,7 +516,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
             said = state.get("checked_first") or ("" if new_code_files(git(wt, "diff", "--name-status", f"{own}...HEAD").stdout) else "this adds no new code file.")
             body = build_pr_body(task, doc_json, doc_ref, state["review_result"], state.get("gate_results") or [], git(wt, "diff", "--stat", f"{own}...HEAD").stdout,
                                  f"Checked first: {said}" if said else "- NOT STATED by the builder")
-            pr_r = must(run_cmd(gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body]), task, "pr", state, "gh pr create failed")
+            pr_r = gh_pr_create(gh, gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body], task, state)
             pm = re.search(r"/pull/(\d+)", pr_r.stdout) or re.search(r"\b(\d+)\b", pr_r.stdout)
             if not pm:
                 finish(task, "fail", "pr", state, f"cannot parse PR number: {pr_r.stdout.strip()}", 1)
@@ -403,15 +524,21 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
         state["step"] = "pr"; save_state(state_path, state)
     if not state.get("review_posted"):
         p_tree = git(wt, "rev-parse", f"{state['shas']['pushed']}^{{tree}}").stdout.strip()
-        rcmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--dir", str(wt), "--pr", str(state["pr"]), "--repo", code_repo, "--post"]
+        rcmd = find_bin("REVIEW_PR_BIN", "review-pr") + ["--dir", str(wt), "--pr", str(state["pr"]), "--repo", code_repo, "--post"] + ledger_flags(False, project, task, int(state.get("round") or 1))
         if p_tree == state["shas"].get("reviewed_tree"):
             rf = gd / "review-result.json"; rf.write_text(json.dumps(state["review_result"]), encoding="utf-8"); rcmd += ["--result", str(rf)]
         else:
-            rcmd += ["--base", base_ref, "--doc", str(doc_path), "--built-by", state["model"], "--risk", eff_risk]
-        must(run_cmd(rcmd), task, "pr", state, "review-pr --post failed")
+            rcmd += ["--base", base_ref, "--doc", str(doc_path), "--built-by", built_by(state), "--risk", eff_risk]
+        posted = run_cmd(rcmd)
+        stop_at_review_cap(False, project, task, "", gd / "gate.log", state, state_path, rc=posted.returncode)
+        must(posted, task, "pr", state, "review-pr --post failed")
         state["review_posted"] = True; save_state(state_path, state)
     if not step_done(state, "handover"):
-        if eff_risk == "risky":
+        rr = state.get("review_result") or {}
+        # T-290: a risky PR that an Opus reviewer passed on the pushed head goes to pr-watch too; any other reviewer keeps the old path
+        opus_pass = (rr.get("verdict") == "pass" and "opus" in str(rr.get("model") or "").lower()
+                     and state["shas"].get("reviewed_tree") == git(wt, "rev-parse", f"{state['shas']['pushed']}^{{tree}}").stdout.strip())
+        if eff_risk == "risky" and not opus_pass:
             warn_call("tracker beat", find_bin("TRACKER_BIN", "tracker") + ["beat", task, "--project", project, "--status", "In review", "--pr", str(state["pr"]), "--next", "waits for the Opus review"])
             reason = "waits for the Opus review"
         else:
@@ -449,8 +576,9 @@ def main() -> None:
     tmp_doc = tempfile.TemporaryDirectory(prefix="bt-doc-")
     check_repo = repo_dir or (Path(state["worktree"]) if state.get("worktree") else Path.cwd())
     base_tip = git(check_repo, "rev-parse", "--verify", "-q", f"origin/{proj_meta.get('base') or 'main'}").stdout.strip()
+    brief_repo = check_repo
     doc_path, doc_ref = load_doc(args, task, project, proj_meta, state, Path(tmp_doc.name), check_repo, base_tip)
-    chk = None if doc_ref.startswith(CARD_REF) else run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)])
+    chk = run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["check", str(doc_path), "--repo", str(check_repo)] + (["--card"] if doc_ref.startswith(CARD_REF) else []))
     if chk and chk.returncode != 0:
         gaps = " | ".join(l.strip() for l in (chk.stdout + "\n" + chk.stderr).splitlines() if l.strip())
         print(f"build-task: doc incomplete: {gaps}", file=sys.stderr); finish(task, "fail", "doc", state, f"doc incomplete: {gaps}", 1)
@@ -458,8 +586,20 @@ def main() -> None:
     fm = doc_json["front_matter"]
     risk, size, files, gates = fm.get("risk", "normal"), fm.get("size", "normal"), parse_doc_paths(doc_json.get("files") or []), doc_json.get("gate") or []
     code_repo, base_branch = proj_meta.get("code_repo") or fm.get("repo") or "", proj_meta.get("base") or "main"
+    overlay = ""   # a card's `Repo:` line names another repo (T-296): the worktree, the branch base and the PR are there
+    if doc_ref.startswith(CARD_REF) and "/" in fm.get("repo", "") and fm["repo"] != code_repo:
+        overlay = code_repo = fm["repo"]; base_branch = fm.get("base_branch") or "main"
+        rn = overlay.split("/")[-1]
+        roots = [Path(x) for x in (os.environ.get("TASK_DOC_CLONES") or "").split(":") if x] + [Path.home() / "work", Path.home() / "Projects"]   # the folders task-doc looks in
+        check_repo = next((r / rn for r in roots if (r / rn).is_dir()), check_repo)
+        if not state_path and not args.shadow and not args.dry_run:   # a killed overlay build left its state in that repo's worktree
+            found_st, found_sp = find_existing_state(check_repo, task, project)
+            if found_st:
+                state, state_path = found_st, found_sp
     # doc_ref, not doc_path: a killed build leaves its temp card file, and the resume checked that as a hand-written doc (T-274)
     state.update({"doc_path": doc_ref, "repo": code_repo, "base_branch": base_branch})
+    if doc_ref.startswith(CARD_REF) and state["step"] == "doc":  # only a new build: one under way keeps its claim, worktree and PR
+        card_refused(args, task, project, run_cmd(card_cmd(task, project, brief_repo, base_tip) + ["--lead"]), state)
     rc_mf, route, err_mf = call_model_for(risk, size, files)
     if rc_mf != 0:
         finish(task, "fail", "doc", state, f"model-for failed: {err_mf}", 2)
@@ -477,7 +617,7 @@ def main() -> None:
         must(git(check_repo, "worktree", "add", "--detach", str(wt), ref), task, "claim", state, "shadow worktree failed")
         state["worktree"], state["shas"]["base"] = str(wt), git(wt, "rev-parse", "HEAD").stdout.strip()
     elif not step_done(state, "claim"):
-        cr = run_cmd(find_bin("TRACKER_BIN", "tracker") + ["claim", task, "--project", project])
+        cr = run_cmd(find_bin("TRACKER_BIN", "tracker") + ["claim", task, "--project", project] + (["--repo", overlay, "--base", base_branch] if overlay else []))
         if cr.returncode != 0:
             msg = (cr.stderr or cr.stdout).strip()
             if msg:
@@ -489,6 +629,9 @@ def main() -> None:
         wt = Path(m.group(3)).resolve(); gd = git_dir_of(wt); state_path = gd / "build-task.json"
         state.update({"step": "claim", "branch": m.group(1), "worktree": str(wt)})
         planner_marker(project, task).unlink(missing_ok=True)
+        caught = catch_up(wt, base_branch)
+        if caught:
+            print(f"build-task: {caught}", file=sys.stderr)
         # the diff starts where this branch left the base, not at the doc's older base: other people's merges are not this build
         mb = git(wt, "merge-base", "HEAD", f"origin/{base_branch}").stdout.strip()
         state["shas"].update({"claim": m.group(2), "base": mb or fm["base"]}); save_state(state_path, state)
@@ -508,8 +651,9 @@ def main() -> None:
                 cur = route  # the model it stopped on cannot run here
             if cur.get("step") == "doc":
                 back_to_planner(args.shadow, task, project, "routing returned step doc", gate_log, state, state_path)
+            stop_at_review_cap(args.shadow, project, task, str(state.get("feedback") or ""), gate_log, state, state_path)
             # tries and feedback outlive a restart; the session does not (the next run may be another account)
-            out_retried, check_asked, start_retried, feedback, state["session_id"], out_resets = False, False, False, state.get("feedback"), None, []
+            out_retried, secret_retried, check_asked, start_retried, feedback, state["session_id"], out_resets = False, False, False, False, state.get("feedback"), None, []
             while True:
                 h, mn, eff = cur["harness"], cur["model"], cur.get("effort")
                 state.update({"harness": h, "model": mn, "effort": eff}); save_state(state_path, state); why = ""
@@ -547,6 +691,7 @@ def main() -> None:
                     finish(task, ares["status"], "build", state, reason, 6)
                 state["lead"], state["worked"], state["worked_harness"] = state.get("lead") or mn, mn, h
                 if not only_review:
+                    state["builders"] = [b for b in state.get("builders") or [] if b != mn] + [mn]
                     state["round"], state["session_id"], state["step"] = int(state.get("round") or 0) + 1, ares.get("session_id") or state.get("session_id"), "build"
                     save_state(state_path, state)
                     record_run(args.shadow, project, task, "build", harness=h, model=mn, rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if ares.get("status") == "ok" else "fail", seconds=float(ares.get("seconds") or 0), tokens=ares.get("tokens"), effort=eff)
@@ -556,7 +701,7 @@ def main() -> None:
                 g_ok, state["gate_results"], g_sec = run_gates(wt, gates, gate_log)
                 record_run(args.shadow, project, task, "gate", harness="local", model="gate", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if g_ok else "fail", seconds=g_sec)
                 if not g_ok:
-                    fail_msg = "Gate failed. Last 80 lines:\n```\n" + "\n".join(gate_log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]) + "\n```\nFix the failure."
+                    fail_msg = gate_feedback(gate_log)
                 else:
                     idx_env, tree_sha, cand_sha = temp_snapshot(wt)
                     try:
@@ -567,6 +712,9 @@ def main() -> None:
                     if cname and cname != "no_change":
                         if cname == "outside_files" and not out_retried:
                             out_retried, feedback = True, f"Own check failed ({cname}): {creason}. Revert the risky files outside the card's Files, or leave them and stop so the planner adds them to the card."
+                            continue
+                        if cname == "secret" and not secret_retried and "commit" not in creason:   # a builder cannot rewrite history
+                            secret_retried, feedback = True, f"Own check failed ({cname}): {creason}. Remove it. A test that needs a fake key builds it at runtime from parts; never write a key-shaped literal."
                             continue
                         print(f"build-task: stopped ({cname}: {creason})", file=sys.stderr); back_to_planner(args.shadow, task, project, f"{cname}: {creason}", gate_log, state, state_path)
                     new_code = new_code_files(name_status)
@@ -580,11 +728,11 @@ def main() -> None:
                         fail_msg = proof_msg
                     else:
                         state["step"] = "gate"; save_state(state_path, state)
-                        rev_rc, rev = run_review(wt, base_ref, doc_path, mn, eff_risk, gate_log, not git(wt, "status", "--porcelain").stdout.strip(), cand_sha)
+                        rev_rc, rev = run_review(wt, base_ref, doc_path, built_by(state), eff_risk, gate_log, not git(wt, "status", "--porcelain").stdout.strip(), cand_sha, ledger_flags(args.shadow, project, task, state["round"]))
                         rv_v = rev.get("verdict") or "unusable"
                         if rev_rc == 2:
                             back_to_planner(args.shadow, task, project, f"cannot be reviewed: {rev.get('error') or 'usage error'}", gate_log, state, state_path)
-                        record_run(args.shadow, project, task, "review", harness=rev.get("harness") or "agy", model=rev.get("model") or "reviewer", rnd=state["round"], risk=eff_risk, size=size, verdict="pass" if rv_v == "pass" else "fail", seconds=float(rev.get("seconds") or 0), tokens=rev.get("tokens"), sha=rev.get("sha") or cand_sha)
+                        stop_at_review_cap(args.shadow, project, task, str(state.get("feedback") or ""), gate_log, state, state_path, rc=rev_rc)
                         if rev_rc == 0 and rv_v == "pass":
                             state["review_result"], state["step"] = rev, "review"
                             state["shas"].update({"reviewed": rev.get("sha") or cand_sha, "reviewed_tree": tree_sha}); save_state(state_path, state); break
@@ -592,16 +740,22 @@ def main() -> None:
                             state["review_waiting"] = True
                             stop_without_review(task, state, state_path, rev)
                         why = " | ".join(str(f.get("problem")) for f in rev.get("findings") or [] if f.get("severity") != "minor")
-                        fail_msg = f"Review {rv_v}. Findings: {json.dumps(rev.get('findings') or [])}\nUnmet: {json.dumps([l for l in (rev.get('lines') or []) if l.get('status') != 'met'])}"
+                        cw = " ".join(str(rev.get("card_wrong") or "").split())
+                        if cw and why:
+                            back_to_planner(args.shadow, task, project, f"card wrong: {cw.replace(':', ' ')[:600]}", gate_log, state, state_path)
+                        stop_at_review_cap(args.shadow, project, task, why, gate_log, state, state_path)
+                        fail_msg = review_feedback(rev)
                 # two tries for the first model (three when no other model follows), one for each after it; what failed goes along
                 feedback = state["feedback"] = fail_msg
+                if state.get("repair"):
+                    repair_after_merge(task, project, state, state_path, f"origin/{base_branch}", "", fail_msg, f"review failed - {' '.join(why.replace(':', ' ').split())[:600]}" if why else last_failure(g_ok, gate_log, fail_msg, state["gate_results"]), gate_log)
                 state["tries"] = int(state.get("tries") or 0) + 1
                 rc_n, nxt, _ = call_model_for(risk, size, files, after=mn)
                 last = rc_n != 0 or nxt.get("step") == "doc"
                 if mn == state["lead"] and state["tries"] < (3 if last else 2):
                     continue
                 if last:
-                    said = f"; the reviewer said - {' '.join(why.replace(':', ' ').split())[:600]}" if why else ""  # no colons: the card parser reads `Files:` as a label
+                    said = f"; the reviewer said - {' '.join(why.replace(':', ' ').split())[:600]}" if why else f"; last check - {last_failure(g_ok, gate_log, fail_msg, state["gate_results"])}"  # no colons: the card parser reads `Files:` as a label
                     back_to_planner(args.shadow, task, project, f"all models exhausted after {mn}{said}", gate_log, state, state_path)
                 cur, state["session_id"], state["tries"] = nxt, None, 0
         if args.shadow:
@@ -613,7 +767,8 @@ def main() -> None:
             v = state["review_result"]["verdict"]; print(f"verdict: {v}"); finish(task, v, "review", state, "shadow", 0 if v == "pass" else 1)
         if not state.get("recorded"):  # the tracker gets the outcome once; every round is in the runs ledger
             rv, tr = state["review_result"], find_bin("TRACKER_BIN", "tracker")
-            warn_call("tracker built", tr + ["built", task, "--project", project, "--agent", agent_tag(state["harness"], state["model"]), "--round", str(state["round"])])
+            for b in built_by(state).split(","):  # the last builder last; review-pr reads the card when it reviews alone
+                warn_call("tracker built", tr + ["built", task, "--project", project, "--agent", agent_tag(state["harness"] if b == state["model"] else "agy" if b.startswith(("gemini", "claude-")) else "claude", b), "--round", str(state["round"])])
             warn_call("tracker reviewed", tr + ["reviewed", task, "--project", project, "--agent", agent_tag(rv.get("harness") or "agy", rv.get("model") or "reviewer"), "--verdict", "pass", "--sha", state["shas"]["reviewed"]])
             state["recorded"] = True; save_state(state_path, state)
         ship_pr(task, project, wt, gd, state, state_path, doc_path, doc_json, doc_ref, base_ref, base_branch, code_repo, gates, eff_risk)
@@ -623,4 +778,7 @@ def main() -> None:
         tmp_doc.cleanup()
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RepairRound:
+        main()  # once: the next failure goes to the planner

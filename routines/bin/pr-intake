@@ -306,7 +306,7 @@ def review_one(conf_name, c, pr, st):
                 if with_paths.stdout.strip() != plain.stdout.strip():
                     risk = "risky"
             rec.pop("noreviewer", None)
-            where = ["--dir", str(wt), "--base", f"origin/{base}", "--doc", str(doc)] if doc and doc.is_file() else ["--task", task, "--project", project]
+            where = ["--dir", str(wt), "--base", f"origin/{base}", "--doc", str(doc), "--ledger-project", project, "--ledger-task", task] if doc and doc.is_file() else ["--task", task, "--project", project]
             rec["last_attempt"] = now()
             rp = run(find_bin("REVIEW_PR_BIN", "review-pr") + [*where, "--built-by", built_by, "--risk", risk, "--pr", str(n), "--repo", repo, "--post"], env=env)
             lines = [l for l in rp.stdout.splitlines() if l.strip()]
@@ -316,6 +316,10 @@ def review_one(conf_name, c, pr, st):
                 res = {}
             if rp.returncode in (0, 1) and res.get("verdict") in ("pass", "fail"):
                 rec["result"] = {k: res.get(k) for k in ("verdict", "model", "harness", "findings", "lines")}
+            elif rp.returncode == 5:  # T-306: the card is at its review cap: no model was called; asked again every retry period
+                rec["attempts"] = MAX_ATTEMPTS
+                note_once(rec, "capped", project, task, f"pr-intake: PR {repo}#{n} at {sha[:7]} not reviewed: {res.get('error') or 'at the review cap'}")
+                return
             else:
                 rec["attempts"] = rec.get("attempts", 0) + 1
                 rec["reason"] = reason = why(rp, res)

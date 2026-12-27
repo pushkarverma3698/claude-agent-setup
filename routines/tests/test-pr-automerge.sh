@@ -19,6 +19,8 @@ case "$1 $2" in
     cat "$FAKE/statuses.json" 2>/dev/null || echo '[{"id":1,"context":"routine/review","state":"success","description":"review-pr: pass (opus; built by sonnet)","created_at":"2026-12-20T10:00:00Z","creator":{"login":"bot"}}]' ;;
   "api repos/"*/actions/runs*) echo "runs $2" >>"$FAKE/apicalls"; [ ! -f "$FAKE/runs-fail" ] || exit 1
     b=${2#*branch=}; b=${b%%&*}; cat "$FAKE/runs-$b.json" 2>/dev/null || echo '{"workflow_runs":[]}' ;;
+  "api repos/"*/compare/*) cat "$FAKE/behind" 2>/dev/null || echo 0 ;;
+  "api -X") echo "$*" >>"$FAKE/updated"; [ ! -f "$FAKE/update-fail" ] || exit 1 ;;
   "api repos/"*/pulls/*/files*) [ ! -f "$FAKE/files-fail" ] || exit 1
     n=${2#*/pulls/}; n=${n%%/*}; cat "$FAKE/files/$n" 2>/dev/null || echo README.md ;;
   "api repos/"*/issues/*/comments*) [ ! -f "$FAKE/comments-fail" ] || exit 1
@@ -28,6 +30,7 @@ case "$1 $2" in
   "api repos/"*) cat "$FAKE/squash" 2>/dev/null || echo 1 ;;
   "pr list") ls "$FAKE/prs" | sed 's/\.json$//' | jq -R '{number: tonumber}' | jq -s . ;;
   "pr view") cat "$FAKE/prs/$3.json" ;;
+  "pr checks") [ -f "$FAKE/checks-$3.json" ] && { cat "$FAKE/checks-$3.json"; [ ! -f "$FAKE/checks-rc" ] || exit "$(cat "$FAKE/checks-rc")"; } || exit 1 ;;
   "pr merge") shift 2; echo "$*" >>"$FAKE/merged" ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
 esac
@@ -51,7 +54,7 @@ EOS
 chmod +x "$T/bin/"*
 cat >"$T/routing.json" <<'EOS'
 {"risky_paths": ["payment", "^db/migrations/"],
- "models": {"opus": {"harness": "claude", "model": "opus", "family": "opus"}, "sonnet": {"harness": "claude", "model": "sonnet", "family": "sonnet"},
+ "models": {"helium-high": {"harness": "agy", "model": "gemini-helium-high", "family": "helium"}, "opus": {"harness": "claude", "model": "opus", "family": "opus"}, "sonnet": {"harness": "claude", "model": "sonnet", "family": "sonnet"},
             "neon-high": {"harness": "agy", "model": "gemini-4-neon-high", "family": "neon"}, "agy-opus": {"harness": "agy", "model": "claude-opus-5-5-high", "family": "opus"}}}
 EOS
 mkdir -p "$T/confs"; printf 'TRACKER_REPO=acme/tracker\nCODE_REPO=acme/app\n' >"$T/confs/acme-app.conf"
@@ -92,6 +95,16 @@ fresh newestcancel; pr 32 '.statusCheckRollup = [{"__typename":"CheckRun","workf
 [ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "newest run cancelled: not merged" || bad "newest run cancelled: not merged: $(cat "$FAKE/out")"
 fresh olderred; pr 33 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:05:00Z"}]'; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "an older FAILURE of the same check still blocks" || bad "an older FAILURE of the same check still blocks: $(cat "$FAKE/out")"
+# T-279: a failed run replaced by a newer run is ignored only when every `gh pr checks` row of that check is pass or skipping.
+RUNS='[{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"FAILURE","startedAt":"2026-12-22T04:10:30Z"},{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-22T04:17:27Z"},'"$REVIEW"']'
+fresh replok; pr 41 ".statusCheckRollup = $RUNS"; echo '[{"name":"scope","workflow":"ci","event":"pull_request","bucket":"pass"}]' >"$FAKE/checks-41.json"; run acme/app
+[ "$(cat "$FAKE/merged" 2>/dev/null)" = "41 -R acme/app --squash --match-head-commit $SHA" ] && ok "failed run replaced by a green run of the same event: merged" || bad "replaced failure: $(cat "$FAKE/out")"
+fresh replpush; pr 42 ".statusCheckRollup = $RUNS"; echo '[{"name":"scope","workflow":"ci","event":"push","bucket":"fail"},{"name":"scope","workflow":"ci","event":"pull_request","bucket":"pass"}]' >"$FAKE/checks-42.json"; echo 1 >"$FAKE/checks-rc"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "failed push run next to a green pull_request run still blocks" || bad "replaced push: $(cat "$FAKE/out")"
+fresh replfail; pr 43 ".statusCheckRollup = $RUNS"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "gh pr checks failing keeps the strict answer" || bad "replaced gh fail: $(cat "$FAKE/out")"
+fresh replnone; pr 44 ".statusCheckRollup = $RUNS"; echo '[{"name":"other","workflow":"ci","event":"pull_request","bucket":"pass"}]' >"$FAKE/checks-44.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "no gh pr checks row for the check keeps the strict answer" || bad "replaced no row: $(cat "$FAKE/out")"
 fresh lonecancel; pr 34 '.statusCheckRollup = [{"__typename":"CheckRun","workflowName":"ci","name":"scope","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-12-02T10:00:00Z"},{"__typename":"CheckRun","workflowName":"ci","name":"unit","status":"COMPLETED","conclusion":"CANCELLED","startedAt":"2026-12-02T10:01:00Z"}]'; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "checks not all green" "$FAKE/out" && ok "a lone cancelled check still blocks" || bad "a lone cancelled check still blocks: $(cat "$FAKE/out")"
 
@@ -100,7 +113,7 @@ pr 2 '.isDraft = true'
 pr 3 '.statusCheckRollup[0].status = "IN_PROGRESS" | .statusCheckRollup[0].conclusion = null'
 pr 4 '.statusCheckRollup[0].conclusion = "FAILURE"'
 pr 5 '.statusCheckRollup = []'
-pr 6 '.mergeStateStatus = "BEHIND"'
+pr 6 '.mergeStateStatus = "BEHIND"'; echo 2 >"$FAKE/behind"
 pr 7 '.labels = [{"name": "hold"}]'
 pr 8 '.baseRefName = "main"'
 pr 9 '.baseRefName = "release"'
@@ -108,10 +121,22 @@ pr 10 '.isCrossRepository = true'
 pr 11 '.statusCheckRollup += [{"__typename":"StatusContext","context":"x","state":"PENDING"}]'
 run acme/app:promote
 [ ! -f "$FAKE/merged" ] && ok "draft, running, failed, no checks, behind, held, non-promotion into main, unknown base, fork, pending status: none merge" || bad "merged: $(cat "$FAKE/merged")"
-for w in "2: draft" "3: checks not all green" "4: checks not all green" "5: checks not all green" "6: merge state BEHIND" \
+for w in "2: draft" "3: checks not all green" "4: checks not all green" "5: checks not all green" "6: head is 2 commit(s) behind beta" \
          "7: held by label" "8: only a chore/promote-\* head" "9: base release is not in the policy" "10: from a fork" "11: checks not all green"; do
   grep -q "acme/app#$w" "$FAKE/out" && ok "says #$w" || bad "missing reason #$w: $(cat "$FAKE/out")"
 done
+[ "$(cat "$FAKE/updated" 2>/dev/null)" = "api -X PUT repos/acme/app/pulls/6/update-branch -f expected_head_sha=$SHA" ] && ok "T-263: BEHIND PR: GitHub asked to update the branch, once, pinned to the head" || bad "update-branch: $(cat "$FAKE/updated" 2>/dev/null)"
+grep -q "acme/app#6: head is 2 commit(s) behind beta: asked GitHub to update" "$FAKE/out" && ok "says it asked for the update" || bad "behind msg: $(cat "$FAKE/out")"
+fresh behinddry; echo 1 >"$FAKE/behind"; pr 6; run acme/app --dry-run
+[ ! -f "$FAKE/updated" ] && [ ! -f "$FAKE/merged" ] && grep -q "would ask GitHub to update" "$FAKE/out" && ok "--dry-run: no update call" || bad "behind dry: $(cat "$FAKE/out")"
+fresh behindfail; echo 1 >"$FAKE/behind"; pr 6; touch "$FAKE/update-fail"; run acme/app 6 -R acme/app
+[ ! -f "$FAKE/merged" ] && [ $RC = 1 ] && grep -q "asking GitHub to update the branch failed" "$FAKE/out" && ok "update failure: not merged, says so" || bad "behind fail: $RC $(cat "$FAKE/out")"
+fresh behindpromo; echo 1 >"$FAKE/behind"; pr 6 ' .baseRefName = "main" | .headRefName = "chore/promote-x"'; run acme/app:promote
+[ ! -f "$FAKE/updated" ] && ok "a promotion PR is never updated" || bad "promo updated"
+fresh behindbad; echo 3 >"$FAKE/behind"; pr 6 '.statusCheckRollup[0].conclusion = "FAILURE"'; run acme/app
+[ ! -f "$FAKE/updated" ] && ok "behind with red checks: not updated" || bad "updated a red PR"
+fresh behindcompare; echo 3 >"$FAKE/behind"; pr 6; run acme/app
+[ -f "$FAKE/updated" ] && [ ! -f "$FAKE/merged" ] && ok "T-263: CLEAN but behind (strict=false): updated, not merged" || bad "clean behind: $(cat "$FAKE/out")"
 [ ! -f "$FAKE/notify" ] && ok "no Telegram when nothing merged" || bad "notify: $(cat "$FAKE/notify")"
 
 fresh promote; pr 20 '.baseRefName = "main" | .headRefName = "chore/promote-2026-11-30" | .body = ""'
@@ -262,6 +287,10 @@ fresh ownfam; pr 71; echo "[$(st x 'review-pr: pass (sonnet; built by claude/son
 [ ! -f "$FAKE/merged" ] && grep -q "by the builder's own family (sonnet)" "$FAKE/out" && ok "reviewer of the builder's own family: refused" || bad "ownfam: $(cat "$FAKE/out")"
 fresh agyfam; pr 72; echo "[$(st x 'review-pr: pass (opus; built by agy/gemini-4-neon-high)')]" >"$FAKE/statuses.json"; run acme/app
 [ "$(merged 72)" = 1 ] && ok "other family: merges" || bad "agyfam: $(cat "$FAKE/out")"
+for by in agy/helium-high@x agy/helium-high@x,claude/sonnet@x; do
+fresh gemgem; pr 94; echo "[$(st x "review-pr: pass (gemini-4-neon-high; built by $by)")]" >"$FAKE/statuses.json"; run acme/app
+[ ! -f "$FAKE/merged" ] && grep -q "own family (gemini)" "$FAKE/out" && ok "Gemini reviewed work built by $by: refused (T-304)" || bad "gemgem $by: $(cat "$FAKE/out")"
+done
 fresh agyopus; pr 73; echo "[$(st x 'review-pr: pass (opus; built by agy/claude-opus-5-5-high)')]" >"$FAKE/statuses.json"; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "own family (opus)" "$FAKE/out" && ok "same family on another harness: refused" || bad "agyopus: $(cat "$FAKE/out")"
 fresh legacy; pr 74; echo "[$(st x 'review-pr: pass (opus)')]" >"$FAKE/statuses.json"; run acme/app

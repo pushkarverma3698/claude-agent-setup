@@ -28,7 +28,8 @@ class TestDirtyResume(AuditSandbox):
         writef(os.path.join(self.wt, "f.txt"), mine)
         writef(os.path.join(self.wt, "new.txt"), "new file\n")
         writef(os.path.join(self.fake, "refs.json"), json.dumps([{"ref": f"refs/heads/{BR}", "object": {"sha": sh("git", "rev-parse", "HEAD", cwd=self.repo)}}]))
-        self.put_csv([row("T-9", status="Building", Branch=BR, Updated=ago(10))])
+        # Expired-holder leftover (holderless leftovers save to refs/wip/<task>/<UTC stamp> and start from origin, T-318).
+        self.put_csv([row("T-9", status="Building", Holder="dead:run:1", Branch=BR, Updated=ago(10))])
         return self.run_tracker("claim", "T-9", "--project", "proj-a")
 
     def assert_claimed(self, r):

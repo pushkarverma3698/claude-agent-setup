@@ -59,7 +59,7 @@ PROFILE=main}" >"$FAKE/conf/proj.conf"
 }
 sweep() { # sweep [args]: stdout+stderr in $FAKE/out, exit code in $RC
   PATH="$T/bin:$PATH" SWEEP_NO_SUDO=1 SWEEP_CONF_DIR="$FAKE/conf" SWEEP_STATE_DIR="$FAKE/state" SWEEP_PROFILE_ENV="$T/profile-env" \
-    SWEEP_HOME="$FAKE/home" NOTIFY_TZ=UTC bash "$SWEEP" "$@" >"$FAKE/out" 2>&1; RC=$?
+    SWEEP_HOME="$FAKE/home" SWEEP_CI_REPOS="${CI_REPOS:-}" NOTIFY_TZ=UTC bash "$SWEEP" "$@" >"$FAKE/out" 2>&1; RC=$?
 }
 lines() { if [ -f "$FAKE/$1" ]; then grep -c "$2" "$FAKE/$1" || true; else echo 0; fi; }
 now_ms() { echo $(( $(date +%s) * 1000 - ${1:-3600} * 1000 )); }
@@ -169,6 +169,25 @@ fresh w3; echo "$READY" >"$FAKE/next.json"; sw_json x paused; lrow 300 failed:st
 [ "$(adds)" = 0 ] && ok "paused lane: no card" || bad "paused lane: $(cat "$FAKE/tracker.log")"
 fresh w4; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; lrow 180 merged "T-4"; } >"$FAKE/runs.jsonl"; wsweep
 [ "$(adds)" = 0 ] && ok "merge 3 h ago: no card" || bad "merged lane: $(cat "$FAKE/tracker.log")"
+fresh w10; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; lrow 60 done "T-4"; } >"$FAKE/runs.jsonl"
+echo '[{"task":"T-99","title":"Lane proj finished nothing in 24 h","status":"Not started","type":"bug","notes":""}]' >"$FAKE/list.json"; wsweep
+grep -q '^cancel T-99 .*--note' "$FAKE/tracker.log" && [ "$(adds)" = 0 ] && ok "lane finished a card again: its open stall card is closed" || bad "stale stall card: $(cat "$FAKE/tracker.log")"
+fresh w12; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 60 pr-open "T-99" >"$FAKE/runs.jsonl"
+echo '[{"task":"T-99","title":"Lane proj finished nothing in 24 h","status":"Building","type":"bug","notes":""},{"task":"T-98","title":"Lane proj finished nothing in 24 h","status":"In review","type":"bug","notes":""}]' >"$FAKE/list.json"; wsweep
+! grep -q '^cancel ' "$FAKE/tracker.log" && ok "a stall card a builder holds is not cancelled" || bad "held card cancelled: $(cat "$FAKE/tracker.log")"
+fresh w11; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 60 done "T-4" >"$FAKE/runs.jsonl"
+echo '[{"task":"T-99","title":"Lane proj finished nothing in 24 h","status":"Not started","type":"bug","notes":""}]' >"$FAKE/list.json"; wsweep --dry-run
+! grep -q '^cancel ' "$FAKE/tracker.log" && grep -q 'would close T-99' "$FAKE/out" && ok "--dry-run: says it would close, closes nothing" || bad "dry close: $(cat "$FAKE/tracker.log") $(cat "$FAKE/out")"
+fresh w13; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; printf '{"run":"live","routine":"proj","project":"demo","start":"%s","end":null,"result":null}\n' "$(date -u -d '-20 min' +%FT%TZ)"; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 0 ] && ok "a run 20 min old is still open: no card (T-307)" || bad "live run: $(cat "$FAKE/tracker.log")"
+fresh w14; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; printf '{"run":"old","routine":"proj","project":"demo","start":"%s","end":null,"result":null}\n' "$(date -u -d '-8 hour' +%FT%TZ)"; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 1 ] && ok "an open row 8 h old is no live run: card filed" || bad "old open row: $(cat "$FAKE/tracker.log")"
+fresh w15; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; lrow 90 idle "precheck: no work"; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 0 ] && ok "last row idle within 24 h: the card turned ready after it, no card (T-307)" || bad "idle lane: $(cat "$FAKE/tracker.log")"
+fresh w17; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 600 failed:stalled x; lrow 90 idle "session ran, nothing produced"; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 1 ] && ok "idle row from a session that produced nothing is a stall: card filed (T-307)" || bad "idle non-precheck: $(cat "$FAKE/tracker.log")"
+fresh w16; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 1700 idle "precheck: no work"; lrow 300 failed:stalled x; } >"$FAKE/runs.jsonl"; wsweep
+[ "$(adds)" = 1 ] && ok "idle row is not the latest: card filed" || bad "idle not latest: $(cat "$FAKE/tracker.log")"
 fresh w5; sw_json x on; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep
 [ "$(adds)" = 0 ] && ok "no ready card: no card" || bad "no ready card: $(cat "$FAKE/tracker.log")"
 fresh w6; echo "$READY" >"$FAKE/next.json"; sw_json x on; { lrow 300 blocked:github "email_unverified"; lrow 100 blocked:github "email_unverified"; } >"$FAKE/runs.jsonl"
@@ -181,5 +200,24 @@ echo '[{"task":"T-70","title":"Raise token limit on the digest","status":"Not st
 [ "$(adds)" = 1 ] && ! grep -q '^note ' "$FAKE/tracker.log" && ok "a card that only shares the word limit is not the cause card" || bad "loose cause match: $(cat "$FAKE/tracker.log")"
 fresh w8; echo "$READY" >"$FAKE/next.json"; sw_json x on; lrow 300 failed:stalled x >"$FAKE/runs.jsonl"; wsweep --dry-run
 [ "$(adds)" = 0 ] && [ ! -e "$FAKE/state" ] && grep -q 'would file a card: Lane proj finished nothing' "$FAKE/out" && ok "--dry-run: says it would file, writes nothing" || bad "watchdog dry-run: $(cat "$FAKE/out")"
+
+# T-263: red CI on main: one P0 card per main sha
+cat >"$T/bin/gh" <<'EOS'
+#!/bin/bash
+echo "$*" >>"$FAKE/gh.log"
+case "$1" in api) cat "$FAKE/runs.json" ;; run) printf 'FAIL: test_script_and_rules_line_limits\n' ;; esac
+EOS
+chmod +x "$T/bin/gh"
+red_runs() { echo '{"workflow_runs":[{"id":9,"workflow_id":1,"name":"test","head_sha":"'"$1"'","conclusion":"'"$2"'","created_at":"2026-12-21T10:00:00Z","html_url":"u"}]}' >"$FAKE/runs.json"; }
+fresh m1; red_runs aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa failure; CI_REPOS=acme/tools sweep
+grep -q '^add --project agent-setup --type bug --priority P0' "$FAKE/tracker.log" && grep -q 'FAIL: test_script_and_rules_line_limits' "$FAKE/tracker.log" && ok "red main: one P0 card with the failing test" || bad "red main: rc=$RC $(cat "$FAKE/tracker.log") $(cat "$FAKE/out")"
+CI_REPOS=acme/tools sweep
+[ "$(adds)" = 1 ] && ok "same main sha: no second card" || bad "second card: $(cat "$FAKE/tracker.log")"
+red_runs bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb failure; CI_REPOS=acme/tools sweep
+[ "$(adds)" = 2 ] && ok "new main sha: a new card" || bad "new sha: $(cat "$FAKE/tracker.log")"
+fresh m2; red_runs cccccccccccccccccccccccccccccccccccccccc success; CI_REPOS=acme/tools sweep
+[ "$(adds)" = 0 ] && ok "green main: no card" || bad "green main: $(cat "$FAKE/tracker.log")"
+fresh m3; red_runs dddddddddddddddddddddddddddddddddddddddd failure; CI_REPOS=acme/tools sweep --dry-run
+[ "$(adds)" = 0 ] && grep -q 'would file a P0 card' "$FAKE/out" && ok "--dry-run: says it would file" || bad "m3 dry: $(cat "$FAKE/out")"
 
 [ "$fails" = 0 ] && { echo "all passed"; exit 0; } || { echo "$fails failed"; exit 1; }

@@ -4,7 +4,8 @@
   tracker sync | next [--json] | claim T-NNN [--slug s] [--worktree P] | beat T-NNN [--status S] [--pr N] [--next TXT]
   tracker block T-NNN "<question>" --needs founder|stakeholder --default "<what happens with no answer>" --reversible|--why REASON [--cause KEY]
   tracker needs [--send] [--all]   the Blocked rows the digest shows (--all: every one) of every project (or --project), oldest first, with its age and default | done T-NNN --pr N [--proof ID] [--cwd DIR] [--check TXT] | prove T-NNN [--cwd DIR] [--timeout S] -- CMD... | release T-NNN | check [T-NNN] | migrate
-  tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--not-duplicate-of T-NNN WHY] [--dry-run]   queue a new task (a new row)
+  tracker add "<title>" --type feature|bug|improvement|chore [--notes TXT] [--not-duplicate-of T-NNN WHY] [--allow-incomplete WHY] [--dry-run]   queue a new task (a new row)
+  tracker bundle T-lead T-NNN [T-NNN]   the planner: related queued cards are built in the lead's one PR (members wait for it)
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker requeue T-NNN --note TXT   a row with no live holder (leftover, or In review past its lease) back in the queue on its branch; exit 2 for Done, Cancelled, Parked, Blocked or held
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
@@ -113,7 +114,7 @@ def repo_of_url(url):
 
 KEYS = ["TRACKER_REPO", "TRACKER_PATH", "TRACKER_BRANCH", "TRACKER_GIT_URL", "CODE_REPO", "REPO_DIR", "WORK_BASE", "WORKTREE_ROOT", "BRANCH_FMT",
         "ID_COL", "ID_RE", "TITLE_COL", "STATUS_COL", "DEPS_COL", "ORDER_COLS", "ROW_FILTER", "BLOCK_COL", "BLOCK_RE", "ISSUE_IMPORT",
-        "NOTES_COL", "CRITERIA_COL", "LEASE_HOURS", "MAX_BUILDERS", "NEEDS_DOC", "NOTIFY_CMD", "TRACKER_ENV", "TRACKER_RUN"] + ["COL_" + c.upper().replace(" ", "_") for c in AGENT_COLS]
+        "NOTES_COL", "CRITERIA_COL", "LEASE_HOURS", "MAX_BUILDERS", "NEEDS_DOC", "NOTIFY_CMD", "TRACKER_ENV", "TRACKER_RUN", "GATE"] + ["COL_" + c.upper().replace(" ", "_") for c in AGENT_COLS]
 
 
 def load_conf(args, project_hint=""):
@@ -265,11 +266,32 @@ def ago(t):
 
 
 # ---------------------------------------------------------------- GitHub
+def _log_gh_call(args, rc, err):
+    log_path = os.environ.get("GH_CALL_LOG") or ""
+    if not log_path:
+        return
+    repo = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-R", "--repo")), "")
+    entry = {
+        "ts": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "caller": os.environ.get("GH_CALLER") or "tracker",
+        "cmd": " ".join(str(a) for a in args[:2]),
+        "repo": repo,
+        "rc": rc,
+        "rate_limit": bool(rc and RATE_LIMIT_RE.search(err or "")),
+    }
+    try:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
 def gh(*args, stdin=None):
     try:
         r = subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True)
     except FileNotFoundError:
         raise Fail(2, "gh is not installed")
+    _log_gh_call(args, r.returncode, (r.stderr or "") + (r.stdout or ""))
     return r.returncode, r.stdout, r.stderr
 
 
@@ -291,10 +313,60 @@ def json_stream(text):  # `gh api --paginate` prints one JSON array per page, ba
     return out
 
 
+RATE_LIMIT_RE = re.compile(r"API rate limit|secondary rate limit|rate limit exceeded|\bhttp 429\b", re.I)
+
+
+def merged_prs_rest(repo, limit=300):
+    """Merged PRs via GitHub's REST API (separate quota from GraphQL), shaped like `gh pr list --json`."""
+    out, seen = [], set()
+    for page in range(1, 6):  # cap at 500 closed PRs so unmerged closures don't starve merged ones
+        raw = gh_out("api", f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}") or "[]"
+        try:
+            batch = json.loads(raw)
+        except ValueError:
+            raise Fail(2, f"unexpected gh api pulls output for {repo}")
+        if not isinstance(batch, list):
+            raise Fail(2, f"unexpected gh api pulls response for {repo}")
+        for p in batch:
+            num = p.get("number")
+            if not p.get("merged_at") or num in seen:
+                continue
+            seen.add(num)
+            mc = p.get("merge_commit_sha")
+            out.append({
+                "number": num,
+                "body": p.get("body") or "",
+                "headRefName": (p.get("head") or {}).get("ref") or "",
+                "mergedAt": p["merged_at"],
+                "mergeCommit": {"oid": mc} if mc else None,
+            })
+            if len(out) >= limit:
+                return out
+        if len(batch) < 100:
+            break
+    return out
+
+
+MERGED_PRS_CACHE = {}
+
+
 def merged_prs(cfg):
-    prs = json.loads(gh_out("pr", "list", "-R", cfg["CODE_REPO"], "--state", "merged", "--limit", "300",
-                            "--json", "number,body,headRefName,mergedAt,mergeCommit") or "[]")
-    return sorted(prs, key=lambda p: p.get("mergedAt") or "")
+    repo = cfg["CODE_REPO"]
+    if repo in MERGED_PRS_CACHE:
+        return list(MERGED_PRS_CACHE[repo])
+    try:
+        prs = json.loads(gh_out("pr", "list", "-R", repo, "--state", "merged", "--limit", "300",
+                                "--json", "number,body,headRefName,mergedAt,mergeCommit") or "[]")
+    except Fail as e:
+        if not RATE_LIMIT_RE.search(str(e)):
+            raise
+        try:
+            prs = merged_prs_rest(repo)
+        except Fail as e2:
+            raise Fail(e.code, f"{e}; REST fallback failed: {e2}")
+    res = sorted(prs, key=lambda p: p.get("mergedAt") or "")
+    MERGED_PRS_CACHE[repo] = res
+    return list(res)
 
 
 PR_MISSING_RE = re.compile(r"could not resolve to a pullrequest|pull request .*not found|no pull requests? found|http 404|\b404\b", re.I)
@@ -863,7 +935,11 @@ class Table:
         text = self.get(rec, self.cfg["DEPS_COL"])
         xrefs = XREF.findall(text)
         local = re.findall(self.cfg["ID_RE"], XREF.sub(" ", text))
-        return [d for d in local if d not in done] + [f"{p}:{i}" for p, i in xrefs if i not in done_elsewhere(p)]
+        unmet = [d for d in local if d not in done] + [f"{p}:{i}" for p, i in xrefs if i not in done_elsewhere(p)]
+        if unmet:   # T-316: a cancelled lead takes no bundled work with it
+            me = self.get(rec, self.cfg["ID_COL"])
+            unmet = [d for d in unmet if not ((lead := self.find(d)) is not None and self.status(lead) == "Cancelled" and me in bundle_of(self, lead))]
+        return unmet
 
     def blocked_by(self, rec):
         c = self.cfg
@@ -927,12 +1003,18 @@ QUOTED = re.compile(r"`[^`\n]*`|\"[^\"\n]*\"|\u201c[^\u201d\n]*\u201d|\u2018[^\u
                     r"|\bDone when\b.*?(?=\n|[.;] (?:Test loop|Depends on|Decisions|Evidence|Files|Repro|Why|Problem|Measured|Note)\s*:|$)", re.I)
 
 
+# a dated line that records what was said or seen is never a request for a decision (T-119: T-74 stayed out of the queue on the words
+# of its own answer, T-188 on its evidence)
+SAID = re.compile(r"^[ \t]*(?:Answer|Evidence|Claim|Founder asks) \d{4}-\d\d-\d\d:[^\n]*", re.M)
+
+
 def unready_reason(text):
     """Why a task with these done-criteria must not be built yet, or "" when it can be."""
     text = (text or "").strip()
     if not text or text == "Added with `tracker add`.":
         return "no acceptance criteria"
-    scan = QUOTED.sub(lambda m: " " * len(m.group(0)), text)
+    blank = lambda m: " " * len(m.group(0))   # same length, so a gate's position still compares with an Answer line's
+    scan = QUOTED.sub(blank, SAID.sub(blank, text))
     gates = sorted(list(GATE.finditer(scan)) + [m for m in ASKS.finditer(scan) if not NEGATED.search(scan[:m.start()].rpartition("\n")[2])], key=lambda m: m.end())
     if gates and not ANSWER.search(text, gates[-1].end()):
         return f"waits on a decision ({gates[-1].group(0)!r})"
@@ -1234,15 +1316,19 @@ def read_claim(gd):
         return None
 
 
-def worktree_of(repo_dir, branch):
+def worktree_branches(repo_dir):
     r = subprocess.run(["git", "-C", repo_dir, "worktree", "list", "--porcelain"], capture_output=True, text=True)
-    path = None
+    found, path = [], None
     for line in r.stdout.splitlines():
         if line.startswith("worktree "):
             path = line[9:]
-        elif line == f"branch refs/heads/{branch}":
-            return path
-    return None
+        elif line.startswith("branch refs/heads/") and path:
+            found.append((path, line[len("branch refs/heads/"):]))
+    return found
+
+
+def worktree_of(repo_dir, branch):
+    return next((p for p, b in worktree_branches(repo_dir) if b == branch), None)
 
 
 def find_claim(cfg, task, table=None):
@@ -1591,6 +1677,7 @@ def apply_sync(t, prs):
     old Done rows are untouched. A `Part of T-1` line (+ `Left: ...`) makes it a leftover."""
     changes = []
     best_part = {}
+    bundled = {m for rec in t.rows() for m in bundle_of(t, rec)}
     epoch = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     for pr in prs:
         n, raw_at = pr["number"], parse_ts(pr.get("mergedAt") or "")
@@ -1599,6 +1686,11 @@ def apply_sync(t, prs):
         for task in closes:
             rec = t.find(task)
             if rec is not None and t.status(rec) != "Done":
+                if t.status(rec) == "Waiting":
+                    # T-200: a row put on Waiting after the PR merged stays Waiting (same cutoff as Part of).
+                    ts = parse_ts(t.get(rec, "Updated"))
+                    if ts is not None and ts >= at.replace(second=0, microsecond=0) + dt.timedelta(minutes=1):
+                        continue
                 tid = t.get(rec, t.cfg["ID_COL"])
                 check = pr_check_text(t.cfg, pr.get("body"))
                 if not check:
@@ -1622,6 +1714,9 @@ def apply_sync(t, prs):
         for task in part:
             rec = t.find(task)
             st = t.status(rec) if rec is not None else ""
+            if st == "Waiting" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
+                # T-200: keep a Waiting row's verify-after-deploy Next step and PR; never overwrite it with Part-of Left:.
+                continue
             if st in ACTIVE:
                 # 2026-11-15: 36 of 123 BH PRs were Part-of on a claimed row and their PR and Left were dropped, so the next
                 # builder resumed with an empty Next step. A beat or claim stamped after the merge is newer and wins.
@@ -1642,10 +1737,10 @@ def apply_sync(t, prs):
     for task, (_, n, left, live_at) in best_part.items():
         rec = t.find(task)
         st = t.status(rec) if rec is not None else ""
-        if live_at and st in ACTIVE:   # T-274: only the live check is left; the row kept a one-builder lane's slot with nothing to build
+        if st == "Waiting" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
+            continue
+        if live_at and (st in ACTIVE or (st == "Not started" and task in bundled)):   # T-274: only the live check is left; the row kept a one-builder lane's slot with nothing to build
             step = f"{VERIFY_NEXT}from {stamp(live_at)[:10]}: {left}"
-            if st == "Waiting" and t.get(rec, "PR") == f"#{n}" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
-                continue
             changes.append(f"{task} {st} -> Waiting (#{n} Part of, only its live check is left)")
             for c in ASK_COLS:
                 if t.index(c) >= 0:
@@ -1664,6 +1759,13 @@ def apply_sync(t, prs):
             if left:
                 t.set(rec, "Next step", left)
     return changes
+
+
+def bundle_of(t, rec):
+    """The ids this row's `Bundle:` line merges into its build (T-316)."""
+    col = t.criteria_col()
+    m = re.search(r"(?m)^Bundle:(.*)$", t.get(rec, col) if col else "")
+    return ids(t.cfg, m.group(1)) if m else []
 
 
 def pr_refs(cfg, body):
@@ -2041,6 +2143,79 @@ def claim_branch_bin():
     raise Fail(2, "claim-branch not found (set TRACKER_CLAIM_BRANCH)")
 
 
+def save_worktree_wip(wt, task):
+    """Save uncommitted edits (and any unpushed commits via HEAD parent) in `wt` to local ref
+    refs/wip/<task>/<UTC stamp> (never pushed, never on the task branch), then leave `wt` clean at @{u} (or HEAD
+    when no upstream exists). Returns the ref name, or '' when there is nothing to save or reset."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", task or ""):
+        raise RuntimeError(f"invalid task id for wip ref: {task!r}")
+    gitc = lambda *x, env=None: subprocess.run(["git", "-C", str(wt), *x], capture_output=True, text=True, env=env)
+    st = gitc("status", "--porcelain")
+    if st.returncode:
+        raise RuntimeError(f"git status failed: {(st.stderr or st.stdout).strip()}")
+    dirty = bool(st.stdout.strip())
+    up = gitc("rev-parse", "--verify", "-q", "@{u}")
+    upstream_sha = up.stdout.strip() if up.returncode == 0 else ""
+    ahead = 0
+    if upstream_sha:
+        cnt = gitc("rev-list", "--count", "@{u}..HEAD")
+        ahead = int(cnt.stdout.strip()) if cnt.returncode == 0 and cnt.stdout.strip().isdigit() else 0
+    if not dirty and not (ahead and upstream_sha):
+        return ""
+    head_r = gitc("rev-parse", "HEAD")
+    if head_r.returncode:
+        raise RuntimeError(f"git rev-parse HEAD failed: {(head_r.stderr or head_r.stdout).strip()}")
+    head = head_r.stdout.strip()
+    stamp_s = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if dirty:
+        tf = tempfile.NamedTemporaryFile(prefix="tracker-wip-idx-", delete=False)
+        idx_path = tf.name
+        tf.close()
+        os.unlink(idx_path)  # git refuses an empty pre-existing index file
+        idx_env = {**os.environ, "GIT_INDEX_FILE": idx_path}
+        try:
+            for cmd in (("read-tree", "HEAD"), ("add", "-A")):
+                r = gitc(*cmd, env=idx_env)
+                if r.returncode:
+                    raise RuntimeError(f"git {' '.join(cmd)} failed: {(r.stderr or r.stdout).strip()}")
+            wt_r = gitc("write-tree", env=idx_env)
+            if wt_r.returncode:
+                raise RuntimeError(f"git write-tree failed: {(wt_r.stderr or wt_r.stdout).strip()}")
+            tree = wt_r.stdout.strip()
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(idx_path)
+        c_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "tracker",
+            "GIT_AUTHOR_EMAIL": "wip@example.invalid",
+            "GIT_COMMITTER_NAME": "tracker",
+            "GIT_COMMITTER_EMAIL": "wip@example.invalid",
+        }
+        cr = gitc("commit-tree", tree, "-p", head, "-m", f"wip: {task} uncommitted changes ({stamp_s})", env=c_env)
+        if cr.returncode:
+            raise RuntimeError(f"git commit-tree failed: {(cr.stderr or cr.stdout).strip()}")
+        commit = cr.stdout.strip()
+    else:
+        commit = head
+    ref = f"refs/wip/{task}/{stamp_s}"
+    n = 2
+    while gitc("rev-parse", "--verify", "-q", ref).returncode == 0:
+        ref, n = f"refs/wip/{task}/{stamp_s}-{n}", n + 1
+    ur = gitc("update-ref", ref, commit)
+    if ur.returncode:
+        raise RuntimeError(f"git update-ref {ref} failed: {(ur.stderr or ur.stdout).strip()}")
+    # Clean only after the local ref is safely written. Reset to @{u} when ahead so worktree-holds clears.
+    target = upstream_sha if (ahead and upstream_sha) else "HEAD"
+    rr = gitc("reset", "-q", "--hard", target)
+    if rr.returncode:
+        raise RuntimeError(f"git reset --hard {target} failed (saved at {ref}): {(rr.stderr or rr.stdout).strip()}")
+    cl = gitc("clean", "-qfd")
+    if cl.returncode:
+        raise RuntimeError(f"git clean -fd failed (saved at {ref}): {(cl.stderr or cl.stdout).strip()}")
+    return ref
+
+
 def adopt_dirty(gitc, wt, branch, m):
     """--resume merges the base in, so a dead run's unsaved edits can block the merge and the task could never be claimed
     again (T-116, 2026-12-22). Commit them and merge; if they conflict, keep them on a wip/ branch and start from origin."""
@@ -2077,8 +2252,27 @@ def restore_wip(wt):
     log((r.stdout + r.stderr).strip() + ("" if r.returncode == 0 else f" (wip-save exit {r.returncode}: restore it by hand)"))
 
 
+def waits_for_planner(cfg, t, rec):
+    """build-task sent it back and nobody changed the card since (its marker, as build-dispatch reads it). Only on the build server."""
+    d = os.environ.get("BUILD_TASK_STATE_DIR") or os.path.expanduser("~/.local/state/build-task")
+    try:
+        sent_back = os.path.getmtime(os.path.join(d, "planner", f"{cfg['PROJECT']}.{t.get(rec, cfg['ID_COL'])}"))
+    except OSError:
+        return False
+    changed = [parse_ts(t.get(rec, c)) for c in ("Updated", "Answered")]
+    return not any(c and c.timestamp() > sent_back for c in changed)
+
+
 def cmd_claim(cfg, a):
     task, idc = a.task, cfg["ID_COL"]
+    own = cfg   # the leftovers are the project's own rows: their PRs and worktrees are in its repo, not in the card's `Repo:` (T-118)
+    if a.repo:
+        name = a.repo.split("/")[-1]
+        roots = [x for x in (os.environ.get("TASK_DOC_CLONES") or "").split(":") if x] + [os.path.expanduser("~/work"), os.path.expanduser("~/Projects")]   # the folders task-doc and build-task use
+        rd = next((os.path.join(r, name) for r in roots if os.path.isdir(os.path.join(r, name))), "")
+        if not rd:
+            raise Fail(2, f"no clone of {a.repo} in ~/work or ~/Projects")
+        cfg = {**cfg, "CODE_REPO": a.repo, "REPO_DIR": rd, "WORK_BASE": a.base, "WORKTREE_ROOT": os.path.join(rd, ".claude", "worktrees")}
     t = fetch(cfg)[1]
     if t.missing():
         raise Fail(2, f"the tracker has no {', '.join(t.missing())} column(s): run `tracker migrate` first")
@@ -2092,12 +2286,14 @@ def cmd_claim(cfg, a):
     if st == "notready":
         raise Fail(2, f"{task} is not ready: {notready_reason(t, rec)}")
     leftovers = [t.get(r, idc) for r in t.rows() if t.state(r) == "leftover"]
-    waiting = waiting_ids(t, merged_prs(cfg)) if leftovers else set()
+    waiting = waiting_ids(t, merged_prs(own)) if leftovers else set()
     # T-244: an In review row with a PR belongs to pr-watch and build-dispatch skips it, so it must not refuse the NEW row picked instead
     handed = {t.get(r, idc) for r in t.rows() if t.status(r) == "In review" and t.get(r, "PR")}
-    leftovers = [x for x in leftovers if x not in waiting and x not in handed]
+    # T-322: build-dispatch skips a leftover that waits for its planner, so it must not refuse the row picked instead (114 dead starts of T-318)
+    planner = {t.get(r, idc) for r in t.rows() if waits_for_planner(cfg, t, r)}
+    leftovers = [x for x in leftovers if x not in waiting and x not in handed and x not in planner]
     if st == "new" and leftovers:  # a leftover held by unpushed worktree work is someone's live task, not ours to take
-        holds = worktree_held(cfg.get("REPO_DIR"))
+        holds = worktree_held(own.get("REPO_DIR"))
         leftovers = [x for x in leftovers if not any(task_in_branch(x, b) for b in holds)]
     if st == "new" and leftovers:
         raise Fail(4, f"leftover first: {', '.join(leftovers)}")
@@ -2157,6 +2353,13 @@ def cmd_claim(cfg, a):
         if st == "leftover":
             restore_wip(wt)
     else:   # adopted: bring it up to the claim commit
+        if not g("Holder"):
+            try:
+                ref = save_worktree_wip(wt, task)
+            except RuntimeError as e:
+                raise Fail(2, f"saving uncommitted work in {wt} failed: {e}")
+            if ref:
+                log(f"saved uncommitted work to {ref} and cleaned {wt} before merge")
         m = gitc("merge", "-q", "--no-edit", f"origin/{branch}", cwd=wt)
         if m.returncode and st == "leftover":
             m = adopt_dirty(gitc, wt, branch, m)
@@ -2222,7 +2425,12 @@ def card(cfg, t, task):
          "work": [(a, t.get(rec, a)) for a in ("Branch", "PR", "Next step", "Blocker") if t.get(rec, a)], "prs": [], "proofs": proofs}
     if d["status"] == "Not started":
         d["ready"] = notready_reason(t, rec) or "ready"
-    for pr in merged_prs(cfg):
+    try:
+        prs = merged_prs(cfg)
+    except Fail as e:  # allow-failopen: Earlier PRs are optional context; rate-limited or unreachable PR listing must not fail `tracker show`
+        log(f"earlier PRs unavailable ({e})")
+        prs = []
+    for pr in prs:
         closes, part, left = pr_refs(cfg, pr.get("body"))
         hit = [k for k, ids_ in (("Closes", closes), ("Part of", part)) if task in ids_]
         if hit:
@@ -2667,6 +2875,36 @@ def cmd_release(cfg, a):
     print(f"released {a.task}" + (": branch kept (it carries work), row is a leftover" if kept else ""))
 
 
+def cmd_save_wip(cfg, a):
+    """Save uncommitted changes of unheld task worktree(s) to local refs/wip/<task>/<UTC stamp> and clean to HEAD.
+    Never touches a worktree whose row has a holder or a live lease."""
+    if not cfg.get("REPO_DIR"):
+        raise Fail(2, "REPO_DIR is not set and no clone found in ~/work or ~/Projects")
+    t = fetch(cfg)[1]
+    rc = 0
+    for task in a.tasks:
+        rec = need_row(t, task)
+        if t.get(rec, "Holder") or t.state(rec) == "held":
+            log(f"skip {task}: held ({t.get(rec, 'Holder') or 'live lease'})")
+            rc = 3
+            continue
+        branch = t.get(rec, "Branch")
+        if branch:
+            wt = worktree_of(cfg["REPO_DIR"], branch)
+        else:
+            hits = [p for p, b in worktree_branches(cfg["REPO_DIR"]) if task_in_branch(task, b)]
+            wt = hits[0] if hits else None
+        if not wt or not os.path.isdir(wt):
+            print(f"{task}: clean (no worktree)")
+            continue
+        try:
+            ref = save_worktree_wip(wt, task)
+        except RuntimeError as e:
+            raise Fail(2, f"{task}: saving uncommitted work in {wt} failed: {e}")
+        print(f"{task}: saved {ref} and cleaned {wt}" if ref else f"{task}: clean ({wt})")
+    return rc
+
+
 def cmd_free_run(cfg, a):
     """free-run <job>: a run that ended on a limit, sign-out or billing error (the ledger says so) holds no row any more.
     Its held rows (Run starts with the job id: a routine's Run is its session id, which begins with the job id) lose the
@@ -2717,7 +2955,7 @@ def notes_col(t, text, hint):
     return col
 
 
-def add_row(t, title, notes, kind, priority=DEFAULT_PRIORITY):
+def add_row(t, title, notes, kind, priority=DEFAULT_PRIORITY, park_why=""):
     """Append a Not started row to t: the next id, the title, the notes, the ROW_FILTER value (or `next` would ignore it), and the
     ORDER_COLS values of the row that sorts last, so the new task is picked after the planned work, not before it."""
     cfg = t.cfg
@@ -2730,12 +2968,12 @@ def add_row(t, title, notes, kind, priority=DEFAULT_PRIORITY):
     rec = new_rec(t)
     t.set(rec, cfg["ID_COL"], tid)
     t.set(rec, cfg["TITLE_COL"], title)
-    t.set(rec, "Status", "Not started")
+    t.set(rec, "Status", "Parked" if park_why else "Not started")
     t.set(rec, TYPE_COL, kind)
     t.set(rec, PRIORITY_COL, priority)
     if notes:
         t.set(rec, ncol, notes)
-    why = t.unready(rec)
+    why = "" if park_why else t.unready(rec)
     if why:  # filed, so the idea is not lost, but as a question for him instead of a build; Asked dates it for `needs`
         t.add_cols(["Asked"])
         # T-177: a question his phone card can show; the tracker command was never something he could tap
@@ -2753,7 +2991,11 @@ def add_row(t, title, notes, kind, priority=DEFAULT_PRIORITY):
 
 
 def added_note(t, rec):
-    return f" (Blocked, not built until answered: {t.unready(rec)})" if t.status(rec) == "Blocked" else ""
+    if t.status(rec) == "Blocked":
+        return f" (Blocked, not built until answered: {t.unready(rec)})"
+    if t.status(rec) == "Parked":
+        return " (Parked, incomplete: will not reach a builder until completed and reopened)"
+    return ""
 
 
 def tracker_url(cfg):
@@ -2927,10 +3169,27 @@ def find_duplicate(t, title, notes, skip_ids=None):
     return (best[1], best[2], best[3]) if best else None
 
 
+def format_missing_labels_msg(missing, lead_labels):
+    """Error message for `tracker add` when a GATE= lane card lacks labels required by `task-doc card --lead`."""
+    missing_s = ", ".join(missing)
+    all_s = ", ".join(lead_labels)
+    aliases = [f"{name}: {' / '.join(lbls)}" for name, lbls in lead_labels.items() if name in missing and len(lbls) > 1]
+    alias_line = f"\nAccepted labels: {'; '.join(aliases)}." if aliases else ""
+    return (
+        f"missing: {missing_s} (task-doc card --lead requires: {all_s}).{alias_line}\n"
+        "Fix: add each missing `<Label>: <text>` to --notes, or pass --allow-incomplete \"<why>\" to file it Parked."
+    )
+
+
 def cmd_add(cfg, a):
     title, notes = " ".join(a.title.split()), (a.notes or "").strip()
     if not title:
         raise Fail(2, "tracker add needs a title")
+    park_why = ""
+    if a.allow_incomplete is not None:
+        park_why = " ".join(a.allow_incomplete.split())
+        if not park_why:
+            raise Fail(2, "--allow-incomplete requires a non-empty reason")
     not_dups = []
     for tid, why in (a.not_duplicate_of or []):
         tid, why = tid.strip(), " ".join(why.split())
@@ -2952,12 +3211,24 @@ def cmd_add(cfg, a):
 
     def build_row(t):
         check_dup(t)
+        row_park_why = ""
+        if notes and cfg.get("GATE", "").strip() and (park_why or not (t.criteria_col() and unready_reason(notes))):
+            td = load_task_doc()
+            missing = td.missing_lead_labels(notes.replace("\r", "").strip())
+            if missing:
+                if park_why:
+                    row_park_why = park_why
+                else:
+                    raise Fail(2, format_missing_labels_msg(missing, td.LEAD_LABELS))
+        extra_lines = list(dup_lines)
+        if row_park_why:
+            extra_lines.append(f"Incomplete {stamp()[:10]}: {row_park_why}")
         full_notes = notes
-        if dup_lines:
+        if extra_lines:
             if not notes_col(t, "", ""):
                 t.add_cols(["Notes"])
-            full_notes = (notes + "\n" if notes else "") + "\n".join(dup_lines)
-        return add_row(t, title, full_notes, a.type, a.priority)
+            full_notes = (notes + "\n" if notes else "") + "\n".join(extra_lines)
+        return add_row(t, title, full_notes, a.type, a.priority, park_why=row_park_why)
 
     if a.dry_run:  # the same row, built on the current file, not written
         t = fetch(cfg)[1]
@@ -3232,6 +3503,7 @@ def cmd_set(cfg, a):
         if (rec.cells[i] if i < len(rec.cells) else "") == value:
             return False, (col, False)
         t.set(rec, col, value)
+        touch_queued(t, rec)   # T-320/T-322: any `set` change on a Not started card wakes it, matching project-plan step 5; held leases stay untouched
         return True, (col, True)
     col, changed = mutate(cfg, f"tracker: set {a.task} {a.field} ({identity(cfg)[2]})", fn)[0]
     print(f"set {a.task} {col}" if changed else f"{a.task} {col} unchanged")
@@ -3301,6 +3573,41 @@ def cmd_reviewed(cfg, a):
     print(f"reviewed {a.task}: {entry}")
 
 
+BUNDLE_MAX = 3   # the lead and two more: past that the diff is rarely under the 800-source-line review limit
+
+
+def cmd_bundle(cfg, a):
+    """`bundle <lead> <member>...`: the members' work is built in the lead's one PR (T-316). The lead judges that they share
+    files or an outcome and fit the size limit; this refuses any that is not free and ready, and holds the members until the lead is Done."""
+    members = list(dict.fromkeys(a.members))
+    if a.lead in members or not 1 <= len(members) < BUNDLE_MAX:
+        raise Fail(2, f"a bundle is a lead and 1 to {BUNDLE_MAX - 1} other tasks")
+
+    def fn(t):
+        col, dep = t.criteria_col(), t.cfg["DEPS_COL"]
+        if not col:
+            raise Fail(2, "this tracker has no criteria column")
+        t.add_cols([dep])
+        taken = {m for rec in t.rows() if not t.status(rec).startswith(("Done", "Cancel")) for m in bundle_of(t, rec)}
+        recs = [need_row(t, x) for x in (a.lead, *members)]
+        for tid, rec in zip((a.lead, *members), recs):
+            why = (f"is {t.status(rec)}" if t.status(rec) != "Not started" else
+                   "is claimed or has a PR" if any(t.index(c) >= 0 and t.get(rec, c) for c in ("Holder", "Branch", "PR")) else
+                   "is P0: it is built alone" if t.index("Priority") >= 0 and t.get(rec, "Priority").strip().upper() == "P0" else
+                   "is already in a bundle" if tid in taken or bundle_of(t, rec) else notready_reason(t, rec))
+            if why:
+                raise Fail(2, f"{tid} {why}")
+        lead = recs[0]
+        t.set(lead, col, f"{t.get(lead, col).rstrip()}\nBundle: {' '.join(members)}")
+        for rec in recs[1:]:
+            t.set(rec, dep, ", ".join(x for x in (t.get(rec, dep).strip(" -"), a.lead) if x))
+        for rec in recs:
+            touch_queued(t, rec)
+        return True, None
+    mutate(cfg, f"tracker: bundle {a.lead} ({identity(cfg)[2]})", fn)
+    print(f"bundled {', '.join(members)} into {a.lead}")
+
+
 def cmd_note(cfg, a):
     """`<label> <date>: <text>` appended to the row's notes, inside the compare-and-swap: new evidence for a task already filed
     (telegram-triage, 2026-11-30), without a read-then-overwrite that loses a write made in between. A line already there is skipped."""
@@ -3323,7 +3630,11 @@ def cmd_note(cfg, a):
         if f": {text}" in t.get(rec, col):
             return False, (False, None)
         append_note(t, rec, label, text)
-        touch_queued(t, rec)
+        if not a.quiet and label.lower() not in ("evidence", "claim"):   # T-304: triage evidence is not a planner's correction
+            touch_queued(t, rec)
+        # T-339: he asked something back. The row keeps waiting; routine-dispatch reads the new Updated and starts the lead on it
+        if label.lower() == "founder asks" and t.status(rec) == "Blocked" and t.index("Updated") >= 0:
+            t.set(rec, "Updated", stamp())
         # T-108: an Answer is the reply a Blocked row waits for, so it unblocks in the same write
         if label.lower() == "answer" and t.status(rec) == "Blocked":
             return True, (True, requeue(t, rec))
@@ -3863,11 +4174,15 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="tracker", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     add = lambda name: sub.add_parser(name, parents=[common])
+    bn = add("bundle")
+    bn.add_argument("lead"), bn.add_argument("members", nargs="+")
     add("sync")
     add("migrate")
     add("next").add_argument("--json", action="store_true")
     c = add("claim")
     c.add_argument("task"), c.add_argument("--slug"), c.add_argument("--worktree")
+    c.add_argument("--base", default="main", help="with --repo: the branch to cut from (the repo's first GUARD_REPOS base)")
+    c.add_argument("--repo", help="OWNER/NAME of another repo the card names (T-296): the branch, worktree and base main come from its clone")
     b = add("beat")
     b.add_argument("task"), b.add_argument("--status"), b.add_argument("--pr"), b.add_argument("--next")
     k = add("block")
@@ -3888,6 +4203,8 @@ def main(argv=None):
     pv.add_argument("task"), pv.add_argument("--cwd", help="working directory for the command")
     pv.add_argument("--timeout", default="600", help="timeout in seconds (default 600)")
     add("release").add_argument("task")
+    sw = add("save-wip")
+    sw.add_argument("tasks", nargs="+", metavar="TASK")
     fr = add("free-run")
     fr.add_argument("job"), fr.add_argument("--why")
     add("check").add_argument("task", nargs="?")
@@ -3897,6 +4214,8 @@ def main(argv=None):
     n.add_argument("--type", required=True, choices=TYPES, type=str.lower, help="feature, bug, improvement or chore: picks the builder's process")
     n.add_argument("--not-duplicate-of", nargs=2, action="append", metavar=("TASK", "WHY"),
                    help="file even when similar to TASK, storing WHY on the new row")
+    n.add_argument("--allow-incomplete", metavar="WHY",
+                   help="file a card missing task-doc brief labels as Parked (never Not started), storing WHY")
     li = add("list")
     li.add_argument("--open", action="store_true"), li.add_argument("--json", action="store_true")
     li.add_argument("--type", choices=TYPES, type=str.lower)
@@ -3919,6 +4238,7 @@ def main(argv=None):
     rv.add_argument("--sha", required=True, help="7 to 40 hex commit sha (stored as 7)")
     nt = add("note")
     nt.add_argument("task"), nt.add_argument("text"), nt.add_argument("--label")
+    nt.add_argument("--quiet", action="store_true", help="a counter's note, not a correction: a card handed back to the planner keeps waiting")
     for name in ("park", "cancel"):
         x = add(name)
         x.add_argument("task"), x.add_argument("--note", required=True)

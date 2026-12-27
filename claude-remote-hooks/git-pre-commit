@@ -5,6 +5,14 @@
 # No gitleaks installed: warns and lets the commit through, so a fresh machine is never locked out.
 # The repo's own pre-commit (in the common git dir, so worktrees find it too) runs after the scan; its exit code wins.
 # An accident guard, not a sandbox: git commit --no-verify skips it.
+# Installed under other hook names by install-laptop (T-136): a global core.hooksPath stops git running a repo's own
+# .git/hooks/*, so under any name but pre-commit this only runs the repo's hook of that name (args, stdin, exit code kept).
+name="$(basename "$0")"
+if [ "$name" != pre-commit ]; then
+  own="$(git rev-parse --git-common-dir 2>/dev/null)/hooks/$name"
+  [ -x "$own" ] && exec "$own" "$@"
+  exit 0
+fi
 gl="${GITLEAKS_BIN:-}"
 [ -n "$gl" ] && [ -x "$gl" ] || gl="$(command -v gitleaks 2>/dev/null || true)"
 if [ -z "$gl" ]; then
