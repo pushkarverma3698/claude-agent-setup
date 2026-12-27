@@ -879,6 +879,35 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual(git(wt, "diff", "--name-only", "origin/main...HEAD").split(), ["app.py", "repaired.md", "test_app.py"])
         self.assertEqual(len([l for l in p.stdout.splitlines() if l.startswith('{"task"')]), 1, "one result line")
 
+    def base_conflicts(self, *, resolve=True):
+        """The base moves app.py on the first builder run, so merging it in conflicts. The second run resolves (or leaves markers)."""
+        other = self.t / "other_clone"
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(self.origin), str(other)], check=True)
+        git(other, "config", "user.email", "other@example.invalid"); git(other, "config", "user.name", "other")
+        second_code = self.GOOD_BUILD_CODE if resolve else "(d / 'app.py').write_text('<<<<<<< HEAD\\nx\\n=======\\ny\\n>>>>>>> origin/main\\n')"
+        push = ('(o / "moved").write_text("1\\n")\n(o / "app.py").write_text("def add(a, b):\\n    return a - b\\n")\n'
+                'subprocess.run(["git", "-C", str(o), "add", "-A"], check=True)\n'
+                'subprocess.run(["git", "-C", str(o), "commit", "-qm", "upstream"], check=True)\n'
+                'subprocess.run(["git", "-C", str(o), "push", "-q", "origin", "main"], check=True)\n')
+        ind = lambda t: textwrap.indent(t, "    ")
+        return f"import subprocess\no = Path({str(other)!r})\nif not (o / 'moved').exists():\n" + ind(self.GOOD_BUILD_CODE) + ind(push) + "else:\n" + ind(second_code) + "\n"
+
+    def test_a_base_merge_conflict_gets_one_resolution_round_and_ships(self):
+        # T-345: this exited 1 (failed:died) and dispatch restarted it 14 times
+        p = self.build_42(self.make_fake_agent_run(self.base_conflicts()))
+        self.assertNotEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(self.roles("builder")), 2, "exactly one resolution round" + p.stderr + "".join(f.read_text() for f in sorted(Path(git(self.worktrees / "t42", "rev-parse", "--path-format=absolute", "--git-dir")).glob("feedback-*.md"))[-1:]))
+        gd = Path(git(self.worktrees / "t42", "rev-parse", "--path-format=absolute", "--git-dir"))
+        self.assertIn("app.py", (gd / "feedback-2.md").read_text())
+
+    def test_an_unresolved_base_merge_conflict_goes_to_the_planner_with_the_paths(self):
+        p = self.build_42(self.make_fake_agent_run(self.base_conflicts(resolve=False)))
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertIn("app.py", self.parse_last_json(p)["reason"])
+        self.assertEqual(len(self.roles("builder")), 2)
+        self.assertFalse(any(c[:2] == ["pr", "create"] for c in self.read_jsonl(self.gh_log)))
+
     def test_still_red_after_the_repair_round_goes_to_the_planner_not_a_death(self):
         p = self.build_42(self.make_fake_agent_run(self.base_moves()), gate=self.MARKER_GATE)
         self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
@@ -1479,7 +1508,7 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 895)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 785)  # T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 805)  # T-345 the base-merge conflict round (about 16); T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
 
     def make_rate_limit_gh(self, *, fail_times=1, reset_offset=2) -> Path:
         cnt_file = self.t / "pr_create_attempts.txt"
