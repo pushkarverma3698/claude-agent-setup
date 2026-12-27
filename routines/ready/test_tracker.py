@@ -1163,10 +1163,13 @@ class PriorityAndAgent(Sandbox):
         spec.loader.exec_module(m)
         keep = dict(os.environ)
         try:
-            for k in [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "TRACKER_", "ANTHROPIC_MODEL", "CURSOR"))]:
+            for k in [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "TRACKER_", "ANTHROPIC_MODEL", "CURSOR", "AGY_", "ANTIGRAVITY_"))]:
                 del os.environ[k]
             os.environ["TRACKER_ENV"] = "vps"
             self.assertEqual(m.agent_name({}), "manual@vps")
+            os.environ["AGY_SESSION_ID"] = "s1"
+            self.assertEqual(m.agent_name({}), "agy@vps")
+            del os.environ["AGY_SESSION_ID"]
             os.environ.update(CLAUDECODE="1", ANTHROPIC_MODEL="opus")
             self.assertEqual(m.agent_name({}), "claude/opus@vps")
             os.environ["TRACKER_AGENT"] = "cursor"
