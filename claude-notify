@@ -225,9 +225,48 @@ key() { grep -m1 "^$1=" "$ENV_FILE" | cut -d= -f2- | tr -d "\"'\r"; }
 
 # deliver_message: sends $text (using $html, $buttons_file, $file, $src, $kind), logs it; return 0 iff all parts accepted.
 deliver_message() {
-  local parts=0 sent=0 err="" token="" chat="" markup="" out="" dir="" last="" f="" rest=""
+  local parts=0 sent=0 err="" token="" chat="" markup="" out="" dir="" last="" f="" rest="" sudo_note=""
+  # The ssh user (founderos) cannot read the 0640 root:claude-agent env file; re-run as claude-agent instead (T-130).
+  if [ ! -r "$ENV_FILE" ] && [ -z "${CLAUDE_NOTIFY_REEXEC:-}" ] && [ "$flush" = 0 ] \
+     && [ "${CLAUDE_NOTIFY_ME:-$(id -un)}" != claude-agent ] && command -v sudo >/dev/null 2>&1; then
+    local self="" serr="" serr_f="" rc=0
+    local -a re=(--kind "$kind")
+    [ "$html" = 1 ] && re+=(--html)
+    [ "$urgent" = 1 ] && re+=(--urgent)
+    [ -n "$buttons_file" ] && re+=(--buttons "$buttons_file")
+    [ -n "$file" ] && re+=(--file "$file")
+    local -a re_env=(CLAUDE_NOTIFY_REEXEC=1 CLAUDE_NOTIFY_SRC="${src:-shell}" CLAUDE_NOTIFY_ENV="$ENV_FILE")
+    [ -n "${TELEGRAM_LOG_DIR:-}" ] && re_env+=(TELEGRAM_LOG_DIR="$TELEGRAM_LOG_DIR")
+    [ -n "${CLAUDE_NOTIFY_QUEUE:-}" ] && re_env+=(CLAUDE_NOTIFY_QUEUE="$CLAUDE_NOTIFY_QUEUE")
+    [ -n "${CLAUDE_NOTIFY_HOURS:-}" ] && re_env+=(CLAUDE_NOTIFY_HOURS="$CLAUDE_NOTIFY_HOURS")
+    [ -n "${CLAUDE_NOTIFY_TZ:-}" ] && re_env+=(CLAUDE_NOTIFY_TZ="$CLAUDE_NOTIFY_TZ")
+    [ -n "${CLAUDE_NOTIFY_NOW:-}" ] && re_env+=(CLAUDE_NOTIFY_NOW="$CLAUDE_NOTIFY_NOW")
+    self=$(readlink -f "$0" 2>/dev/null || command -v claude-notify || echo "$0")
+    serr_f=$(mktemp 2>/dev/null) || serr_f=""
+    if [ -n "$serr_f" ]; then
+      out=$(sudo -n -u claude-agent env "${re_env[@]}" "$self" "${re[@]}" -- "$text" 2>"$serr_f")
+      rc=$?
+      serr=$(tr '\n' ' ' <"$serr_f" | sed 's/  */ /g; s/^ //; s/ $//' | cut -c1-200)
+      rm -f "$serr_f"
+    else
+      out=$(sudo -n -u claude-agent env "${re_env[@]}" "$self" "${re[@]}" -- "$text" 2>/dev/null)
+      rc=$?
+    fi
+    if [ "$rc" -eq 0 ] && { [[ "$out" == *sent* ]] || [[ "$out" == *queued* ]]; }; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    if [ -n "$serr" ]; then
+      case "$serr" in sudo:*|claude-notify:*) sudo_note="$serr" ;; *) sudo_note="sudo: $serr" ;; esac
+    elif [ "$rc" -ne 0 ]; then
+      sudo_note="sudo exited $rc"
+    fi
+  fi
   if [ ! -r "$ENV_FILE" ]; then
-    err="cannot read $ENV_FILE"; echo "claude-notify: $err" >&2; log_record 0 0 "$err"; return 1
+    err="cannot read $ENV_FILE${sudo_note:+ ($sudo_note)}"
+    echo "claude-notify: NOT DELIVERED: $err" >&2
+    log_record 0 0 "$err"
+    return 1
   fi
   token=$(key TELEGRAM_BOT_TOKEN); chat=$(key TELEGRAM_CHAT_ID)
   if [ -z "$token" ] || [ -z "$chat" ]; then
