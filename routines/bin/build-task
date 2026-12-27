@@ -404,7 +404,7 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
         mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
     else: note = f"back to the planner: {reason}, log {log_path}"
     st["step"] = "doc"
-    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None, "repair": None})  # a revised doc starts over
+    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None, "repair": None, "conflicts": None})  # a revised doc starts over
     finish(task, "planner", "doc", st, note, 5)
 
 CARD_REF = "tracker card "
@@ -451,6 +451,14 @@ def review_feedback(rev: dict) -> str:
 def gate_feedback(log: Path) -> str:
     return "Gate failed. Last 80 lines:\n```\n" + "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]) + "\n```\nFix the failure."
 
+def conflict_markers_left(wt: Path, paths: list[str]) -> list[str]:
+    left = []
+    for f in paths:
+        try: txt = (wt / f).read_text(encoding="utf-8", errors="replace")
+        except OSError: continue  # deleted on one side and resolved so
+        if any(l.startswith(("<<<<<<< ", ">>>>>>> ")) or l == "=======" for l in txt.splitlines()): left.append(f)
+    return left
+
 def repair_after_merge(task: str, project: str, state: dict, state_path, ob: str, base: str, feedback: str, reason: str, log: Path) -> None:
     """T-333: one more round for a build that went red when its base was merged in, then the planner. Never an exit 1: three of those skip the row for good."""
     if state.get("repair"):
@@ -478,12 +486,21 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
     h1 = next((l[2:].strip() for l in doc_path.read_text(encoding="utf-8").splitlines() if l.startswith("# ")), task)
     if not step_done(state, "commit"):
         git(wt, "fetch", "-q", "origin", base_branch)
-        if git(wt, "status", "--porcelain").stdout.strip():
-            git(wt, "add", "-A"); must(git(wt, "commit", "-m", h1), task, "commit", state, "git commit failed")
+        merging = git(wt, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0  # T-345: the builder was left a conflicted merge to resolve
+        if merging and (left := conflict_markers_left(wt, state.get("conflicts") or [])):
+            back_to_planner(False, task, project, f"{state.get('repair')}, and the resolution left conflict markers in {', '.join(left)}", gd / "gate-post-merge.log", state, state_path)
+        if merging or git(wt, "status", "--porcelain").stdout.strip():
+            git(wt, "add", "-A"); must(git(wt, "commit", "--allow-empty", "-m", h1), task, "commit", state, "git commit failed")
         ob = f"origin/{base_branch}"; has_ob = git(wt, "rev-parse", "--verify", ob).returncode == 0
         if has_ob and git(wt, "merge-base", "--is-ancestor", ob, "HEAD").returncode != 0:
             if git(wt, "merge", "--no-edit", ob).returncode != 0:
-                git(wt, "merge", "--abort"); finish(task, "fail", "commit", state, f"merge conflict with {ob}", 1)
+                paths = git(wt, "diff", "--name-only", "--diff-filter=U").stdout.split()
+                shown = ", ".join(paths[:20]) or "unknown"
+                if state.get("repair"):  # a second conflict is the lead's, not another dispatch
+                    git(wt, "merge", "--abort")
+                    back_to_planner(False, task, project, f"{state['repair']}, and merge conflict with {ob} again in {shown}", gd / "gate-post-merge.log", state, state_path)
+                state["conflicts"] = paths  # the merge stays in the tree: the builder resolves it in place
+                repair_after_merge(task, project, state, state_path, ob, git(wt, "rev-parse", ob).stdout.strip(), f"Merging {ob} into this branch conflicts in: {shown}. The merge is in progress in this directory. Open each file, keep what both sides intended (never take one side wholesale), remove every conflict marker, make the gate pass. Do not run git commit or git merge --abort.", f"merge conflict with {ob} in {shown}", gd / "gate-post-merge.log")
         c_sha, c_tree = git(wt, "rev-parse", "HEAD").stdout.strip(), git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
         if c_tree != state["shas"].get("reviewed_tree"):  # also when an earlier run died between the merge and here
             pm_log, mb = gd / "gate-post-merge.log", git(wt, "merge-base", "HEAD", ob).stdout.strip() if has_ob else ""
