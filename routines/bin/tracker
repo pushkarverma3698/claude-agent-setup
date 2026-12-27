@@ -10,6 +10,7 @@
   tracker requeue T-NNN --note TXT   a row with no live holder (leftover, or In review past its lease) back in the queue on its branch; exit 2 for Done, Cancelled, Parked, Blocked or held
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
   tracker log T-NNN [--json]   full change history of a task from the tracker git log: time, actor, change, newest last
+  tracker recent [--since 36h] [--project P]   cards moved to In review, Waiting or Done in window and cards held now, newest first (at most 25 lines)
   tracker audit [--all] [--repair] [--file-cards] [--notify] [--json]   compare tracker rows and git history against GitHub in batches (0 model tokens)
   tracker list [--open] [--type T] [--json]   every row: id | status | type | title | notes; read it before `add` so nothing is filed twice
   tracker set T-NNN --field COL --value TXT   one cell (not the id, Status, Holder, Environment, Run, Updated, Doc, Planned by, Agent, Reviewed by or Rounds); Type takes only TYPES
@@ -175,7 +176,8 @@ def agent_name(cfg):
     e = os.environ
     tool = ("claude" if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") else
             "codex" if any(k.startswith("CODEX_") for k in e) else
-            "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else "manual")
+            "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else
+            "agy" if e.get("AGY_SESSION_ID") or e.get("ANTIGRAVITY_AGENT") else "manual")
     model = e.get("TRACKER_MODEL") or (e.get("ANTHROPIC_MODEL", "") if tool == "claude" else "")
     return f"{tool}{'/' + model if model else ''}@{env}"
 
@@ -850,6 +852,15 @@ class Rec:
         return buf.getvalue() + (m.group(1) if m else "")
 
 
+def _norm_status(raw):
+    s = (raw or "").strip().lower()
+    if s.startswith("in progress"):
+        return "Building"
+    if s.startswith("cancel"):  # Canceled too
+        return "Cancelled"
+    return next((x for x in STATUSES if s.startswith(x.lower())), "Not started" if not s else "Other")
+
+
 class Table:
     """Parsed CSV that keeps the exact text of every record nobody changed (quoting, line ends, BOM, trailing newline)."""
     def __init__(self, text, cfg):
@@ -922,12 +933,7 @@ class Table:
         return next((r for r in (rows if rows is not None else self.rows()) if self.get(r, self.cfg["ID_COL"]).lower() == task.lower()), None)
 
     def status(self, rec):
-        s = self.get(rec, self.cfg["STATUS_COL"]).lower()
-        if s.startswith("in progress"):
-            return "Building"
-        if s.startswith("cancel"):  # Canceled too
-            return "Cancelled"
-        return next((x for x in STATUSES if s.startswith(x.lower())), "Not started" if not s else "Other")
+        return _norm_status(self.get(rec, self.cfg["STATUS_COL"]))
 
     def deps_unmet(self, rec):
         """The deps not Done yet: ids of this file, and `<project>:<id>` rows of another project's tracker."""
@@ -1626,6 +1632,382 @@ def cmd_log(cfg, a):
         tag = "" if e["by_tool"] else " [not tracker]"
         print(f"{e['time']} | {e['actor']} | {change}{tag}")
     return 0
+
+
+RECENT_SHIPPED_STATUSES = {"In review", "Waiting", "Done"}
+RECENT_LIMIT = 25
+RECENT_ACTOR_LOOKBACK_DAYS = 7
+CLAIM_OVERLAP_LIMIT = 5
+CLAIM_OVERLAP_HOURS = 72
+AUTO_SUBJECT_RE = re.compile(r"^tracker: (?:sync|next|audit)\b")
+BUILDER_SUBJECT_RE = re.compile(r"^tracker: (?:claim|beat|built)\b")
+
+
+def parse_since(spec):
+    """Parse a --since window (e.g. 90m, 36h, 3d) or ISO timestamp into a UTC cutoff datetime."""
+    raw = (spec or "").strip()
+    m = re.fullmatch(r"(\d+)\s*([mhd])", raw, re.I)
+    if m:
+        unit = {"m": "minutes", "h": "hours", "d": "days"}[m.group(2).lower()]
+        return now() - dt.timedelta(**{unit: int(m.group(1))})
+    t = parse_ts(raw)
+    if t is None:
+        raise Fail(2, f"--since takes 90m, 36h, 3d or an ISO time, not {spec!r}")
+    return t
+
+
+def _is_generic_agent(a):
+    s = (a or "").strip().lower()
+    return not s or s.startswith(("manual/", "manual@", "unknown/", "unknown@", "tracker/legacy@"))
+
+
+def _pick_real_agent(transition_actor, subject, row_agent, builder_actor="", non_auto_actor=""):
+    """Prefer the recorded builder (Agent column, then claim/beat/built actor) over whoever closed the card."""
+    agent_parts = [x.strip() for x in (row_agent or "").split(",") if x.strip()]
+    best_row = next((p for p in reversed(agent_parts) if not _is_generic_agent(p)), "")
+    if best_row:
+        left = best_row.split("@", 1)[0]
+        if "/" not in left:
+            for cand in (builder_actor, non_auto_actor):
+                if cand and not _is_generic_agent(cand) and cand.lower().startswith(left.lower() + "/"):
+                    return cand
+        return best_row
+    if builder_actor and not _is_generic_agent(builder_actor):
+        return builder_actor
+    if non_auto_actor and not _is_generic_agent(non_auto_actor):
+        return non_auto_actor
+    if transition_actor and not AUTO_SUBJECT_RE.match(subject or ""):
+        return transition_actor
+    if transition_actor:
+        return transition_actor
+    return agent_parts[-1] if agent_parts else "unknown"
+
+
+def _fmt_pr(val):
+    s = (val or "").strip()
+    if not s:
+        return "-"
+    return f"#{s}" if s.isdigit() else s
+
+
+def _card_match_text(t, rec):
+    parts = [t.get(rec, t.cfg["TITLE_COL"])]
+    ncol = notes_col(t, "", "")
+    if ncol:
+        parts.append(t.get(rec, ncol))
+    ccol = t.criteria_col()
+    if ccol:
+        parts.append(t.get(rec, ccol))
+    return "\n".join(filter(None, parts))
+
+
+def recent_entries(cfg, cutoff):
+    """Return newest-first list of cards moved to In review, Waiting or Done since `cutoff`, plus cards held now.
+    Reads only the tracker repo's git history (no GraphQL API)."""
+    path = cfg["TRACKER_PATH"]
+    idc = cfg["ID_COL"]
+    status_col = cfg["STATUS_COL"]
+    title_col = cfg["TITLE_COL"]
+    epoch = dt.datetime.fromtimestamp(0, tz=dt.timezone.utc)
+    transitions = {}
+    builder_actors = {}
+    non_auto_actors = {}
+    latest_actors = {}
+    need_diff = []
+    since_arg = (cutoff - dt.timedelta(days=RECENT_ACTOR_LOOKBACK_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with open_tracker_git(cfg) as (gd, ref):
+        head_spec = f"{ref}:{path}"
+        head_blobs = git_cat_blobs(gd, [head_spec])
+        cur_table = None
+        if head_blobs.get(head_spec):
+            try:
+                cur_table = Table(head_blobs[head_spec], cfg)
+            except Fail:
+                cur_table = None
+
+        r = subprocess.run(
+            ["git", "-C", gd, "log", "--no-renames", f"--since={since_arg}",
+             "--format=%x1e%H%x1f%P%x1f%cI%x1f%an%x1f%B", ref, "--", path],
+            capture_output=True, text=True, errors="replace",
+        )
+        if r.returncode != 0:
+            raise Fail(2, f"git log failed for {cfg['PROJECT']}: {(r.stderr or r.stdout).strip()[:200]}")
+
+        for chunk in r.stdout.split("\x1e"):
+            if not chunk.strip():
+                continue
+            parts = chunk.split("\x1f", 4)
+            if len(parts) < 5:
+                continue
+            sha = parts[0].strip()
+            parents = parts[1].strip().split()
+            parent = parents[0] if parents else ""
+            ts_obj = parse_ts(parts[2].strip())
+            author = parts[3].strip()
+            message = parts[4]
+            subject, recs = parse_commit_records(message)
+            is_auto = bool(AUTO_SUBJECT_RE.match(subject))
+            is_builder = bool(BUILDER_SUBJECT_RE.match(subject))
+            if recs:
+                for rec in recs:
+                    tid = rec.get("task")
+                    if not tid or not isinstance(tid, str):
+                        continue
+                    actor = rec.get("actor") or ""
+                    latest_actors.setdefault(tid, (actor, subject))
+                    if is_builder and not _is_generic_agent(actor):
+                        builder_actors.setdefault(tid, actor)
+                    if not is_auto and not _is_generic_agent(actor):
+                        non_auto_actors.setdefault(tid, actor)
+                    if ts_obj and ts_obj >= cutoff and tid not in transitions:
+                        fields = rec.get("fields") or {}
+                        st_chg = fields.get(status_col) or fields.get("Status")
+                        if not isinstance(st_chg, dict):
+                            continue
+                        to_s = _norm_status(st_chg.get("to", ""))
+                        from_raw = st_chg.get("from", "")
+                        from_s = _norm_status(from_raw) if from_raw else ""
+                        if to_s in RECENT_SHIPPED_STATUSES and from_s != to_s:
+                            pr_chg = fields.get("PR") or fields.get(cfg["cols"]["PR"])
+                            pr_val = pr_chg.get("to", "") if isinstance(pr_chg, dict) else ""
+                            t_chg = fields.get(title_col) or fields.get("Title")
+                            t_val = t_chg.get("to", "") if isinstance(t_chg, dict) else ""
+                            transitions[tid] = {
+                                "ts": ts_obj, "status": to_s, "actor": actor,
+                                "subject": subject, "pr": pr_val, "title": t_val,
+                            }
+            elif ts_obj and ts_obj >= cutoff:
+                need_diff.append((sha, parent, ts_obj, author, subject))
+
+        if need_diff:
+            specs = []
+            for sha, parent, *_rest in need_diff:
+                specs.append(f"{sha}:{path}")
+                if parent:
+                    specs.append(f"{parent}:{path}")
+            blobs = git_cat_blobs(gd, specs)
+            for sha, parent, ts_obj, author, subject in need_diff:
+                new_text = blobs.get(f"{sha}:{path}", "")
+                if not new_text:
+                    continue
+                try:
+                    new_tbl = Table(new_text, cfg)
+                    new_rows = snapshot_rows(new_tbl)
+                except Fail:
+                    continue
+                old_rows = {}
+                if parent and blobs.get(f"{parent}:{path}", ""):
+                    try:
+                        old_rows = snapshot_rows(Table(blobs[f"{parent}:{path}"], cfg))
+                    except Fail:
+                        old_rows = {}
+                actor, _ = _legacy_actor(subject, author)
+                is_auto = bool(AUTO_SUBJECT_RE.match(subject))
+                is_builder = bool(BUILDER_SUBJECT_RE.match(subject))
+                for tid, fields in diff_snapshots(old_rows, new_rows):
+                    latest_actors.setdefault(tid, (actor, subject))
+                    if is_builder and not _is_generic_agent(actor):
+                        builder_actors.setdefault(tid, actor)
+                    if not is_auto and not _is_generic_agent(actor):
+                        non_auto_actors.setdefault(tid, actor)
+                    if tid in transitions:
+                        continue
+                    st_chg = fields.get(status_col) or fields.get("Status")
+                    if not isinstance(st_chg, dict):
+                        continue
+                    to_s = _norm_status(st_chg.get("to", ""))
+                    from_raw = st_chg.get("from", "")
+                    from_s = _norm_status(from_raw) if from_raw else ""
+                    if to_s in RECENT_SHIPPED_STATUSES and from_s != to_s:
+                        nr = new_rows.get(tid, {})
+                        transitions[tid] = {
+                            "ts": ts_obj, "status": to_s, "actor": actor, "subject": subject,
+                            "pr": nr.get(cfg["cols"]["PR"], "") or nr.get("PR", ""),
+                            "title": nr.get(title_col, "") or nr.get("Title", ""),
+                        }
+
+    cur_all = {}
+    cur_rows = {}
+    if cur_table is not None:
+        cur_all = {cur_table.get(r, idc): r for r in cur_table.id_rows()}
+        cur_rows = {cur_table.get(r, idc): r for r in cur_table.rows()}
+
+    entries = {}
+    for tid, tr in transitions.items():
+        if tid in cur_all and tid not in cur_rows:
+            continue
+        rec = cur_rows.get(tid)
+        row_agent = cur_table.get(rec, AGENT_COL) if rec is not None else ""
+        pr = (cur_table.get(rec, "PR") if rec is not None else "") or tr["pr"]
+        title = (cur_table.get(rec, title_col) if rec is not None else "") or tr["title"]
+        text = _card_match_text(cur_table, rec) if rec is not None else title
+        entries[tid] = {
+            "task": tid,
+            "title": " ".join((title or "").split()),
+            "status": tr["status"],
+            "held": False,
+            "pr": _fmt_pr(pr),
+            "agent": _pick_real_agent(tr["actor"], tr["subject"], row_agent, builder_actors.get(tid, ""), non_auto_actors.get(tid, "")),
+            "ts": tr["ts"],
+            "text": text,
+        }
+
+    if cur_table is not None:
+        for tid, rec in cur_rows.items():
+            if cur_table.state(rec) != "held":
+                continue
+            upd = parse_ts(cur_table.get(rec, "Updated"))
+            st_label = f"{cur_table.status(rec)} (held)"
+            row_agent = cur_table.get(rec, AGENT_COL)
+            lat_actor, lat_subj = latest_actors.get(tid, ("", ""))
+            b_actor = builder_actors.get(tid, "")
+            na_actor = non_auto_actors.get(tid, "")
+            if tid in entries:
+                e = entries[tid]
+                e["held"] = True
+                e["status"] = st_label
+                if upd and upd > e["ts"]:
+                    e["ts"] = upd
+                if _is_generic_agent(e["agent"]):
+                    e["agent"] = _pick_real_agent(lat_actor, lat_subj, row_agent, b_actor, na_actor)
+            else:
+                entries[tid] = {
+                    "task": tid,
+                    "title": " ".join((cur_table.get(rec, title_col) or "").split()),
+                    "status": st_label,
+                    "held": True,
+                    "pr": _fmt_pr(cur_table.get(rec, "PR")),
+                    "agent": _pick_real_agent(lat_actor, lat_subj, row_agent, b_actor, na_actor),
+                    "ts": upd or epoch,
+                    "text": _card_match_text(cur_table, rec),
+                }
+
+    out = list(entries.values())
+    out.sort(key=lambda e: (e["ts"], task_num(e["task"])), reverse=True)
+    return out
+
+
+def cmd_recent(a):
+    """Print, per project, cards moved to In review, Waiting or Done since --since and cards held now, newest first (<=25 lines total)."""
+    cutoff = parse_since(a.since)
+    confs = project_confs(a)
+    explicit = bool(a.conf or a.project or os.environ.get("TRACKER_PROJECT"))
+    all_entries = []
+    error_lines = []
+    rc = 0
+    for name, path in confs:
+        try:
+            cfg = load_conf(argparse.Namespace(conf=path, project=name))
+            for e in recent_entries(cfg, cutoff):
+                all_entries.append((name, e))
+        except Fail as e:
+            log(f"{name}: {e}")
+            error_lines.append(f"ERROR {name} | tracker history could not be read: {e}")
+            if explicit:
+                rc = 2
+            continue
+    if not all_entries and not error_lines:
+        if explicit and len(confs) == 1:
+            print(f"{confs[0][0]}: nothing since {a.since}")
+        else:
+            print(f"nothing since {a.since}")
+        return rc
+
+    for line in error_lines[:RECENT_LIMIT]:
+        print(line)
+    available = max(0, RECENT_LIMIT - len(error_lines))
+    all_entries.sort(key=lambda pair: (pair[1]["ts"], task_num(pair[1]["task"])), reverse=True)
+    if len(all_entries) > available:
+        keep = max(0, available - 1)
+        shown = all_entries[:keep]
+        left_out = len(all_entries) - len(shown)
+    else:
+        shown = all_entries
+        left_out = 0
+
+    by_project = {}
+    for name, e in shown:
+        by_project.setdefault(name, []).append(e)
+    for name in sorted(by_project):
+        for e in by_project[name]:
+            print(f"{name} | {e['task']} | {e['status']} | {e['pr']} | {e['agent']} | {ago(e['ts'])} | {e['title']}")
+    if left_out > 0:
+        print(f"... {left_out} more left out (total {len(all_entries)})")
+    return rc
+
+
+def print_claim_overlaps(cfg, t, task):
+    """Print up to 5 cards shipped in 72h or held now sharing a named file with `task` on stderr.
+    Failures in either lookup are logged and never fail the claim."""
+    try:
+        rec = t.find(task)
+        if rec is None:
+            return
+        claimed_files = dup_extract_files(_card_match_text(t, rec))
+        if not claimed_files:
+            return
+    except Exception as e:  # allow-failopen: overlap check is advisory and must never fail a claim
+        log(f"overlap check skipped ({e})")
+        return
+
+    candidates = {}
+    epoch = dt.datetime.fromtimestamp(0, tz=dt.timezone.utc)
+    # Lookup 1: held rows from the fetched table
+    try:
+        idc = t.cfg["ID_COL"]
+        title_col = t.cfg["TITLE_COL"]
+        for r in t.rows():
+            tid = t.get(r, idc)
+            if tid.lower() == task.lower():
+                continue
+            if t.state(r) != "held":
+                continue
+            candidates[tid] = {
+                "task": tid,
+                "title": " ".join((t.get(r, title_col) or "").split()),
+                "status": f"{t.status(r)} (held)",
+                "pr": _fmt_pr(t.get(r, "PR")),
+                "agent": _pick_real_agent("", "", t.get(r, AGENT_COL)),
+                "ts": parse_ts(t.get(r, "Updated")) or epoch,
+                "text": _card_match_text(t, r),
+            }
+    except Exception as e:  # allow-failopen: held overlap lookup must never fail a claim
+        log(f"held overlap lookup failed ({e})")
+
+    # Lookup 2: shipped rows in last 72h (and better actor info for held rows) from git history
+    try:
+        cutoff = now() - dt.timedelta(hours=CLAIM_OVERLAP_HOURS)
+        for e in recent_entries(cfg, cutoff):
+            tid = e["task"]
+            if tid.lower() == task.lower():
+                continue
+            if tid in candidates:
+                if _is_generic_agent(candidates[tid]["agent"]) or not _is_generic_agent(e["agent"]):
+                    candidates[tid]["agent"] = e["agent"]
+                if e["ts"] > candidates[tid]["ts"]:
+                    candidates[tid]["ts"] = e["ts"]
+            else:
+                candidates[tid] = e
+    except Exception as e:  # allow-failopen: git history overlap lookup must never fail a claim
+        log(f"recent overlap lookup failed ({e})")
+
+    try:
+        hits = []
+        for e in candidates.values():
+            shared = dup_file_overlap(claimed_files, dup_extract_files(e.get("text", "")))
+            if shared:
+                hits.append((e, sorted(shared)))
+        if not hits:
+            return
+        hits.sort(key=lambda pair: (pair[0]["ts"], task_num(pair[0]["task"])), reverse=True)
+        shown = hits[:CLAIM_OVERLAP_LIMIT]
+        extra = f" (showing {len(shown)} of {len(hits)})" if len(hits) > len(shown) else ""
+        log(f"overlapping cards (last {CLAIM_OVERLAP_HOURS}h or held){extra}:")
+        for e, shared in shown:
+            log(f"  {e['task']} | {e['status']} | {e['pr']} | {e['agent']} | {ago(e['ts'])} | shared: {', '.join(shared[:3])} | {e['title']}")
+    except Exception as e:  # allow-failopen: formatting overlaps must never fail a claim
+        log(f"overlap check failed ({e})")
 
 
 def blocked_since(history, task):
@@ -2395,6 +2777,7 @@ def cmd_claim(cfg, a):
         print("\n".join(card_lines(cfg, fetch(cfg)[1], task)))
     except Fail as e:  # allow-failopen: the card is a convenience printed after the claim; `tracker show` retries it
         log(f"task card not printed ({e}): run `tracker show {task}`")
+    print_claim_overlaps(cfg, t, task)
 
 
 CARD_CAP = 3000  # characters per column value: a card is read by a builder, not archived
@@ -4255,6 +4638,8 @@ def main(argv=None):
     o.add_argument("task"), o.add_argument("--note")
     lg = add("log")
     lg.add_argument("task"), lg.add_argument("--json", action="store_true")
+    rc_p = add("recent")
+    rc_p.add_argument("--since", default="36h", help="window such as 90m, 36h, 3d or an ISO time (default 36h)")
     au = add("audit")
     au.add_argument("--all", action="store_true", help="audit every project conf")
     au.add_argument("--repair", action="store_true", help="repair unambiguous drift (never Done, never live runs)")
@@ -4281,6 +4666,8 @@ def main(argv=None):
             return cmd_projects(args)
         if args.cmd == "audit":
             return cmd_audit(args)
+        if args.cmd == "recent":
+            return cmd_recent(args)
         if args.cmd in ("needs", "waiting"):
             globals()["cmd_" + args.cmd](args)
             return 0
