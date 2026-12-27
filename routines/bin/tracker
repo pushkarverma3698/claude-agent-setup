@@ -1686,6 +1686,11 @@ def apply_sync(t, prs):
         for task in closes:
             rec = t.find(task)
             if rec is not None and t.status(rec) != "Done":
+                if t.status(rec) == "Waiting":
+                    # T-200: a row put on Waiting after the PR merged stays Waiting (same cutoff as Part of).
+                    ts = parse_ts(t.get(rec, "Updated"))
+                    if ts is not None and ts >= at.replace(second=0, microsecond=0) + dt.timedelta(minutes=1):
+                        continue
                 tid = t.get(rec, t.cfg["ID_COL"])
                 check = pr_check_text(t.cfg, pr.get("body"))
                 if not check:
@@ -1709,6 +1714,9 @@ def apply_sync(t, prs):
         for task in part:
             rec = t.find(task)
             st = t.status(rec) if rec is not None else ""
+            if st == "Waiting" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
+                # T-200: keep a Waiting row's verify-after-deploy Next step and PR; never overwrite it with Part-of Left:.
+                continue
             if st in ACTIVE:
                 # 2026-11-15: 36 of 123 BH PRs were Part-of on a claimed row and their PR and Left were dropped, so the next
                 # builder resumed with an empty Next step. A beat or claim stamped after the merge is newer and wins.
@@ -1729,10 +1737,10 @@ def apply_sync(t, prs):
     for task, (_, n, left, live_at) in best_part.items():
         rec = t.find(task)
         st = t.status(rec) if rec is not None else ""
+        if st == "Waiting" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
+            continue
         if live_at and (st in ACTIVE or (st == "Not started" and task in bundled)):   # T-274: only the live check is left; the row kept a one-builder lane's slot with nothing to build
             step = f"{VERIFY_NEXT}from {stamp(live_at)[:10]}: {left}"
-            if st == "Waiting" and t.get(rec, "PR") == f"#{n}" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
-                continue
             changes.append(f"{task} {st} -> Waiting (#{n} Part of, only its live check is left)")
             for c in ASK_COLS:
                 if t.index(c) >= 0:
