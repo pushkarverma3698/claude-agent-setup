@@ -12,8 +12,8 @@
 #                   shows the format) -> /etc/claude-routines/ (a deleted definition loses its timer). An optional
 #                   `routines.env` there sets CLAUDE_PROFILES (accounts on this server, default "main alt alt2",
 #                   each entry name or name:harness with claude|agy; read by routines/bin/agent-accounts), Telegram
-#                   plain names (LABEL_<profile>=…, TITLE_<routine>=…, PROJ_<routine>=…, REPO_NAME_<verdict tag>=…;
-#                   `-` in a name written as `_`) and AUTHOR=<github login> (routine-verdict: whose PRs count).
+#                   plain names (LABEL_<profile>=…, TITLE_<routine>=…, PROJ_<routine>=…; `-` in a name
+#                   written as `_`).
 #     <name>.conf   bash fragment: PROFILE (an account from CLAUDE_PROFILES, or a comma list such as alt,alt2,main: the
 #                   accounts tried round-robin, the first with usage left runs it), REPO (~/work/<REPO>), SCHEDULE
 #                   (space-separated HH:MM times, daily in SCHEDULE_TZ (default UTC): SCHEDULE="03:04 15:00" is one timer
@@ -41,11 +41,6 @@
 #                   when at least 1 task-branch PR is open.
 #                   GOAL="<what done looks like>, or stop after N turns" (optional): the session starts as
 #                   `/goal <prompt> Done when: <GOAL>`, so a small model, not the lead, decides when the run is done.
-#                   VERDICT=<group>, VERDICT_AT=HH:MM:SS (UTC), VERDICT_REPOS=("tag|owner/repo|bases" …),
-#                   optional VERDICT_CHECKS=("owner/repo|check" …) and VERDICT_QUEUE="<cmd printing READY (n)>":
-#                   the code-only routine-verdict group for this routine (routine-new writes them)
-#                   VERDICT_NOTE="<text>" (optional): printed under the merged PRs in that group's verdict, e.g. for a project
-#                   with no deploy: "Tests green and merged, not deployed."
 #                   BASE, PROD_BRANCH, PROMOTE=auto|tap (T-111): a build routine's integration branch, the branch production deploys
 #                   from, and who merges the promotion PR (auto: pr-watch/pr-automerge on green CI, tap: the founder); the install refuses a conf with a BASE and no valid pair
 #                   TRACKER_REPO, TRACKER_PATH, CODE_REPO, WORK_BASE (+ optional keys): the project's task tracker, read by
@@ -62,14 +57,7 @@
 #                   continues a session under the other account (transcripts are shared on disk):
 #                   `claude --bg --resume` in the session's own directory, named "handover: …".
 #                   The id can be the local UUID (or a prefix), session_… from the app URL, or cse_…
-#   /usr/local/bin/routine-verdict [<group>|all]   (groups: VERDICT= in the confs)
-#                   code-only verdict after the routines (no model): per repo, which routine PRs are PROD-READY
-#                   and why each other one is not, from the GitHub API only; sent by claude-notify. Source: the
-#                   file next to this script (2026-10-26). Rules and scope are in its header.
 #   systemd
-#     routine-verdict.service           routine-verdict all (manual: sudo systemctl start routine-verdict)
-#     routine-verdict@<group>.timer     one per VERDICT=<group> in the confs, daily at VERDICT_AT UTC
-#                                       (e.g. 17:30, a few hours after the routine's run)
 #     claude-bgd@<profile>.service      wrapper loop around `claude daemon run` in claude.slice: every --bg
 #                                       session (routines, handovers) lives here. Without it --bg would start a
 #                                       transient daemon inside the timer's unit, killed when it ends. The
@@ -142,7 +130,7 @@ OVERLAY="${AGENT_OVERLAY_DIR:-}"
 DEFS="${ROUTINE_CONF_DIR:-${OVERLAY:+$OVERLAY/claude-routines}}"
 [ -n "$DEFS" ] && [ -d "$DEFS" ] || { echo "setup-claude-routines: no routine folder: set AGENT_OVERLAY_DIR or ROUTINE_CONF_DIR" >&2; exit 64; }
 # Installed bytes = merged bytes: refuse a stale or unmerged checkout of this repo, the definitions or the overlay.
-fresh_or_die "$HERE" claude-notify routine-verdict routine-policy setup-claude-routines lib routines
+fresh_or_die "$HERE" claude-notify routine-policy setup-claude-routines lib routines
 fresh_or_die "$DEFS" .
 [ -z "$OVERLAY" ] || [ ! -d "$OVERLAY/routines" ] || fresh_or_die "$OVERLAY" routines
 
@@ -168,12 +156,11 @@ claude_accounts_list=$(AGENT_ACCOUNTS_ENV="${AGENT_ACCOUNTS_ENV:-$DEFS/routines.
   || { echo "setup-claude-routines: bad CLAUDE_PROFILES in $DEFS/routines.env" >&2; exit 2; }
 claude_accounts_list=$(echo $claude_accounts_list)
 shopt -s nullglob
-vgroups=$(mktemp)
 for c in "$DEFS"/*.conf; do
   n=$(basename "$c" .conf)
   [[ "$n" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "bad routine name: $n (a-z, 0-9, -)" >&2; exit 1; }
   [[ -f "$DEFS/$n.md" ]] || { echo "routine $n: missing $n.md" >&2; exit 1; }
-  ( set +u; PROFILE=; REPO=; SCHEDULE=; SCHEDULE_TZ=; MODE=; PAUSED=; DISPATCH=; GOAL=; BASE=; PROD_BRANCH=; PROMOTE=; ARGS=(); VERDICT=; VERDICT_AT=; VERDICT_REPOS=(); VERDICT_CHECKS=(); source "$c"
+  ( set +u; PROFILE=; REPO=; SCHEDULE=; SCHEDULE_TZ=; MODE=; PAUSED=; DISPATCH=; GOAL=; BASE=; PROD_BRANCH=; PROMOTE=; ARGS=(); source "$c"
     [[ -n "$PROFILE" && "$PROFILE" != ,* && "$PROFILE" != *, && "$PROFILE" != *,,* ]] || { echo "routine $n: PROFILE must be a comma list of accounts in CLAUDE_PROFILES ($claude_accounts_list)" >&2; exit 1; }
     IFS=, read -ra _ps <<<"$PROFILE"
     for _p in "${_ps[@]}"; do
@@ -190,20 +177,12 @@ for c in "$DEFS"/*.conf; do
     check_goal "$n" "${GOAL:-}" "${MODE:-}" "$DEFS/$n.md" || exit 1
     [[ -n "$REPO" && -n "$SCHEDULE" ]] || { echo "routine $n: REPO and SCHEDULE are required" >&2; exit 1; }
     "$HERE/routines/bin/routine-schedule" "$SCHEDULE" "${SCHEDULE_TZ:-}" >/dev/null || { echo "routine $n: bad SCHEDULE" >&2; exit 1; }
-    [ -n "$VERDICT" ] || exit 0
-    [[ "$VERDICT" =~ ^[a-z0-9][a-z0-9-]*$ && "$VERDICT" != all ]] || { echo "routine $n: VERDICT must be a-z, 0-9, - (not all)" >&2; exit 1; }
-    [[ "$VERDICT_AT" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$ ]] || { echo "routine $n: VERDICT_AT must be HH:MM:SS (UTC)" >&2; exit 1; }
-    [ ${#VERDICT_REPOS[@]} -gt 0 ] || { echo "routine $n: VERDICT needs VERDICT_REPOS" >&2; exit 1; }
-    for s in "${VERDICT_REPOS[@]}"; do [[ "$s" =~ ^[a-z0-9-]+\|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\|[^|]+$ ]] || { echo "routine $n: VERDICT_REPOS entry '$s' is not tag|owner/repo|bases" >&2; exit 1; }; done
-    for s in "${VERDICT_CHECKS[@]}"; do [[ "$s" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\|.+$ ]] || { echo "routine $n: VERDICT_CHECKS entry '$s' is not owner/repo|check" >&2; exit 1; }; done
-    echo "$VERDICT" >>"$vgroups" )
+  )
   echo "  $n"
 done
-dup=$(sort "$vgroups" | uniq -d); rm -f "$vgroups"
-[ -z "$dup" ] || { echo "VERDICT group used by two routines: $dup" >&2; exit 1; }
 shopt -u nullglob
 if [ "$DRY_RUN" = 1 ]; then
-  echo "== --dry-run: would install ${DEFS/#$HOME/~} -> /etc/claude-routines, claude-notify, routine-verdict, $(ls "$HERE"/routines/bin | wc -l | tr -d ' ') scripts from routines/bin, $(ls "$HERE"/routines/systemd | wc -l | tr -d ' ') units, then re-arm the timers, on $HOST. Nothing changed."
+  echo "== --dry-run: would install ${DEFS/#$HOME/~} -> /etc/claude-routines, claude-notify, $(ls "$HERE"/routines/bin | wc -l | tr -d ' ') scripts from routines/bin, $(ls "$HERE"/routines/systemd | wc -l | tr -d ' ') units, then re-arm the timers, on $HOST. Nothing changed."
   exit 0
 fi
 
@@ -239,7 +218,7 @@ AGENT_RULES_HOST="$HOST" ROUTINE_CONF_DIR="$DEFS" "$HERE/routine-policy" --insta
 echo "== routines: scripts, units and job files (real files in this folder and the overlay; installed bytes = git bytes)"
 # Everything below is copied from files next to this script, then from $AGENT_OVERLAY_DIR/routines (same layout,
 # your own jobs, ready-set scripts and extra bins). No script text lives in this one.
-#   claude-notify, routine-verdict   -> /usr/local/bin
+#   claude-notify                    -> /usr/local/bin
 #   routines/bin/*                   -> /usr/local/bin (claude-profile-env is sourced, so 644; includes build-task, review-pr)
 #   lib/*                            -> /usr/local/lib/claude-routines (routing.json, adapters/*, review-prompt.md, builder-rules.md)
 #   routines/systemd/*               -> /etc/systemd/system
@@ -251,7 +230,7 @@ echo "== routines: scripts, units and job files (real files in this folder and t
 #   fills (this repo's skills/ via ~/.claude/skills, the overlay's routines/skills/ via skills-routines/)
 #   routines/husky/init.sh           -> /home/claude-agent/.config/husky/init.sh (env for repos' pre-push hooks)
 stage=$(vps 'mktemp -d')
-( cd "$HERE" && COPYFILE_DISABLE=1 tar --no-xattrs --exclude='__pycache__' --exclude='*.pyc' -cf - claude-notify routine-verdict lib routines ) | vps "tar -xf - -C '$stage'"
+( cd "$HERE" && COPYFILE_DISABLE=1 tar --no-xattrs --exclude='__pycache__' --exclude='*.pyc' -cf - claude-notify lib routines ) | vps "tar -xf - -C '$stage'"
 [ -z "$OVERLAY" ] || [ ! -d "$OVERLAY/routines" ] || ( cd "$OVERLAY" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - routines ) | vps "tar -xf - -C '$stage'"
 # The overlay's own timers (routines/systemd/*.timer, not templates) are armed below like the housekeeping ones;
 # without this an overlay timer was copied to /etc/systemd/system and never enabled.
@@ -284,7 +263,6 @@ put 755 /usr/local/bin/claude-notify "$STAGE/claude-notify"
 { id -nG claude-agent 2>/dev/null | grep -qw systemd-journal; } || { usermod -aG systemd-journal claude-agent && echo "  added claude-agent to systemd-journal (prod-peek logs)"; } || echo "  WARN: could not add claude-agent to systemd-journal"
 # Long-lived Claude tokens (claude-profile-env): the founder installs /etc/claude-tokens/<profile> himself.
 [ "$(stat -c '%a %U:%G' /etc/claude-tokens 2>/dev/null)" = "750 root:claude-agent" ] || { mkdir -p /etc/claude-tokens; chown root:claude-agent /etc/claude-tokens; chmod 750 /etc/claude-tokens; echo "  set /etc/claude-tokens to 750 root:claude-agent"; }
-put 755 /usr/local/bin/routine-verdict "$STAGE/routine-verdict"
 # agent-bot restarts only when its script or unit changed: a restart drops a sign-in that is waiting for its code.
 bot_changed=0
 { cmp -s "$r/bin/agent-bot" /usr/local/bin/agent-bot && cmp -s "$r/systemd/agent-bot.service" /etc/systemd/system/agent-bot.service; } || bot_changed=1
@@ -324,7 +302,7 @@ rm -r "$STAGE"
 
 # A timer whose OnCalendar changes is stopped here; after the reload its stamp is set to now before it starts
 # again. With Persistent=true a moved schedule otherwise fires a catch-up run at once (2026-10-26: moving a
-# verdict schedule fired its routine-verdict@ timer on re-enable). New timers start the same way.
+# daily schedule fired its timer on re-enable). New timers start the same way.
 rearm=()
 sched_dropin() { # sched_dropin <timer unit> <drop-in text: [Timer], an empty OnCalendar=, then one OnCalendar= per time>
   local d="/etc/systemd/system/$1.d/schedule.conf" new=$2
@@ -345,8 +323,7 @@ prune() { # prune <unit prefix> <wanted names> <what>: disable and remove timers
 }
 
 # Schedules: one drop-in per definition; a timer whose definition is gone is disabled and removed.
-# Verdict groups come from the same files: VERDICT=<group>, VERDICT_AT=<HH:MM:SS UTC>.
-want="" vwant="" paused_units=""
+want="" paused_units=""
 for c in /etc/claude-routines/*.conf; do
   [ -e "$c" ] || continue
   n=$(basename "$c" .conf); want="$want $n"
@@ -355,13 +332,8 @@ for c in /etc/claude-routines/*.conf; do
   sched_dropin "claude-routine@$n.timer" "$dropin"
   # DISPATCH=1 (T-92): routine-dispatch starts it when it has ready rows, so its fixed timer is off like a paused one.
   if [ "$paused" = 1 ]; then paused_units="$paused_units claude-routine@$n.timer"; fi
-  read -r vg vat < <(bash -c 'source "$1"; printf "%s %s\n" "${VERDICT:-}" "${VERDICT_AT:-}"' _ "$c")
-  [ -n "${vg:-}" ] || continue
-  vwant="$vwant $vg"
-  sched_dropin "routine-verdict@$vg.timer" "$(printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* %s UTC' "$vat")"
 done
 prune claude-routine "$want" routine
-prune routine-verdict "$vwant" "verdict group"
 systemctl daemon-reload
 arm() { # arm <timer unit>: enable it; a stopped one starts with its stamp at now, so it cannot fire a catch-up run
   systemctl enable "$1" >/dev/null 2>&1
@@ -418,10 +390,17 @@ for u in $bgd_enabled; do
   systemctl disable --now "$u" >/dev/null 2>&1 || true
   echo "  disabled $u (not in CLAUDE_PROFILES)"
 done
-for g in $vwant; do
-  arm "routine-verdict@$g.timer"
-  echo "  routine-verdict@$g.timer next: $(systemctl show -p NextElapseUSecRealtime --value "routine-verdict@$g.timer")"
-done
+# Retired 2026-12-28 (T-359): routine-verdict, a daily report nobody received; the 19:00 digest (routine-daily) covers it.
+retire_verdict() { # retire_verdict [<systemd dir> <bin dir>]: stop its timers, then remove units, drop-ins and the script
+  local sd=${1:-/etc/systemd/system} bin=${2:-/usr/local/bin} d
+  for d in "$sd"/routine-verdict@*.timer.d; do
+    [ -d "$d" ] || continue
+    d=${d##*/}; systemctl disable --now "${d%.d}" >/dev/null 2>&1 || true
+    rm -rf "${sd:?}/$d"; echo "  removed ${d%.d} (routine-verdict is retired)"
+  done
+  rm -f "$sd"/routine-verdict.service "$sd"/routine-verdict@.service "$sd"/routine-verdict@.timer "$bin/routine-verdict"
+}
+retire_verdict
 # Retired 2026-10-31: claude-routine-resume (hourly --resume-stopped); routine-sweep replaces it.
 for u in claude-routine-resume.timer claude-routine-resume.service; do
   systemctl disable --now "$u" >/dev/null 2>&1 || true
