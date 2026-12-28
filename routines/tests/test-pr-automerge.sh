@@ -385,5 +385,48 @@ fresh dr_dry; pr 113; runs "[$RED]"; run acme/app --dry-run
 fresh dr_none; pr 114; run acme/app
 [ "$(merged 114)" = 1 ] && ok "repo with no deploy workflow merges as before" || bad "dr_none: $(cat "$FAKE/out")"
 
+# T-227: a repo listed in RELEASE_REVIEW promotes only a head that release-verdict approved.
+rel_status() { printf '[{"id":5,"context":"routine/release","state":"%s","created_at":"2026-12-26T18:00:00Z","creator":{"login":"bot"}}]\n' "$1" >"$FAKE/statuses.json"; }
+rel_comments() { mkdir -p "$FAKE/comments"; jq -n '[$ARGS.positional[] | {user:{login:"bot"}, body:.}]' --args "$@" >"$FAKE/comments/$N.json"; }
+relpromo() { fresh "$1"; N=$2; promo "$N"; }
+held() { [ ! -f "$FAKE/merged" ] && grep -q "no release review on $SHA" "$FAKE/out"; }
+export RELEASE_REVIEW="acme/other acme/app"
+relpromo rel_none 120; run acme/app:promote
+held && ok "no release verdict: promotion held" || bad "rel_none: $(cat "$FAKE/out")"
+relpromo rel_old 121; rel_comments "Release review: APPROVE ffffffffffffffffffffffffffffffffffffffff"; run acme/app:promote
+held && ok "a verdict on an older commit does not count" || bad "rel_old: $(cat "$FAKE/out")"
+relpromo rel_reject 122; rel_status failure; rel_comments "Release review: REJECT $SHA"; run acme/app:promote
+held && ok "rejected head: held" || bad "rel_reject: $(cat "$FAKE/out")"
+relpromo rel_ok 123; rel_status success; rel_comments "Release review: APPROVE $SHA
+
+ran it"; run acme/app:promote
+[ "$(merged 123)" = 1 ] && ok "approved head: merged" || bad "rel_ok: $(cat "$FAKE/out")"
+relpromo rel_bare 124; rel_status success; run acme/app:promote
+held && ok "a status with no Release review comment does not count" || bad "rel_bare: $(cat "$FAKE/out")"
+relpromo rel_other 125; rel_status success; mkdir -p "$FAKE/comments"; echo "[{\"user\":{\"login\":\"someone\"},\"body\":\"Release review: APPROVE $SHA\"}]" >"$FAKE/comments/125.json"; run acme/app:promote
+held && ok "the comment must come from the account that posted the status" || bad "rel_other: $(cat "$FAKE/out")"
+relpromo rel_later 126; rel_status success; rel_comments "Release review: APPROVE $SHA" "Release review: REJECT $SHA"; run acme/app:promote
+held && ok "a later REJECT comment wins over an older success status" || bad "rel_later: $(cat "$FAKE/out")"
+relpromo rel_api 127; touch "$FAKE/statuses-fail"; run acme/app:promote
+held && ok "statuses API failure: held" || bad "rel_api: $(cat "$FAKE/out")"
+relpromo rel_capi 128; rel_status success; touch "$FAKE/comments-fail"; run acme/app:promote
+held && ok "comments API failure: held" || bad "rel_capi: $(cat "$FAKE/out")"
+export RELEASE_REVIEW="acme/auto"; relpromo rel_auto2 130; run acme/auto
+held && ok "PROMOTE=auto listed repo: held without a verdict" || bad "rel_auto2: $(cat "$FAKE/out")"
+export RELEASE_REVIEW="acme/app-two"; relpromo rel_unlisted 131; run acme/app:promote
+[ "$(merged 131)" = 1 ] && ok "repo not listed (a longer name is not a match): merges as before" || bad "rel_unlisted: $(cat "$FAKE/out")"
+unset RELEASE_REVIEW
+relpromo rel_env 132; echo 'RELEASE_REVIEW="acme/app"' >"$FAKE/routines.env"; AUTOMERGE_ENV="$FAKE/routines.env" run acme/app:promote
+held && ok "RELEASE_REVIEW is read from routines.env" || bad "rel_env: $(cat "$FAKE/out")"
+export RELEASE_REVIEW="acme/app"
+fresh rel_work; pr 133; run acme/app
+[ "$(merged 133)" = 1 ] && ok "a work PR into the integration branch needs no release verdict" || bad "rel_work: $(cat "$FAKE/out")"
+fresh rel_tap; pr 38 '.baseRefName = "main" | .headRefName = "chore/promote-x" | .body = ""'
+CID=$(printf '%s' "acme/app#38@$SHA" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-10)
+printf '{"tapId":"r1","cardId":"%s","key":"go"}\n' "$CID" >"$FAKE/taps.jsonl"; chmod 444 "$FAKE/taps.jsonl"
+AUTOMERGE_TAPS="$FAKE/taps.jsonl" AUTOMERGE_FOUNDER_TAP=r1 run "" 38 -R acme/app --sha "$SHA"
+[ "$(merged 38)" = 1 ] && ok "a verified founder tap needs no release verdict" || bad "rel_tap: $RC $(cat "$FAKE/out")"
+unset RELEASE_REVIEW
+
 
 echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }

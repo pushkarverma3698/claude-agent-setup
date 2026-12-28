@@ -336,6 +336,14 @@ echo 1 >"$FAKE/checks-rc"; tick; rm -f "$FAKE/checks-rc"
 [ "$(st_r plain/repo 43)" = pending ] && [ "$(jq -r .reruns "$T/state/plain_repo-43.json")" = 1 ] && ok "gh pr checks failing: strict answer, red" || bad "replaced gh fail: $(cat "$T/out")"
 [ "$(st_r plain/repo 44)" = pending ] && [ "$(jq -r .reruns "$T/state/plain_repo-44.json")" = 1 ] && ok "no gh pr checks row for the check: strict answer, red" || bad "replaced no row: $(cat "$T/out")"
 
+# T-227: the release verdict is pr-automerge's gate, not a CI check: a waiting or rejected promotion is not rerun or pinged as red.
+rm -f "$FAKE/notify" "$FAKE/reruns" "$FAKE/automerge" "$T/state/"*.json
+rel='[{"__typename":"CheckRun","name":"test","workflowName":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/a/b/actions/runs/401/job/1"},{"__typename":"StatusContext","context":"routine/release","state":"FAILURE"}]'
+setpr_repo plain/repo 90 OPEN $SHA "$rel"; bash "$PW" add 90 -R plain/repo --then promote >/dev/null 2>&1
+: >"$FAKE/am-fail"; tick; tick; rm -f "$FAKE/am-fail"
+[ "$(st_r plain/repo 90)" = pending ] && [ ! -f "$FAKE/notify" ] && [ ! -f "$FAKE/reruns" ] && grep -q "^90 -R plain/repo" "$FAKE/automerge" \
+  && ok "rejected release review: not a red check, pr-automerge decides" || bad "release status: $(cat "$T/out") $(cat "$FAKE/notify" 2>/dev/null)"
+
 unset PR_WATCH_CONF_DIR PR_WATCH_NOW
 
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }

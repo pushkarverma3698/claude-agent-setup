@@ -323,6 +323,8 @@ tick_one() {
     CLOSED) setf "$f" '.state = "closed" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: closed without merging"; return ;;
   esac
   pr=$(jq -c --argjson r "$(drop_replaced_failures "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$repo" "$n")" '.statusCheckRollup = $r' <<<"$pr")
+  # T-227: the release verdict is pr-automerge's gate, not CI: waiting for it or rejected by it is not a red check to rerun
+  pr=$(jq -c '.statusCheckRollup |= map(select(.context != "routine/release"))' <<<"$pr")
   if [ "$head" != "$sha" ]; then   # a new commit: the old verdict on the old head no longer counts
     setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .ns_period = "" | .state = "pending" | del(.handback_at)' --arg h "$head"
     say "$repo#$n: head moved to ${head:0:7}; watching the new commit"; st=pending; reruns=0; rerun_at=0; ns_period=""

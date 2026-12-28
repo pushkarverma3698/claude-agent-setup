@@ -1,0 +1,33 @@
+#!/bin/bash
+# release-verdict <n> -R <owner/repo> --sha <full head sha> pass|fail --notes <file>
+# Records the one release review of a promotion PR before it reaches production (T-227): a comment `Release review: APPROVE|REJECT <sha>`
+# with the notes (what was run and its result), then the commit status `routine/release` on that sha. pr-automerge reads both for the
+# repos in RELEASE_REVIEW. The comment goes first: a status that fails after it leaves the head unapproved.
+# Refuses (nothing posted) unless the PR is open, goes into one of the policy's later bases and its head is that sha.
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+set -uo pipefail
+die() { echo "release-verdict: $*" >&2; exit 1; }
+usage() { echo "usage: release-verdict <n> -R <owner/repo> --sha <full head sha> pass|fail --notes <file>" >&2; exit 64; }
+[ $# = 8 ] && [ "$2" = -R ] && [ "$4" = --sha ] && [ "$7" = --notes ] || usage
+n=${1#\#}; repo=$3; sha=$5; verdict=$6; notes=$8
+[[ "$n" =~ ^[0-9]+$ && "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || usage
+case "$verdict" in pass) word=APPROVE state=success ;; fail) word=REJECT state=failure ;; *) usage ;; esac
+[ -f "$notes" ] && grep -q '[^[:space:]]' "$notes" || die "no notes in $notes: say what was run and its result"
+[ "$(wc -c <"$notes")" -le 60000 ] || die "notes over 60000 bytes: GitHub refuses the comment"
+
+policy=${AUTOMERGE_POLICY:-/opt/agent-rules/hooks/routine-policy.json}
+pr=$(gh pr view "$n" -R "$repo" --json state,isCrossRepository,baseRefName,headRefOid) || die "cannot read $repo#$n"
+[ "$(jq -r .state <<<"$pr")" = OPEN ] || die "$repo#$n is not open"
+[ "$(jq -r .isCrossRepository <<<"$pr")" = false ] || die "$repo#$n is from a fork"
+base=$(jq -r .baseRefName <<<"$pr")
+jq -e --arg r "$repo" --arg b "$base" '.repos[$r].bases[1:] | index($b)' "$policy" >/dev/null 2>&1 \
+  || die "$repo#$n goes into $base, which is not a later base of $repo in $policy: not a promotion"
+head=$(jq -r .headRefOid <<<"$pr")
+[ "$head" = "$sha" ] || die "$repo#$n head is $head, not $sha: review the new head"
+
+body=$(mktemp) || die "no temp file"; trap 'rm -f -- "$body"' EXIT
+{ echo "Release review: $word $sha"; echo; cat -- "$notes"; } >"$body"
+gh api -X POST "repos/$repo/issues/$n/comments" -F body=@"$body" >/dev/null || die "cannot post the comment on $repo#$n; no status set"
+gh api -X POST "repos/$repo/statuses/$sha" -f state="$state" -f context=routine/release -f description="release review: $verdict" >/dev/null \
+  || die "comment posted, but the routine/release status on $sha was not set; run again"
+echo "release-verdict: $repo#$n $word at $sha"

@@ -36,6 +36,9 @@
 #     one claude-notify per repo+workflow while red. No deploy workflow: merges as before; runs API failure: skip.
 #   - into a later base: the repo carries `:promote`, the head is chore/promote-*, and it merges with
 #     `--merge --match-head-commit <sha>`: the same flags the guard demands of a session (never --squash, --auto, --admin)
+#   - T-227: for a repo in RELEASE_REVIEW (routines.env, space-separated `owner/repo`), a promotion also needs the newest
+#     `routine/release` status on the exact head to be success with a matching `Release review: APPROVE <sha>` comment
+#     (release-verdict writes both). Unlisted repos merge as before; a founder tap bypasses a missing review.
 # Each merge pins --match-head-commit to the sha whose checks were read, so a push after the read fails the merge.
 # One Telegram per run lists what merged; a green PR refused for its body is sent once per head sha.
 # --dry-run prints each decision and merges, sends and writes nothing.
@@ -66,6 +69,7 @@ TMPD=$(mktemp -d); trap 'rm -rf -- "$TMPD"' EXIT   # per-invocation caches: one 
 
 say() { echo "pr-automerge: $*"; }
 [ -n "${AUTOMERGE+x}" ] || { [ ! -f "$ENVF" ] || AUTOMERGE=$(set +u; source "$ENVF" >/dev/null 2>&1; echo "${AUTOMERGE:-}"); }
+[ -n "${RELEASE_REVIEW+x}" ] || { [ ! -f "$ENVF" ] || RELEASE_REVIEW=$(set +u; source "$ENVF" >/dev/null 2>&1; echo "${RELEASE_REVIEW:-}"); }
 if [ -n "$one" ]; then   # one PR: its repo, with :promote only when AUTOMERGE grants it
   e="$one_repo"; for x in ${AUTOMERGE:-}; do [ "$x" = "$one_repo:promote" ] && e=$x; done; AUTOMERGE=$e
 fi
@@ -192,6 +196,19 @@ review_status() {
          | sort_by([.created_at // "", .id // 0]) | last // empty' <<<"$js"
 }
 
+# release_ok <repo> <n> <sha>: the release review (release-verdict) passed this very head. The newest routine/release status on it is
+# success and the newest "Release review:" comment for it by the same account says APPROVE. Anything unreadable is not a pass (T-227).
+release_ok() {
+  local js login comments
+  js=$(gh api "repos/$1/commits/$3/statuses?per_page=100" 2>/dev/null) || return 1
+  login=$(jq -r '[.[] | select(.context == "routine/release")] | sort_by([.created_at // "", .id // 0]) | last
+                 | select(.state == "success") | .creator.login // ""' <<<"$js" 2>/dev/null)
+  [ -n "$login" ] || return 1
+  comments=$(gh api "repos/$1/issues/$2/comments?per_page=100" --paginate --jq '.[]' 2>/dev/null | jq -s . 2>/dev/null) || return 1
+  jq -e --arg u "$login" --arg s "$3" '[.[] | select(.user.login == $u) | .body // "" | select(test("^Release review: (APPROVE|REJECT) " + $s))]
+                                       | (last // "") | test("^Release review: APPROVE ")' <<<"$comments" >/dev/null 2>&1
+}
+
 # conf_project <repo>: the routine conf (= tracker project) whose CODE_REPO is this repo
 conf_project() {
   local c v
@@ -256,6 +273,9 @@ decide() {
   if [ $later = 1 ]; then
     [ "$promote" = 1 ] || { echo "skip promotion into $base is not opted in (PROMOTE=auto, owner/repo:promote, or a founder tap)"; return; }
     [[ "$head" == chore/promote-* ]] || { echo "skip only a chore/promote-* head merges into $base"; return; }
+    if [ "${tapped:-0}" != 1 ] && [[ " ${RELEASE_REVIEW:-} " == *" $repo "* ]]; then   # the founder's own tap needs no review
+      release_ok "$repo" "$n" "$sha" || { echo "skip no release review on $sha"; return; }
+    fi
     echo "merge --merge --match-head-commit $sha"; return
   fi
   if jq -e --arg h "$head" '.[1:] | index($h)' <<<"$bases" >/dev/null; then   # main -> beta sync: keep main's commits
