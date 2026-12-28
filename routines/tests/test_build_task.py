@@ -355,6 +355,8 @@ class BuildTaskTest(unittest.TestCase):
         # an agy reviewer runs as a sandbox user (T-259): a pass-through sandbox-run and one agy account keep the agy path
         env["SANDBOX_RUN_BIN"] = str(write_exe(self.bin / "rv-sandbox", "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n"))
         env["AGENT_ACCOUNTS_BIN"] = str(write_exe(self.bin / "rv-accounts", "#!/bin/sh\necho agy-1\n"))
+        full = json.dumps({"state": "ok", "groups": {g: {"weekly": 80, "five_hour": 80} for g in ("gemini", "claude")}})
+        env["AGENT_QUOTA_BIN"] = str(write_exe(self.bin / "rv-quota", f"#!/bin/sh\necho '{full}'\n"))  # never the machine's real quota
         env["REVIEW_PR_TMP_ROOT"] = str(self.t / "rv-wt")
         env["REVIEW_PR_STATE_DIR"] = str(self.t / "rv-state")
         (self.t / "no-reuse").write_text("a file, not a folder: no verdict is kept, so every review here is a new one (T-310)")
