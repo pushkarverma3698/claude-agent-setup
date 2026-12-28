@@ -749,9 +749,9 @@ def query_quota(acct):
     return d
 
 
-def agy_build_model(out_groups):
-    """The agy model a normal build would start on with these quota groups out; "" when the chain has none."""
-    env = dict(os.environ, MODEL_FOR_OUT_GROUPS=",".join(out_groups))
+def agy_build_model(out_groups, repo=""):
+    """The agy model a normal build would start on with these quota groups out; "" when the chain has none, or none for this repo (T-230)."""
+    env = dict(os.environ, MODEL_FOR_OUT_GROUPS=",".join(out_groups), MODEL_FOR_REPO=repo)
     env.pop("MODEL_FOR_HARNESS", None)
     try:
         p = subprocess.run(cmd_argv(MODEL_FOR, "--step", "build", "--risk", "normal", "--size", "normal"),
@@ -1232,6 +1232,8 @@ def main(argv):
 
             acct, eligible = pick_account(name, repo, code_repo, accounts, lanes_map, acct_info, busy_accounts)
             harness, claude_detail = "agy", ""
+            if acct and not agy_build_model((), canonical_repo):
+                acct, eligible = None, []   # client code: a Claude builder account, or it waits
             if not acct:
                 acct, claude_detail = pick_claude(renv, rows, busy_accounts, now)
                 harness = "claude"

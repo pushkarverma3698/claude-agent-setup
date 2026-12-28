@@ -199,6 +199,10 @@ class ReviewPrTest(unittest.TestCase):
         conf.mkdir(exist_ok=True)
         (conf / "demo.conf").write_text("CODE_REPO=acme/demo\nRUNNER=build-task\n", encoding="utf-8")
         env["PR_INTAKE_CONF_DIR"] = str(conf)
+        routing = json.loads((REPO / "lib" / "routing.json").read_text(encoding="utf-8"))
+        routing["harness_allowed"]["acme/demo"] = ["agy", "claude"]   # the fixture repo is one of ours
+        (self.t / "routing.json").write_text(json.dumps(routing), encoding="utf-8")
+        env["MODEL_FOR_ROUTING"] = str(self.t / "routing.json")
         env["ROUTINE_SWITCH_BIN"] = str(write_exe(self.bin / "rsw-default", "#!/bin/sh\necho build-task\n"))
         if agent_run:
             env["AGENT_RUN_BIN"] = str(agent_run)
@@ -1270,6 +1274,16 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet",
                             "--pr", "17", "--repo", "acme/demo", "--project", "demo", agent_run=agent, gh=self.make_fake_gh(head_sha))
         self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"agy"}, p.stdout + p.stderr)
+
+    def test_a_build_task_lane_of_a_repo_routing_does_not_name_stays_on_claude(self):
+        repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "btc")
+        for how in (("--project", "demo"), ("--repo", "acme/demo")):
+            with self.subTest(how=how):
+                self.calls_log.unlink(missing_ok=True)
+                agent = self.make_fake_agent_run([{"text": (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")}])
+                p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet", *how, agent_run=agent,
+                                    gh=self.make_fake_gh(head_sha), extra_env={"MODEL_FOR_ROUTING": str(REPO / "lib" / "routing.json")})
+                self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"claude"}, p.stdout + p.stderr)
 
     def test_a_large_diff_shows_code_first_and_names_the_rest(self):
         import importlib.machinery, importlib.util

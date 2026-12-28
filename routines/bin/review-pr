@@ -416,8 +416,12 @@ def lane_runs_build_task(lane) -> bool:
 def pin_client_lanes(project, repo) -> None:
     """Client code never goes to Google (founder rule, T-230): unless the lane is known and its runner is build-task, the reviewer
     is a claude model, whatever the caller's env says. No --project and no --repo says nothing about a lane: left as the caller set it."""
-    if (project or repo) and not lane_runs_build_task(find_lane(project, repo)):
+    if not (project or repo):
+        return
+    lane = find_lane(project, repo)
+    if not lane_runs_build_task(lane):
         os.environ["MODEL_FOR_HARNESS"] = "claude"
+    os.environ["MODEL_FOR_REPO"] = repo or (lane[1]["CODE_REPO"] if lane else "unknown")   # routing.json harness_allowed: the tools that may see it
 
 
 def prepare_one_command(args, tmp_root: Path) -> Path:

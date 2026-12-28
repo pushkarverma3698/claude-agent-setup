@@ -18,6 +18,14 @@
     "sudoers",
     "secrets?"
   ],
+  "harness_allowed": {
+    "*": ["claude"],
+    "pushkarverma3698/claude-agent-setup": ["agy", "claude"],
+    "pushkarverma3698/founderos": ["agy", "claude"],
+    "pushkarverma3698/founderos-app": ["agy", "claude"],
+    "pushkarverma3698/founderos-ui": ["agy", "claude"],
+    "pushkarverma3698/linkedin-growth-engine-v2": ["agy", "claude"]
+  },
   "models": {
     "opus": {"harness": "claude", "model": "opus", "effort": "high", "family": "opus"},
     "sonnet": {"harness": "claude", "model": "sonnet", "effort": "medium", "family": "sonnet"},

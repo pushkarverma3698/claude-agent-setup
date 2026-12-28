@@ -263,7 +263,8 @@ def review_one(conf_name, c, pr, st):
     named = {a.split("@")[0] for a in agent}
     builders = [b for b in trailer_builders(commits) if b not in named] + agent or ["external"]
     # client lanes (RUNNER is not build-task) never go to Google: model-for and review-pr (which asks model-for) stay on claude
-    env = dict(os.environ) if runner_of(project, c) == "build-task" else dict(os.environ, MODEL_FOR_HARNESS="claude")
+    # and on the script loop routing.json's harness_allowed still says which tools may see this repo (T-230)
+    env = dict(os.environ, MODEL_FOR_REPO=repo, **({} if runner_of(project, c) == "build-task" else {"MODEL_FOR_HARNESS": "claude"}))
     # the conf's REPO is the clone's name under ~/work (as build-dispatch reads it); REPO_DIR overrides
     repo_dir = c.get("REPO_DIR") or (str(Path.home() / "work" / c["REPO"]) if c.get("REPO") else "")
     if not repo_dir or not Path(repo_dir).is_dir():
