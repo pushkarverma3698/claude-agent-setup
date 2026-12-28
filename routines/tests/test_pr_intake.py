@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -58,7 +59,7 @@ if os.path.exists(F + "/rp-fail"):  # the first N runs give no verdict
     if n <= int(open(F + "/rp-fail").read()):
         why = open(F + "/rp-why").read() if os.path.exists(F + "/rp-why") else "boom stderr"
         if os.path.exists(F + "/rp-exit3"):
-            print(json.dumps({"error": why})); sys.exit(3)
+            print(json.dumps({"error": why, "status": open(F + "/rp-exit3").read()})); sys.exit(3)
         print(why, file=sys.stderr); sys.exit(4)
 v = open(F + "/verdict").read().strip() if os.path.exists(F + "/verdict") else "pass"
 json.dump({"state": "success" if v == "pass" else "failure", "statuses": [{"context": "routine/review", "state": "success" if v == "pass" else "failure", "description": "review-pr: %s (opus-5; built by x)" % v}]}, open(F + "/status-%s.json" % sha, "w"))
@@ -274,8 +275,14 @@ class PrIntakeTests(unittest.TestCase):
         (self.fake / "checks.json").write_text(json.dumps({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "failure"}]}))
         self.tick()
         self.assertEqual(self.calls("review-pr"), [])
-        (self.fake / "checks.json").write_text(json.dumps({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": None}]}))
-        self.tick()  # pending is fine: #2 is reviewed, #1 already has its status
+        def running(hours):
+            began = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours * 3600))
+            (self.fake / "checks.json").write_text(json.dumps({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": None, "started_at": began}]}))
+        running(1)
+        self.tick()
+        self.assertEqual(self.calls("review-pr"), [], "CI still runs: no review yet (T-366)")
+        running(25)
+        self.tick()  # a check stuck for a day holds nothing: #2 is reviewed, #1 already has its status
         self.assertEqual(len(self.calls("review-pr")), 1)
         self.write_conf("proj", "PAUSED=1")
         self.clear()
@@ -399,6 +406,13 @@ class PrIntakeTests(unittest.TestCase):
         (self.fake / "rp-exit3").write_text("1")
         self.stopped_pr("no usable model: all excluded")
         self.assertIn("no usable model: all excluded", self.calls("tracker note")[0])
+
+    def test_a_check_that_began_after_the_look_uses_no_attempt(self):  # T-366
+        (self.fake / "rp-exit3").write_text("ci_running")
+        self.stopped_pr("no verdict yet: 1 check(s) still running")
+        self.assertEqual(len(self.calls("review-pr")), 3, "asked again every tick")
+        rec = next(iter(json.loads((self.state / "proj.json").read_text())["acme/code#7"].values()))
+        self.assertEqual((rec.get("attempts", 0), self.calls("tracker note")), (0, []))
 
     def test_a_card_at_its_review_cap_is_noted_once_and_not_asked_every_tick(self):  # T-306
         (self.fake / "rp-capped").write_text("1")

@@ -858,6 +858,17 @@ class BuildDispatchTests(unittest.TestCase):
         self.assertEqual([r["result"] for r in self.ledger_rows() if r.get("tasks") == ["T-42"]], ["limit", "limit"])
         self.assertFalse(any(c.startswith("note ") for c in self.tracker_calls()))
 
+    def test_checks_still_running_is_a_wait_that_costs_no_resume(self):
+        # T-366: MAX_RESUMES is 2; a crash would be given up at the fourth tick
+        self.set_quota("g1", 80, 80); self.set_quota("g2", 80, 80)
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        self.fake_build(6, status="ci_running", step="review", reason="1 check(s) still running")
+        for m in (1, 11, 21, 31, 41):
+            self.run_build(now=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60 * m)))
+        self.assertEqual(len(self.builds()), 5)
+        self.assertEqual({r["result"] for r in self.ledger_rows() if r.get("tasks") == ["T-42"] and r.get("end")}, {"ci_running"})
+        self.assertFalse(any(c.startswith("note ") for c in self.tracker_calls()))
+
     def test_planner_task_is_skipped_until_its_card_changes_and_does_not_block_the_lane(self):
         rows = [{"task": "T-1", "priority": "P0", "type": "feature", "updated": "2026-12-20T09:00:00Z"},
                 {"task": "T-2", "priority": "P1", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": "docs/T-2.md"},

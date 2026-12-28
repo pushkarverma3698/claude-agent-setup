@@ -161,10 +161,10 @@ class ReviewPrTest(unittest.TestCase):
             self.bin / "fake-gh",
             textwrap.dedent(f"""\
                 #!/usr/bin/env python3
-                import json, sys
+                import json, os, sys
                 args = sys.argv[1:]
                 if args and "/check-runs" in args[-1]:  # the CI lookup is not part of what these tests count
-                    print(json.dumps({{"check_runs": []}}))
+                    print(json.dumps({{"check_runs": json.loads(os.environ.get("REVIEW_CI") or "[]")}}))
                     sys.exit(0)
                 if args[:2] == ["pr", "view"] and args[-1] == "body":  # nor is the lookup of the task the PR names
                     print(json.dumps({{"body": {body!r}}}))
@@ -449,7 +449,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual((p.returncode, calls), (0, 1), p.stderr)
         self.assertIn("review cap was not checked", p.stderr)
 
-    def reviewed(self, name, fixture="01-clean", *flags, empty_commit=False, card_extra="", gate=None, answer=None, status="ok", gh_head=None):
+    def reviewed(self, name, fixture="01-clean", *flags, empty_commit=False, card_extra="", gate=None, answer=None, status="ok", gh_head=None, env=None):
         """One review run of a fixture in its own clone, sharing the verdict state of the test. Returns (proc, model calls, head sha)."""
         repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / fixture, self.t / name)
         if empty_commit:  # a new head with the same diff against its base
@@ -464,8 +464,8 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
             extra = ["--gate-log", str(g)]
         before = len(self.read_jsonl(self.calls_log))
         agent = self.make_fake_agent_run([{"text": answer or (FIXTURES / fixture / "answer.json").read_text(encoding="utf-8"), "status": status}])
-        kw = {"gh": self.make_fake_gh(gh_head or head)} if "--post" in flags else {}
-        kw["extra_env"] = {"REVIEW_PR_VERDICT_DIR": str(self.t / "kept")}
+        kw = {"gh": self.make_fake_gh(gh_head or head)} if gh_head or "--post" in flags else {}
+        kw["extra_env"] = {"REVIEW_PR_VERDICT_DIR": str(self.t / "kept"), **(env or {})}
         p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], *self.CARD, *extra, *flags, agent_run=agent, **kw)
         return p, len(self.read_jsonl(self.calls_log)) - before, head
 
@@ -491,6 +491,25 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(self.reviewed("d", "01-clean", gate="ok 1\n", card_extra="\nNote: Decided: x\n")[1], 1, "another card text")
         self.assertEqual(self.reviewed("e", "02-missing-refuse", gate="ok 1\n")[1], 1, "another diff")
         self.assertEqual(self.reviewed("f", "01-clean", "--no-ledger", gate="ok 1\n")[1], 1, "--no-ledger (eval) always calls the model")
+
+    def test_a_pass_comes_back_when_only_loop_notes_builders_or_ci_changed(self):  # T-366
+        quote = importlib.machinery.SourceFileLoader("task_doc_quote", str(TASK_DOC)).load_module().quote  # the card reaches review-pr as `task-doc card` prints it
+        note = "\n" + quote("Evidence 2026-12-28: PR acme/demo#17 red after one rerun at 966feda; pr-watch stopped. [proven]") + "\n"
+        pr = ("--pr", "17", "--repo", "acme/demo")
+        ci = {"REVIEW_CI": json.dumps([{"name": "test", "conclusion": "success"}])}
+        self.assertEqual(self.reviewed("a", "01-clean", *pr, gh_head="x", env={"REVIEW_PR_CI_WAIT": "soon"})[1], 1)
+        p, calls, _ = self.reviewed("b", "01-clean", *pr, "--built-by", "codex/other", card_extra=note, empty_commit=True, gh_head="x", env=ci)
+        self.assertEqual((p.returncode, calls), (0, 0), p.stdout + p.stderr)
+        self.assertTrue(json.loads(p.stdout)["reused"])
+        self.assertEqual(self.reviewed("c", "01-clean", *pr, card_extra="\n" + quote("Note 2026-12-28: the reset path is still wrong") + "\n", gh_head="x")[1], 1, "a person's note")
+        self.assertEqual(self.reviewed("d", "01-clean", *pr, "--risk", "risky", gh_head="x")[1], 1, "another risk")
+
+    def test_a_fail_is_judged_again_when_the_ci_checks_changed(self):  # T-366
+        pr = ("--pr", "17", "--repo", "acme/demo")
+        ci = {"REVIEW_CI": json.dumps([{"name": "test", "conclusion": "success"}])}
+        self.assertEqual(self.reviewed("a", "02-missing-refuse", *pr, gh_head="x")[1], 1)
+        self.assertEqual(self.reviewed("b", "02-missing-refuse", *pr, gh_head="x")[1], 0, "the same input")
+        self.assertEqual(self.reviewed("c", "02-missing-refuse", *pr, gh_head="x", env=ci)[1], 1, "green CI may be what it waited for")
 
     def test_a_review_that_gave_no_verdict_is_never_kept(self):  # T-310
         for k, st in enumerate(("limit", "auth", "error")):
@@ -638,11 +657,12 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
             p, _ = self.answered(name, lines, **kw)
             self.assertEqual(p.returncode, 1, f"{name}: {p.stdout} {p.stderr}")
 
-    def gh_with_body(self, head, body, ci="completed", edit_rc=0, body_rc=0):
+    def gh_with_body(self, head, body, ci="completed", edit_rc=0, body_rc=0, started_h=0.0):
         """gh whose PR has `body` and one check `test` on every commit; `pr edit` changes the body, and every write is logged."""
         store = self.t / "pr-body.txt"
         store.write_text(body, encoding="utf-8")
-        run = {"name": "test", "status": ci, "conclusion": "success" if ci == "completed" else None}
+        run = {"name": "test", "status": ci, "conclusion": "success" if ci == "completed" else None,
+               "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - started_h * 3600))}
         return write_exe(self.bin / "gh-body", textwrap.dedent(f"""\
             #!/usr/bin/env python3
             import json, sys, pathlib
@@ -690,36 +710,34 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
             self.assertEqual(new, "Closes T-101")
             self.assertFalse([c for c in calls if c[0] == "api"], calls)
 
-    def test_unproven_lines_that_wait_on_running_checks_give_no_verdict_twice_at_most(self):
-        repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "ci")
-        ans = json.dumps({"lines": [{"id": c, "status": "not_proven" if c == "R1" else "met", "evidence": "calc.py:5, check test is in_progress" if c == "R1" else "calc.py:5"}
-                                    for c in ("D1", "D2", "R1", "C1")], "findings": []})
-        def run(ci):
-            self.gh_log.unlink(missing_ok=True)
-            p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], "--pr", "17", "--repo", "acme/demo",
-                                "--post", *self.CARD, agent_run=self.make_fake_agent_run([{"text": ans}]), gh=self.gh_with_body(head, "x", ci=ci))
-            return p, [c for c in self.read_jsonl(self.gh_log) if c[0] == "api" or c[:2] == ["pr", "comment"]]
-        for _ in range(2):
-            p, posted = run("in_progress")
-            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
-            out = self.parse_json_stdout(p)
-            self.assertEqual(out["verdict"], "unusable")
-            self.assertIn("still running", out["error"])
-            self.assertEqual(posted, [])
-        rows = [r for r in self.read_jsonl(self.t / "runs.jsonl") if r.get("step") == "review"]
-        self.assertEqual({r["result"] for r in rows}, {"unusable"}, "a wait must not count toward the cap")
-        p, posted = run("in_progress")
-        self.assertEqual(p.returncode, 1, "after two waits the verdict is given: " + p.stderr)
-        self.assertTrue(posted)
+    def review_with_ci(self, name, ci, started_h=0.0, **env):
+        """One review of the clean fixture whose PR has one check in state `ci`, begun `started_h` hours ago."""
+        repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / name)
+        ans = json.dumps({"lines": [{"id": c, "status": "met", "evidence": "calc.py:5"} for c in ("D1", "D2", "R1", "C1")], "findings": []})
+        return self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], "--pr", "17", "--repo", "acme/demo",
+                               *self.CARD, agent_run=self.make_fake_agent_run([{"text": ans}]), gh=self.gh_with_body(head, "x", ci=ci, started_h=started_h), extra_env=env)
 
-    def test_a_done_line_waiting_on_checks_passes_once_they_are_green(self):
-        waiting = {"D1": ("not_proven", "calc.py:5, check test is queued")}
-        for ci, rc in (("queued", 3), ("completed", 0)):
-            repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / f"green-{ci}")
-            ans = json.dumps({"lines": [{"id": c, "status": waiting.get(c, ("met", ""))[0], "evidence": waiting.get(c, ("", "calc.py:5"))[1]} for c in ("D1", "D2", "R1", "C1")], "findings": []})
-            p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], "--pr", "17", "--repo", "acme/demo",
-                                agent_run=self.make_fake_agent_run([{"text": ans}]), gh=self.gh_with_body(head, "x", ci=ci))
-            self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+    def test_no_model_is_called_while_checks_still_run(self):
+        """T-366: 43 of 246 paid reviews in 4 days judged a diff again that had failed while its CI was still running."""
+        for ci in ("in_progress", "queued"):
+            p = self.review_with_ci(ci, ci, REVIEW_PR_CI_WAIT="0")
+            self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+            self.assertIn("1 check(s) still running", self.parse_json_stdout(p)["error"])
+        self.assertEqual(self.read_jsonl(self.calls_log), [], "a model was called")
+        self.assertEqual([r for r in self.read_jsonl(self.t / "runs.jsonl") if r.get("step") == "review"], [])
+
+    def test_a_running_check_is_waited_for_and_a_queued_one_is_not(self):
+        t0 = time.monotonic()
+        self.assertEqual(self.review_with_ci("run", "in_progress", REVIEW_PR_CI_WAIT="2").returncode, 3)
+        self.assertGreaterEqual(time.monotonic() - t0, 2)
+        t0 = time.monotonic()
+        self.assertEqual(self.review_with_ci("queue", "queued", REVIEW_PR_CI_WAIT="60").returncode, 3)
+        self.assertLess(time.monotonic() - t0, 30, "no runner is on: the wait is left to pr-intake")
+
+    def test_a_check_that_ended_or_is_stuck_does_not_hold_the_review(self):
+        for name, ci, hours in (("ended", "completed", 0), ("stuck", "queued", 25)):
+            p = self.review_with_ci(name, ci, hours, REVIEW_PR_CI_WAIT="0")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     # T-337 part 2: after a judged fail the next review of the card looks only at what was open and what changed since
     BUG = {"severity": "blocker", "file": "calc.py", "line": 7, "problem": "ZERODIV is not refused", "scenario": "divide(1, 0)"}

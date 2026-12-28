@@ -143,6 +143,7 @@ def checks_ok(repo, sha):
     if st is None or ck is None:
         return None, False
     statuses = st.get("statuses") or []
+    day_ago = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now() - 86400))  # one still open after that is stuck
     # only review-pr's own status counts as a review; one posted by hand (any other description) does not
     has_review = any(s.get("context") == "routine/review" and re.match(r"review-pr: .*built by ", s.get("description") or "") for s in statuses)
     for s in statuses:
@@ -150,6 +151,8 @@ def checks_ok(repo, sha):
             return has_review, False
     for c in ck.get("check_runs") or []:
         if c.get("status") == "completed" and c.get("conclusion") not in GREEN:
+            return has_review, False
+        if c.get("status") != "completed" and (c.get("started_at") or "") > day_ago:  # T-366: review-pr gives no verdict before CI ends
             return has_review, False
     return has_review, True
 
@@ -319,6 +322,8 @@ def review_one(conf_name, c, pr, st):
             elif rp.returncode == 5:  # T-306: the card is at its review cap: no model was called; asked again every retry period
                 rec["attempts"] = MAX_ATTEMPTS
                 note_once(rec, "capped", project, task, f"pr-intake: PR {repo}#{n} at {sha[:7]} not reviewed: {res.get('error') or 'at the review cap'}")
+                return
+            elif rp.returncode == 3 and res.get("status") == "ci_running":  # T-366: a check began after checks_ok looked: next tick, no attempt used
                 return
             else:
                 rec["attempts"] = rec.get("attempts", 0) + 1

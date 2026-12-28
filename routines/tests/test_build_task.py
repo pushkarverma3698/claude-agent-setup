@@ -1020,6 +1020,30 @@ exec {REVIEW_PR} "$@"
         self.assertIn("still running", p.stdout + p.stderr)
         self.assertEqual(self.read_jsonl(self.pr_watch_log), [])
 
+    def rv_ci_running(self):
+        return write_exe(self.bin / "rv-ci", f"""#!/bin/sh
+case " $* " in *" --post "*) echo '{{"verdict": "unusable", "lines": [], "findings": [], "status": "ci_running", "error": "1 check(s) still running"}}'; exit 3;; esac
+exec {REVIEW_PR} "$@"
+""")
+
+    def test_a_pr_whose_checks_still_run_goes_to_pr_intake_and_ends_the_build(self):
+        # T-366: this exited 6 with `error`, so build-dispatch called the build dead and used up its two resumes while CI ran
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                           extra_env={"REVIEW_PR_BIN": str(self.rv_ci_running())})
+        out = self.parse_last_json(p)
+        self.assertEqual((p.returncode, out["status"], out["step"]), (0, "pass", "handover"), p.stdout + p.stderr)
+        beat = " ".join([c for c in self.read_jsonl(self.tracker_log) if c and c[0] == "beat"][-1])
+        self.assertIn("In review", beat); self.assertIn("pr-intake", beat)
+        self.assertEqual(self.read_jsonl(self.pr_watch_log), [], "no merge path before a verdict")
+
+    def test_an_overlay_pr_whose_checks_still_run_waits_because_pr_intake_never_sees_it(self):
+        scripts, env = self.overlay_setup()
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, rev),
+                           tracker=self.make_fake_tracker(doc_col="", card=self.OVERLAY_CARD, overlay_clone=scripts), extra_env={**env, "REVIEW_PR_BIN": str(self.rv_ci_running())})
+        out = self.parse_last_json(p)
+        self.assertEqual((p.returncode, out["status"], out["step"]), (6, "ci_running", "review"), p.stdout + p.stderr)
+
     def test_handover_moves_the_row_to_in_review_with_the_pr(self):
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
         p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
@@ -1637,7 +1661,7 @@ exec {real} "$@"
 
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
-        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 895)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
+        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 925)  # T-366: carry a pass over a base merge, no verdict while CI runs (about 28); T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
         self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 825)  # T-337 restore of saved edits and the no-verdict stop (about 17); T-345 the base-merge conflict round (about 16); T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
 
     def make_rate_limit_gh(self, *, fail_times=1, reset_offset=2) -> Path:
