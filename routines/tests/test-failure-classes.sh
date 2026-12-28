@@ -80,30 +80,41 @@ l 6 | python3 "$FC" >/dev/null; [ "$(grep -c '^set' "$CALLS")" = 1 ] && ok "6th:
 printf '2026-12-07T02:00:00 x commitlint failed\n' | FAILURE_TRACKER=false python3 "$FC" >/dev/null 2>&1; r=$?
 printf '2026-12-07T02:00:00 x commitlint failed\n' | python3 "$FC" >/dev/null
 [ $r = 1 ] && grep -q '^add' "$CALLS" && ok "tracker failure: exit 1, retried next time" || no "retry r=$r $(cat "$CALLS")"
-# friction (T-238): 3rd event in 7 days files one P2 card, 4th notes, 6th raises P1 once; failure thresholds untouched
+# T-357: a kind (run-*, unclassified, friction-*) names no cause, so any number of its events makes no tracker call; --counts shows them
 : >"$CALLS"; rm -f "$T/st.json"
-f() { printf '2026-12-0%sT0%s:00:00 agent-setup friction:guard: token-guard refused sed -n 1,400p (%s)\n' "$1" "$1" "$1"; }
-[ "$(cls "$(f 1)")" = friction-guard ] && ok "class friction-guard" || no "friction class"
-f 1 | python3 "$FC" >/dev/null; f 2 | python3 "$FC" >/dev/null; [ ! -s "$CALLS" ] && ok "friction 2nd: no card" || no "friction 2nd filed: $(cat "$CALLS")"
-f 3 | python3 "$FC" --dry-run | grep -q 'would run: .* add .*--priority P2' && ok "friction dry-run prints the card" || no "friction dry-run"
-f 3 | python3 "$FC" >/dev/null
-[ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q '^add .*--priority P2' "$CALLS" && grep -q 'friction:guard' "$CALLS" && ok "friction 3rd: one P2 card with raw lines" || no "friction 3rd: $(cat "$CALLS")"
-grep -q '^1\. Each raw line is traced to the hook or guard' "$CALLS" && ok "friction card: numbered, buildable Done when" || no "friction Done when: $(cat "$CALLS")"
-dw() { python3 -c 'import importlib.machinery as m,importlib.util as u,sys;l=m.SourceFileLoader("fc",sys.argv[1]);s=u.spec_from_loader("fc",l);x=u.module_from_spec(s);l.exec_module(x);print(x.done_when(sys.argv[2] or None,sys.argv[3]))' "$FC" "$1" "$2"; }
-dw agent-setup friction-doc | grep -q '^1\. Each raw line is traced to the doc, skill, rule or task card text' && ok "doc kind: its own target" || no "doc kind"
-dw agent-setup friction-zzz | grep -q 'traced to the file that caused it' && ok "unknown kind: fallback" || no "unknown kind"
-dw "" run-stalled | grep -q '^2\. That file is changed .* a test fails on the old file' && ! dw "" run-stalled | grep -q 'does not appear for 7 days' && ok "run-failure card: buildable Done when" || no "run-failure Done when"
-f 4 | python3 "$FC" >/dev/null; [ "$(grep -c '^note' "$CALLS")" = 1 ] && ok "friction 4th: note" || no "friction 4th"
-{ f 5; f 6; } | python3 "$FC" >/dev/null
-[ "$(grep -c '^set .*P1' "$CALLS")" = 1 ] && ! grep -q '^set .*P0' "$CALLS" && ok "friction 6th: P1 once" || no "friction 6th: $(cat "$CALLS")"
-# a card filed before done_when() has no `dw` in the state: its next repeat adds one corrected Done when note, once
+kinds() { local h; for h in 1 2 3 4 5 6 7; do
+  printf '2026-12-07T0%s:00:00 agent-setup friction:guard: token-guard refused sed (%s)\n' $h $h
+  printf '2026-12-07T0%s:00:00 founderos-jobs failed:planner: build-task exited 5 (%s)\n' $h $h
+  printf '2026-12-07T0%s:00:00 something odd (%s)\n' $h $h; done; }
+[ "$(cls "$(kinds | head -1)")" = friction-guard ] && ok "class friction-guard" || no "friction class"
+kinds | python3 "$FC" >/dev/null; r=$?
+[ $r = 0 ] && [ ! -s "$CALLS" ] && ok "7 events of each kind: no tracker call" || no "kinds r=$r: $(cut -c1-120 "$CALLS")"
+python3 - "$T/st.json" <<'P'
+import json,sys
+st=json.load(open(sys.argv[1]))
+for c in st["classes"].values(): c.update(task="T-900", p0=False)
+json.dump(st,open(sys.argv[1],"w"))
+P
+printf '2026-12-07T08:00:00 founderos-jobs failed:planner: build-task exited 5 (8)\n' | python3 "$FC" >/dev/null
+[ ! -s "$CALLS" ] && ok "a kind's old card gets no note and no new priority" || no "old kind card: $(cut -c1-120 "$CALLS")"
+printf '2026-11-25T01:00:00 bh failed:git: too old\n2026-12-07T01:00:00 x commitlint failed\n' | python3 "$FC" >/dev/null
+cp "$T/st.json" "$T/st.before"; python3 "$FC" --counts </dev/null >"$T/out"; r=$?
+[ $r = 0 ] && [ "$(head -1 "$T/out")" = "run-planner: 8 in 7 d" ] && grep -qx 'friction-guard@agent-setup: 7 in 7 d' "$T/out" && grep -qx 'unclassified: 7 in 7 d' "$T/out" \
+  && ok "--counts: each kind's 7-day count, most first" || no "--counts r=$r $(cat "$T/out")"
+[ "$(sed -n 2,4p "$T/out" | grep -o '([0-9])' | tr -d '\n')" = "(6)(7)(8)" ] && ok "--counts: the 3 newest lines under each kind" || no "--counts lines: $(cat "$T/out")"
+! grep -q 'commitlint\|run-git' "$T/out" && ok "--counts: no named cause, nothing older than 7 days" || no "--counts extra: $(cat "$T/out")"
+cmp -s "$T/st.json" "$T/st.before" && [ ! -s "$CALLS" ] && ok "--counts changes nothing" || no "--counts wrote"
+# a card filed before DONE_WHEN has no `dw` in the state: its next repeat adds one corrected Done when note, once
+c() { printf '2026-12-0%sT0%s:00:00 founderos-jobs commitlint: subject may not be empty (%s)\n' "$1" "$1" "$1"; }
+: >"$CALLS"; rm -f "$T/st.json"; { c 1; c 2; } | python3 "$FC" >/dev/null
+grep -q '^2\. That file is changed .* a test fails on the old file' "$CALLS" && ok "card: numbered, buildable Done when" || no "Done when: $(cat "$CALLS")"
 : >"$CALLS"; python3 - "$T/st.json" <<'P'
 import json,sys
 st=json.load(open(sys.argv[1]))
 for c in st["classes"].values(): c.pop("dw", None)
 json.dump(st,open(sys.argv[1],"w"))
 P
-printf '2026-12-07T05:00:00 agent-setup friction:guard: token-guard refused sed -n 1,400p (7)\n2026-12-07T06:00:00 agent-setup friction:guard: token-guard refused sed -n 1,400p (8)\n' | FAILURE_NOW=$(date -u -d 2026-12-07T12:00:00 +%s) python3 "$FC" >/dev/null
+{ c 3; c 4; } | python3 "$FC" >/dev/null
 [ "$(grep -c -- '--label Done when' "$CALLS")" = 1 ] && ok "old card: one corrected Done when note" || no "old card dw: $(cat "$CALLS")"
 # the tracker takes one class's card for another's (exit 5): this file already counts per class, so it files anyway; its own old card is noted
 cat >"$T/tracker" <<'X'
@@ -112,12 +123,11 @@ echo "$*" >>"$CALLS"; [ "$1" = add ] || exit 0
 case " $* " in *" --not-duplicate-of T-269 "*) echo "added T-901"; exit 0;; esac
 echo "tracker: possible duplicate of T-269 ($DUP_TITLE; similar title). Add to it instead:" >&2; exit 5
 X
-g() { printf '2026-12-0%sT0%s:00:00 founderos-jobs friction:tool: rg is missing (%s)\n' "$1" "$1" "$1"; }
-export DUP_TITLE="Repeated friction: env in founderos-jobs"; : >"$CALLS"; rm -f "$T/st.json"
-{ g 1; g 2; g 3; } | python3 "$FC" >"$T/out" 2>&1; r=$?; g 4 | python3 "$FC" >/dev/null
+export DUP_TITLE="Repeated run failure: gh-quota"; : >"$CALLS"; rm -f "$T/st.json"
+{ c 1; c 2; } | python3 "$FC" >"$T/out" 2>&1; r=$?; c 3 | python3 "$FC" >/dev/null
 [ $r = 0 ] && grep -q 'filed T-901' "$T/out" && grep -q '^note .*T-901 repeat' "$CALLS" && ok "another class's card is not a duplicate: own card filed" || no "not-duplicate r=$r $(cat "$T/out" "$CALLS")"
-export DUP_TITLE="Repeated friction: tool in founderos-jobs"; : >"$CALLS"; rm -f "$T/st.json"
-{ g 1; g 2; g 3; } | python3 "$FC" >"$T/out" 2>&1; r=$?
+export DUP_TITLE="Repeated run failure: commitlint"; : >"$CALLS"; rm -f "$T/st.json"
+{ c 1; c 2; } | python3 "$FC" >"$T/out" 2>&1; r=$?
 [ $r = 0 ] && [ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q '^note .*T-269 repeat' "$CALLS" && ok "its own open card: noted, no second one" || no "own card r=$r $(cat "$T/out" "$CALLS")"
 # T-327: every card failure-classes files passes `task-doc card --lead` with no planner edit
 TD="$HERE/../bin/task-doc"; REPO="$HERE/../.."
@@ -155,10 +165,7 @@ check_lead_card() {
 check_lead_card "unmapped run failure" \
   $'2026-12-01T01:00:00 founderos-jobs failed:unknown: Apify token invalid (a)\n2026-12-02T01:00:00 founderos-jobs failed:unknown: Apify token invalid (b)' \
   "Apify token invalid"
-check_lead_card "run-died maps to build-task" \
-  $'2026-12-01T01:00:00 founderos-jobs failed:died: build-task exited 2 (a)\n2026-12-02T01:00:00 founderos-jobs failed:died: build-task exited 2 (b)' \
-  "- \`routines/bin/build-task\`"
-check_lead_card "friction card" \
-  $'2026-12-01T01:00:00 agent-setup friction:guard: token-guard refused (1)\n2026-12-02T01:00:00 agent-setup friction:guard: token-guard refused (2)\n2026-12-03T01:00:00 agent-setup friction:guard: token-guard refused (3)' \
-  "token-guard refused"
+check_lead_card "guard-deny:token-guard maps to its hook" \
+  $'2026-12-01T01:00:00 BLOCKED by token-guard: foreground CI watch (a)\n2026-12-02T01:00:00 BLOCKED by token-guard: foreground CI watch (b)' \
+  "- \`claude-remote-hooks/token-guard.py\`"
 exit $fail
