@@ -493,14 +493,15 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(self.reviewed("f", "01-clean", "--no-ledger", gate="ok 1\n")[1], 1, "--no-ledger (eval) always calls the model")
 
     def test_a_pass_comes_back_when_only_loop_notes_builders_or_ci_changed(self):  # T-366
-        note = "\nEvidence 2026-12-28: PR acme/demo#17 red after one rerun at 966feda; pr-watch stopped. [proven]\n"
+        quote = importlib.machinery.SourceFileLoader("task_doc_quote", str(TASK_DOC)).load_module().quote  # the card reaches review-pr as `task-doc card` prints it
+        note = "\n" + quote("Evidence 2026-12-28: PR acme/demo#17 red after one rerun at 966feda; pr-watch stopped. [proven]") + "\n"
         pr = ("--pr", "17", "--repo", "acme/demo")
         ci = {"REVIEW_CI": json.dumps([{"name": "test", "conclusion": "success"}])}
-        self.assertEqual(self.reviewed("a", "01-clean", *pr, gh_head="x")[1], 1)
+        self.assertEqual(self.reviewed("a", "01-clean", *pr, gh_head="x", env={"REVIEW_PR_CI_WAIT": "soon"})[1], 1)
         p, calls, _ = self.reviewed("b", "01-clean", *pr, "--built-by", "codex/other", card_extra=note, empty_commit=True, gh_head="x", env=ci)
         self.assertEqual((p.returncode, calls), (0, 0), p.stdout + p.stderr)
         self.assertTrue(json.loads(p.stdout)["reused"])
-        self.assertEqual(self.reviewed("c", "01-clean", *pr, card_extra="\nNote 2026-12-28: the reset path is still wrong\n", gh_head="x")[1], 1, "a person's note")
+        self.assertEqual(self.reviewed("c", "01-clean", *pr, card_extra="\n" + quote("Note 2026-12-28: the reset path is still wrong") + "\n", gh_head="x")[1], 1, "a person's note")
         self.assertEqual(self.reviewed("d", "01-clean", *pr, "--risk", "risky", gh_head="x")[1], 1, "another risk")
 
     def test_a_fail_is_judged_again_when_the_ci_checks_changed(self):  # T-366

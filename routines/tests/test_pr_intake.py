@@ -59,7 +59,7 @@ if os.path.exists(F + "/rp-fail"):  # the first N runs give no verdict
     if n <= int(open(F + "/rp-fail").read()):
         why = open(F + "/rp-why").read() if os.path.exists(F + "/rp-why") else "boom stderr"
         if os.path.exists(F + "/rp-exit3"):
-            print(json.dumps({"error": why})); sys.exit(3)
+            print(json.dumps({"error": why, "status": open(F + "/rp-exit3").read()})); sys.exit(3)
         print(why, file=sys.stderr); sys.exit(4)
 v = open(F + "/verdict").read().strip() if os.path.exists(F + "/verdict") else "pass"
 json.dump({"state": "success" if v == "pass" else "failure", "statuses": [{"context": "routine/review", "state": "success" if v == "pass" else "failure", "description": "review-pr: %s (opus-5; built by x)" % v}]}, open(F + "/status-%s.json" % sha, "w"))
@@ -406,6 +406,13 @@ class PrIntakeTests(unittest.TestCase):
         (self.fake / "rp-exit3").write_text("1")
         self.stopped_pr("no usable model: all excluded")
         self.assertIn("no usable model: all excluded", self.calls("tracker note")[0])
+
+    def test_a_check_that_began_after_the_look_uses_no_attempt(self):  # T-366
+        (self.fake / "rp-exit3").write_text("ci_running")
+        self.stopped_pr("no verdict yet: 1 check(s) still running")
+        self.assertEqual(len(self.calls("review-pr")), 3, "asked again every tick")
+        rec = next(iter(json.loads((self.state / "proj.json").read_text())["acme/code#7"].values()))
+        self.assertEqual((rec.get("attempts", 0), self.calls("tracker note")), (0, []))
 
     def test_a_card_at_its_review_cap_is_noted_once_and_not_asked_every_tick(self):  # T-306
         (self.fake / "rp-capped").write_text("1")
