@@ -18,7 +18,9 @@ case "$1 $2" in
   "api repos/"*/commits/*/statuses*) echo "statuses" >>"$FAKE/apicalls"; [ ! -f "$FAKE/statuses-fail" ] || exit 1
     cat "$FAKE/statuses.json" 2>/dev/null || echo '[{"id":1,"context":"routine/review","state":"success","description":"review-pr: pass (opus; built by sonnet)","created_at":"2026-12-20T10:00:00Z","creator":{"login":"bot"}}]' ;;
   "api repos/"*/actions/runs*) echo "runs $2" >>"$FAKE/apicalls"; [ ! -f "$FAKE/runs-fail" ] || exit 1
-    b=${2#*branch=}; b=${b%%&*}; cat "$FAKE/runs-$b.json" 2>/dev/null || echo '{"workflow_runs":[]}' ;;
+    b=${2#*branch=}; b=${b%%&*}; [ -f "$FAKE/runs-$b.json" ] || { echo '{"workflow_runs":[]}'; exit 0; }
+    ev=; case "$2" in *event=*) ev=${2#*event=}; ev=${ev%%&*} ;; esac   # GitHub's own filter on ?event=
+    jq --arg ev "$ev" '.workflow_runs |= map(select($ev == "" or (.event // "push") == $ev))' "$FAKE/runs-$b.json" ;;
   "api repos/"*/compare/*) cat "$FAKE/behind" 2>/dev/null || echo 0 ;;
   "api -X") echo "$*" >>"$FAKE/updated"; [ ! -f "$FAKE/update-fail" ] || exit 1 ;;
   "api repos/"*/pulls/*/files*) [ ! -f "$FAKE/files-fail" ] || exit 1
@@ -361,6 +363,15 @@ runs "[$RED,$GRN]"; run acme/app
 [ "$(merged 100)" = 1 ] && [ ! -e "$FAKE/state/deploy-red-acme_app-Deploy_beta" ] && ok "latest run green: merges, marker reset" || bad "dr_green: $(cat "$FAKE/out") $(ls "$FAKE/state")"
 rm -f "$FAKE/merged"; pr 103; runs "[$RED,$GRN,$TMO]"; run acme/app
 [ "$(grep -c 'Deploy of acme/app is red' "$FAKE/notify")" = 2 ] && grep -q "103: base beta deploy is red: Deploy beta https://ci/11" "$FAKE/out" && ok "green then red again: timed_out holds and notifies again" || bad "dr_red2: $(cat "$FAKE/notify") $(cat "$FAKE/out")"
+# Oplify, 2026-12-28: the push deploy failed, four green PRs were held, and only a new push could have lifted the hold.
+for ev in schedule workflow_dispatch; do
+  fresh "dr_$ev"; pr 120; runs "[$RED,$(jq -c --arg e "$ev" '.event = $e' <<<"$GRN")]"; run acme/app
+  [ "$(merged 120)" = 1 ] && ok "a later green $ev deploy lifts the hold" || bad "dr_$ev: $(cat "$FAKE/out")"
+done
+fresh dr_sched_red; pr 121; runs "[$GRN,$(jq -c '.event = "schedule"' <<<"$TMO")]"; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "a later red scheduled deploy holds" || bad "dr_sched_red merged"
+fresh dr_prrun; pr 122; runs "[$RED,$(jq -c '.event = "pull_request"' <<<"$GRN")]"; run acme/app
+[ ! -f "$FAKE/merged" ] && ok "a green pull_request run is no deploy: still held" || bad "dr_prrun merged"
 fresh dr_label; pr 104 '.labels = [{"name": "fixes-deploy"}]'; runs "[$RED]"; run acme/app
 [ "$(merged 104)" = 1 ] && ok "fixes-deploy label merges through a red deploy" || bad "dr_label: $(cat "$FAKE/out")"
 fresh dr_wf; pr 105; mkdir -p "$FAKE/files"; printf 'src/a.py\n.github/workflows/deploy.yml\n' >"$FAKE/files/105"; runs "[$RED]"; run acme/app
