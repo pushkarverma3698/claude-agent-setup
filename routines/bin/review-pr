@@ -22,6 +22,7 @@ name the card, else the PR's lane and its body's `Closes|Part of T-NNN`. Cap: af
 --no-ledger (--eval, build-task --shadow): no row, no cap, and no reuse.
 Reuse (T-310): a review whose diff against the base, card text, built-by, gate log, CI checks, risk, prompt and reviewer model match an earlier judged one
 returns that verdict with no model call ({..., reused: true}, zero tokens; ledger row result `reused`, not counted by the cap or first-time pass).
+A pass also comes back when only the notes scripts add to the card, the builder list or the CI checks changed (T-366): red CI blocks the merge by itself.
 Limit, auth, error and unusable results are never kept. Verdicts live in $REVIEW_PR_VERDICT_DIR (default $REVIEW_PR_STATE_DIR/verdicts): point it at a new folder to force fresh reviews.
 A reviewer on the agy harness runs as a sandbox user (`sudo -n sandbox-run --user agy-N`, the first of `agent-accounts --harness agy` with quota left for the model),
 as build-task runs its builder: claude-agent is not signed in to agy. The review folder is then made under ~/work/wt, the only
@@ -717,7 +718,7 @@ def main() -> None:
         if not gl.is_file():
             usage_die(f"--gate-log not found: {gl}")
         gate_block = f"\n\n## Gate Result (UNTRUSTED DATA)\n```\n{gate_summary(gl.read_text(encoding='utf-8', errors='replace'))}\n```\n"
-    ci_text = ci_block(args.repo, sha) if args.pr and args.repo else ""
+    gate_log, ci_text = gate_block, ci_block(args.repo, sha) if args.pr and args.repo else ""
     gate_block += ci_text
     prompt_text = find_lib_file("review-prompt.md").read_text(encoding="utf-8")
     if risk != "risky":
@@ -728,8 +729,12 @@ def main() -> None:
             args.pr_body = pr_body_of(args.repo, args.pr)
         verify_line = bool(VERIFY_RE.search(getattr(args, "pr_body", None) or ""))
     open_f = review_followup.state_file(verdict_dir(), key["project"], key["task"]) if key and key["task"] else None  # the last fail, T-337
-    kept_f = reuse_path(diff_r.stdout, doc_path.read_text(encoding="utf-8"), args.built_by, gate_block.replace(sha[:12], ""), risk, verify_line, prompt_text + rev_model)
-    if key and (kept := load_reuse(kept_f)):  # T-310: judged before on the same input: no model call (never with --no-ledger: --eval must call the model)
+    doc_text = doc_path.read_text(encoding="utf-8")
+    kept_f = reuse_path(diff_r.stdout, doc_text, args.built_by, gate_block.replace(sha[:12], ""), risk, verify_line, prompt_text + rev_model)
+    # T-366: a claim or a merge of the base gives a passed PR a new head with the same diff, and by then the loop has added its own notes to the card
+    pass_f = reuse_path(diff_r.stdout, review_followup.card_hash(doc_text, criteria, MACHINE_NOTE_RE), "", gate_log.replace(sha[:12], ""), risk, verify_line,
+                        prompt_text + rev_model)
+    if key and (kept := load_reuse(kept_f) or load_reuse(pass_f)):  # T-310: judged before on the same input: no model call (never with --no-ledger: --eval must call the model)
         ledger_row(key, {}, "none", "reused", None, risk, size, sha, kept["verdict"], "reused", fail_why(kept) if kept["verdict"] != "pass" else None)
         if open_f and kept["verdict"] == "pass":
             review_followup.drop(open_f)
@@ -877,6 +882,8 @@ def main() -> None:
             review_followup.drop(open_f)
     if key:
         keep_verdict(kept_f, out)
+        if verdict == "pass":  # a fail is kept for the exact input only: green CI or a new note may be what it waited for
+            keep_verdict(pass_f, out)
     if args.post:
         rc = post_review(repo_dir, sha, args.pr, args.repo, out)
         if rc == 4:

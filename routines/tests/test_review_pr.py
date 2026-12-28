@@ -161,10 +161,10 @@ class ReviewPrTest(unittest.TestCase):
             self.bin / "fake-gh",
             textwrap.dedent(f"""\
                 #!/usr/bin/env python3
-                import json, sys
+                import json, os, sys
                 args = sys.argv[1:]
                 if args and "/check-runs" in args[-1]:  # the CI lookup is not part of what these tests count
-                    print(json.dumps({{"check_runs": []}}))
+                    print(json.dumps({{"check_runs": json.loads(os.environ.get("REVIEW_CI") or "[]")}}))
                     sys.exit(0)
                 if args[:2] == ["pr", "view"] and args[-1] == "body":  # nor is the lookup of the task the PR names
                     print(json.dumps({{"body": {body!r}}}))
@@ -449,7 +449,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual((p.returncode, calls), (0, 1), p.stderr)
         self.assertIn("review cap was not checked", p.stderr)
 
-    def reviewed(self, name, fixture="01-clean", *flags, empty_commit=False, card_extra="", gate=None, answer=None, status="ok", gh_head=None):
+    def reviewed(self, name, fixture="01-clean", *flags, empty_commit=False, card_extra="", gate=None, answer=None, status="ok", gh_head=None, env=None):
         """One review run of a fixture in its own clone, sharing the verdict state of the test. Returns (proc, model calls, head sha)."""
         repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / fixture, self.t / name)
         if empty_commit:  # a new head with the same diff against its base
@@ -464,8 +464,8 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
             extra = ["--gate-log", str(g)]
         before = len(self.read_jsonl(self.calls_log))
         agent = self.make_fake_agent_run([{"text": answer or (FIXTURES / fixture / "answer.json").read_text(encoding="utf-8"), "status": status}])
-        kw = {"gh": self.make_fake_gh(gh_head or head)} if "--post" in flags else {}
-        kw["extra_env"] = {"REVIEW_PR_VERDICT_DIR": str(self.t / "kept")}
+        kw = {"gh": self.make_fake_gh(gh_head or head)} if gh_head or "--post" in flags else {}
+        kw["extra_env"] = {"REVIEW_PR_VERDICT_DIR": str(self.t / "kept"), **(env or {})}
         p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], *self.CARD, *extra, *flags, agent_run=agent, **kw)
         return p, len(self.read_jsonl(self.calls_log)) - before, head
 
@@ -491,6 +491,24 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(self.reviewed("d", "01-clean", gate="ok 1\n", card_extra="\nNote: Decided: x\n")[1], 1, "another card text")
         self.assertEqual(self.reviewed("e", "02-missing-refuse", gate="ok 1\n")[1], 1, "another diff")
         self.assertEqual(self.reviewed("f", "01-clean", "--no-ledger", gate="ok 1\n")[1], 1, "--no-ledger (eval) always calls the model")
+
+    def test_a_pass_comes_back_when_only_loop_notes_builders_or_ci_changed(self):  # T-366
+        note = "\nEvidence 2026-12-28: PR acme/demo#17 red after one rerun at 966feda; pr-watch stopped. [proven]\n"
+        pr = ("--pr", "17", "--repo", "acme/demo")
+        ci = {"REVIEW_CI": json.dumps([{"name": "test", "conclusion": "success"}])}
+        self.assertEqual(self.reviewed("a", "01-clean", *pr, gh_head="x")[1], 1)
+        p, calls, _ = self.reviewed("b", "01-clean", *pr, "--built-by", "codex/other", card_extra=note, empty_commit=True, gh_head="x", env=ci)
+        self.assertEqual((p.returncode, calls), (0, 0), p.stdout + p.stderr)
+        self.assertTrue(json.loads(p.stdout)["reused"])
+        self.assertEqual(self.reviewed("c", "01-clean", *pr, card_extra="\nNote 2026-12-28: the reset path is still wrong\n", gh_head="x")[1], 1, "a person's note")
+        self.assertEqual(self.reviewed("d", "01-clean", *pr, "--risk", "risky", gh_head="x")[1], 1, "another risk")
+
+    def test_a_fail_is_judged_again_when_the_ci_checks_changed(self):  # T-366
+        pr = ("--pr", "17", "--repo", "acme/demo")
+        ci = {"REVIEW_CI": json.dumps([{"name": "test", "conclusion": "success"}])}
+        self.assertEqual(self.reviewed("a", "02-missing-refuse", *pr, gh_head="x")[1], 1)
+        self.assertEqual(self.reviewed("b", "02-missing-refuse", *pr, gh_head="x")[1], 0, "the same input")
+        self.assertEqual(self.reviewed("c", "02-missing-refuse", *pr, gh_head="x", env=ci)[1], 1, "green CI may be what it waited for")
 
     def test_a_review_that_gave_no_verdict_is_never_kept(self):  # T-310
         for k, st in enumerate(("limit", "auth", "error")):
