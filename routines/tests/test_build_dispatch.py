@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent.parent / "bin"
+REPO = BIN.parent.parent
 AGENT_QUOTA = BIN / "agent-quota"
 BUILD_DISPATCH = BIN / "build-dispatch"
 ROUTINE_DISPATCH = BIN / "routine-dispatch"
@@ -263,7 +264,7 @@ class BuildDispatchTests(unittest.TestCase):
 
         strip_env = {
             "MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST", "MODEL_FOR_OUT_GROUPS",
-            "MODEL_FOR_ROUTING", "AGENT_LIB_DIR",
+            "MODEL_FOR_ROUTING", "AGENT_LIB_DIR", "MODEL_FOR_REPO",
             "CLAUDE_PROFILES", "AGY_LANES", "AGY_UNTIL",
             "AGENT_QUOTA_TTL", "RUNS_PRICES", "PR_INTAKE_CONF_DIR",
             "BUILD_DISPATCH_DISK_PATH", "BUILD_DISPATCH_MIN_FREE_GB", "BUILD_DISPATCH_MAX_MACHINE",
@@ -271,6 +272,9 @@ class BuildDispatchTests(unittest.TestCase):
             "DISPATCH_LIMIT_HOURS", "SWITCH_SYSTEMCTL", "SWITCH_TASK_DOC",
         }
         self.now_str = "2026-12-20T10:00:00Z"
+        routing = json.loads((REPO / "lib" / "routing.json").read_text())
+        routing["harness_allowed"]["*"] = ["agy", "claude"]   # the fixture repos are ours
+        (t / "routing.json").write_text(json.dumps(routing))
         self.env = dict(
             {k: v for k, v in os.environ.items() if k not in strip_env},  # a host/builder pin must not change a fixture
             HOME=str(t / "home"),
@@ -293,6 +297,7 @@ class BuildDispatchTests(unittest.TestCase):
             BUILD_DISPATCH_SWITCH=str(ROUTINE_SWITCH),
             BUILD_DISPATCH_FREE_GB="25",
             BUILD_DISPATCH_NOW=self.now_str,
+            MODEL_FOR_ROUTING=str(t / "routing.json"),
             AGENT_QUOTA_CMD=str(t / "bin" / "fake-agy-usage"),
             AGENT_QUOTA_CACHE_DIR=str(t / "state" / "quota-cache"),
             AGENT_QUOTA_NOW=self.now_str,
@@ -740,6 +745,16 @@ class BuildDispatchTests(unittest.TestCase):
         out = self.run_build(now="2026-12-20T10:50:00Z")
         self.assertEqual(len(self.builds()), n, "both builders out: wait, never the planner's account")
         self.assertIn("waits", out)
+
+    def test_a_repo_routing_does_not_name_never_gets_a_google_account(self):
+        (self.t / "conf" / "routines.env").write_text(
+            'CLAUDE_PROFILES="main alt g1:agy g2:agy"\nCLAUDE_PLANNER="main"\nCLAUDE_BUILDERS="alt"\n')
+        (self.t / "bin" / "build-task").write_text(
+            '#!/bin/bash\necho "$* only=${MODEL_FOR_HARNESS:-} first=${AGENT_ACCOUNT_FIRST:-}" >> "$FAKE/builds.log"\n')
+        self.env["MODEL_FOR_ROUTING"] = str(REPO / "lib" / "routing.json")
+        self.add_lane("alpha", runner="build-task", task="T-10")
+        self.run_build()
+        self.assertEqual(self.builds(), ["T-10 --project alpha only=claude first=alt"], "Google has quota, but the repo is not on the list")
 
     def test_end_date_near_weekly_digest_and_passed_skips_account(self):
         (self.t / "conf" / "routines.env").write_text(

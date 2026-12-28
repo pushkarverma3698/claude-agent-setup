@@ -25,6 +25,7 @@ class ModelForTest(unittest.TestCase):
         e.pop("MODEL_FOR_ROUTING", None)
         e.pop("MODEL_FOR_OUT_GROUPS", None)
         e.pop("AGENT_LIB_DIR", None)
+        e.pop("MODEL_FOR_REPO", None)
         if env:
             e.update(env)
         cmd = ["python3", str(script or MODEL_FOR), *args]
@@ -85,6 +86,30 @@ class ModelForTest(unittest.TestCase):
                         {"harness": "claude", "model": "opus", "effort": "high", "next": None},
                     )
                     self.assert_exit2_plain(self.run_mf(*base, "--after", "opus"))
+
+    def test_only_a_named_repo_goes_to_google_also_as_a_fallback(self):
+        own = {"MODEL_FOR_REPO": "pushkarverma3698/FounderOS"}
+        base = ("--step", "build", "--risk", "normal", "--size", "normal")
+        self.assertEqual(self.pick(*base, env=own)["harness"], "agy")
+        for repo in ("client/their-app", "someone/founderos", "unknown"):   # the owner counts too
+            env = {"MODEL_FOR_REPO": repo}
+            with self.subTest(repo=repo):
+                self.assertEqual(self.pick(*base, env=env), {"harness": "claude", "model": "sonnet", "effort": "medium", "next": "doc"})
+                self.assert_exit2_plain(self.run_mf(*base, "--after", "opus", env=env))
+                self.assert_exit2_plain(self.run_mf("--step", "sort", "--risk", "small", "--size", "small", env=env))   # only a Google model: refused
+                for risk in ("small", "normal", "risky"):
+                    for by in ("sonnet", "opus", "external"):
+                        got = self.pick("--step", "review", "--risk", risk, "--size", "normal", "--built-by", by, env=env)
+                        self.assertEqual(got["harness"], "claude", (risk, by))
+                        self.assertNotIn("gemini", str(got["next"]))
+
+    def test_a_missing_allow_list_is_broken_routing(self):
+        data = json.loads(ROUTING_JSON.read_text())
+        for bad in (None, {}, {"*": []}, {"a/b": ["agy"]}, {"*": "claude"}):
+            data["harness_allowed"] = bad
+            (self.t / "r.json").write_text(json.dumps(data))
+            with self.subTest(bad=bad):
+                self.assert_exit2_plain(self.run_mf("--step", "plan", "--risk", "normal", "--size", "normal", env={"MODEL_FOR_ROUTING": str(self.t / "r.json")}))
 
     def test_out_quota_group_is_skipped_for_builds_only(self):
         base = ("--step", "build", "--risk", "normal", "--size", "normal")

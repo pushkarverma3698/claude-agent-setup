@@ -87,6 +87,9 @@ class BuildTaskTest(unittest.TestCase):
         pin = mock.patch.dict(os.environ); pin.start(); self.addCleanup(pin.stop); os.environ.pop("MODEL_FOR_HARNESS", None); os.environ.pop("MODEL_FOR_OUT_GROUPS", None)  # the caller's routing pin must not change a fixture
         self.addCleanup(self.tmp.cleanup)
         self.t = Path(self.tmp.name)
+        routing = json.loads((REPO / "lib" / "routing.json").read_text(encoding="utf-8"))
+        routing["harness_allowed"]["acme/demo"] = ["agy", "claude"]   # the fixture repo is one of ours
+        (self.t / "routing.json").write_text(json.dumps(routing), encoding="utf-8"); os.environ["MODEL_FOR_ROUTING"] = str(self.t / "routing.json")
         self.bin = self.t / "bin"
         self.bin.mkdir()
         self.origin = self.t / "origin.git"
@@ -580,12 +583,19 @@ class BuildTaskTest(unittest.TestCase):
 
     def test_gate_does_not_see_the_dispatchers_model_settings(self):
         # build-dispatch passes these to its builds; a repo's own tests that read them then failed on good code.
-        gate = 'test -z "${MODEL_FOR_HARNESS:-}${AGENT_ACCOUNT_FIRST:-}${MODEL_FOR_OUT_GROUPS:-}" && python3 test_app.py'
+        gate = 'test -z "${MODEL_FOR_HARNESS:-}${AGENT_ACCOUNT_FIRST:-}${MODEL_FOR_OUT_GROUPS:-}${MODEL_FOR_REPO:-}" && python3 test_app.py'
         self.doc_path.write_text(make_doc(self.base_sha, gate=gate), encoding="utf-8")
         with mock.patch.dict(os.environ, {"MODEL_FOR_HARNESS": "claude", "AGENT_ACCOUNT_FIRST": "alt2", "MODEL_FOR_OUT_GROUPS": "gemini"}):
             p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE))
         self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
         self.assertEqual(self.parse_last_json(p)["status"], "pass")
+
+    def test_a_repo_routing_does_not_name_is_built_and_reviewed_by_claude_only(self):
+        with mock.patch.dict(os.environ, {"MODEL_FOR_ROUTING": str(REPO / "lib" / "routing.json")}):   # the real list: no acme/demo in it
+            p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE))
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        rows = [json.loads(l) for l in self.runs_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({r["harness"] for r in rows if r["step"] in ("build", "review")}, {"claude"}, rows)
 
     def test_red_gate_fixed_in_round_2(self):
         code = textwrap.dedent("""\
@@ -1661,7 +1671,7 @@ exec {real} "$@"
 
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
-        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 925)  # T-366: carry a pass over a base merge, no verdict while CI runs (about 28); T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
+        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 930)  # T-368: the repo decides the tools (4); T-366: carry a pass over a base merge, no verdict while CI runs (about 28); T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
         self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 825)  # T-337 restore of saved edits and the no-verdict stop (about 17); T-345 the base-merge conflict round (about 16); T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
 
     def make_rate_limit_gh(self, *, fail_times=1, reset_offset=2) -> Path:

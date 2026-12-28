@@ -5,6 +5,8 @@ Picks the harness, model, effort and next fallback for one workflow step from li
 Prints one JSON line {harness, model, effort, next} (plus any step extra fields, e.g. review).
 Exits 2 with one plain stderr line on unknown input or broken routing.json; never returns a default.
 Env (override/tests): MODEL_FOR_ROUTING, AGENT_LIB_DIR. MODEL_FOR_HARNESS=claude: only models of that tool (Gemini is out).
+MODEL_FOR_REPO=owner/name: only the tools routing.json `harness_allowed` names for that repo; a repo it does not name gets "*" (T-230:
+client code does not go to Google).
 MODEL_FOR_OUT_GROUPS=gemini,claude: build models whose routing.json "quota" group is listed are skipped (T-315).
 Reviews are never filtered: they run on the reserve build-dispatch keeps.
 Written by setup-claude-routines on the founder's laptop; edit it there.
@@ -86,6 +88,11 @@ def load_routing() -> tuple[dict, list[re.Pattern]]:
             patterns.append(re.compile(pat, re.IGNORECASE))
         except re.error as e:
             die(f"broken routing.json: bad risky_paths regex {pat!r}: {e}")
+
+    allowed = data.get("harness_allowed")
+    if not isinstance(allowed, dict) or not allowed.get("*") or not all(
+            isinstance(v, list) and v and all(isinstance(x, str) and x for x in v) for v in allowed.values()):
+        die('broken routing.json: harness_allowed must give a non-empty tool list per repo, with "*" for every other repo')
 
     models = data.get("models")
     if not isinstance(models, dict) or not models:
@@ -185,6 +192,14 @@ def select_rule(step_cfg: dict, risk: str, size: str) -> dict:
     return {}
 
 
+def tools_for(data: dict, repo: str) -> list | None:
+    """The tools that may see this repo's code; None when no repo was given. The whole owner/name counts, so a namesake elsewhere is not it."""
+    if not repo:
+        return None
+    named = {k.lower(): v for k, v in data["harness_allowed"].items()}
+    return named.get(repo.strip().lower()) or named["*"]
+
+
 def main() -> None:
     p = PlainArgumentParser(prog="model-for", add_help=True)
     p.add_argument("--step", required=True)
@@ -218,6 +233,7 @@ def main() -> None:
     extra = dict(rule.get("extra") or {})
 
     only = os.environ.get("MODEL_FOR_HARNESS")
+    allowed = tools_for(data, os.environ.get("MODEL_FOR_REPO", ""))
     fallback = rule.get("fallback_if_excluded") or step_cfg.get("fallback_if_excluded") or []
 
     def usable(entries):
@@ -227,7 +243,7 @@ def main() -> None:
             out = [r for r in out if not matches_built_by(args.built_by, r[0])]
             if gemini_built(args.built_by, models):
                 out = [r for r in out if not is_gemini(r[0])]
-        return [r for r in out if not only or r[0]["harness"] == only]
+        return [r for r in out if (not only or r[0]["harness"] == only) and (allowed is None or r[0]["harness"] in allowed)]
 
     resolved = usable(rule["chain"])
     if not resolved and step_cfg.get("exclude_built_by") and args.built_by:
@@ -254,7 +270,7 @@ def main() -> None:
 
     rest = [r for r in resolved[idx:] if r[0].get("quota") not in out_groups]
     if not rest:
-        die(f"no {only} model for step {args.step!r} risk={effective_risk} size={args.size}")
+        die(f"no {only or 'allowed'} model for step {args.step!r} risk={effective_risk} size={args.size}")
     chosen_spec, label = rest[0]
     next_val = rest[1][1] if len(rest) > 1 else None
     out = {

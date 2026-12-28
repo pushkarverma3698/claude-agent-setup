@@ -46,7 +46,7 @@ REVIEW_PR = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
 F = os.environ["FAKE"]
 a = sys.argv[1:]
-open(F + "/calls.log", "a").write("review-pr " + " ".join(a) + " MFH=" + os.environ.get("MODEL_FOR_HARNESS", "") + "\n")
+open(F + "/calls.log", "a").write("review-pr " + " ".join(a) + " MFR=" + os.environ.get("MODEL_FOR_REPO", "") + " MFH=" + os.environ.get("MODEL_FOR_HARNESS", "") + "\n")
 if "--dir" in a:
     sha = subprocess.run(["git", "-C", a[a.index("--dir") + 1], "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 else:  # card mode: no checkout, the PR's head sha is told by the test
@@ -71,7 +71,7 @@ MODEL_FOR = r'''#!/usr/bin/env python3
 import json, os, sys
 F = os.environ["FAKE"]
 a = sys.argv[1:]
-open(F + "/calls.log", "a").write("model-for " + " ".join(a) + " MFH=" + os.environ.get("MODEL_FOR_HARNESS", "") + "\n")
+open(F + "/calls.log", "a").write("model-for " + " ".join(a) + " MFR=" + os.environ.get("MODEL_FOR_REPO", "") + " MFH=" + os.environ.get("MODEL_FOR_HARNESS", "") + "\n")
 by = a[a.index("--built-by") + 1].lower() if "--built-by" in a else ""
 if "norev" in by:
     print("model-for: no reviewer model available distinct from --built-by", file=sys.stderr); sys.exit(2)
@@ -337,7 +337,8 @@ class PrIntakeTests(unittest.TestCase):
         self.tick()
         calls = self.calls("model-for") + self.calls("review-pr")
         self.assertEqual(len(self.calls("review-pr")), 1)
-        self.assertTrue(calls and all(c.endswith("MFH=") for c in calls), calls)
+        self.assertTrue(calls and all(c.endswith(" MFH=") for c in calls), calls)
+        self.assertTrue(all(" MFR=" in c and " MFR= " not in c for c in calls), "the repo decides which tools may see it")
 
     def test_runner_comes_from_routine_switch_without_a_conf_key(self):
         sha = self.push("feat/t241-x", 7)
@@ -347,7 +348,8 @@ class PrIntakeTests(unittest.TestCase):
         self.tick()
         calls = self.calls("model-for") + self.calls("review-pr")
         self.assertEqual(len(self.calls("review-pr")), 1)
-        self.assertTrue(calls and all(c.endswith("MFH=") for c in calls), calls)
+        self.assertTrue(calls and all(c.endswith(" MFH=") for c in calls), calls)
+        self.assertTrue(all(" MFR=" in c and " MFR= " not in c for c in calls), "the repo decides which tools may see it")
 
     def test_mixed_family_with_no_common_reviewer_is_refused(self):
         sha = self.push("feat/t241-x", 7)
