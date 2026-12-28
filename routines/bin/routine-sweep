@@ -18,8 +18,8 @@
 #     routines.env; default claude-agent-setup, main, agent-setup), files ONE P0 card in that project with the failing lines, once per sha +
 #     workflow (marker). A lane with no lead session learns of a red staging deploy only from this card.
 #   - hook drift (T-39): harness-selftest check 7 on this host; one Telegram per claude-agent-setup origin/main sha.
-#   - Blocked rows: not sent here. `tracker block` sends the first notice and routine-verdict lists them daily under
-#     "Needs you" (2026-11-07: the daily re-send here was 66 messages a week, the same row reaching him up to 4 ways a day).
+#   - Blocked rows: not sent here. `tracker block` sends the first notice and routine-daily lists them in the
+#     evening digest (2026-11-07: the daily re-send here was 66 messages a week, the same row reaching him up to 4 ways a day).
 # --dry-run prints each decision and starts, sends and writes nothing (`tracker next` still repairs tracker drift, as always).
 # 2026-10-31: replaces resume_one, which guessed from a session's state file and transcript why a run stopped; the tracker
 # row says it (a leftover is a lease past 6 h), and that holds for phone and laptop runs too.

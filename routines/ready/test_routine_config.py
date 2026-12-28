@@ -449,8 +449,8 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         self.assertIn("Load the `project-run` skill", read(f"{self.confs}/shop-daily.md"))
         # the conf carries routine keys and tracker keys
         c = self.conf()
-        for want in ('SCHEDULE="03:04 15:00"', "SCHEDULE_TZ=UTC", "REPO=shop", "BASE=beta", "VERDICT=shop-daily",
-                     "VERDICT_AT=21:00:00", "TRACKER_REPO=acme/shop-tracker", "TRACKER_PATH=backlog.csv", "CODE_REPO=acme/shop",
+        for want in ('SCHEDULE="03:04 15:00"', "SCHEDULE_TZ=UTC", "REPO=shop", "BASE=beta",
+                     "TRACKER_REPO=acme/shop-tracker", "TRACKER_PATH=backlog.csv", "CODE_REPO=acme/shop",
                      "WORK_BASE=beta", r"GUARD_REPOS=('acme/shop|bases=beta main|branch=^feat/t(\d+)-')"):
             self.assertIn(want, c)
         chk = subprocess.run(["bash", "-c", 'source "$1"; echo "$TRACKER_REPO $SCHEDULE ${GUARD_REPOS[0]}"', "_", f"{self.confs}/shop-daily.conf"],
@@ -566,7 +566,7 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         self.assertFalse(os.path.exists(f"{self.d}/home/.claude/hooks/routine-policy.json"))
         for want in ("would: create the first commit", "would: create branch beta", "would: create the PRIVATE repo acme/shop-tracker",
                      "would: seed acme/shop-tracker/backlog.csv", "would: PUT branch protection on beta",
-                     "would: run tracker migrate", "shop-daily.facts.md (", "would: run setup-claude-routines (timers",
+                     "would: run tracker migrate", "shop-daily.facts.md (", "would: run setup-claude-routines (timer",
                      r"| GUARD_REPOS=('acme/shop|bases=beta main|branch=^feat/t(\d+)-')",
                      "guard policy with shop-daily.conf: acme/shop", "== left for you (2)", "0 check(s) would stop"):
             self.assertIn(want, r.stdout)
@@ -616,20 +616,32 @@ class RoutineNewEmptyRepo(unittest.TestCase):
         self.assertIn("tracker migrate failed", r.stderr)
         self.assertEqual(os.listdir(self.confs), [])
 
-    def test_calendar_string_needs_verdict_time(self):
+    def test_calendar_string(self):
         r = self.new("acme/shop", "beta", "*-*-* 02:00:00 UTC", "--no-deploy")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("--verdict-at", r.stderr)
-        r = self.new("acme/shop", "beta", "*-*-* 02:00:00 UTC", "--verdict-at", "06:00:00", "--no-deploy")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('SCHEDULE="*-*-* 02:00:00 UTC"', self.conf())
         self.assertNotIn("SCHEDULE_TZ", self.conf())
 
-    def test_verdict_time_follows_the_zone(self):
-        r = self.new("acme/shop", "beta", "09:00 21:30", "--tz", "Asia/Kolkata", "--name", "shop", "--no-deploy")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # 21:30 IST = 16:00 UTC, +6 h = 22:00 UTC
-        self.assertIn("VERDICT_AT=22:00:00", self.conf("shop"))
+
+class RetireVerdict(unittest.TestCase):  # T-359
+    def test_the_installer_stops_the_timers_and_removes_every_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            for f in ("routine-verdict.service", "routine-verdict@.service", "routine-verdict@.timer", "claude-routine@.timer",
+                      "routine-verdict@bh.timer.d/schedule.conf", "routine-verdict@founderos-ui.timer.d/schedule.conf",
+                      "claude-routine@bh.timer.d/schedule.conf"):
+                write(f"{d}/units/{f}", "x\n")
+            write(f"{d}/bin/routine-verdict", "x\n")
+            write(f"{d}/bin/routine-daily", "x\n")
+            write(f"{d}/fake/systemctl", f'#!/bin/sh\necho "$*" >>{d}/calls\n', 0o755)
+            s = "set -euo pipefail\n" + extract(os.path.join(ROOT, "setup-claude-routines"), "retire_verdict") + '\nretire_verdict "$1" "$2"\n'
+            for _ in range(2):  # the second install finds nothing and still succeeds
+                r = subprocess.run(["bash", "-c", s, "_", f"{d}/units", f"{d}/bin"], capture_output=True, text=True,
+                                   env=dict(os.environ, PATH=f"{d}/fake:" + os.environ["PATH"]))
+                self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(sorted(os.listdir(f"{d}/units")), ["claude-routine@.timer", "claude-routine@bh.timer.d"])
+            self.assertEqual(os.listdir(f"{d}/bin"), ["routine-daily"])
+            self.assertEqual(sorted(read(f"{d}/calls").splitlines()),
+                             ["disable --now routine-verdict@bh.timer", "disable --now routine-verdict@founderos-ui.timer"])
 
 
 class RoutinePolicyCoverage(unittest.TestCase):

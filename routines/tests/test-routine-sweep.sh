@@ -141,7 +141,7 @@ echo '[{"id":"11111111","kind":"background","name":"routine: proj x","state":"wo
 sweep
 [ ! -e "$FAKE/notify" ] && ok "working, done, old and other-routine runs are not reported" || bad "false dead: $(cat "$FAKE/notify")"
 
-# 6. Blocked row: the sweep sends nothing (tracker block sent the first notice; routine-verdict lists it daily under "Needs you")
+# 6. Blocked row: the sweep sends nothing (tracker block sent the first notice; routine-daily lists it in the evening digest)
 fresh h; blocked_json "2026-01-01T00:00Z" >"$FAKE/next.json"; sweep
 [ "$RC" = 0 ] && [ ! -e "$FAKE/notify" ] && ok "blocked row: the sweep sends nothing" || bad "blocked: rc=$RC notify=$(cat "$FAKE/notify" 2>/dev/null)"
 

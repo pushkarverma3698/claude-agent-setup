@@ -113,10 +113,10 @@ class TelegramLog(unittest.TestCase):
 
     def test_07_filters_and_skip_routine(self):
         self.write("notify-claude-agent.jsonl", [notify(9, "triage report", cwd="/home/claude-agent/work/wt/telegram-triage"),
-                                                 notify(8, "Needs you: merge PR 12"), notify(7, "all quiet", src="routine-verdict")])
+                                                 notify(8, "Needs you: merge PR 12"), notify(7, "all quiet", src="routine-weekly")])
         self.assertEqual([r["text"] for r in self.records("--skip-routine", "telegram-triage")], ["Needs you: merge PR 12", "all quiet"])
         self.assertEqual([r["text"] for r in self.records("--grep", "needs YOU")], ["Needs you: merge PR 12"])
-        self.assertEqual([r["text"] for r in self.records("--src", "verdict")], ["all quiet"])
+        self.assertEqual([r["text"] for r in self.records("--src", "weekly")], ["all quiet"])
         self.assertEqual([r["text"] for r in self.records("--who", "user")], [])
 
     def test_08_bad_lines_are_skipped_and_a_missing_folder_is_said(self):

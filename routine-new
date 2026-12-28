@@ -2,7 +2,7 @@
 #
 # routine-new — give a GitHub repo the scheduled VPS routine (2026-10-27, rebuilt on the per-project config 2026-10-31):
 # a scheduled Claude run works the project's task tracker (a CSV in its own repo, routines/bin/tracker), builds,
-# reviews and merges verified PRs into the repo's integration branch, and a code-only PROD-READY verdict goes to Telegram.
+# reviews and merges verified PRs into the repo's integration branch.
 # No GitHub labels: task state lives in the tracker.
 #
 #   routine-new <owner/repo> <integration-branch> <schedule> [options]
@@ -10,15 +10,14 @@
 #
 #   <schedule>          space-separated HH:MM times, daily in --tz ("03:04 15:00" = two runs a day, one timer);
 #                       anything with a * or - is used as one systemd OnCalendar string (routines/bin/routine-schedule)
-#   --name <name>       routine name, project name and verdict group (default: <repo>-daily)
+#   --name <name>       routine name and project name (default: <repo>-daily)
 #   --tracker-repo <o/r>  repo holding the tracker CSV (default: <owner/repo>-tracker; created PRIVATE when missing)
 #   --tracker-path <p>  the CSV inside it (default: backlog.csv; seeded with a header and one example row when missing)
 #   --tz <zone>        zone of the HH:MM times, written as SCHEDULE_TZ (default: $NOTIFY_TZ, else UTC)
 #   --profile <list>    accounts, tried round-robin across runs; the first with usage left runs it
 #                       (default: CLAUDE_PROFILES from routines.env via agent-accounts, non-main first, e.g. alt,alt2,main)
 #   --model <model>     lead model (default: opus; builders are Sonnet, set in the job file)
-#   --verdict-at <T>    verdict time, HH:MM:SS UTC (default: 6 h after the last HH:MM time; required otherwise)
-#   --boot-check <name> the CI check that boots the app: the verdict and branch protection require it
+#   --boot-check <name> the CI check that boots the app: branch protection requires it
 #   --prod-branch <b>   REQUIRED (T-111): the branch production deploys from; written as PROD_BRANCH, and the guard lets the
 #                       promotion PR into it through
 #   --promote auto|tap  REQUIRED (T-111): who merges the promotion PR. auto = pr-watch/pr-automerge on green CI (adds
@@ -50,9 +49,8 @@
 #      --prod-branch fills every production-branch cell (T-157), never the GitHub default branch. The repo goes in
 #      AUTOMERGE of routines.env (`:promote` when the integration branch is not the default branch), so pr-automerge
 #      merges reviewed PRs and promotions.
-#   8. setup-claude-routines (copies the three files to /etc/claude-routines, timers, verdict group, routine-policy
-#      --install), then the timers, a dry-run verdict
-#      for the group; then the laptop and VPS guard policy must list the repo (it stops if not), and `tracker next`
+#   8. setup-claude-routines (copies the three files to /etc/claude-routines, timers, routine-policy
+#      --install), then the timers; then the laptop and VPS guard policy must list the repo (it stops if not), and `tracker next`
 #      as the last self-check. It ends with the steps left for you (the job contract, the tracker rows).
 # --remove deletes the three definition files, re-runs setup-claude-routines (it
 # disables and removes both timers). The clone and protection stay.
@@ -78,12 +76,10 @@ usage() { sed -n '8,/^# Steps,/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 64; 
 vps() { ssh -o BatchMode=yes "$HOST" "$@"; }
 # vps_agent <script> [args]: runs bash as claude-agent on the VPS with the args quoted through ssh
 vps_agent() { local s=$1; shift; vps "sudo -n -u claude-agent -H bash -s -- $(printf '%q ' "$@")" <<<"$s"; }
-show_state() { # show_state <name>: the routine's timers and its group's dry-run verdict
+show_state() { # show_state <name>: the routine's timers
   echo "== timers"
-  vps "systemctl list-timers --all --no-pager | grep -E 'NEXT|claude-routine@$1\.timer|routine-verdict@$1\.timer' || echo '  (no timer for $1)'"
+  vps "systemctl list-timers --all --no-pager | grep -E 'NEXT|claude-routine@$1\.timer' || echo '  (no timer for $1)'"
   vps "systemctl show -p TimersCalendar claude-routine@$1.timer 2>/dev/null | sed 's/ ; /\n    /g; s/^/  /' || true"  # one line per time, each with its next run
-  echo "== DRY_RUN=1 routine-verdict $1"
-  vps "sudo -n -u claude-agent -H env DRY_RUN=1 /usr/local/bin/routine-verdict $1" || echo "  (routine-verdict exit $?)"
 }
 # automerge_set <owner/repo> <entry|"">: rewrites AUTOMERGE in $DEFS/routines.env (setup-claude-routines copies it to the
 # VPS, where pr-automerge reads it) so the repo has exactly <entry> (`owner/repo` or `owner/repo:promote`), or none.
@@ -126,7 +122,7 @@ for _p in $valid_profiles; do
   if [ "$_p" = main ]; then has_main=1; else default_profile="${default_profile:+$default_profile,}$_p"; fi
 done
 if [ "$has_main" = 1 ]; then default_profile="${default_profile:+$default_profile,}main"; fi
-name="" profile="$default_profile" model=opus vat="" boot="" deploy=1 trepo="" tpath=backlog.csv tz="" unprot=0 paused=0 pbranch="" promote=""
+name="" profile="$default_profile" model=opus boot="" deploy=1 trepo="" tpath=backlog.csv tz="" unprot=0 paused=0 pbranch="" promote=""
 while [ $# -gt 0 ]; do
   case $1 in
     --name) name=${2:?}; shift 2 ;;
@@ -135,7 +131,6 @@ while [ $# -gt 0 ]; do
     --tz) tz=${2:?}; shift 2 ;;
     --profile) profile=${2:?}; shift 2 ;;
     --model) model=${2:?}; shift 2 ;;
-    --verdict-at) vat=${2:?}; shift 2 ;;
     --boot-check) boot=${2:?}; shift 2 ;;
     --prod-branch) pbranch=${2:?}; shift 2 ;;
     --promote) promote=${2:?}; shift 2 ;;
@@ -172,30 +167,18 @@ done
 [ -x "$TRACKER" ] || die "missing $TRACKER (routines/bin/tracker; merge the tracker branch first)"
 if [[ "$sched" == *'*'* || "$sched" == *-* ]]; then # a systemd calendar string, one OnCalendar line (the pre-2026-10-31 form)
   [ -z "$tz" ] || die "--tz goes with HH:MM times; write the zone inside the calendar string"
-  [ -n "$vat" ] || die "--verdict-at HH:MM:SS (UTC) is required with an OnCalendar schedule"
   timeform=0
 else
   timeform=1; tz=${tz:-${NOTIFY_TZ:-UTC}}
 fi
 oncal=$("$SCHEDULER" "$sched" "$tz") || die "bad schedule '$sched'"
-if [ $timeform = 1 ] && [ -z "$vat" ]; then # 6 h after the last time of the day, written in UTC: subtract the zone's offset
-  last=$(tr ' ' '\n' <<<"$sched" | grep . | sort | tail -1); h=${last%:*} m=${last#*:}
-  z=$(TZ=$tz date +%z); off=$(( 10#${z:1:2} * 60 + 10#${z:3:2} )); [ "${z:0:1}" = - ] && off=$(( -off ))
-  t=$(( (10#$h * 60 + 10#$m + 360 - off + 2880) % 1440 )); vat=$(printf '%02d:%02d:00' $((t / 60)) $((t % 60)))
-fi
-[[ "$vat" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$ ]] || die "--verdict-at must be HH:MM:SS (UTC)"
 [ -f "$FACTS_TEMPLATE" ] || die "missing $FACTS_TEMPLATE"
 [ $dry = 0 ] || echo "DRY-RUN: read-only checks run, nothing is written. Every write is printed as 'DRY-RUN would:'."
 [ ! -e "$DEFS/$name.conf" ] && [ ! -e "$DEFS/$name.md" ] && [ ! -e "$DEFS/$name.facts.md" ] || stop "routine $name already exists in ${DEFS/#$HOME/~}; edit it there or pick --name"
-for c in "$DEFS"/*.conf; do
-  [ -e "$c" ] || continue
-  g=$(bash -c 'source "$1"; printf %s "${VERDICT:-}"' _ "$c")
-  [ "$g" != "$name" ] || stop "verdict group $name is already used by $(basename "$c")"
-done
 while IFS= read -r l; do
   vps "systemd-analyze calendar '$l' >/dev/null" </dev/null || stop "systemd on the VPS does not accept the schedule line '$l'"
 done <<<"$oncal"
-echo "routine $name: $repo, integration branch $base, tracker $trepo/$tpath, runs: $(tr '\n' ';' <<<"$oncal" | sed 's/;$//; s/;/; /g'), verdict $vat UTC, accounts $profile"
+echo "routine $name: $repo, integration branch $base, tracker $trepo/$tpath, runs: $(tr '\n' ';' <<<"$oncal" | sed 's/;$//; s/;/; /g'), accounts $profile"
 
 # ---- 1. access ----------------------------------------------------------------------------------------
 write_ok() { case $1 in ADMIN|MAINTAIN|WRITE) return 0;; *) return 1;; esac; }
@@ -308,7 +291,7 @@ if [ -n "$boot" ] && [ $repo_ok = 1 ]; then
   if gh api "repos/$repo/commits/$base/check-runs" -q '.check_runs[].name' 2>/dev/null | grep -qxF "$boot"; then
     echo "   boot check $boot reported on $base"
   else
-    echo "   boot check $boot is NOT reported on $base's head yet: the verdict says NO until it runs"
+    echo "   boot check $boot is NOT reported on $base's head yet"
   fi
 fi
 
@@ -330,7 +313,7 @@ fi' "$repo" "$dir" || die "clone step failed"
 fi
 
 # ---- 6. the conf, and the tracker's agent columns -----------------------------------------------------------
-if [ -n "$boot" ]; then boot_line="\`$boot\` (the verdict requires it)"; else boot_line="none yet: do Step 0"; fi
+if [ -n "$boot" ]; then boot_line="\`$boot\`"; else boot_line="none yet: do Step 0"; fi
 conf=$(
   echo "# Routine for $repo, written by routine-new on $(date +%F). Job steps: the shared project-run skill, facts in $name.facts.md."
   echo "# One file per project: the routine keys below are read by claude-routine, the tracker keys by routines/bin/tracker."
@@ -343,11 +326,6 @@ conf=$(
   [ $timeform = 0 ] || echo "SCHEDULE_TZ=$tz               # zone of those times (default UTC)"
   echo "ARGS=(--model $model --effort medium)"
   [ $paused = 0 ] || echo "PAUSED=1                     # timer stopped and disabled; delete this line and run setup-claude-routines to arm it"
-  echo "# Code-only verdict after the run (routine-verdict@<VERDICT>.timer)."
-  echo "VERDICT=$name"
-  echo "VERDICT_AT=$vat              # UTC, daily"
-  echo "VERDICT_REPOS=(\"$slug|$repo|$base\")   # tag|owner/repo|bases"
-  [ -z "$boot" ] || echo "VERDICT_CHECKS=(\"$repo|$boot\")   # repo|check that must be success (boots the app)"
   echo "# Tracker: the CSV that says who works on what (examples/claude-routines/nightly.conf lists the optional keys)."
   echo "TRACKER_REPO=$trepo"
   echo "TRACKER_PATH=$tpath"
@@ -410,7 +388,7 @@ fi
 # ---- 8. deploy, guard policy, self-check ----------------------------------------------------------------
 LAPTOP_POLICY=$HOME/.claude/hooks/routine-policy.json VPS_POLICY=/opt/agent-rules/hooks/routine-policy.json
 if [ $dry = 1 ]; then
-  if [ $deploy = 1 ]; then would "run setup-claude-routines (timers claude-routine@$name and routine-verdict@$name, routine-policy --install; it copies $name.conf, $name.md and $name.facts.md to $HOST:/etc/claude-routines)"
+  if [ $deploy = 1 ]; then would "run setup-claude-routines (timer claude-routine@$name, routine-policy --install; it copies $name.conf, $name.md and $name.facts.md to $HOST:/etc/claude-routines)"
   else would "run routine-policy --install (--no-deploy: no timers)"; fi
   would "check $LAPTOP_POLICY and $HOST:$VPS_POLICY list $repo, then run tracker next --project $name"
 else

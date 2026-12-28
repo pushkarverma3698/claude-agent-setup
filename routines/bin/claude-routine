@@ -357,7 +357,7 @@ done
 source /usr/local/bin/claude-profile-env "$profile"
 # >>> print_report (the test runs this block with a fake ledger and claude-notify)
 # T-115: the one no-news marker. A run that built nothing and needs nothing prints exactly this as its first line; the
-# runner then sends no Telegram and ledgers the run as idle, which routine-verdict counts ("N runs, nothing built").
+# runner then sends no Telegram and ledgers the run as idle, not as a run that built something.
 # The routine prompts (scripts repo, ai-tools/agent-overlay/claude-routines/*.md) quote this string; their test reads it from here.
 NO_NEWS_MARKER='[no-news]'
 print_report() { # print_report <final stdout of a MODE=print run>

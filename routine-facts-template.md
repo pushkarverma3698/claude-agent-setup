@@ -15,6 +15,6 @@ Written by routine-new on {{DATE}}; edit it in the overlay (`claude-routines/{{N
 - Promotion `{{BASE}}` -> `{{PROD}}`: one ready PR `chore: promote {{BASE}} YYYY-MM-DD`, as a merge commit, never squashed. Skipped when `{{BASE}}` is `{{PROD}}`.
 - Merge into `{{BASE}}`: squash, `gh pr merge <n> -R {{REPO}} --squash --delete-branch --match-head-commit <sha>`.
 - Deploy check: `gh run list -R {{REPO}} -b {{PROD}} -L 3 --json name,conclusion,headSha,url`; a red run after a promotion is the first thing the next run fixes.
-- Boot check (only while the table says "none yet"): task 1 is a builder adding one CI job that builds the app, starts it and gets a success answer; file it with `tracker add` first, then add `VERDICT_CHECKS=("{{REPO}}|<check name>")` to the routine conf.
+- Boot check (only while the table says "none yet"): task 1 is a builder adding one CI job that builds the app, starts it and gets a success answer; file it with `tracker add` first, then make it a required check in the branch protection of `{{BASE}}`.
 - Telegram wording: plain words; say what now works, or why work is stuck. Line 2 `Needs you: <n> — …`.
 - Builder facts (paste into Lead notes): none yet; add the repo's test, secret and port rules here.

@@ -3,7 +3,6 @@
 #   AGENT_RULES_HOST=my-vps                  # ssh host the installers write to (required by them)
 #   AGENT_OVERLAY_DIR=~/private/agent-overlay   # your routine confs, job prompts, extra scripts
 #   NOTIFY_ENV_SRC=/srv/app/.env             # VPS file holding TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
-#   GH_AUTHOR=your-github-login              # routine-verdict: whose PRs count as routine PRs
 # Variables already set in the environment win over the file.
 _agent_env_file="${AGENT_SETUP_ENV:-$HOME/.config/claude-agent-setup/env}"
 if [ -r "$_agent_env_file" ]; then

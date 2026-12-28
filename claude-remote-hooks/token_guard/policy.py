@@ -88,7 +88,7 @@ def task_line_ok(body):
 
 
 SECTIONS = (("What changed", r"what changed"), ("How it was verified", r"how (it was )?verified"),
-            ("Not verified", r"not verified"))   # the same patterns routine-verdict checks (rule c)
+            ("Not verified", r"not verified"))
 # Task-line repos' PRs carry the whole task format, from every session (2026-10-29 audit: phone PRs
 # #77-#81 had no criteria checklist, Spec refs or Risk; the routine's had all three).
 TASK_SECTIONS = (("a criteria checklist (`- [x] <criterion>: <evidence>`)", r"\[[ x]\]"), ("Spec refs", r"spec ref"),
