@@ -220,4 +220,19 @@ fresh m2; red_runs cccccccccccccccccccccccccccccccccccccccc success; CI_REPOS=ac
 fresh m3; red_runs dddddddddddddddddddddddddddddddddddddddd failure; CI_REPOS=acme/tools sweep --dry-run
 [ "$(adds)" = 0 ] && grep -q 'would file a P0 card' "$FAKE/out" && ok "--dry-run: says it would file" || bad "m3 dry: $(cat "$FAKE/out")"
 
+# a red staging deploy: the entry names the branch and the project that gets the card
+fresh m4; red_runs eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee failure; CI_REPOS=acme/app:beta:demo sweep
+grep -q 'actions/runs?branch=beta&' "$FAKE/gh.log" && grep -q '^add --project demo --type bug --priority P0 .*CI red on beta of app: test at eeeeeee' <(tr '\n' ' ' <"$FAKE/tracker.log"; echo) \
+  && ok "repo:branch:project: reads that branch, files in that project" || bad "m4: $(cat "$FAKE/gh.log" "$FAKE/tracker.log")"
+fresh m5; echo '{"workflow_runs":[{"id":9,"workflow_id":1,"name":"deploy","event":"push","head_sha":"f1","conclusion":"failure","created_at":"2026-12-21T10:00:00Z","html_url":"u"},
+  {"id":10,"workflow_id":1,"name":"deploy","event":"schedule","head_sha":"f1","conclusion":"success","created_at":"2026-12-21T11:00:00Z","html_url":"u"},
+  {"id":11,"workflow_id":2,"name":"nightly","event":"schedule","head_sha":"f1","conclusion":"failure","created_at":"2026-12-21T11:00:00Z","html_url":"u"}]}' >"$FAKE/runs.json"
+CI_REPOS=acme/app:beta:demo sweep
+[ "$(adds)" = 0 ] && ok "a later green scheduled run clears the red push; a schedule-only workflow files nothing" || bad "m5: $(cat "$FAKE/tracker.log")"
+
+fresh m6; red_runs abababababababababababababababababababab failure; echo 'SWEEP_CI_REPOS="acme/app:beta:demo"' >"$FAKE/conf/routines.env"
+( unset SWEEP_CI_REPOS; PATH="$T/bin:$PATH" SWEEP_NO_SUDO=1 SWEEP_CONF_DIR="$FAKE/conf" SWEEP_STATE_DIR="$FAKE/state" SWEEP_PROFILE_ENV="$T/profile-env" \
+  SWEEP_HOME="$FAKE/home" bash "$SWEEP" >"$FAKE/out" 2>&1 )
+grep -q '^add --project demo ' "$FAKE/tracker.log" && ok "the list is read from routines.env" || bad "m6: $(cat "$FAKE/tracker.log" "$FAKE/out")"
+
 [ "$fails" = 0 ] && { echo "all passed"; exit 0; } || { echo "$fails failed"; exit 1; }

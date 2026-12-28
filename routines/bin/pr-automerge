@@ -31,7 +31,7 @@
 #   - T-252: a PR touching routing.json risky_paths merges only with a `Probe: <command>` + output block in the
 #     `Review: APPROVE <sha>` comment of the account that posted the status, or a `Verify after deploy:` line in
 #     the body, in which case `tracker wait` is queued after the merge (a failure there never undoes the merge).
-#   - T-260: held while the base branch's deploy is red (latest completed push run of each workflow named or
+#   - T-260: held while the base branch's deploy is red (latest completed push, scheduled or manual run of each workflow named or
 #     filed `deploy` failed/timed out). A `fixes-deploy` label or a change under .github/workflows/ still merges;
 #     one claude-notify per repo+workflow while red. No deploy workflow: merges as before; runs API failure: skip.
 #   - into a later base: the repo carries `:promote`, the head is chore/promote-*, and it merges with
@@ -221,14 +221,16 @@ conf_project() {
 }
 
 # deploy_prep <repo> <base>: reads the base's runs once per invocation into $TMPD/deploy-<repo>__<base>: `ok`, `fail`, or
-# `red<TAB>workflow<TAB>url` (first red one). Each deploy workflow is judged by its own latest completed push run. Notifies
+# `red<TAB>workflow<TAB>url` (first red one). Each deploy workflow is judged by its own latest completed push,
+# scheduled or manual run: held PRs make no new push, so a green re-deploy must lift the hold. Notifies
 # once per repo+workflow while red; the marker goes when that workflow is green again.
 deploy_prep() {
   local f="$TMPD/deploy-${1//\//_}__${2//\//_}" js rows wf url red mk reds=""
   [ ! -f "$f" ] || return 0
-  js=$(gh api "repos/$1/actions/runs?branch=$2&event=push&status=completed&per_page=100" 2>/dev/null) \
+  js=$(gh api "repos/$1/actions/runs?branch=$2&status=completed&per_page=100" 2>/dev/null) \
     && rows=$(jq -r '.workflow_runs | arrays
-        | [.[] | select(((.name // "") + " " + (.path // "")) | test("deploy"; "i"))]
+        | [.[] | select((.event // "push") | IN("push", "schedule", "workflow_dispatch"))
+             | select(((.name // "") + " " + (.path // "")) | test("deploy"; "i"))]
         | group_by(.workflow_id // .path // .name) | map(max_by([.created_at // "", .id // 0]))[]
         | [(.name // .path // "?"), (.html_url // ""), (.conclusion | IN("failure", "timed_out", "startup_failure"))] | @tsv' <<<"$js" 2>/dev/null) \
     || { echo fail >"$f"; return 0; }
