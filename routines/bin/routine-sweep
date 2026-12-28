@@ -91,13 +91,14 @@ shopt -s nullglob
 # Run ledger (T-91): fill in the runs that ended since the last sweep, before any start below removes their job files.
 [ $dry = 1 ] || timeout 600 runs close || { say "runs close failed (exit $?)" >&2; rc=1; }
 # Repeated failures (T-93): the last 2 h of failed or blocked ledger rows and claude-routine journal failures go to
-# failure-classes, which files one agent-setup card per class on its 2nd time in 7 days. It skips lines it has seen.
+# failure-classes, which files one agent-setup card per cause on its 2nd time in 7 days and only counts the kinds that name
+# no cause (failure-classes --counts, T-357). It skips lines it has seen.
 failures() {
   local since; since=$(date -u -d '-2 hour' +%FT%T 2>/dev/null || date -u -v-2H +%FT%T)
   [ ! -f "${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl}" ] || jq -r --arg s "$since" \
     'select((.result // "") | test("^(failed|blocked)")) | select((.end // "") >= $s) | "\(.end[0:19]) \(.routine) \(.result): \(.why // "")"' \
     "${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl}" 2>/dev/null
-  # friction (T-238): builders' reported slowdowns; failure-classes counts them apart from failures
+  # friction (T-238): builders' reported slowdowns; failure-classes only counts them
   [ ! -f "${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl}" ] || jq -r --arg s "$since" \
     'select(.step == "friction") | select((.start // "") >= $s) | "\(.start[0:19]) \(.project) friction:\(.kind // "other"): \(.why // "")"' \
     "${RUNS_FILE:-/var/lib/claude-routines/runs.jsonl}" 2>/dev/null

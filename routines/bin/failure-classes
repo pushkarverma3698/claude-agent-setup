@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""failure-classes: turn repeated run failures into one fix card per class (T-93).
+"""failure-classes: turn repeated run failures into one fix card per cause (T-93), and count the kinds of failure.
 
   failure-classes [--dry-run] [--state FILE] [--project agent-setup] < lines
   failure-classes --classify < lines        print "<class>\t<line>" only; files nothing
+  failure-classes --counts [--state FILE]   print each kind's 7-day count and its newest lines; reads no input, files nothing
 
 Each input line is one failure: a journal line (`journalctl -o short-iso`, so it starts with its time) or a ledger row
 rendered by routine-sweep as "<end ISO> <routine> <result>: <why>". Each line gets a class (table below; first match wins;
 no match is 'unclassified'). The state file keeps every event for 14 days, so a line seen twice (overlapping sweeps) counts
-once. For each class:
+once. For each class that names a cause:
   - 2nd event within 7 days: one agent-setup card, P1 (`tracker add`), with the raw lines;
   - every later event: a note on that card with the date and the 7-day count (`tracker note`);
   - 5th event within 7 days: the card goes to P0 (`tracker set`), once.
@@ -20,9 +21,9 @@ and a run that ends on a question for the founder (blocked:needs-you|approval; t
 text is an expired login (T-142). A question is free text, so the other classes are not tried on it.
 An organization that turned off subscription access is 'org-disabled' even on a blocked:login or failed:auth row:
 signing in again does not fix it, and it is not a project access failure.
-Friction (T-238): a line "<end> <project> friction:<kind>: <why>" is a builder's slowdown, not a failure. Its class is
-friction-<kind>, counted per project, with its own thresholds: 3rd event in 7 days one P2 card (raw lines in its notes),
-later events a note, the 6th raises it to P1 once. The failure thresholds above do not apply to it.
+Kinds are only counted, never carded (T-357): run-<ledger class>, unclassified, and friction-<kind> per project (T-238, a line
+"<end> <project> friction:<kind>: <why>", a builder's slowdown). A kind holds unrelated causes, so no change fixes it: such
+cards took 29% of agent-setup's model time in a week. Read them with --counts and file a card for the cause you find.
 Env (tests): FAILURE_STATE, FAILURE_TRACKER (tracker command), FAILURE_NOW (epoch).
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
@@ -49,6 +50,7 @@ CLASSES = [  # (class or template with \1, pattern)
     ("did-not-start", r"did not start|not started"),
     (r"run-\1", r"\bfailed:([a-z][a-z-]*)"),  # last resort: the run ledger's own class (T-142)
 ]
+KIND = re.compile(r"run-|friction-|unclassified$")  # says how it failed, not why: counted only (T-357)
 FRICTION = re.compile(r"^\S+\s+(\S+)\s+friction:([a-z]+):")
 TS = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)")
 WEEK, KEEP = 7 * 86400, 14 * 86400
@@ -84,28 +86,13 @@ def when(line, now):
     return datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
 
 
-def done_when(project, cls):
-    """A card a builder can build: a change and a test, not a time window the builder cannot make true."""
-    tail = ("3. The repeat is judged by the PR, not by waiting: the 7-day quiet period is checked afterwards and is not a build step.")
-    if not project:
-        return ("1. The raw lines are traced to the script, config or doc that causes the failure, named in the PR with its path. "
-                "If it is in no file of the repo the card names, the PR says which repo owns it and the card is handed back with that named.\n"
-                "2. That file is changed so the failure cannot happen again, and a test fails on the old file and passes on the new one.\n" + tail)
-    kind = cls.split("-", 1)[1]
-    where = {"doc": "the doc, skill, rule or task card text that misled the agent",
-             "tool": "the script or command that got in the way",
-             "guard": "the hook or guard that refused",
-             "test": "the test or gate that slowed the build",
-             "flaky": "the flaky test or step",
-             "env": "the setup or environment step"}.get(kind, "the file that caused it")
-    return (f"1. Each raw line is traced to {where}, named in the PR with its path in {project}'s repo. If none is in that repo, "
-            f"the PR says which repo owns it and the card is handed back with that named.\n"
-            f"2. That file is changed so the same friction cannot happen again, and a test fails on the old file and passes on the new one.\n" + tail)
-
+DONE_WHEN = (  # a card a builder can build: a change and a test, not a time window the builder cannot make true
+    "1. The raw lines are traced to the script, config or doc that causes the failure, named in the PR with its path. "
+    "If it is in no file of the repo the card names, the PR says which repo owns it and the card is handed back with that named.\n"
+    "2. That file is changed so the failure cannot happen again, and a test fails on the old file and passes on the new one.\n"
+    "3. The repeat is judged by the PR, not by waiting: the 7-day quiet period is checked afterwards and is not a build step.")
 
 CLASS_FILES = {  # likeliest source in claude-agent-setup; unmapped classes are traced by the builder
-    "run-died": "routines/bin/build-task",
-    "run-planner": "routines/bin/build-task",
     "probe": "routines/bin/claude-routine",
     "dirty-clone": "routines/bin/routine-worktree",
     "guard-deny:token-guard": "claude-remote-hooks/token-guard.py",
@@ -113,10 +100,13 @@ CLASS_FILES = {  # likeliest source in claude-agent-setup; unmapped classes are 
 }
 
 
-def files_for(project, cls):
-    if not project and cls in CLASS_FILES:
-        return CLASS_FILES[cls]
-    return "traced by the builder from the Evidence lines below (not yet mapped to one file)"
+def print_counts(classes, now):
+    week = {k: [e for e in c["events"] if now - e["t"] <= WEEK] for k, c in classes.items() if KIND.match(k)}
+    for key, events in sorted(week.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if events:
+            print(f"{key}: {len(events)} in 7 d")
+            for e in sorted(events, key=lambda e: e["t"])[-3:]:
+                print(f"  {e['line']}")
 
 
 def main(argv):
@@ -126,7 +116,7 @@ def main(argv):
         "FAILURE_STATE", os.path.expanduser("~/.cache/failure-classes/state.json"))
     tracker = os.environ.get("FAILURE_TRACKER", "tracker").split()
     now = float(os.environ.get("FAILURE_NOW") or time.time())
-    lines = [l.rstrip("\n") for l in sys.stdin if l.strip()]
+    lines = [] if "--counts" in argv else [l.rstrip("\n") for l in sys.stdin if l.strip()]
     if "--classify" in argv:
         for l in lines:
             print(f"{classify(l) or 'ignored'}\t{l}")
@@ -135,6 +125,9 @@ def main(argv):
         st = json.load(open(state_path))
     except (OSError, ValueError):
         st = {"seen": {}, "classes": {}}
+    if "--counts" in argv:
+        print_counts(st["classes"], now)
+        return 0
     for h, t in list(st["seen"].items()):
         if now - t > KEEP:
             del st["seen"][h]
@@ -166,41 +159,40 @@ def main(argv):
         t = when(line, now)
         fm = FRICTION.match(line)
         key = f"{cls}@{fm.group(1)}" if fm else cls   # friction counts per project
-        card_n, top_n = (3, 6) if fm else (2, 5)
         c = st["classes"].setdefault(key, {"task": None, "p0": False, "events": []})
         c["events"] = [e for e in c["events"] if now - e["t"] <= KEEP] + [{"t": t, "line": line[:300]}]
         n = sum(1 for e in c["events"] if now - e["t"] <= WEEK)
         day = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
         try:
-            if n >= card_n and not c["task"]:
+            if KIND.match(cls):
+                print(f"failure-classes: {key}: {n} in 7 d, counted")
+            elif n >= 2 and not c["task"]:
                 raw = "\n".join(f"  {e['line']}" for e in c["events"][-5:])
-                proj = fm.group(1) if fm else None
-                what = f"friction class '{cls}' in {proj}" if fm else f"run failure class '{cls}'"
-                src = f"failure-classes ({'T-238' if fm else 'T-93'}); each further repeat adds a note here."
+                what = f"run failure class '{cls}'"
+                src = "failure-classes (T-93); each further repeat adds a note here."
+                files = CLASS_FILES.get(cls, "traced by the builder from the Evidence lines below (not yet mapped to one file)")
                 notes = (f"Problem: {what} repeated {n} times in 7 days; nothing fixes a repeat by itself.\n"
                          f"Objective: fix the cause of {what} so it stops repeating, with a test that fails before the fix and passes after.\n"
-                         f"Files: {files_for(proj, cls)}\n"
+                         f"Files: {files}\n"
                          f"Evidence:\n{raw}\n"
                          f"Tools and sources: the script, config or doc that emits the lines under Evidence; {src}\n"
                          f"Boundaries: change only what fixes {cls} in the owning repo; do not change failure-classes thresholds or rewrite old tracker rows. If the cause is in another repo, hand it back naming that repo.\n"
                          f"Output format: one PR with the fix and a regression test that fails on base and passes with the change.\n"
-                         f"Done when:\n{done_when(proj, cls)}\n"
+                         f"Done when:\n{DONE_WHEN}\n"
                          f"Source: {src}")
-                prio = ("P1" if n >= top_n else "P2") if fm else ("P0" if n >= top_n else "P1")
-                out = run("add", "--type", "bug", "--priority", prio, "--notes", notes,
-                          f"Repeated friction: {cls[9:]} in {fm.group(1)}" if fm else f"Repeated run failure: {cls}")
+                out = run("add", "--type", "bug", "--priority", "P0" if n >= 5 else "P1", "--notes", notes, f"Repeated run failure: {cls}")
                 m = re.search(r"T-\d+", out)
                 c["task"] = m.group(0) if m else ("T-dry" if dry else None)
                 c["dw"] = "added" in out   # a card this class already had keeps its old Done when until the next repeat corrects it
-                c["p0"] = n >= top_n
+                c["p0"] = n >= 5
                 print(f"failure-classes: {cls}: {n} in 7 d, filed {c['task']}")
             elif c["task"]:
-                if not c.get("dw"):   # a card filed before done_when(): a later Done when note wins, so it can be built
-                    run("note", c["task"], "--label", "Done when", done_when(fm.group(1) if fm else None, cls))
+                if not c.get("dw"):   # a card filed before DONE_WHEN: a later Done when note wins, so it can be built
+                    run("note", c["task"], "--label", "Done when", DONE_WHEN)
                     c["dw"] = True
                 run("note", c["task"], f"repeat {day}: {n} in 7 d ({cls}): {line[:200]}", "--quiet")  # a hand-back must not re-queue its own card (T-304)
-                if n >= top_n and not c["p0"]:
-                    run("set", c["task"], "--field", "Priority", "--value", "P1" if fm else "P0")
+                if n >= 5 and not c["p0"]:
+                    run("set", c["task"], "--field", "Priority", "--value", "P0")
                     c["p0"] = True
                 print(f"failure-classes: {cls}: {n} in 7 d, noted {c['task']}")
             else:
