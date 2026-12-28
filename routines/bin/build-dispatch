@@ -103,7 +103,7 @@ p = subprocess.Popen(cmd)
 update({"child_pid": p.pid})
 rc = p.wait()
 now_s = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-# build-task: 0 shipped, 5 back to the planner (a failure, never idle), 3/4 somebody holds it: finished. 6 with limit/auth: wait, not a crash.
+# build-task: 0 shipped, 5 back to the planner (a failure, never idle), 3/4 somebody holds it: finished. 6 with limit/auth/ci_running: wait, not a crash.
 last = {}
 try:
     with open(sf, encoding="utf-8") as f:
@@ -120,7 +120,7 @@ except Exception:
 why = last.get("status")
 if rc in (0, 3, 4, 5):
     status, result = "done", {0: "done", 5: "failed:planner"}.get(rc, "skipped:held")
-elif rc == 6 and why in ("limit", "auth"):
+elif rc == 6 and why in ("limit", "auth", "ci_running"):
     status, result = "waiting", why
 elif rc == 6 and last.get("step") == "claim":
     status, result = "done", "skipped:cap"
@@ -521,7 +521,7 @@ def reconcile_builds(now, dry):
                     Path(f"{sf}.lock").unlink()
                 except OSError:
                     pass
-        elif status == "waiting":   # account out: the same task goes on when an account is free, and it costs no resume
+        elif status == "waiting":   # account out, or an overlay PR with its checks still running: the same task goes on later, and it costs no resume
             if not dry:
                 close_ledger_run(run_id, d.get("ended_at") or iso(now), d.get("result") or "limit", d.get("detail"))
             dead[lane] = (sf, d)
