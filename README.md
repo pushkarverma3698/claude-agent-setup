@@ -75,6 +75,8 @@ pr-watch add <n> -R <owner/repo> --then merge|promote [--task T-n --project <p>]
 # closing line: Verdict: YES (handed to pr-watch #<n>)      (or owner/repo#<n>, or #<n> -R owner/repo)
 ```
 
+Release review (`RELEASE_REVIEW` in routines.env, space-separated `owner/repo`): a listed repo's promotion merges only after `release-verdict <n> -R <repo> --sha <sha> pass|fail --notes <file>` passed its exact head, or on a founder tap. `routine-promote` stops adding commits to an approved head. Unset: no change.
+
 `pr-watch.timer` (every 5 min, VPS) merges on green through `pr-automerge` only, reruns a red once, and on a second red notes the tracker row (when `--task` is given) and pings once. Entries expire after 48 h with one ping. The Stop hook (`verdict-stop.py`) accepts the handoff line only while `pr-watch has <n> -R <repo>` finds the entry; on a timeout or an unreachable VPS it refuses (fails closed). `pr-watch` run off the VPS forwards over ssh to `claude-agent` there. `pr-watch list` shows what is watched.
 
 ## Tests

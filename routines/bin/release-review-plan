@@ -1,0 +1,69 @@
+#!/bin/bash
+# release-review-plan: the mechanical half of the daily release review (T-227); the model only judges.
+#   precheck -R <repo> --dir <clone> [--base beta] [--prod main]    exit 1 = nothing to review (use as PRECHECK in the overlay pr-review.conf: 0 tokens)
+#   batches  -R <repo> --dir <clone> [--base beta] [--prod main] [--reviewed <file>]   one line per batch of at most 8 PR numbers on base, not on prod
+#   revert <n> -R <repo> --dir <clone> [--base beta] [--project <p>]   revert one PR on beta through a PR and reopen its card; exit 3 = conflict, nothing pushed
+#   lesson <project> <owner/repo#n>                                  exit 0 once per project per UTC day, and only with a proving PR
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+set -uo pipefail
+die() { echo "release-review-plan: $*" >&2; exit 1; }
+cmd=${1:-}; [ $# -gt 0 ] && shift
+STATE=${RELEASE_REVIEW_STATE:-/var/lib/claude-routines/release-review}
+
+if [ "$cmd" = lesson ]; then
+  [ $# = 2 ] && [[ "$1" =~ ^[A-Za-z0-9_.-]+$ && "$2" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$ ]] || die "usage: lesson <project> <owner/repo#n>: a lesson needs the PR that proves it"
+  day=$(date -u +%F); mkdir -p "$STATE" || die "no state dir $STATE"
+  grep -qxF -- "$day $1" "$STATE/lessons" 2>/dev/null && die "a lesson for $1 is already saved on $day"
+  echo "$day $1" >>"$STATE/lessons"; echo "release-review-plan: lesson for $1 may be saved, proof $2"; exit 0
+fi
+
+n=""; if [ "$cmd" = revert ]; then n=${1:-}; [ $# -gt 0 ] && shift; fi
+repo="" dir="" base=beta prod=main reviewed="" project=""
+while [ $# -gt 0 ]; do
+  case "$1" in -R) repo=${2:-}; shift 2 ;; --dir) dir=${2:-}; shift 2 ;; --base) base=${2:-}; shift 2 ;; --prod) prod=${2:-}; shift 2 ;;
+    --reviewed) reviewed=${2:-}; shift 2 ;; --project) project=${2:-}; shift 2 ;; *) die "unknown argument $1" ;; esac
+done
+[[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && -d "$dir" ]] || die "usage: $cmd ... -R <owner/repo> --dir <clone>"
+cd "$dir" || die "no $dir"
+git fetch -q origin "$base" "$prod" 2>/dev/null || die "cannot fetch $base and $prod"
+
+# prs: "<n> <sha> <subject>", oldest first: what is on origin/base and not yet on origin/prod
+prs() { git log --first-parent --reverse --format='%H %s' "origin/$prod..origin/$base" \
+          | sed -nE 's/^([0-9a-f]{40}) (.*) \(#([0-9]+)\)$/\3 \1 \2/p'; }
+
+case "$cmd" in
+  precheck)
+    [ -n "$(prs)" ] || { echo "nothing to review: $base has nothing $prod lacks"; exit 1; }
+    # the open promotion whose head already passed and holds all of base: reviewed, only the merge waits
+    open=$(gh pr list -R "$repo" --base "$prod" --state open --json headRefName,headRefOid 2>/dev/null) || exit 0
+    for sha in $(jq -r '.[] | select(.headRefName | startswith("chore/promote-")) | .headRefOid' <<<"$open" 2>/dev/null); do
+      st=$(gh api "repos/$repo/commits/$sha/statuses?per_page=100" 2>/dev/null \
+           | jq -r '[.[] | select(.context == "routine/release")] | sort_by([.created_at // "", .id // 0]) | last | .state // ""' 2>/dev/null)
+      if [ "$st" = success ] && git merge-base --is-ancestor "origin/$base" "$sha" 2>/dev/null; then
+        echo "nothing to review: promotion head ${sha:0:7} already passed"; exit 1
+      fi
+    done
+    exit 0 ;;
+  batches)
+    nums=$(prs | cut -d' ' -f1)
+    [ -z "$reviewed" ] || [ ! -f "$reviewed" ] || nums=$(grep -vxFf "$reviewed" <<<"$nums")
+    [ -n "$nums" ] || exit 0
+    echo "$nums" | xargs -n 8 ;;
+  revert)
+    [[ "$n" =~ ^[0-9]+$ ]] || die "usage: revert <n> -R <owner/repo> --dir <clone>"
+    row=$(prs | awk -v n="$n" '$1 == n' | head -1); [ -n "$row" ] || die "#$n is not on $base ahead of $prod"
+    sha=$(cut -d' ' -f2 <<<"$row"); subj=$(cut -d' ' -f3- <<<"$row"); task=$(grep -oE '^T-[0-9]+' <<<"$subj" | head -1)
+    br="chore/release-revert-$n"
+    git checkout -q -B "$br" "origin/$base" || die "cannot cut $br"
+    mflag=""; [ "$(git rev-list --parents -n1 "$sha" | wc -w)" -gt 2 ] && mflag="-m 1"
+    # shellcheck disable=SC2086
+    git revert --no-edit $mflag "$sha" >/dev/null 2>&1 || { git revert --abort >/dev/null 2>&1; echo "release-review-plan: revert of #$n conflicts; nothing pushed" >&2; exit 3; }
+    git push -q origin "$br" || die "cannot push $br"
+    gh pr create -R "$repo" --base "$base" --head "$br" --title "Revert #$n: release review found a fault" \
+       --body "Reverts #$n on $base ahead of promotion. The daily release review judged it bad; the card is reopened." >/dev/null || die "pushed $br, cannot open its PR"
+    if [ -n "$task" ] && [ -n "$project" ]; then
+      tracker reopen "$task" --note "release review: #$n reverted on $base" --project "$project" >/dev/null || die "reverted, but cannot reopen $task"
+    fi
+    echo "release-review-plan: #$n reverted on $br${task:+, $task reopened}" ;;
+  *) die "usage: release-review-plan precheck|batches|revert|lesson ..." ;;
+esac
