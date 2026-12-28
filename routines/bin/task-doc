@@ -628,12 +628,31 @@ def card_repo_line(text):
     return m.group(0).rstrip(".") if m else ""
 
 
-def guard_entries(project):
-    """[(owner/repo, [bases])] from the lane conf's GUARD_REPOS (`'owner/name|bases=main dev|...'`)."""
+def lane_conf_text(project):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", project):
+        return ""
     conf = Path(os.environ.get("PR_INTAKE_CONF_DIR") or "/etc/claude-routines") / f"{project}.conf"
     try:
-        text = conf.read_text(encoding="utf-8")
+        return conf.read_text(encoding="utf-8")
     except OSError:
+        return ""
+
+
+def lane_conf_var(text, key):
+    prefix = f"{key}="
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith(prefix)]
+    if not lines:
+        return ""
+    try:
+        return shlex.split(lines[-1], comments=True)[0][len(prefix):].strip()
+    except (ValueError, IndexError):
+        return ""
+
+
+def guard_entries(project):
+    """[(owner/repo, [bases])] from the lane conf's GUARD_REPOS (`'owner/name|bases=main dev|...'`)."""
+    text = lane_conf_text(project)
+    if not text:
         return []
     m = re.search(r"(?m)^[ \t]*GUARD_REPOS=\(", text)
     if not m:
@@ -705,6 +724,25 @@ def overlay_base(repo_dir, bases):
         git_run(repo_dir, "rev-parse", "--verify", "-q", f"origin/{bases[0]}").stdout.strip()
         or git_run(repo_dir, "rev-parse", "HEAD").stdout.strip()
     )
+
+
+def default_base(repo_dir, project, own_name):
+    """Commit to look files up at when --base is omitted: origin/<lane base> (kept fresh by git fetch), else HEAD."""
+    text = lane_conf_text(project)
+    branches = []
+    for key in ("WORK_BASE", "BASE"):
+        b = lane_conf_var(text, key)
+        if b and b not in branches:
+            branches.append(b)
+    for g_repo, g_bases in guard_entries(project):
+        if g_bases and g_repo.split("/")[-1] == own_name and g_bases[0] not in branches:
+            branches.append(g_bases[0])
+    refs = list(dict.fromkeys([f"origin/{b}" for b in branches] + ["origin/HEAD", "origin/main", "HEAD"]))
+    for ref in refs:
+        sha = git_run(repo_dir, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").stdout.strip()
+        if sha:
+            return sha
+    return ""
 
 
 def resolve_installed_files(cards, args, base, own_name, repo_line, repo_dir, obase):
@@ -904,7 +942,6 @@ def said(cards, *labels):
 
 def cmd_card(args):
     lead = one_card(args.task, args)
-    base = args.base or git_run(args.repo, "rev-parse", "HEAD").stdout.strip()
     text, parts, gate = lead["text"], lead["parts"], lane_gate_command(args.project)
     if not args.for_review:
         if not lead["done"]:
@@ -920,6 +957,7 @@ def cmd_card(args):
         if args.lead and missing:
             die(f"{c['task']}: the card does not state {', '.join(missing)}: write it under that label", 1)
     own_name, repo_line, repo_dir = Path(args.repo).resolve().name, card_repo_line(text), args.repo
+    base = args.base or default_base(args.repo, args.project, own_name)
     for c in cards[1:]:
         if card_repo_line(c["text"]) != repo_line:
             die(f"{c['task']} is bundled into {args.task} but names another repo: take it out of the bundle", 1)
@@ -1013,7 +1051,7 @@ def main(argv=None):
     p_card.add_argument("task", help="Task id, e.g. T-212")
     p_card.add_argument("--project", required=True, help="Project name")
     p_card.add_argument("--repo", required=True, help="Path to git repo directory")
-    p_card.add_argument("--base", default="", help="Commit the files are looked up at (default: HEAD)")
+    p_card.add_argument("--base", default="", help="Commit the files are looked up at (default: origin/<lane base>, else HEAD)")
     p_card.add_argument("--risk", choices=sorted(RISK_VALUES), default=None, help="Overrides the row's Risk")
     p_card.add_argument("--for-review", action="store_true", help="Accept a card without Done when or gate")
     p_card.add_argument("--lead", action="store_true", help="The planner's check: the card itself states every part of the brief")
