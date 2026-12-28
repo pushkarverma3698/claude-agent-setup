@@ -70,7 +70,8 @@
         "command(git grep)",
         "command(git ls-files)",
         "command(git rev-parse)",
-        "command(git blame)"
+        "command(git blame)",
+        "mcp(turicks-brain:*)"
       ],
       "deny": [
         "command(git commit)",
@@ -123,7 +124,8 @@
         "command(git grep)",
         "command(git ls-files)",
         "command(git rev-parse)",
-        "command(git blame)"
+        "command(git blame)",
+        "mcp(turicks-brain:*)"
       ],
       "deny": [
         "write_file(*)",

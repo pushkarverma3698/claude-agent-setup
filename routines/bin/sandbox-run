@@ -54,7 +54,7 @@ props=(
 # IPAddressDeny also filters a private localhost, so the two never go together.
 if [ -n "$offline" ]; then props+=(-p PrivateNetwork=yes); else props+=(
   -p IPAddressDeny="127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/10 fd00::/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10"
-  -p IPAddressAllow="127.0.0.53 127.0.0.54"
+  -p IPAddressAllow="127.0.0.53 127.0.0.54 ${SANDBOX_BRAIN_HOST:-172.21.0.1}"
 ); fi
 for b in "${binds[@]+"${binds[@]}"}"; do props+=(-p BindPaths="$b"); done
 for p in "${ro[@]+"${ro[@]}"}"; do props+=(-p BindReadOnlyPaths="$(realpath -e "$p")"); done
