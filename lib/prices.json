@@ -8,7 +8,6 @@
     "claude-opus-5-5": { "in": 4.0, "out": 20.0, "cached": 0.2 },
     "claude-opus-5-6": { "in": 4.0, "out": 20.0, "cached": 0.2 },
     "claude-sonnet-5-5": { "in": 2.0, "out": 10.0, "cached": 0.1 },
-    "claude-sonnet-5-6": { "in": 2.0, "out": 10.0, "cached": 0.1 },
     "claude-haiku-5-5": { "in": 0.1, "out": 0.5, "cached": 0.01 },
     "opus": { "in": 4.0, "out": 20.0, "cached": 0.2 },
     "sonnet": { "in": 2.0, "out": 10.0, "cached": 0.1 },

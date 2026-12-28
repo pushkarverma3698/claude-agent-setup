@@ -2,6 +2,7 @@
 # Run: ./test-verdict-stop.sh   (no network, no tokens). Exit 0 = all cases pass.
 H="$(dirname "$0")/verdict-stop.py"; T=$(mktemp -d); trap 'rm -r "$T"' EXIT
 fail=0
+unset AGENT_ROLE   # a reviewer runs with it set, and the hook then allows every stop
 export CRED_ROOT="$T/cfg"   # T-154: saved founder credentials; empty unless a case writes one
 user() { printf '{"type":"user","message":{"content":%s}}\n' "$(jq -Rn --arg c "$1" '$c')"; }
 result() { echo '{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}'; }

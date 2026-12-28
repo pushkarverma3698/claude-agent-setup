@@ -306,7 +306,7 @@ class BuildTaskTest(unittest.TestCase):
                 {textwrap.indent(builder_code, "                ").lstrip()}
                 print(json.dumps({{
                     "status": status, "session_id": f"bld-{{model}}", "model": model,
-                    "tokens": {{"in": 200, "out": 60, "cached": 20}}, "seconds": 1.2,
+                    "tokens": {{"in": 200, "out": 60, "cached": 20, "cache_write": 90, "cache_write_5m": 70}}, "seconds": 1.2,
                     "text": text, "reset_at": reset_at, "error": err,
                 }}))
                 sys.exit(0 if status == "ok" else 1)
@@ -475,6 +475,8 @@ class BuildTaskTest(unittest.TestCase):
         runs_rows = self.read_jsonl(self.runs_file)
         steps = {r.get("step") for r in runs_rows}
         self.assertTrue({"build", "gate", "review"}.issubset(steps), f"runs steps={steps}")
+        built = next(r for r in runs_rows if r.get("step") == "build")
+        self.assertEqual((built.get("tokens_cache_write"), built.get("tokens_cache_write_5m")), (90, 70))  # T-363
 
     def friction_rows(self):
         return [r for r in self.read_jsonl(self.runs_file) if r.get("step") == "friction"]
