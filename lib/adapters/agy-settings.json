@@ -10,6 +10,7 @@
         "command(git show)",
         "command(git branch)",
         "command(git add)",
+        "command(git checkout --)",
         "command(python3)",
         "command(python)",
         "command(pytest)",

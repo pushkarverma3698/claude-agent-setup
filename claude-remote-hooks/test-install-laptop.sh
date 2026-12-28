@@ -33,6 +33,36 @@ o=$(echo '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | HOME="$H" "$H/.c
 cp "$H/.claude/settings.json" "$T/before.json"
 [ "$(inst "$H")" = 0 ] && cmp -s "$T/before.json" "$H/.claude/settings.json" && grep -q 'done (0 change' "$T/out" \
   && ok "second run changes nothing" || bad "second run: $(cat "$T/out")"
+
+# The global pre-commit: installed, set as core.hooksPath, refuses a planted fake key and passes a clean commit.
+# Fake key built at run time, so no key-shaped literal is committed. Real gitleaks when present, else a stub that flags AKIA.
+GL=$(command -v gitleaks || true)
+if [ -z "$GL" ]; then GL="$T/stub-gitleaks"; printf '#!/bin/sh\ngit diff --cached | grep -q AKIA && exit 1\nexit 0\n' >"$GL"; chmod +x "$GL"; fi
+FAKE_KEY="AKIA""Z7Q3VJ5XKRT2WN4H"
+[ "$GL" = "$T/stub-gitleaks" ] && echo "note: no gitleaks on PATH, the fake-key cases ran against a stub (wiring only; test-git-pre-commit.sh and CI run the real one)"
+[ -x "$H/.claude/git-hooks/pre-commit" ] && [ "$(HOME="$H" git config --global core.hooksPath)" = "$H/.claude/git-hooks" ] \
+  && ok "git pre-commit installed and set as global core.hooksPath" || bad "git pre-commit missing: $(cat "$T/out")"
+git init -q "$T/pc" && git -C "$T/pc" config user.email t@example.invalid && git -C "$T/pc" config user.name t
+echo hello >"$T/pc/a.txt"; git -C "$T/pc" add a.txt
+HOME="$H" GITLEAKS_BIN="$GL" git -C "$T/pc" commit -qm clean >/dev/null 2>&1 \
+  && ok "installed pre-commit: clean commit passes" || bad "clean commit refused"
+printf 'aws_key = "%s"\n' "$FAKE_KEY" >"$T/pc/config.py"; git -C "$T/pc" add config.py
+HOME="$H" GITLEAKS_BIN="$GL" git -C "$T/pc" commit -qm leak >/dev/null 2>&1 \
+  && bad "installed pre-commit: fake key was committed" || ok "installed pre-commit: fake key commit refused"
+# The global core.hooksPath must not silence the repo's own hooks: commit-msg and pre-push still run, args and exit code kept.
+printf '#!/bin/sh\necho "$1" >"%s"\nexit 1\n' "$T/cm.log" >"$T/pc/.git/hooks/commit-msg"; chmod +x "$T/pc/.git/hooks/commit-msg"
+git -C "$T/pc" reset -q; rm -f "$T/pc/config.py"; echo more >"$T/pc/b.txt"; git -C "$T/pc" add b.txt
+HOME="$H" GITLEAKS_BIN="$GL" git -C "$T/pc" commit -qm viahook >/dev/null 2>&1; rc=$?
+[ "$rc" != 0 ] && [ -s "$T/cm.log" ] && ok "repo's own commit-msg still runs and blocks under the global hooksPath" || bad "commit-msg chain rc=$rc"
+[ -x "$H/.claude/git-hooks/pre-push" ] && [ "$(HOME="$H" bash "$H/.claude/git-hooks/pre-push" 2>&1; echo $?)" = 0 ] \
+  && ok "shim without a repo hook exits 0" || bad "pre-push shim"
+
+H="$T/hp"; mkdir -p "$H/mine"; HOME="$H" git config --global core.hooksPath "$H/mine"
+[ "$(inst "$H")" = 0 ] && [ -x "$H/mine/pre-commit" ] && [ ! -e "$H/.claude/git-hooks" ] && [ "$(HOME="$H" git config --global core.hooksPath)" = "$H/mine" ] \
+  && ok "existing global core.hooksPath: pre-commit goes there, the setting is kept" || bad "hooksPath dir: $(cat "$T/out")"
+printf '#!/bin/sh\nexit 0\n' >"$H/mine/pre-commit"; cp "$H/mine/pre-commit" "$T/theirs"
+[ "$(inst "$H")" = 0 ] && cmp -s "$T/theirs" "$H/mine/pre-commit" && grep -q 'not ours' "$T/out" \
+  && ok "a pre-commit that is not ours is left alone" || bad "foreign pre-commit: $(cat "$T/out")"
 [ "$(inst "$H" --check)" = 0 ] && grep -q 'up to date' "$T/out" && ok "--check after install: exit 0" || bad "--check after: $(cat "$T/out")"
 
 H="$T/existing"; mkdir -p "$H/.claude"

@@ -887,6 +887,35 @@ class BuildTaskTest(unittest.TestCase):
         self.assertEqual(git(wt, "diff", "--name-only", "origin/main...HEAD").split(), ["app.py", "repaired.md", "test_app.py"])
         self.assertEqual(len([l for l in p.stdout.splitlines() if l.startswith('{"task"')]), 1, "one result line")
 
+    def base_conflicts(self, *, resolve=True):
+        """The base moves app.py on the first builder run, so merging it in conflicts. The second run resolves (or leaves markers)."""
+        other = self.t / "other_clone"
+        subprocess.run(["git", "clone", "-q", "-b", "main", str(self.origin), str(other)], check=True)
+        git(other, "config", "user.email", "other@example.invalid"); git(other, "config", "user.name", "other")
+        second_code = self.GOOD_BUILD_CODE if resolve else "(d / 'app.py').write_text('<<<<<<< HEAD\\nx\\n=======\\ny\\n>>>>>>> origin/main\\n')"
+        push = ('(o / "moved").write_text("1\\n")\n(o / "app.py").write_text("def add(a, b):\\n    return a - b\\n")\n'
+                'subprocess.run(["git", "-C", str(o), "add", "-A"], check=True)\n'
+                'subprocess.run(["git", "-C", str(o), "commit", "-qm", "upstream"], check=True)\n'
+                'subprocess.run(["git", "-C", str(o), "push", "-q", "origin", "main"], check=True)\n')
+        ind = lambda t: textwrap.indent(t, "    ")
+        return f"import subprocess\no = Path({str(other)!r})\nif not (o / 'moved').exists():\n" + ind(self.GOOD_BUILD_CODE) + ind(push) + "else:\n" + ind(second_code) + "\n"
+
+    def test_a_base_merge_conflict_gets_one_resolution_round_and_ships(self):
+        # T-345: this exited 1 (failed:died) and dispatch restarted it 14 times
+        p = self.build_42(self.make_fake_agent_run(self.base_conflicts()))
+        self.assertNotEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len(self.roles("builder")), 2, "exactly one resolution round" + p.stderr + "".join(f.read_text() for f in sorted(Path(git(self.worktrees / "t42", "rev-parse", "--path-format=absolute", "--git-dir")).glob("feedback-*.md"))[-1:]))
+        gd = Path(git(self.worktrees / "t42", "rev-parse", "--path-format=absolute", "--git-dir"))
+        self.assertIn("app.py", (gd / "feedback-2.md").read_text())
+
+    def test_an_unresolved_base_merge_conflict_goes_to_the_planner_with_the_paths(self):
+        p = self.build_42(self.make_fake_agent_run(self.base_conflicts(resolve=False)))
+        self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
+        self.assertIn("app.py", self.parse_last_json(p)["reason"])
+        self.assertEqual(len(self.roles("builder")), 2)
+        self.assertFalse(any(c[:2] == ["pr", "create"] for c in self.read_jsonl(self.gh_log)))
+
     def test_still_red_after_the_repair_round_goes_to_the_planner_not_a_death(self):
         p = self.build_42(self.make_fake_agent_run(self.base_moves()), gate=self.MARKER_GATE)
         self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
@@ -1607,7 +1636,105 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 895)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 785)  # T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 805)  # T-345 the base-merge conflict round (about 16); T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
+
+    def make_rate_limit_gh(self, *, fail_times=1, reset_offset=2) -> Path:
+        cnt_file = self.t / "pr_create_attempts.txt"
+        cnt_file.write_text("0", encoding="utf-8")
+        ts_file = self.t / "pr_create_times.jsonl"
+        return write_exe(
+            self.bin / "fake-gh-rl",
+            textwrap.dedent(f"""\
+                #!/usr/bin/env python3
+                import json, subprocess, sys, time
+                from pathlib import Path
+                args = sys.argv[1:]
+                with open({str(self.gh_log)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(args) + "\\n")
+                st_p = Path({str(self.pr_state_file)!r})
+                st = json.loads(st_p.read_text(encoding="utf-8"))
+                if len(args) >= 2 and args[0] == "api" and args[1] == "rate_limit":
+                    reset_at = int(time.time()) + {reset_offset}
+                    print(json.dumps({{"resources": {{"graphql": {{"remaining": 0, "reset": reset_at}}}}}}))
+                    sys.exit(0)
+                if len(args) >= 2 and args[0] == "pr" and args[1] == "list":
+                    print("[]")
+                    sys.exit(0)
+                if len(args) >= 2 and args[0] == "pr" and args[1] == "create":
+                    cp = Path({str(cnt_file)!r})
+                    n = int(cp.read_text()) + 1
+                    cp.write_text(str(n))
+                    with open({str(ts_file)!r}, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(time.time()) + "\\n")
+                    if n <= {fail_times}:
+                        print("GraphQL: API rate limit already exceeded for user ID 168410412.", file=sys.stderr)
+                        sys.exit(1)
+                    num = len(st["prs"]) + 10
+                    head = args[args.index("--head") + 1]
+                    body = args[args.index("--body") + 1]
+                    title = args[args.index("--title") + 1]
+                    sha = subprocess.check_output(["git", "-C", {str(self.origin)!r}, "rev-parse", f"refs/heads/{{head}}"], text=True).strip()
+                    st["prs"].append({{"number": num, "head": head, "headRefOid": sha, "body": body, "title": title}})
+                    st_p.write_text(json.dumps(st), encoding="utf-8")
+                    print(f"https://github.com/acme/demo/pull/{{num}}")
+                    sys.exit(0)
+                if len(args) >= 2 and args[0] == "pr" and args[1] == "view":
+                    num = int(args[2])
+                    pr = next((p for p in st["prs"] if p["number"] == num), None)
+                    head_sha = subprocess.check_output(["git", "-C", {str(self.origin)!r}, "rev-parse", f"refs/heads/{{pr['head']}}"], text=True).strip() if pr else ""
+                    print(json.dumps({{"headRefOid": head_sha}}))
+                    sys.exit(0)
+                if len(args) >= 2 and args[0] == "api" and "/contents/" in args[-1]:
+                    print(Path({str(self.doc_path)!r}).read_text(encoding="utf-8"))
+                    sys.exit(0)
+                print(json.dumps({{"ok": True}}))
+                sys.exit(0)
+            """),
+        )
+
+    def test_pr_create_rate_limit_waits_and_retries_once(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        gh = self.make_rate_limit_gh(fail_times=1, reset_offset=2)
+        p = self.run_build(
+            "T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path),
+            agent=agent, gh=gh, extra_env={"BUILD_TASK_RATE_LIMIT_PAD": "0"},
+        )
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\\nstderr={p.stderr}")
+        res = self.parse_last_json(p)
+        self.assertEqual((res["status"], res["pr"]), ("pass", 10))
+        gh_calls = self.read_jsonl(self.gh_log)
+        self.assertIn(["api", "rate_limit"], gh_calls)
+        creates = [c for c in gh_calls if c[:2] == ["pr", "create"]]
+        self.assertEqual(len(creates), 2, gh_calls)
+        times = self.read_jsonl(self.t / "pr_create_times.jsonl")
+        self.assertEqual(len(times), 2)
+        self.assertGreaterEqual(times[1] - times[0], 0.5, f"expected wait before retry: {times}")
+        self.assertIn("rate limit", p.stderr.lower())
+
+    def test_pr_create_persistent_rate_limit_exits_limit_not_died(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        gh = self.make_rate_limit_gh(fail_times=5, reset_offset=0)
+        p = self.run_build(
+            "T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path),
+            agent=agent, gh=gh, extra_env={"BUILD_TASK_RATE_LIMIT_PAD": "0"},
+        )
+        self.assertEqual(p.returncode, 6, f"expected exit 6 (limit), got {p.returncode}: {p.stdout}\\n{p.stderr}")
+        res = self.parse_last_json(p)
+        self.assertEqual((res["status"], res["step"]), ("limit", "pr"))
+        self.assertIn("reset_at=", res["reason"])
+        creates = [c for c in self.read_jsonl(self.gh_log) if c[:2] == ["pr", "create"]]
+        self.assertEqual(len(creates), 2, creates)
+
+    def test_pr_create_non_rate_limit_error_does_not_retry(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        p = self.run_build(
+            "T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path),
+            agent=agent, gh=self.make_fake_gh(fail_pr_create=True),
+        )
+        self.assertEqual(p.returncode, 1)
+        gh_calls = self.read_jsonl(self.gh_log)
+        self.assertNotIn(["api", "rate_limit"], gh_calls)
+        self.assertEqual(len([c for c in gh_calls if c[:2] == ["pr", "create"]]), 1)
 
 
 if __name__ == "__main__":

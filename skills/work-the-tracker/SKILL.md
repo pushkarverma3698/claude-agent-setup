@@ -97,6 +97,8 @@ Triggers: he replies to a "Needs you" item with a task id and an answer ("T-160:
 
 A block whose reason is plainly gone (the work it waited on is merged or saved) may be unblocked without asking; say so in the reply.
 
+What he types on a Telegram card is saved by `decision-bridge` within a minute or two: an answer unblocks the task, "not needed" or "later" parks it, and a question ("why do we need it?") is noted as `Founder asks <date>:` while the task keeps waiting. The lead (`project-plan`) owns every Blocked row: it answers his question by blocking the task again with a clearer ask, and never repeats one he already answered.
+
 ## Parking, cancelling, reopening or editing a task
 
 Triggers: "park T-303", "T-303: later", "cancel T-210", "drop it", "reopen T-155", "T-155 broke again", "change T-404's next step to …".
