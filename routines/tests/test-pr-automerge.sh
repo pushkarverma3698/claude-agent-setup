@@ -18,7 +18,7 @@ case "$1 $2" in
   "api repos/"*/commits/*/statuses*) echo "statuses" >>"$FAKE/apicalls"; [ ! -f "$FAKE/statuses-fail" ] || exit 1
     cat "$FAKE/statuses.json" 2>/dev/null || echo '[{"id":1,"context":"routine/review","state":"success","description":"review-pr: pass (opus; built by sonnet)","created_at":"2026-12-20T10:00:00Z","creator":{"login":"bot"}}]' ;;
   "api repos/"*/actions/runs*) echo "runs $2" >>"$FAKE/apicalls"; [ ! -f "$FAKE/runs-fail" ] || exit 1
-    b=${2#*branch=}; b=${b%%&*}; [ -f "$FAKE/runs-$b.json" ] || { echo '{"workflow_runs":[]}'; exit 0; }
+    b=${2#*branch=}; b=${b%%&*}; [ ! -f "$FAKE/runs-fail-$b" ] || exit 1; [ -f "$FAKE/runs-$b.json" ] || { echo '{"workflow_runs":[]}'; exit 0; }
     ev=; case "$2" in *event=*) ev=${2#*event=}; ev=${ev%%&*} ;; esac   # GitHub's own filter on ?event=
     jq --arg ev "$ev" '.workflow_runs |= map(select($ev == "" or (.event // "push") == $ev))' "$FAKE/runs-$b.json" ;;
   "api repos/"*/compare/*) cat "$FAKE/behind" 2>/dev/null || echo 0 ;;
@@ -386,7 +386,18 @@ runs "[$RED,$GRN,{\"id\":13,\"workflow_id\":3,\"name\":\"deploy-prod\",\"path\":
 fresh dr_api; pr 109; touch "$FAKE/runs-fail"; run acme/app
 [ ! -f "$FAKE/merged" ] && grep -q "cannot read the deploy runs" "$FAKE/out" && ok "runs API failure: skip this tick" || bad "dr_api: $(cat "$FAKE/out")"
 fresh dr_promo; pr 110 '.baseRefName = "main" | .headRefName = "chore/promote-x"'; runs "[$RED]" beta; run acme/app:promote
-[ "$(merged 110)" = 1 ] && ok "promotion into main is not held by a red beta" || bad "dr_promo: $(cat "$FAKE/out")"
+[ ! -f "$FAKE/merged" ] && grep -q "110: beta deploy is red, so its code does not go to main: Deploy beta https://ci/9" "$FAKE/out" && ok "promotion is held while the staging deploy is red (T-373)" || bad "dr_promo: $(cat "$FAKE/out")"
+mkdir -p "$FAKE/files"; echo .github/workflows/deploy.yml >"$FAKE/files/110"; run acme/app:promote
+[ ! -f "$FAKE/merged" ] && ok "a workflow file in the promotion does not lift that hold" || bad "dr_promo files: $(cat "$FAKE/out")"
+runs "[$RED,$GRN]" beta; run acme/app:promote
+[ "$(merged 110)" = 1 ] && ok "a green staging re-run lifts it" || bad "dr_promo green: $(cat "$FAKE/out")"
+fresh dr_promo_label; pr 115 '.baseRefName = "main" | .headRefName = "chore/promote-x" | .labels = [{"name": "fixes-deploy"}]'; runs "[$RED]" beta; run acme/app:promote
+[ "$(merged 115)" = 1 ] && ok "fixes-deploy label on the promotion passes a red staging" || bad "dr_promo_label: $(cat "$FAKE/out")"
+fresh dr_promo_api; pr 116 '.baseRefName = "main" | .headRefName = "chore/promote-x"'; touch "$FAKE/runs-fail-beta"; run acme/app:promote
+[ ! -f "$FAKE/merged" ] && grep -q "cannot read the deploy runs of beta" "$FAKE/out" && ok "staging runs that cannot be read hold the promotion this tick" || bad "dr_promo_api: $(cat "$FAKE/out")"
+CID=$(printf '%s' "acme/app#38@$SHA" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-10)
+fresh dr_promo_tap; promo38; runs "[$RED]" beta; taps "{\"tapId\":\"k1\",\"cardId\":\"$CID\",\"key\":\"go\"}"; tap_run k1
+[ "$(merged 38)" = 1 ] && ok "the founder's tap passes a red staging" || bad "dr_promo_tap: $RC $(cat "$FAKE/out")"
 fresh dr_promo2; pr 111 '.baseRefName = "main" | .headRefName = "chore/promote-x"'; runs "[$RED]" main; run acme/app:promote
 [ ! -f "$FAKE/merged" ] && grep -q "base main deploy is red" "$FAKE/out" && ok "promotion into a red main is held" || bad "dr_promo2: $(cat "$FAKE/out")"
 fresh dr_sync; pr 112 '.headRefName = "main"'; runs "[$RED]"; run acme/app
