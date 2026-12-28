@@ -601,7 +601,7 @@ def ledger_row(key, call: dict, harness: str, model: str, effort, risk: str, siz
         "add", "--step", "review", "--project", key["project"], "--harness", harness, "--model", model, "--round", str(key["round"]),
         "--risk", risk, "--size", size, "--verdict", verdict, "--seconds", f"{max(0.0, float(call.get('seconds') or 0.0)):.2f}", "--sha", sha,
         "--tokens-in", str(int(tk.get("in") or 0)), "--tokens-out", str(int(tk.get("out") or 0)), "--tokens-cached", str(int(tk.get("cached") or 0)),
-    ]
+    ] + [x for k in ("cache_write", "cache_write_5m") if tk.get(k) for x in ("--tokens-" + k.replace("_", "-"), str(int(tk[k])))]
     why_clean = " ".join(str(why).split())[:300] if why else None
     for flag, v in (("--task", key["task"]), ("--pr", key["url"]), ("--effort", effort), ("--result", result), ("--why", why_clean)):
         cmd += [flag, str(v)] if v else []

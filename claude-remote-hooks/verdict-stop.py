@@ -153,6 +153,10 @@ def handoff_problems(text, cwd):
 
 
 def main():
+    # agent-run's reviewer must end on its JSON. 2026-12-28: in 3 of 39 replayed reviews this hook asked for a verdict,
+    # the reply replaced the JSON, and the whole review was lost.
+    if os.environ.get("AGENT_ROLE") == "reviewer":
+        return
     try:
         data = json.load(sys.stdin)
         why = [] if data.get("stop_hook_active") else reasons(data)

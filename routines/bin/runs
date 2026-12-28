@@ -57,6 +57,7 @@ Optional step/fault line fields (a line with step or found_after set is not a ro
   reviewed_by   harness/model charged on a fault line for the review
   found_after   task id of a fault found after the merge
   tokens_cached cached input tokens (subset of tokens_in when billing from lib/prices.json)
+  tokens_cache_write_5m  the part of tokens_cache_write in the 5-minute cache (1.25x input; the rest is the 1-hour cache, 2x)
 
 A closed line is re-read for 48 h while its state.json exists (a blocked run can resume), and a pr-open one is
 re-checked on GitHub for 7 days (pr-automerge merges after the run ended).
@@ -576,7 +577,10 @@ def row_cost(row, prices):
         return "unknown"
     ti_v, to_v, tc_v = float(ti or 0), float(to or 0), float(tc or 0)
     uncached = max(0.0, ti_v - tc_v)
-    return (uncached * pin + tc_v * pcached + to_v * pout) / 1_000_000.0
+    # a cache write is input at 2x (1-hour cache) or 1.25x (5-minute): the part above 1x is added here
+    write, w5 = float(row.get("tokens_cache_write") or 0), float(row.get("tokens_cache_write_5m") or 0)
+    extra = max(0.0, write - w5) + 0.25 * w5
+    return ((uncached + extra) * pin + tc_v * pcached + to_v * pout) / 1_000_000.0
 
 
 def fmt_seconds(v):
@@ -796,6 +800,8 @@ def main():
             s.add_argument("--tokens-in", type=parse_nonneg_int)
             s.add_argument("--tokens-out", type=parse_nonneg_int)
             s.add_argument("--tokens-cached", type=parse_nonneg_int)
+            s.add_argument("--tokens-cache-write", type=parse_nonneg_int)
+            s.add_argument("--tokens-cache-write-5m", type=parse_nonneg_int)
     s = sub.add_parser("fault")
     s.add_argument("--project", required=True)
     s.add_argument("--task", required=True, type=parse_regex(TASK_ID_RE, "task must look like T-123"))
@@ -823,7 +829,7 @@ def main():
         if not a.step and (not a.routine or not a.project or not a.result):
             p.error("--routine, --project, and --result are required unless --step is set")
         extra = {}
-        for k in ("task", "harness", "step", "effort", "round", "risk", "size", "verdict", "seconds", "pr", "sha", "tokens_cached"):
+        for k in ("task", "harness", "step", "effort", "round", "risk", "size", "verdict", "seconds", "pr", "sha", "tokens_cached", "tokens_cache_write", "tokens_cache_write_5m"):
             v = getattr(a, k)
             if v is not None:
                 extra[k] = v

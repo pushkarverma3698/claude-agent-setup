@@ -276,7 +276,8 @@ class AgentRunTest(unittest.TestCase):
                 "session_id": "sess-99",
                 "result": "Done cleanly.",
                 "is_error": False,
-                "usage": {{"input_tokens": 200, "output_tokens": 40, "cache_read_input_tokens": 150}},
+                "usage": {{"input_tokens": 200, "output_tokens": 40, "cache_read_input_tokens": 150,
+                          "cache_creation_input_tokens": 50, "cache_creation": {{"ephemeral_5m_input_tokens": 30, "ephemeral_1h_input_tokens": 20}}}},
             }}))
         """)
         p = self.run_agent(
@@ -287,7 +288,7 @@ class AgentRunTest(unittest.TestCase):
         res = self.parse_one_json(p)
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["session_id"], "sess-99")
-        self.assertEqual(res["tokens"], {"in": 200, "out": 40, "cached": 150})
+        self.assertEqual(res["tokens"], {"in": 400, "out": 40, "cached": 150, "cache_write": 50, "cache_write_5m": 30})
         recorded = json.loads(log.read_text())
         self.assertEqual(recorded["stdin"], "Implement the requested change.\n")
         self.assertNotIn("Implement the requested change.\n", recorded["args"])
@@ -319,6 +320,24 @@ class AgentRunTest(unittest.TestCase):
                 res = self.parse_one_json(p)
                 self.assertEqual(res["status"], want)
                 self.assertEqual(res["reset_at"], want_reset)
+
+    def test_claude_roles_start_lean_and_only_a_reviewer_uses_the_short_cache(self):
+        log = self.t / "call.json"
+        self.make_fake_claude(f"""
+            sys.stdin.read()
+            open({str(log)!r}, "w").write(json.dumps({{"args": args, "ttl": os.environ.get("CLAUDE_CODE_PROMPT_CACHE_TTL"), "role": os.environ.get("AGENT_ROLE")}}))
+            print(json.dumps({{"session_id": "s", "result": "ok", "usage": {{}}}}))
+        """)
+        for role, tools, ttl in (("reviewer", "Bash,Read", "5m"), ("builder", "Bash,Read,Edit,Write,Monitor,TaskStop", None)):
+            for resume in ((), ("--resume", "s")):
+                with self.subTest(role=role, resume=resume):
+                    p = self.run_agent("--role", role, "--harness", "claude", "--model", "opus", "--dir", str(self.repo), "--brief", str(self.brief), *resume)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    got = json.loads(log.read_text())
+                    self.assertEqual(got["args"][got["args"].index("--tools") + 1], tools)
+                    self.assertIn("--strict-mcp-config", got["args"])  # without it --tools loads every MCP schema
+                    self.assertEqual(got["ttl"], ttl)
+                    self.assertEqual(got["role"], "reviewer" if role == "reviewer" else None)
 
     def test_timeout_kills_sigterm_ignoring_child_and_grandchild(self):
         pids_file = self.t / "pids.json"

@@ -100,7 +100,7 @@ def record_run(shadow: bool, project: str, task: str, step: str, *, harness: str
         "--round", str(max(1, min(99, rnd))), "--risk", risk, "--size", size, "--verdict", verdict, "--seconds", f"{max(0.0, seconds):.2f}",
     ] + (["--effort", str(effort)] if effort else []) + (["--sha", sha] if sha else [])
     if tokens:
-        cmd += ["--tokens-in", str(int(tokens.get("in") or 0)), "--tokens-out", str(int(tokens.get("out") or 0)), "--tokens-cached", str(int(tokens.get("cached") or 0))]
+        cmd += ["--tokens-in", str(int(tokens.get("in") or 0)), "--tokens-out", str(int(tokens.get("out") or 0)), "--tokens-cached", str(int(tokens.get("cached") or 0))] + [x for k in ("cache_write", "cache_write_5m") if tokens.get(k) for x in ("--tokens-" + k.replace("_", "-"), str(int(tokens[k])))]
     warn_call(f"runs add {step}", cmd)
 
 FRICTION_RE = re.compile(r"^\s*Friction:\s*([A-Za-z]+):\s*(\S.*)$")

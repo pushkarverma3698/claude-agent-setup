@@ -6,7 +6,7 @@
   agent-run --selftest agy
 
 Prints exactly one JSON object on stdout:
-  {status, session_id, model, tokens: {in, out, cached}, seconds, text, reset_at, error}
+  {status, session_id, model, tokens: {in, out, cached[, cache_write, cache_write_5m]}, seconds, text, reset_at, error}
 Exit codes: 0 only for status ok, 1 for all other statuses, 2 for wrong usage.
 Env (override/tests): AGENT_LIB_DIR, XDG_STATE_HOME.
 Written by setup-claude-routines on the founder's laptop; edit it there.

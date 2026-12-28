@@ -117,6 +117,13 @@ unset VERDICT_PR_WATCH
 Verdict: YES"; } >"$T/f.jsonl"
 jq -n --arg t "$T/f.jsonl" '{hook_event_name:"Stop",transcript_path:$t}' | python3 "$H" >/dev/null 2>&1
 [ $? -eq 0 ] && echo "ok   pass  verdict read from the transcript" || { echo "FAIL verdict read from the transcript"; fail=1; }
+# agent-run's reviewer ends on JSON: no verdict asked, or the reply replaces the answer
+edit >"$T/r.jsonl"
+for role in reviewer builder; do
+  jq -n --arg t "$T/r.jsonl" '{transcript_path:$t,last_assistant_message:"{\"lines\":[]}"}' | AGENT_ROLE=$role python3 "$H" >/dev/null 2>&1; rc=$?
+  want=2; [ $role = builder ] || want=0
+  [ $rc -eq $want ] && echo "ok   exit $rc AGENT_ROLE=$role" || { echo "FAIL AGENT_ROLE=$role exit $rc, want $want"; fail=1; }
+done
 # fail open
 printf 'not json' | python3 "$H" >/dev/null 2>&1; [ $? -eq 0 ] && echo "ok   pass  malformed input" || { echo "FAIL malformed input"; fail=1; }
 jq -n '{transcript_path:"/nope/x.jsonl",last_assistant_message:"x"}' | python3 "$H" >/dev/null 2>&1

@@ -5,9 +5,14 @@
     "claude-sonnet-4-6": { "in": 3.0, "out": 15.0, "cached": 0.3 },
     "claude-sonnet-4-5": { "in": 3.0, "out": 15.0, "cached": 0.3 },
     "claude-haiku-4-5": { "in": 1.0, "out": 5.0, "cached": 0.1 },
-    "opus": { "in": 5.0, "out": 25.0, "cached": 0.5 },
-    "sonnet": { "in": 3.0, "out": 15.0, "cached": 0.3 },
-    "haiku": { "in": 1.0, "out": 5.0, "cached": 0.1 },
+    "claude-opus-5-5": { "in": 4.0, "out": 20.0, "cached": 0.2 },
+    "claude-opus-5-6": { "in": 4.0, "out": 20.0, "cached": 0.2 },
+    "claude-sonnet-5-5": { "in": 2.0, "out": 10.0, "cached": 0.1 },
+    "claude-sonnet-5-6": { "in": 2.0, "out": 10.0, "cached": 0.1 },
+    "claude-haiku-5-5": { "in": 0.1, "out": 0.5, "cached": 0.01 },
+    "opus": { "in": 4.0, "out": 20.0, "cached": 0.2 },
+    "sonnet": { "in": 2.0, "out": 10.0, "cached": 0.1 },
+    "haiku": { "in": 0.1, "out": 0.5, "cached": 0.01 },
     "deepseek-chat": { "in": 0.27, "out": 1.1, "cached": 0.07 },
     "deepseek-reasoner": { "in": 0.55, "out": 2.19, "cached": 0.14 }
   }
