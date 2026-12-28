@@ -1112,6 +1112,45 @@ class BuildDispatchTests(unittest.TestCase):
         self.assertNotIn("on g1", p.stdout)
         self.assertNotIn("on path-agy", p.stdout)
 
+    def _dead_lane(self, name, log_text=None, **extra):
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()  # reaped: its pid is gone
+        builds_dir = self.t / "state" / "builds"
+        builds_dir.mkdir(parents=True, exist_ok=True)
+        log = self.t / "logs" / f"{name}.log"
+        if log_text is not None:
+            log.write_text(log_text)
+        run = f"run{name}"
+        (builds_dir / f"{name}.json").write_text(json.dumps(dict(
+            lane=name, project=name, repo=f"org/{name}", task="T-10", user="g1", run=run,
+            log=str(log), status="running", pid=child.pid, **extra)))
+        with (self.t / "runs.jsonl").open("a") as f:
+            f.write(json.dumps({"run": run, "start": "2026-12-20T09:00:00Z", "end": None,
+                                "routine": name, "result": None}) + "\n")
+        return run
+
+    def _ledger_why(self, run):
+        for ln in (self.t / "runs.jsonl").read_text().splitlines():
+            r = json.loads(ln)
+            if r.get("run") == run:
+                return r.get("result"), r.get("why")
+
+    def test_dead_lane_ledger_detail_says_why_it_died(self):
+        for n in ("alpha", "beta", "gamma", "delta"):
+            self.add_lane(n, runner="build-task", task=None)
+        tb = "noise\nTraceback (most recent call last):\n  File \"x\", line 1\nKeyError: 'boom'\n\n"
+        r1 = self._dead_lane("alpha", tb)
+        r2 = self._dead_lane("beta", "build-task: exited 2\n")
+        r3 = self._dead_lane("gamma", None)
+        r4 = self._dead_lane("delta", "x\n", exit_code=-9)
+        self.run_build()
+        res, why = self._ledger_why(r1)
+        self.assertEqual(res, "failed:died")
+        self.assertEqual(why, "process died: KeyError: 'boom'")
+        self.assertEqual(self._ledger_why(r2)[1], "process died: build-task: exited 2")
+        self.assertEqual(self._ledger_why(r3)[1], "process died: no log")
+        self.assertEqual(self._ledger_why(r4)[1], "process died: exited -9")
+
     def test_run_build_does_not_wait_on_preseeded_running_state_file(self):
         builds_dir = self.t / "state" / "builds"
         builds_dir.mkdir(parents=True, exist_ok=True)

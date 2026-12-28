@@ -435,6 +435,27 @@ def pid_alive(pid):
     return True
 
 
+def died_reason(d, tail_bytes=8192):
+    """Why a running lane's process is gone: the exit code or signal in its state file, else the last
+    non-empty line of its log (a traceback ends in its error line), else 'no log'. Never raises."""
+    for key in ("exit_code", "returncode", "signal"):
+        val = d.get(key)
+        if val not in (None, ""):
+            return (f"killed by signal {val}" if key == "signal" else f"exited {val}")
+    log = d.get("log")
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - tail_bytes))
+            text = f.read().decode("utf-8", errors="replace")
+    except (OSError, TypeError, ValueError):
+        return "no log"
+    for ln in reversed(text.splitlines()):
+        if ln.strip():
+            return ln.strip()[:180]
+    return "no log"
+
+
 def read_state_locked(path):
     lock_path = f"{path}.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
@@ -484,7 +505,7 @@ def reconcile_builds(now, dry):
                 d["status"] = "dead"
                 d["state"] = "failed"
                 d["ended_at"] = iso(now)
-                d["detail"] = d.get("detail") or "process died"
+                d["detail"] = d.get("detail") or f"process died: {died_reason(d)}"
                 if not dry:
                     write_state_locked(sf, d)
                     close_ledger_run(run_id, d["ended_at"], "failed:died", d["detail"])
