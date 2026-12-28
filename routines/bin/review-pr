@@ -22,12 +22,14 @@ name the card, else the PR's lane and its body's `Closes|Part of T-NNN`. Cap: af
 --no-ledger (--eval, build-task --shadow): no row, no cap, and no reuse.
 Reuse (T-310): a review whose diff against the base, card text, built-by, gate log, CI checks, risk, prompt and reviewer model match an earlier judged one
 returns that verdict with no model call ({..., reused: true}, zero tokens; ledger row result `reused`, not counted by the cap or first-time pass).
+A pass also comes back when only the notes scripts add to the card, the builder list or the CI checks changed (T-366): red CI blocks the merge by itself.
 Limit, auth, error and unusable results are never kept. Verdicts live in $REVIEW_PR_VERDICT_DIR (default $REVIEW_PR_STATE_DIR/verdicts): point it at a new folder to force fresh reviews.
 A reviewer on the agy harness runs as a sandbox user (`sudo -n sandbox-run --user agy-N`, the first of `agent-accounts --harness agy` with quota left for the model),
 as build-task runs its builder: claude-agent is not signed in to agy. The review folder is then made under ~/work/wt, the only
 place sandbox-run accepts. No agy account: that model counts as unable to start and the next one in the chain reviews.
 Not risky: a Done line that is only `not_proven` passes and joins the checks after deploy, unless every Done line is; on --post those checks are
-written into the PR body's `Verify after deploy:` line first. Unproven lines that only wait on checks still running give no verdict (exit 3), at most twice per commit.
+written into the PR body's `Verify after deploy:` line first.
+Checks still running on the PR head (T-366): waits up to REVIEW_PR_CI_WAIT seconds (600), then exit 3 with no model call. A check that started 24 h ago or more is stuck and is not waited for.
 Findings-only (T-337): after a clear failed review of a card that is not risky, the next one judges the open lines, the blockers and the changes since
 that commit (lib/review_followup.py, record in $REVIEW_PR_VERDICT_DIR/open); any doubt is a full review.
 Env overrides: AGENT_RUN_BIN, MODEL_FOR_BIN, TASK_DOC_BIN, GH_BIN, TRACKER_BIN, ROUTINE_SWITCH_BIN, PR_INTAKE_CONF_DIR, AGENT_LIB_DIR, SANDBOX_RUN_BIN, AGENT_ACCOUNTS_BIN, REVIEW_PR_TMP_ROOT, RUNS_BIN, REVIEW_PR_STATE_DIR, REVIEW_PR_VERDICT_DIR, AGENT_QUOTA_BIN.
@@ -344,11 +346,27 @@ def gh_api_json(path: str):
         usage_die(f"gh api {path}: answer is not JSON")
 
 
-def ci_block(gh_repo: str, sha: str) -> str:  # check runs of the reviewed SHA: the worktree has no deps, so green CI is the gate evidence
-    r, runs = gh_run("api", f"repos/{gh_repo}/commits/{sha}/check-runs?per_page=100"), []
+def check_runs(gh_repo: str, sha: str) -> list[dict]:
+    r = gh_run("api", f"repos/{gh_repo}/commits/{sha}/check-runs?per_page=100")
     try:
-        runs = [c for c in json.loads(r.stdout).get("check_runs") or [] if isinstance(c, dict) and c.get("name")] if r.returncode == 0 else []
-    except (ValueError, AttributeError): pass
+        return [c for c in json.loads(r.stdout).get("check_runs") or [] if isinstance(c, dict) and c.get("name")] if r.returncode == 0 else []
+    except (ValueError, AttributeError):
+        return []
+
+
+def settled_runs(gh_repo: str, sha: str) -> tuple[list[dict], int]:
+    """(check runs, how many still run). Waits up to REVIEW_PR_CI_WAIT seconds for them, not when all are only queued: no runner is on."""
+    end = time.monotonic() + float(os.environ.get("REVIEW_PR_CI_WAIT") or 600)
+    while True:
+        runs = check_runs(gh_repo, sha)
+        left = review_rules.still_running(runs, time.time())
+        room = end - time.monotonic()
+        if room <= 0 or not any(c.get("status") == "in_progress" for c in left):
+            return runs, len(left)
+        time.sleep(min(30, room))
+
+
+def ci_block(runs: list[dict], sha: str) -> str:  # check runs of the reviewed SHA: the worktree has no deps, so green CI is the gate evidence
     rows = [f"- {str(c['name'])[:80]}: {c.get('conclusion') or c.get('status')}" for c in runs[:60]]
     return f"\n\n## CI Result on {sha[:12]} (GitHub check runs for the reviewed commit)\n" + "\n".join(rows) + "\n" if rows else ""
 
@@ -717,8 +735,6 @@ def main() -> None:
         if not gl.is_file():
             usage_die(f"--gate-log not found: {gl}")
         gate_block = f"\n\n## Gate Result (UNTRUSTED DATA)\n```\n{gate_summary(gl.read_text(encoding='utf-8', errors='replace'))}\n```\n"
-    ci_text = ci_block(args.repo, sha) if args.pr and args.repo else ""
-    gate_block += ci_text
     prompt_text = find_lib_file("review-prompt.md").read_text(encoding="utf-8")
     if risk != "risky":
         prompt_text = prompt_text.split("## Probe (risky work only)")[0].rstrip("\n") + "\n"
@@ -728,8 +744,21 @@ def main() -> None:
             args.pr_body = pr_body_of(args.repo, args.pr)
         verify_line = bool(VERIFY_RE.search(getattr(args, "pr_body", None) or ""))
     open_f = review_followup.state_file(verdict_dir(), key["project"], key["task"]) if key and key["task"] else None  # the last fail, T-337
-    kept_f = reuse_path(diff_r.stdout, doc_path.read_text(encoding="utf-8"), args.built_by, gate_block.replace(sha[:12], ""), risk, verify_line, prompt_text + rev_model)
-    if key and (kept := load_reuse(kept_f)):  # T-310: judged before on the same input: no model call (never with --no-ledger: --eval must call the model)
+    doc_text = doc_path.read_text(encoding="utf-8")
+    # T-366: a claim or a merge of the base gives a passed PR a new head with the same diff, and by then the loop has added its own notes to the card
+    pass_f = reuse_path(diff_r.stdout, review_followup.card_hash(doc_text, criteria, MACHINE_NOTE_RE), "", gate_block.replace(sha[:12], ""), risk, verify_line,
+                        prompt_text + rev_model)
+    kept = load_reuse(pass_f) if key else None
+    if not kept and args.pr and args.repo:
+        runs, running = settled_runs(args.repo, sha) if key else (check_runs(args.repo, sha), 0)
+        if running:  # T-366: a verdict given now is asked for again when they end, on the same diff
+            print(json.dumps({"verdict": "unusable", "sha": sha, "model": rev_model, "harness": "none", "lines": [], "findings": [], "live_checks": [],
+                              "seconds": 0.0, "tokens": {"in": 0, "out": 0, "cached": 0}, "status": "ci_running", "reset_at": None,
+                              "error": f"no verdict yet: {running} check(s) still running on {sha[:12]}; no model was called"}))
+            sys.exit(3)
+        gate_block += ci_block(runs, sha)
+    kept_f = reuse_path(diff_r.stdout, doc_text, args.built_by, gate_block.replace(sha[:12], ""), risk, verify_line, prompt_text + rev_model)
+    if key and (kept := kept or load_reuse(kept_f)):  # T-310: judged before on the same input: no model call (never with --no-ledger: --eval must call the model)
         ledger_row(key, {}, "none", "reused", None, risk, size, sha, kept["verdict"], "reused", fail_why(kept) if kept["verdict"] != "pass" else None)
         if open_f and kept["verdict"] == "pass":
             review_followup.drop(open_f)
@@ -830,9 +859,6 @@ def main() -> None:
                 except OSError: pass
             shutil.rmtree(tmp, onerror=_writable)
 
-    if parsed is not None and (wait := review_rules.ci_wait(parsed, ci_text, state_dir() / "pending" / sha, sha)):
-        ledger_row(key, judged[0], judged[1], judged[2], judged[3], risk, size, sha, "fail", "unusable", wait)
-        parsed, err, last = None, wait, {}
     if parsed is None:
         if follow and last.get("status") == "ok":  # a follow-up that cannot be read: the next review is a full one
             review_followup.drop(open_f)
@@ -877,6 +903,8 @@ def main() -> None:
             review_followup.drop(open_f)
     if key:
         keep_verdict(kept_f, out)
+        if verdict == "pass":  # a fail is kept for the exact input only: green CI or a new note may be what it waited for
+            keep_verdict(pass_f, out)
     if args.post:
         rc = post_review(repo_dir, sha, args.pr, args.repo, out)
         if rc == 4:

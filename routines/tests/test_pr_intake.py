@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -274,8 +275,14 @@ class PrIntakeTests(unittest.TestCase):
         (self.fake / "checks.json").write_text(json.dumps({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "failure"}]}))
         self.tick()
         self.assertEqual(self.calls("review-pr"), [])
-        (self.fake / "checks.json").write_text(json.dumps({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": None}]}))
-        self.tick()  # pending is fine: #2 is reviewed, #1 already has its status
+        def running(hours):
+            began = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours * 3600))
+            (self.fake / "checks.json").write_text(json.dumps({"check_runs": [{"name": "ci", "status": "in_progress", "conclusion": None, "started_at": began}]}))
+        running(1)
+        self.tick()
+        self.assertEqual(self.calls("review-pr"), [], "CI still runs: no review yet (T-366)")
+        running(25)
+        self.tick()  # a check stuck for a day holds nothing: #2 is reviewed, #1 already has its status
         self.assertEqual(len(self.calls("review-pr")), 1)
         self.write_conf("proj", "PAUSED=1")
         self.clear()

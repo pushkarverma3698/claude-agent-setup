@@ -1637,7 +1637,7 @@ exec {real} "$@"
 
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
-        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 895)  # T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
+        self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 925)  # T-366: carry a pass over a base merge, no verdict while CI runs (about 28); T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
         self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 825)  # T-337 restore of saved edits and the no-verdict stop (about 17); T-345 the base-merge conflict round (about 16); T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
 
     def make_rate_limit_gh(self, *, fail_times=1, reset_offset=2) -> Path:

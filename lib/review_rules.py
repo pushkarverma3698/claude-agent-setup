@@ -3,11 +3,10 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
-MAX_CI_WAITS = 2  # build-dispatch resumes a build that got no verdict twice; the review after that must give one
-WAITS_RE = re.compile(r"\b(pending|in[_ ]progress|queued|still running)\b", re.I)
-RUNNING_RE = re.compile(r"(?m)^- .*: (?:queued|in_progress|waiting|requested|pending)$")
+CI_STUCK_S = 86400  # pr-intake skips a commit by the same limit
 
 
 def decide_verdict(parsed: dict, criteria: list[tuple[str, str]], risky: bool = False) -> tuple[str, list[str]]:
@@ -36,24 +35,14 @@ def decide_verdict(parsed: dict, criteria: list[tuple[str, str]], risky: bool = 
     return ("pass" if all_ok else "fail"), live_checks
 
 
-def ci_wait(parsed: dict, ci_text: str, counter: Path, sha: str) -> str | None:
-    """Why there is no verdict yet: every unproven line waits on a check still running on this commit. None: judge it now.
-    The waits of one commit are counted in `counter`; one that cannot be written means no wait, so nothing loops."""
-    running = len(RUNNING_RE.findall(ci_text))
-    unproven = [ln for ln in parsed["lines"] if ln["status"] == "not_proven"]
-    if not running or not unproven or not all(WAITS_RE.search(ln["evidence"]) for ln in unproven):
-        return None
-    if any(ln["status"] == "not_met" for ln in parsed["lines"]) or any(f["severity"] == "blocker" for f in parsed["findings"]):
-        return None
-    try:
-        waited = int(counter.read_text(encoding="utf-8")) if counter.is_file() else 0
-        if waited >= MAX_CI_WAITS:
-            return None
-        counter.parent.mkdir(parents=True, exist_ok=True)
-        counter.write_text(str(waited + 1), encoding="utf-8")
-    except (OSError, ValueError):
-        return None
-    return f"no verdict yet: {running} check(s) still running on {sha[:12]} and the only unproven lines wait on them (wait {waited + 1} of {MAX_CI_WAITS})"
+def still_running(runs: list[dict], now: float) -> list[dict]:
+    """The checks a review should wait for (T-366). One that started a day ago or more is stuck: it must not hold a review forever."""
+    def started(c: dict) -> float:
+        try:
+            return datetime.fromisoformat(str(c.get("started_at")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return 0.0
+    return [c for c in runs if c.get("status") not in (None, "completed") and now - started(c) < CI_STUCK_S]
 
 
 def with_live_checks(body: str, checks: list[str]) -> str | None:
