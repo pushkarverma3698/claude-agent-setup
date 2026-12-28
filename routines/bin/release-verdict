@@ -1,8 +1,8 @@
 #!/bin/bash
 # release-verdict <n> -R <owner/repo> --sha <full head sha> pass|fail --notes <file>
 # Records the one release review of a promotion PR before it reaches production (T-227): a comment `Release review: APPROVE|REJECT <sha>`
-# with the notes (what was run and its result), then the commit status `routine/release` on that sha. pr-automerge reads both for the
-# repos in RELEASE_REVIEW. The comment goes first: a status that fails after it leaves the head unapproved.
+# with the notes (what was run and its result), and the commit status `routine/release` on that sha. pr-automerge reads both for the
+# repos in RELEASE_REVIEW. pass: comment first, then status (a failure between leaves the head unapproved). fail: status first.
 # Refuses (nothing posted) unless the PR is open, goes into one of the policy's later bases and its head is that sha.
 # Written by setup-claude-routines on the founder's laptop; edit it there.
 set -uo pipefail
@@ -27,7 +27,13 @@ head=$(jq -r .headRefOid <<<"$pr")
 
 body=$(mktemp) || die "no temp file"; trap 'rm -f -- "$body"' EXIT
 { echo "Release review: $word $sha"; echo; cat -- "$notes"; } >"$body"
-gh api -X POST "repos/$repo/issues/$n/comments" -F body=@"$body" >/dev/null || die "cannot post the comment on $repo#$n; no status set"
-gh api -X POST "repos/$repo/statuses/$sha" -f state="$state" -f context=routine/release -f description="release review: $verdict" >/dev/null \
-  || die "comment posted, but the routine/release status on $sha was not set; run again"
+post_status() { gh api -X POST "repos/$repo/statuses/$sha" -f state="$state" -f context=routine/release -f description="release review: $verdict" >/dev/null; }
+post_comment() { gh api -X POST "repos/$repo/issues/$n/comments" -F body=@"$body" >/dev/null; }
+if [ "$verdict" = pass ]; then   # comment first: a status that fails after it leaves the head unapproved
+  post_comment || die "cannot post the comment on $repo#$n; no status set"
+  post_status || die "comment posted, but the routine/release status on $sha was not set; run again"
+else                             # a failure blocks first: a comment that fails after it still holds the promotion
+  post_status || die "cannot set the routine/release status on $sha; nothing posted, run again"
+  post_comment || die "status set, but the comment on $repo#$n was not posted; run again"
+fi
 echo "release-verdict: $repo#$n $word at $sha"

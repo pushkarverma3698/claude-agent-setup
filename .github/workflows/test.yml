@@ -58,6 +58,7 @@ jobs:
       - run: bash routines/tests/test-pr-automerge.sh
       - run: bash routines/tests/test-pr-watch.sh
       - run: bash routines/tests/test-release-verdict.sh
+      - run: bash routines/tests/test-release-review-plan.sh
       - run: python3 routines/tests/test_routine_promote.py
       - run: bash routines/tests/test-decision-worker.sh
       - run: bash routines/tests/test-vps-scripts.sh

@@ -65,5 +65,7 @@ fresh cfail; : >"$FAKE/comment-fail"; good pass
 [ $RC != 0 ] && [ ! -f "$FAKE/posts" ] && ok "comment fails: non-zero, no status" || bad "cfail: $RC"
 fresh sfail; : >"$FAKE/status-fail"; good pass
 [ $RC != 0 ] && ok "status fails: non-zero" || bad "sfail: $RC"
+fresh fsfail; : >"$FAKE/status-fail"; good fail
+[ $RC != 0 ] && [ ! -f "$FAKE/posts" ] && ok "fail: the failure status goes first; if it fails no REJECT comment is left behind" || bad "fsfail: $RC"
 
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }
