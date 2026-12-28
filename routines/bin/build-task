@@ -404,7 +404,7 @@ def back_to_planner(shadow: bool, task: str, project: str, reason: str, log_path
         mk.write_text(note + "\n", encoding="utf-8")  # last, so the card's own update is older
     else: note = f"back to the planner: {reason}, log {log_path}"
     st["step"] = "doc"
-    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None, "repair": None})  # a revised doc starts over
+    save_state(sp, {**st, "model": None, "feedback": None, "tries": 0, "review_waiting": False, "recorded": False, "lead": None, "worked": None, "checked_first": None, "repair": None, "conflicts": None})  # a revised doc starts over
     finish(task, "planner", "doc", st, note, 5)
 
 CARD_REF = "tracker card "
@@ -451,6 +451,14 @@ def review_feedback(rev: dict) -> str:
 def gate_feedback(log: Path) -> str:
     return "Gate failed. Last 80 lines:\n```\n" + "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]) + "\n```\nFix the failure."
 
+def conflict_markers_left(wt: Path, paths: list[str]) -> list[str]:
+    left = []
+    for f in paths:
+        try: txt = (wt / f).read_text(encoding="utf-8", errors="replace")
+        except OSError: continue  # deleted on one side and resolved so
+        if any(l.startswith(("<<<<<<< ", ">>>>>>> ")) or l == "=======" for l in txt.splitlines()): left.append(f)
+    return left
+
 def repair_after_merge(task: str, project: str, state: dict, state_path, ob: str, base: str, feedback: str, reason: str, log: Path) -> None:
     """T-333: one more round for a build that went red when its base was merged in, then the planner. Never an exit 1: three of those skip the row for good."""
     if state.get("repair"):
@@ -461,17 +469,38 @@ def repair_after_merge(task: str, project: str, state: dict, state_path, ob: str
     save_state(state_path, state)
     raise RepairRound
 
+RATE_LIMIT_RE = re.compile(r"API rate limit|secondary rate limit|rate limit exceeded|\bhttp 429\b", re.I)
+def gh_pr_create(gh: list[str], cmd: list[str], task: str, st: dict) -> subprocess.CompletedProcess:
+    r = run_cmd(cmd)
+    if r.returncode == 0 or not RATE_LIMIT_RE.search((r.stderr or "") + (r.stdout or "")): return must(r, task, "pr", st, "gh pr create failed")
+    now_ts, pad = time.time(), float(os.environ.get("BUILD_TASK_RATE_LIMIT_PAD") or 5); rr = run_cmd(gh + ["api", "rate_limit"])
+    try: data = json.loads(rr.stdout or "{}") if rr.returncode == 0 else {}
+    except ValueError: data = {}
+    reset = next((float(b["reset"]) for b in ((data.get("resources") or {}).get("graphql"), data.get("rate"), (data.get("resources") or {}).get("core")) if isinstance(b, dict) and str(b.get("reset") or "").replace(".", "", 1).isdigit()), None)
+    wait_s = max(0.0, min(float(os.environ.get("BUILD_TASK_RATE_LIMIT_MAX_WAIT") or 3700), (max(0.0, reset - now_ts) + pad) if reset is not None and reset >= now_ts - 60 else float(os.environ.get("BUILD_TASK_RATE_LIMIT_WAIT") or 60)))
+    print(f"build-task: gh pr create hit rate limit; waiting {wait_s:.1f}s for reset before retrying once", file=sys.stderr, flush=True); time.sleep(wait_s); r = run_cmd(cmd)
+    if r.returncode != 0 and RATE_LIMIT_RE.search((r.stderr or "") + (r.stdout or "")): finish(task, "limit", "pr", st, f"gh pr create failed: {(r.stderr or r.stdout).strip()}" + (f" reset_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(reset))}" if reset else ""), 6)
+    return must(r, task, "pr", st, "gh pr create failed")
 def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path, doc_path: Path, doc_json: dict,
             doc_ref: str, base_ref: str, base_branch: str, code_repo: str, gates: list[str], eff_risk: str) -> None:
     h1 = next((l[2:].strip() for l in doc_path.read_text(encoding="utf-8").splitlines() if l.startswith("# ")), task)
     if not step_done(state, "commit"):
         git(wt, "fetch", "-q", "origin", base_branch)
-        if git(wt, "status", "--porcelain").stdout.strip():
-            git(wt, "add", "-A"); must(git(wt, "commit", "-m", h1), task, "commit", state, "git commit failed")
+        merging = git(wt, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0  # T-345: the builder was left a conflicted merge to resolve
+        if merging and (left := conflict_markers_left(wt, state.get("conflicts") or [])):
+            back_to_planner(False, task, project, f"{state.get('repair')}, and the resolution left conflict markers in {', '.join(left)}", gd / "gate-post-merge.log", state, state_path)
+        if merging or git(wt, "status", "--porcelain").stdout.strip():
+            git(wt, "add", "-A"); must(git(wt, "commit", "--allow-empty", "-m", h1), task, "commit", state, "git commit failed")
         ob = f"origin/{base_branch}"; has_ob = git(wt, "rev-parse", "--verify", ob).returncode == 0
         if has_ob and git(wt, "merge-base", "--is-ancestor", ob, "HEAD").returncode != 0:
             if git(wt, "merge", "--no-edit", ob).returncode != 0:
-                git(wt, "merge", "--abort"); finish(task, "fail", "commit", state, f"merge conflict with {ob}", 1)
+                paths = git(wt, "diff", "--name-only", "--diff-filter=U").stdout.split()
+                shown = ", ".join(paths[:20]) or "unknown"
+                if state.get("repair"):  # a second conflict is the lead's, not another dispatch
+                    git(wt, "merge", "--abort")
+                    back_to_planner(False, task, project, f"{state['repair']}, and merge conflict with {ob} again in {shown}", gd / "gate-post-merge.log", state, state_path)
+                state["conflicts"] = paths  # the merge stays in the tree: the builder resolves it in place
+                repair_after_merge(task, project, state, state_path, ob, git(wt, "rev-parse", ob).stdout.strip(), f"Merging {ob} into this branch conflicts in: {shown}. The merge is in progress in this directory. Open each file, keep what both sides intended (never take one side wholesale), remove every conflict marker, make the gate pass. Do not run git commit or git merge --abort.", f"merge conflict with {ob} in {shown}", gd / "gate-post-merge.log")
         c_sha, c_tree = git(wt, "rev-parse", "HEAD").stdout.strip(), git(wt, "rev-parse", "HEAD^{tree}").stdout.strip()
         if c_tree != state["shas"].get("reviewed_tree"):  # also when an earlier run died between the merge and here
             pm_log, mb = gd / "gate-post-merge.log", git(wt, "merge-base", "HEAD", ob).stdout.strip() if has_ob else ""
@@ -504,7 +533,7 @@ def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path
             said = state.get("checked_first") or ("" if new_code_files(git(wt, "diff", "--name-status", f"{own}...HEAD").stdout) else "this adds no new code file.")
             body = build_pr_body(task, doc_json, doc_ref, state["review_result"], state.get("gate_results") or [], git(wt, "diff", "--stat", f"{own}...HEAD").stdout,
                                  f"Checked first: {said}" if said else "- NOT STATED by the builder")
-            pr_r = must(run_cmd(gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body]), task, "pr", state, "gh pr create failed")
+            pr_r = gh_pr_create(gh, gh + ["pr", "create", "-R", code_repo, "--base", base_branch, "--head", state["branch"], "--title", h1, "--body", body], task, state)
             pm = re.search(r"/pull/(\d+)", pr_r.stdout) or re.search(r"\b(\d+)\b", pr_r.stdout)
             if not pm:
                 finish(task, "fail", "pr", state, f"cannot parse PR number: {pr_r.stdout.strip()}", 1)

@@ -316,6 +316,24 @@ tick_one() {
     notify "pr-watch gave up on $repo#$n after 48 h (state $st). Look at it: gh pr view $n -R $repo"
     setf "$f" '.state = "expired" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: expired"; return
   fi
+  local hb_at
+  hb_at=$(jq -r '.handback_at // 0' "$f")
+  if [ "$st" = noted ] && { [ -z "$task" ] || [ -z "$project" ] || [ "$hb_at" -eq 0 ]; }; then
+    pr=$(gh api "repos/$repo/pulls/$n" 2>/dev/null) || { say "$repo#$n: gh api failed; next tick" >&2; return; }
+    pstate=$(jq -r 'if .merged then "MERGED" elif .state == "closed" then "CLOSED" else "OPEN" end' <<<"$pr")
+    head=$(jq -r '.head.sha // ""' <<<"$pr")
+    case "$pstate" in
+      MERGED) setf "$f" '.state = "merged" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: merged"; return ;;
+      CLOSED) setf "$f" '.state = "closed" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: closed without merging"; return ;;
+    esac
+    if [ "$head" != "$sha" ]; then
+      setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .ns_period = "" | .state = "pending" | del(.handback_at)' --arg h "$head"
+      say "$repo#$n: head moved to ${head:0:7}; watching the new commit"
+    else
+      say "$repo#$n: $st, nothing to do"
+    fi
+    return
+  fi
   pr=$(gh pr view "$n" -R "$repo" --json state,headRefOid,statusCheckRollup 2>/dev/null) || { say "$repo#$n: gh pr view failed; next tick" >&2; return; }
   pstate=$(jq -r .state <<<"$pr"); head=$(jq -r .headRefOid <<<"$pr")
   case "$pstate" in

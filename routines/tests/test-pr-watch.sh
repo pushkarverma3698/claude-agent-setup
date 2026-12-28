@@ -15,9 +15,12 @@ export FAKE="$T/fake" PR_WATCH_DIR="$T/state" PR_WATCH_AUTOMERGE="$T/bin/pr-auto
 # gh: `pr view <n>` prints $FAKE/pr-<n>.json (or just the field asked with --jq); `run rerun` logs to $FAKE/reruns.
 cat >"$T/bin/gh" <<'EOS'
 #!/bin/bash
+echo "$*" >>"$FAKE/gh.log"
 case "$1 $2" in
   "pr view") f="$FAKE/pr-$3.json"; [ -f "$f" ] || exit 1
     if [[ "$*" == *--jq* ]]; then jq -r .headRefOid "$f"; else cat "$f"; fi ;;
+  api\ repos/*/pulls/*) n="${2##*/}"; f="$FAKE/pr-$n.json"; [ -f "$f" ] || exit 1
+    jq -c '{state: (if .state == "OPEN" then "open" else "closed" end), merged: (.state == "MERGED"), head: {sha: .headRefOid}}' "$f" ;;
   "run view") f="$FAKE/runnotes-$3"; [[ "$*" != *--log-failed* ]] || f="$FAKE/runlog-$3"; [ -f "$f" ] || exit 1; cat "$f" ;;
   "pr checks") [ -f "$FAKE/checks-$3.json" ] && { cat "$FAKE/checks-$3.json"; [ ! -f "$FAKE/checks-rc" ] || exit "$(cat "$FAKE/checks-rc")"; } || exit 1 ;;
   "run rerun") [ ! -f "$FAKE/rerun-fail" ] || exit 1; echo "$3 $*" >>"$FAKE/reruns" ;;
@@ -345,5 +348,17 @@ setpr_repo plain/repo 90 OPEN $SHA "$rel"; bash "$PW" add 90 -R plain/repo --the
   && ok "rejected release review: not a red check, pr-automerge decides" || bad "release status: $(cat "$T/out") $(cat "$FAKE/notify" 2>/dev/null)"
 
 unset PR_WATCH_CONF_DIR PR_WATCH_NOW
+
+# --- T-336: noted entry with no hand-back retry due uses REST (0 GraphQL points) and skips gh pr checks
+rm -f "$FAKE/notify" "$FAKE/reruns" "$FAKE/gh.log" "$T/state/"*.json
+setpr 50 OPEN $SHA "$pend"; bash "$PW" add 50 -R acme/app --then merge >/dev/null 2>&1
+setpr 50 OPEN $SHA "$repl"; tick; tick
+[ "$(st 50)" = noted ] && ok "setup noted PR 50" || bad "PR 50 state=$(st 50)"
+: >"$FAKE/gh.log"; tick
+grep -q "^api repos/acme/app/pulls/50$" "$FAKE/gh.log" && ok "noted PR without handback retry uses REST" || bad "expected REST call for noted PR: $(cat "$FAKE/gh.log")"
+! grep -q "^pr view " "$FAKE/gh.log" && ok "noted PR without handback retry skips gh pr view" || bad "unexpected gh pr view: $(cat "$FAKE/gh.log")"
+! grep -q "^pr checks " "$FAKE/gh.log" && ok "noted PR without handback retry skips gh pr checks" || bad "unexpected gh pr checks: $(cat "$FAKE/gh.log")"
+setpr 50 OPEN $SHA2 "$pend"; tick
+[ "$(st 50)" = pending ] && [ "$(jq -r .sha "$T/state/acme_app-50.json")" = "$SHA2" ] && ok "noted PR head move detected via REST resets to pending" || bad "noted head move: $(cat "$T/state/acme_app-50.json")"
 
 [ "$fails" = 0 ] && echo "all ok" || { echo "$fails failed"; exit 1; }

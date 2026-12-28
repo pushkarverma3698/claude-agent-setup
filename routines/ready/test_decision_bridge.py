@@ -17,7 +17,7 @@ loader = importlib.machinery.SourceFileLoader("decision_bridge", BRIDGE)
 db = importlib.util.module_from_spec(importlib.util.spec_from_loader("decision_bridge", loader))
 loader.exec_module(db)
 
-# Keeps the rows in rows.json; unblock and park take the row out of Blocked; every call is logged.
+# Keeps the rows in rows.json; unblock and park take the row out of Blocked, note leaves it; every call is logged.
 FAKE_TRACKER = """#!/usr/bin/env python3
 import json, os, sys
 d = os.environ["FAKE_DIR"]; a = sys.argv[1:]
@@ -29,7 +29,7 @@ if os.path.exists(d + "/fail-" + a[0]) or os.path.exists(d + "/fail-" + project)
 if a[0] == "list": print(json.dumps(rows.get(project, [])))
 else:
     for r in rows[project]:
-        if r["task"] == a[3]: r["status"] = "Not started"
+        if r["task"] == a[3] and a[0] != "note": r["status"] = "Not started"
     json.dump(rows, open(d + "/rows.json", "w"))
     if os.path.exists(d + "/die-after"): os.kill(os.getppid(), 9)
 """
@@ -222,6 +222,33 @@ class Run(unittest.TestCase):
         self.tap(self.first(), None, "--call it\njobhunt; $(rm -rf x)")
         self.run_bridge()
         self.assertTrue(self.writes()[0][4].endswith(": --call it jobhunt; $(rm -rf x)"))
+
+    def test_a_question_back_is_saved_for_the_lead_and_the_task_keeps_waiting(self):
+        """T-339, 2026-12-25: "Why do we need it?" put the task back in the queue as if he had agreed."""
+        self.tap(self.first(), None, "Why do we need it?")
+        self.run_bridge()
+        w = self.writes()
+        self.assertEqual((len(w), w[0][:4]), (1, ["note", "--project", "founderos-jobs", "T-25"]))
+        self.assertTrue(w[0][4].endswith(": Why do we need it?"), w)
+        self.assertEqual(w[0][5:], ["--label", "Founder asks"])
+        self.assertIn("still waits", self.feed()["results"]["a1"]["text"])
+        self.assertEqual(len(self.feed()["cards"]), 1)
+
+    def test_not_needed_parks_with_his_words(self):
+        self.tap(self.first(), None, "Not needed for now")
+        self.run_bridge()
+        self.assertEqual(self.writes()[0][0], "park")
+        self.assertEqual(self.writes()[0][5:], ["--founder-said", "Not needed for now", "--source", "tg:a1"])
+        self.assertIn("parked", self.feed()["results"]["a1"]["text"])
+
+    def test_which_typed_replies_are_questions_or_declines(self):
+        for want, texts in {
+            "note": ["why", "Why do we need it", "What\u2019s this for", "explain", "How much?", "tell me more", "I don't understand", "yes but which card?"],
+            "park": ["Not needed", "not needed anymore.", "Skip it", "later", "We don't need it", "not now", "leave it for now"],
+            "unblock": ["No", "Yes", "Test it yourself. Authorised.", "Not needed on mobile, build the web part", "later this week, start with A",
+                        "What I want is the blue one", "when it is ready, ship it", "skip the tests page, keep the rest"]}.items():
+            for t in texts:
+                self.assertEqual(db.typed(t), want, t)
 
     def test_a_typed_key_is_never_saved(self):
         self.tap(self.first(), None, "here sk4abcdefgh1234567890abcdefgh")
@@ -486,6 +513,22 @@ class Run(unittest.TestCase):
         self.assertEqual(self.run_bridge().returncode, 0)
         self.assertTrue(self.feed()["results"]["crash1"]["ok"])
         self.assertTrue(self.feed()["results"]["crash1"]["text"].startswith("Saved:"))
+
+    def test_a_question_or_decline_on_a_cause_card_touches_only_the_rows_that_ask_the_same(self):
+        self.set_projects("proj-a", "proj-b")
+        for text, verb in (("Why do we need it?", "note"), ("not needed", "park")):
+            a = row("T-2", blocker="needs founder: Buy the domain", default="", asked="2026-12-21T09:05Z", cause="dns-setup")
+            b = row("T-3", blocker="needs founder: Fix the DNS record", default="", asked="2026-12-21T09:00Z", cause="dns-setup")
+            self.rows({"proj-a": [a], "proj-b": [b]})
+            self.refresh()
+            card = self.feed()["cards"][0]
+            before = len(self.writes()) if os.path.exists(self.d + "/calls.log") else 0
+            self.tap(card["id"], None, text, tap_id="q" + verb)
+            self.run_bridge()
+            new = [w for w in self.writes()[before:] if w[0] != "projects"]
+            asked = "T-2" if card["question"].startswith("Buy") else "T-3"
+            self.assertEqual([(w[0], w[3]) for w in new], [(verb, asked)])
+            self.assertTrue(self.feed()["results"]["q" + verb]["ok"])
 
     def test_cause_tap_one_project_unreadable_retries_and_finishes_rest(self):
         self.set_projects("proj-a", "proj-b")

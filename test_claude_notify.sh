@@ -277,4 +277,79 @@ eq "file without button: unchanged (no reply_markup)" "$out/$(grep -c sendDocume
 out=$(PATH="$T/bin:$PATH" TELEGRAM_LOG_DIR="$T/klog" CLAUDE_NOTIFY_ENV="$T/env" ./claude-notify --kind digest --html --file "$T/doc.pdf" 'html caption' 2>&1)
 eq "file with --html: no parse_mode added" "$out/$(grep -c 'parse_mode' "$T/fargs")" sent/0
 
+# T-130: unreadable env file re-execs through sudo -n -u claude-agent; refused sudo prints NOT DELIVERED with reason and exits 0
+mkdir -p "$T/s_bin" "$T/s_log"
+SL="$T/s_log/notify-$(id -un).jsonl"
+slast() { python3 -c 'import sys,json; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print(r.get(sys.argv[2]))' "$SL" "$1"; }
+cat >"$T/s_bin/sudo" <<EOS
+#!/bin/bash
+printf '%s\n' "\$@" >"$T/sudo.argv"
+if [ -e "$T/sudo.refuse" ]; then
+  echo "sudo: a password is required" >&2
+  exit 1
+fi
+if [ -e "$T/sudo.inner_fail" ]; then
+  echo "claude-notify: NOT DELIVERED: token or chat id missing in $T/missing.env" >&2
+  exit 0
+fi
+echo sent
+EOS
+chmod +x "$T/s_bin/sudo"
+
+# 1. Unreadable env, non-claude-agent user: exact args and text reach sudo -n -u claude-agent and prints sent
+rm -f "$T/sudo.argv" "$T/sudo.refuse" "$T/sudo.inner_fail"
+out=$(PATH="$T/s_bin:$PATH" TELEGRAM_LOG_DIR="$T/s_log" CLAUDE_NOTIFY_ME=founderos CLAUDE_NOTIFY_ENV="$T/missing.env" CLAUDE_NOTIFY_SRC=sshd-session CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_0700 ./claude-notify --kind alert "T-130 check" 2>"$T/s.err")
+rc=$?
+eq "sudo re-exec: exit 0 and prints sent" "$rc/$out" "0/sent"
+eq "sudo re-exec: -n -u claude-agent prefix" "$(head -3 "$T/sudo.argv" | tr '\n' ' ')" "-n -u claude-agent "
+eq "sudo re-exec: passes REEXEC, SRC, ENV" "$(grep -c '^CLAUDE_NOTIFY_REEXEC=1$' "$T/sudo.argv")/$(grep -c '^CLAUDE_NOTIFY_SRC=sshd-session$' "$T/sudo.argv")/$(grep -c "^CLAUDE_NOTIFY_ENV=$T/missing.env$" "$T/sudo.argv")" "1/1/1"
+eq "sudo re-exec: exact kind and text reach sudo" "$(tail -4 "$T/sudo.argv" | tr '\n' '|')" "--kind|alert|--|T-130 check|"
+
+# 2. Optional flags (--html, --urgent, --buttons, --file) and stdin text reach sudo intact
+rm -f "$T/sudo.argv"
+printf 'Open|https://x.test/1\n' >"$T/s_btn.txt"
+echo doc >"$T/s_doc.pdf"
+out=$(printf '%s' 'blocked over ssh' | PATH="$T/s_bin:$PATH" TELEGRAM_LOG_DIR="$T/s_log" CLAUDE_NOTIFY_ME=founderos CLAUDE_NOTIFY_ENV="$T/missing.env" CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_2300 ./claude-notify --kind alert --urgent --html --buttons "$T/s_btn.txt" --file "$T/s_doc.pdf" 2>"$T/s.err")
+eq "sudo re-exec flags: prints sent" "$out" sent
+eq "sudo re-exec flags: preserves all flags and text" "$(grep -c '^--html$' "$T/sudo.argv")/$(grep -c '^--urgent$' "$T/sudo.argv")/$(grep -c "^$T/s_btn.txt$" "$T/sudo.argv")/$(grep -c "^$T/s_doc.pdf$" "$T/sudo.argv")/$(tail -2 "$T/sudo.argv" | tr '\n' '|')" "1/1/1/1/--|blocked over ssh|"
+
+# 3. Unreadable env and sudo -n refused -> prints NOT DELIVERED with reason, exits 0, logs error
+rm -f "$T/sudo.argv"
+: >"$T/sudo.refuse"
+out=$(PATH="$T/s_bin:$PATH" TELEGRAM_LOG_DIR="$T/s_log" CLAUDE_NOTIFY_ME=founderos CLAUDE_NOTIFY_ENV="$T/missing.env" CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_0700 ./claude-notify --kind alert "blocked msg" 2>"$T/s.err")
+rc=$?
+serr=$(cat "$T/s.err")
+eq "sudo refused: exit 0 and empty stdout" "$rc/$out" "0/"
+case "$serr" in *"NOT DELIVERED"*"cannot read $T/missing.env"*"a password is required"*) ok "sudo refused: stderr has NOT DELIVERED and reason";; *) bad "sudo refused: stderr" "$serr";; esac
+case "$(slast error)" in *"cannot read $T/missing.env"*"a password is required"*) ok "sudo refused: log keeps reason";; *) bad "sudo refused: log error" "$(slast error)";; esac
+eq "sudo refused: log marks unsent alert" "$(slast kind)/$(slast sent)/$(slast text)" "alert/0/blocked msg"
+rm -f "$T/sudo.refuse"
+
+# 4. Inner claude-notify fails after sudo succeeds (rc 0, empty stdout) -> NOT DELIVERED with inner reason
+: >"$T/sudo.inner_fail"
+out=$(PATH="$T/s_bin:$PATH" TELEGRAM_LOG_DIR="$T/s_log" CLAUDE_NOTIFY_ME=founderos CLAUDE_NOTIFY_ENV="$T/missing.env" CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_0700 ./claude-notify --kind alert "inner fail" 2>"$T/s.err")
+rc=$?
+serr=$(cat "$T/s.err")
+eq "sudo inner fail: exit 0 and empty stdout" "$rc/$out" "0/"
+case "$serr" in *"NOT DELIVERED"*"cannot read $T/missing.env"*"token or chat id missing"*) ok "sudo inner fail: stderr has NOT DELIVERED and reason";; *) bad "sudo inner fail: stderr" "$serr";; esac
+rm -f "$T/sudo.inner_fail"
+
+# 5. Guard against recursion: CLAUDE_NOTIFY_REEXEC=1 does not invoke sudo
+rm -f "$T/sudo.argv"
+out=$(PATH="$T/s_bin:$PATH" TELEGRAM_LOG_DIR="$T/s_log" CLAUDE_NOTIFY_REEXEC=1 CLAUDE_NOTIFY_ME=founderos CLAUDE_NOTIFY_ENV="$T/missing.env" CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_0700 ./claude-notify --kind alert "no loop" 2>"$T/s.err")
+rc=$?
+serr=$(cat "$T/s.err")
+eq "sudo reexec guard: exit 0, empty stdout, sudo not called" "$rc/$out/$([ -e "$T/sudo.argv" ] && echo called || echo skip)" "0//skip"
+case "$serr" in *"NOT DELIVERED"*"cannot read $T/missing.env"*) ok "sudo reexec guard: stderr has NOT DELIVERED and cannot read";; *) bad "sudo reexec guard: stderr" "$serr";; esac
+
+# 6. Running as claude-agent does not invoke sudo
+rm -f "$T/sudo.argv"
+out=$(PATH="$T/s_bin:$PATH" TELEGRAM_LOG_DIR="$T/s_log" CLAUDE_NOTIFY_ME=claude-agent CLAUDE_NOTIFY_ENV="$T/missing.env" CLAUDE_NOTIFY_TZ=Asia/Kolkata CLAUDE_NOTIFY_NOW=$t_0700 ./claude-notify --kind alert "already agent" 2>"$T/s.err")
+eq "sudo skipped for claude-agent" "$out/$([ -e "$T/sudo.argv" ] && echo called || echo skip)" "/skip"
+
+# 7. Default --kind (log) does not call sudo even when env is unreadable
+rm -f "$T/sudo.argv"
+out=$(PATH="$T/s_bin:$PATH" TELEGRAM_LOG_DIR="$T/s_log" CLAUDE_NOTIFY_ME=founderos CLAUDE_NOTIFY_ENV="$T/missing.env" ./claude-notify "quiet log" 2>"$T/s.err")
+eq "default kind log: prints logged, sudo not called" "$out/$([ -e "$T/sudo.argv" ] && echo called || echo skip)" "logged/skip"
+
 exit $fail

@@ -17,12 +17,20 @@ mkdir -p "$FAKE"
 # `run list --commit <sha>` prints $FAKE/runs.json.
 cat >"$T/bin/gh" <<'EOS'
 #!/bin/bash
+echo "$*" >>"$FAKE/gh.log"
 d="$FAKE/$(for a in "$@"; do [ "$p" = -R ] && echo "${a//\//_}"; p=$a; done)"
 case "$1 $2" in
   "pr list") [ -f "$FAKE/list-fails" ] && exit 1; [ -d "$d" ] || { echo '[]'; exit 0; }; jq -s . "$d"/*.json ;;
   "pr view") [ -f "$FAKE/view-fails" ] && exit 1
              [ -f "$FAKE/merge-view-fails" ] && [ "${*: -1}" = mergeCommit ] && exit 1; cat "$d/$3.json" ;;
   "run list") cat "$FAKE/runs.json" 2>/dev/null || echo '[]' ;;
+  api\ repos/*/pulls*)
+    [ -f "$FAKE/list-fails" ] && exit 1
+    repo=$(sed -E 's#^repos/([^/]+/[^/]+)/pulls.*#\1#' <<<"$2")
+    base=$(sed -nE 's/.*[?&]base=([^&]+).*/\1/p' <<<"$2")
+    rd="$FAKE/${repo//\//_}"
+    [ -d "$rd" ] || { echo '[]'; exit 0; }
+    jq -s --arg b "$base" '[.[] | select($b == "" or .baseRefName == $b) | {number, base: {ref: .baseRefName}, head: {ref: .headRefName, sha: .headRefOid}}]' "$rd"/*.json ;;
   *) echo "fake gh: $*" >&2; exit 2 ;;
 esac
 EOS
@@ -180,5 +188,20 @@ pr acme/api 7 production chore/promote-x $SHA "$green"; tick; ID=$(idof "acme/ap
 bash "$DW" tap t8 "$ID" bogus >"$T/o" 2>&1; [ "$(jq -r .ok "$T/o")" = false ] && [ "$(lines automerge)" = 0 ] && ok "unknown button: refused, nothing merged" || bad "bogus key: $(cat "$T/o")"
 touch "$FAKE/view-fails"; bash "$DW" tap t9 "$ID" go >"$T/o" 2>&1; rc=$?
 [ $rc -ne 0 ] && [ "$(lines automerge)" = 0 ] && ok "GitHub unreachable: non-zero exit so the bridge retries, nothing merged" || bad "unreadable PR rc=$rc $(cat "$T/o")"
+
+# --- 9. T-336: list reads use REST (0 GraphQL points) and skip pr view when held or already notified
+clear; pr acme/api 7 production feat/t5-thing $SHA "$green"
+tick
+grep -q "^api repos/acme/api/pulls?" "$FAKE/gh.log" && ok "build_cards lists open PRs via REST" || bad "expected REST pulls list: $(cat "$FAKE/gh.log")"
+! grep -q "^pr list " "$FAKE/gh.log" && ok "build_cards does not call GraphQL pr list" || bad "unexpected gh pr list: $(cat "$FAKE/gh.log")"
+! grep -q "^pr view " "$FAKE/gh.log" && ok "no promotion PR: skips gh pr view" || bad "unexpected gh pr view: $(cat "$FAKE/gh.log")"
+clear; pr acme/api 7 production chore/promote-x $SHA "$green"
+tick; ID=$(idof "acme/api#7@$SHA")
+bash "$DW" tap t10 "$ID" hold >/dev/null
+: >"$FAKE/gh.log"; tick
+! grep -q "^pr view " "$FAKE/gh.log" && ok "held promotion PR: skips gh pr view" || bad "held PR called gh pr view: $(cat "$FAKE/gh.log")"
+clear; pr acme/web 4 main chore/promote-x $SHA "$green"
+tick; : >"$FAKE/gh.log"; tick
+! grep -q "^pr view " "$FAKE/gh.log" && ok "already-notified auto promotion PR: skips gh pr view" || bad "notified auto PR called gh pr view: $(cat "$FAKE/gh.log")"
 
 echo; [ $fails = 0 ] && echo "all decision-worker tests passed" || { echo "$fails failed"; exit 1; }

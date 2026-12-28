@@ -520,6 +520,67 @@ class AgentRunTest(unittest.TestCase):
         self.assertIn("pip install", rules_text)
         self.assertIn("pytest", rules_text)
 
+    def test_builder_permissions_allow_safe_revert_and_doc_refused_forms(self):
+        """T-334 trace (claude-remote-hooks/agy-guard, guard-bash.sh, token-guard.py --pr-only allow all six):
+        1. 2026-12-22T08:58:50 `git checkout -- <file>`: refused by missing rule in
+           lib/adapters/agy-settings.json builder.permissions.allow.
+        2. 2026-12-22T20:16:45 `git diff` of base run-changed.sh: `command(git diff)` and `command(git show)`
+           are already allowed in builder.permissions.allow; `git` with an option before its subcommand
+           (`git -c`, `git -C`, `git --no-pager`) or wrapper/redirect is refused by agy's command matcher.
+        3. 2026-12-26T03:58:37 `python3 -m pytest --version; which pytest`: `command(which)` was missing
+           before T-321 (2936d9e, merged 2026-12-26T04:55Z); now present in builder.permissions.allow.
+        4. 2026-12-26T04:13:44 `git checkout -- ...`: same cause as line 1.
+        5. 2026-12-26T07:30:35 shell `for` loops: refused by agy's own shell matcher (external binary);
+           lib/builder-rules.md names the allowed way (`python3`).
+        6. 2026-12-26T12:30:16 `command -v ...` with `curl` and `PYTHONPATH=...` prefix: `command(curl)` is
+           intentionally denied in builder.permissions.deny; `command` and inline `VAR=...` prefixes are not
+           in builder.permissions.allow; lib/builder-rules.md points to `which` and setting env in `python3`."""
+        data = json.loads(AGY_SETTINGS.read_text())
+        allow = [r[8:-1] for r in data["builder"]["permissions"]["allow"] if r.startswith("command(")]
+        deny = [r[8:-1] for r in data["builder"]["permissions"]["deny"] if r.startswith("command(")]
+
+        def allowed(cmd: str) -> bool:
+            if any(cmd == d or cmd.startswith(d + " ") for d in deny):
+                return False
+            return any(cmd == a or cmd.startswith(a + " ") for a in allow)
+
+        for cmd in (
+            "git checkout -- routines/tests/run-changed.sh",
+            "git checkout -- path/to/file.py",
+            "git diff routines/tests/run-changed.sh",
+            "git diff HEAD -- routines/tests/run-changed.sh",
+            "git show HEAD:routines/tests/run-changed.sh",
+            "python3 -m pytest --version",
+            "which pytest",
+        ):
+            with self.subTest(allow=cmd):
+                self.assertTrue(allowed(cmd), f"{cmd} must be allowed")
+
+        # Boundaries: branch switches, force checkouts, curl, command -v, inline env prefixes, git -c stay refused
+        for cmd in (
+            "git checkout main",
+            "git checkout -B feat/other origin/main",
+            "git checkout -f main",
+            "git checkout --force main",
+            "git -c safe.directory=/tmp diff",
+            "git -C /tmp diff",
+            "curl https://example.com",
+            "command -v curl",
+            "PYTHONPATH=. python3 -m pytest",
+        ):
+            with self.subTest(refuse=cmd):
+                self.assertFalse(allowed(cmd), f"{cmd} must stay refused")
+
+        # Reviewer keeps git checkout denied; builder keeps curl denied
+        self.assertIn("command(git checkout)", data["reviewer"]["permissions"]["deny"])
+        self.assertIn("command(curl)", data["builder"]["permissions"]["deny"])
+
+        # Builder rules name the allowed ways for the refused forms
+        rules_text = (REPO / "lib" / "builder-rules.md").read_text(encoding="utf-8")
+        for needle in ("shell loops", "python3", "VAR=...", "command -v", "which", "git checkout --", "git show"):
+            with self.subTest(doc=needle):
+                self.assertIn(needle, rules_text)
+
     def test_reset_time_is_read_from_agys_own_words(self):
         sys.path.insert(0, str(ADAPTERS_DIR.parent))
         import datetime
