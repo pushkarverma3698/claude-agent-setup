@@ -7,7 +7,8 @@ Each tick:
      `tracker next --json --project <name>`; ready = next.kind LEFTOVER or NEW (NONE covers empty queue and builder cap).
      A LEFTOVER row cools for 12 h (cooling()): its newest run in the ledger ended blocked:* on the task (not on the
      account: login, limit, github), or its PR is open with every check green (a draft waiting for a merge). A change
-     to the card ends the cool-down early. routine-sweep asks the same (--cooling).
+     to the card ends the cool-down early. routine-sweep asks the same (--cooling), and there a lane whose leftovers
+     all wait on running checks in pr-watch is skipped too (ci_wait()).
   2. accounts: CLAUDE_PROFILES (via agent-accounts --harness claude, default main, alt, alt2), minus any with a live routine run (ledger line with no end, under 6 h old), a limit
      result in the last DISPATCH_LIMIT_HOURS (5, the usage window), an auth or billing failure in the last hour, an
      unusable account in the last 24 h (an "organization has disabled" answer, or an account-check failed:auth or
@@ -57,6 +58,7 @@ START = os.environ.get("DISPATCH_START") or "claude-routine"
 RUNS = os.environ.get("DISPATCH_RUNS") or "runs"
 NOTIFY = os.environ.get("DISPATCH_NOTIFY") or "claude-notify"
 GH = os.environ.get("DISPATCH_GH") or "gh"
+WATCH_DIR = Path(os.environ.get("PR_WATCH_DIR") or "/home/claude-agent/.cache/pr-watch")
 CANARY = os.environ.get("DISPATCH_CANARY") or "gh-push-canary"
 MERGE_PATH = os.environ.get("DISPATCH_MERGE_PATH") or "merge-path-check"
 SWITCH = os.environ.get("DISPATCH_SWITCH") or "routine-switch"
@@ -335,6 +337,31 @@ def pr_green(pr, repo):
     return d.get("state") == "OPEN" and bool(checks) and all(ok(c) for c in checks)
 
 
+def ci_wait(d, code_repo):
+    """Why the hourly sweep starts no lead: every leftover is an open PR that pr-watch holds, nothing red, checks still running.
+    pr-watch merges it, or hands a red one back. 2026-12-28: 17 of 19 Oplify sweep starts in 48 h shipped nothing, CI was off."""
+    left, prs = d.get("leftover") or [], []
+    for r in left:
+        pr = str(r.get("pr") or "").strip().rstrip("/").split("/")[-1].lstrip("#")
+        if not pr.isdigit() or not code_repo:
+            return ""
+        try:
+            if json.loads((WATCH_DIR / f"{code_repo.replace('/', '_')}-{pr}.json").read_text()).get("state") != "pending":
+                return ""
+            p = subprocess.run([GH, "pr", "view", pr, "-R", code_repo, "--json", "state,mergeable,statusCheckRollup"],
+                               capture_output=True, text=True, timeout=60)
+            v = json.loads(p.stdout) if p.returncode == 0 else {}
+        except (OSError, subprocess.TimeoutExpired, ValueError):   # allow-failopen: no answer = start the run as before
+            return ""
+        done = [(c.get("conclusion") or c.get("state") or "").upper() for c in v.get("statusCheckRollup") or []]
+        running = [c in ("", "PENDING", "EXPECTED") for c in done]
+        if (v.get("state") != "OPEN" or v.get("mergeable") == "CONFLICTING" or not any(running)
+                or not all(w or c in ("SUCCESS", "NEUTRAL", "SKIPPED") for w, c in zip(running, done))):
+            return ""
+        prs.append(f"#{pr}")
+    return f"every leftover waits on CI and pr-watch merges it ({', '.join(prs)}): no lead needed" if prs else ""
+
+
 def cooling(name, d, rows, code_repo):
     """Why the routine's next row (a LEFTOVER) waits, or "". 2026-12-16 audit: agent-setup re-claimed T-142 six times and
     bh-client spent 179M ledger tokens in 16 runs on one Vercel blocker; T-161 and T-162 were green drafts re-reviewed."""
@@ -523,7 +550,8 @@ def main():
         # exit 1 only for "cools"; any failure here is exit 2, so the sweep starts as before
         try:
             cf = Path(sys.argv[3]) if len(sys.argv) == 4 else CONF_DIR / f"{sys.argv[2]}.conf"
-            why = cooling(sys.argv[2], json.load(sys.stdin), ledger(), conf(cf).get("CODE_REPO") if cf.exists() else None)
+            d, repo = json.load(sys.stdin), conf(cf).get("CODE_REPO") if cf.exists() else None
+            why = cooling(sys.argv[2], d, ledger(), repo) or ci_wait(d, repo)
         except Exception as e:   # allow-failopen: a check that cannot answer must not hold the leftover back
             print(f"cooling check failed: {e!r}")
             return 2

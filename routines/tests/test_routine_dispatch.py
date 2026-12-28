@@ -540,6 +540,35 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(cli('{"next":{"kind":"NEW","task":"T-2"}}').returncode, 0)
         self.assertEqual(cli("not json").returncode, 2)   # cannot answer: the sweep starts as before
 
+    def test_sweep_skips_a_lane_whose_leftovers_all_wait_on_ci(self):
+        self.leftover("a", pr="#7")
+        c = self.t / "conf" / "a.conf"
+        c.write_text(c.read_text() + "CODE_REPO=o/code\n")
+        watch = self.t / "watch"
+        watch.mkdir()
+        self.env["PR_WATCH_DIR"] = str(watch)
+        nxt = json.loads((self.t / "next" / "a.json").read_text())
+        run = {"state": "OPEN", "mergeable": "MERGEABLE", "statusCheckRollup": [
+            {"conclusion": "SUCCESS"}, {"status": "QUEUED", "conclusion": ""}, {"state": "PENDING"}]}
+
+        def cli(pr=run, state="pending", d=nxt):
+            (self.t / "next" / "pr.json").write_text(json.dumps(pr))
+            (watch / "o_code-7.json").write_text(json.dumps({"state": state}))
+            return subprocess.run([str(DISPATCH), "--cooling", "a", str(c)], input=json.dumps(d), env=self.env, capture_output=True, text=True)
+        p = cli()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("every leftover waits on CI and pr-watch merges it (#7)", p.stdout)
+        rollup = lambda *c: {**run, "statusCheckRollup": [{"conclusion": x} for x in c]}
+        other = {**nxt, "leftover": nxt["leftover"] + [{"task": "T-2", "pr": ""}]}
+        for why, kw in {"a red check": {"pr": rollup("FAILURE", "")}, "nothing running": {"pr": rollup("FAILURE")},
+                        "a conflict": {"pr": {**run, "mergeable": "CONFLICTING"}}, "merged": {"pr": {**run, "state": "MERGED"}},
+                        "handed back": {"state": "noted"}, "a leftover with no PR": {"d": other}}.items():
+            with self.subTest(why):
+                self.assertEqual(cli(**kw).returncode, 0)
+        cli()
+        (watch / "o_code-7.json").unlink()   # nobody would merge it: a lead must look
+        self.assertEqual(subprocess.run([str(DISPATCH), "--cooling", "a", str(c)], input=json.dumps(nxt), env=self.env, text=True).returncode, 0)
+
     def test_github_refusing_pushes_starts_nothing(self):
         """2026-12-16: GitHub refused every push from 00:18Z; six runs did their work (24M ledger tokens) and landed no PR."""
         self.routine("a", "P0")
