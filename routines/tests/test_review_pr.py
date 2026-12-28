@@ -964,14 +964,38 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         a, asked = self.sandbox_calls()[0], self.t / "quota.txt"
         return a[a.index("--user") + 1], asked.read_text().split() if asked.exists() else []
 
-    def test_one_agy_account_is_used_without_asking_for_quota(self):
-        self.assertEqual(self.agy_review_as("q-one", ["agy-1"], {"agy-1": 0}), ("agy-1", []))
+    def test_one_agy_account_with_quota_is_used(self):
+        self.assertEqual(self.agy_review_as("q-one", ["agy-1"], {}), ("agy-1", ["agy-1"]))
 
     def test_an_empty_first_agy_account_gives_way_to_one_with_quota(self):
         self.assertEqual(self.agy_review_as("q-second", ["agy-1", "agy-2"], {"agy-1": 0}), ("agy-2", ["agy-1", "agy-2"]))
 
-    def test_with_every_agy_account_empty_the_first_is_used(self):
-        self.assertEqual(self.agy_review_as("q-none", ["agy-1", "agy-2"], {"agy-1": 0, "agy-2": 0}), ("agy-1", ["agy-1", "agy-2"]))
+    def test_with_every_agy_account_empty_none_is_called_and_the_next_model_reviews(self):  # T-356: 116 calls of 2 minutes in 7 days
+        good = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
+        for name, accounts in (("q-none-one", ["agy-1"]), ("q-none-two", ["agy-1", "agy-2"])):
+            with self.subTest(accounts=accounts):
+                repo, base_sha, _head, doc_path, _meta = build_fixture_repo(FIXTURES / "01-clean", self.t / name)
+                for f in (self.calls_log, self.t / "runs.jsonl"):
+                    f.unlink(missing_ok=True)
+                env = {"AGENT_ACCOUNTS_BIN": str(self.make_fake_accounts(accounts, "accounts-" + name)),
+                       "AGENT_QUOTA_BIN": str(self.make_fake_quota(dict.fromkeys(accounts, 0), 0, "quota-" + name))}
+                args = ("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet")
+                p = self.run_review(*args, agent_run=self.make_fake_agent_run([{"text": good}]), extra_env=env)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual([r["opts"]["harness"] for r in self.read_jsonl(self.calls_log)], ["claude"])
+                self.assertEqual(self.sandbox_calls(), [])
+                self.assertNotIn("agy", {r.get("harness") for r in self.read_jsonl(self.t / "runs.jsonl")}, "nothing ran, so no row")
+
+    def test_with_every_agy_account_empty_and_no_other_model_the_answer_is_a_limit(self):  # T-356
+        repo, base_sha, _head, doc_path, _meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "q-last")
+        model_for = write_exe(self.bin / "model-for-last", "#!/usr/bin/env python3\nimport json\n"
+                              'print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-hydrogen-high", "effort": None, "next": None}))\n')
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", "sonnet", model_for=model_for,
+                            agent_run=self.make_fake_agent_run([{"text": "{}"}]),
+                            extra_env={"AGENT_QUOTA_BIN": str(self.make_fake_quota({"agy-1": 0, "agy-2": 0}, 0, "quota-last"))})
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertEqual(json.loads(p.stdout.splitlines()[-1])["status"], "limit")
+        self.assertFalse(self.calls_log.exists())
 
     def test_a_failing_agent_quota_keeps_the_first_agy_account(self):
         self.assertEqual(self.agy_review_as("q-fail", ["agy-1", "agy-2"], {}, rc=2)[0], "agy-1")

@@ -110,18 +110,25 @@ def keep_verdict(f: Path, out: dict) -> None:
 
 
 def pick_agy(users: list[str], model: str, routing: Path, quota_cmd: list[str]) -> str | None:
-    """The first listed account with quota left in the model's group (agent-quota reports what remains, and caches it).
-    One account, an unknown model, a failing agent-quota or none with quota: the first listed, as before."""
-    if len(users) < 2:
-        return users[0] if users else None
+    """The first listed account not known to be out of quota in the model's group (agent-quota reports what remains, and caches it).
+    None: there is no account. "": every account is known to be out, and calling one costs two minutes for no answer (T-356).
+    An unknown model or a failing agent-quota says nothing about the quota: that account is tried."""
     try:
         specs = json.loads(routing.read_text(encoding="utf-8"))["models"].values()
         group = next(s["quota"] for s in specs if s.get("model") == model and s.get("quota"))
-        for user in users:  # agent-quota exits 1 when the state is not ok, and still prints it
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as e:
+        print(f"review-pr: warn: no quota group for {model}, quota not read: {e}", file=sys.stderr)
+        return users[0] if users else None
+    unread = None  # an account that answered "ok" goes before one whose quota could not be read
+    for user in users:
+        try:  # agent-quota exits 1 when the state is not ok, and still prints it
             q = json.loads(subprocess.run(quota_cmd + ["--user", user, "--json"], capture_output=True, text=True, timeout=90).stdout)
             left = (q.get("groups") or {"gemini": q}).get(group) or {}
-            if q.get("state") == "ok" and (left.get("weekly") or 0) > 0 and (left.get("five_hour") or 0) > 0:
-                return user
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration, subprocess.TimeoutExpired) as e:
-        print(f"review-pr: warn: agy quota not read, using {users[0]}: {e}", file=sys.stderr)
-    return users[0]
+            if q.get("state") == "ok" and "weekly" in left and "five_hour" in left:
+                if (left["weekly"] or 0) > 0 and (left["five_hour"] or 0) > 0:
+                    return user
+                continue
+        except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired) as e:
+            print(f"review-pr: warn: quota of {user} not read: {e}", file=sys.stderr)
+        unread = unread or user
+    return unread or ("" if users else None)
