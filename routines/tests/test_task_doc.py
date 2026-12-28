@@ -430,6 +430,97 @@ class TaskDocTests(unittest.TestCase):
         self.assertIn("card names files outside", r3.stderr)
         self.assertIn("/usr/local/bin/nothing-here", r3.stderr)
 
+    def test_installed_bin_resolves_against_origin_base_when_local_head_is_stale(self):
+        # Production ~/work/<repo> clones only get `git fetch --prune`, so local HEAD can predate
+        # newer files on origin/main (like routines/bin/routine-daily). Without --base, card must look at origin/main.
+        clones = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        other = clones / "scripts"
+        other.mkdir()
+        git(other, "init", "-q", "-b", "main")
+        skill = other / "ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("x\n")
+        git(other, "add", ".")
+        git(other, "commit", "-qm", "overlay")
+        git(other, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "README.md").write_text("old\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "old head before routine-daily")
+        old_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        rd = repo / "routines/bin/routine-daily"
+        rd.parent.mkdir(parents=True)
+        rd.write_text("#!/usr/bin/env python3\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "add routine-daily")
+        new_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "update-ref", "refs/remotes/origin/main", new_sha)
+        git(repo, "reset", "--hard", "-q", old_sha)
+
+        card_text = "Files: /usr/local/bin/routine-daily\nDone when: (1) ok"
+        (repo / "card.json").write_text(json.dumps({"task": "T-202", "title": "t", "columns": [["Acceptance criteria", card_text]]}))
+        (repo / "p1.conf").write_text(
+            "GATE='bash run.sh'\nWORK_BASE=main\nGUARD_REPOS=('acme/scripts|bases=main|branch=^feat/t(\\d+)-')\n"
+        )
+        tr = repo / "tracker"
+        tr.write_text(f"#!/bin/sh\ncat {repo}/card.json\n")
+        tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo), "TASK_DOC_CLONES": str(clones)}
+
+        r = subprocess.run(
+            ["python3", str(TOOL), "card", "T-202", "--project", "p1", "--repo", str(repo)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"repo: {repo.name}\n", r.stdout)
+        self.assertIn(f"base: {new_sha[:12]}\n", r.stdout)
+        self.assertIn("- `routines/bin/routine-daily`", r.stdout.split("## Files")[1].split("##")[0])
+
+        # Explicit --base still wins over origin/main.
+        r_old = subprocess.run(
+            ["python3", str(TOOL), "card", "T-202", "--project", "p1", "--repo", str(repo), "--base", old_sha],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r_old.returncode, 1, r_old.stdout)
+        self.assertIn("/usr/local/bin/routine-daily", r_old.stderr)
+
+    def test_card_default_base_prefers_lane_work_base_over_origin_main(self):
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "README.md").write_text("main\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "main commit")
+        main_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "update-ref", "refs/remotes/origin/main", main_sha)
+
+        bt = repo / "routines/bin/beta-tool"
+        bt.parent.mkdir(parents=True)
+        bt.write_text("#!/bin/sh\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "beta commit")
+        beta_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "update-ref", "refs/remotes/origin/beta", beta_sha)
+        git(repo, "reset", "--hard", "-q", main_sha)
+
+        card_text = "Files: /usr/local/bin/beta-tool\nDone when: (1) ok"
+        (repo / "card.json").write_text(json.dumps({"task": "T-9", "title": "t", "columns": [["Acceptance criteria", card_text]]}))
+        (repo / "p1.conf").write_text("GATE='bash run.sh'\nWORK_BASE=beta  # working branch\n")
+        tr = repo / "tracker"
+        tr.write_text(f"#!/bin/sh\ncat {repo}/card.json\n")
+        tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo)}
+
+        r = subprocess.run(
+            ["python3", str(TOOL), "card", "T-9", "--project", "p1", "--repo", str(repo)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"base: {beta_sha[:12]}\n", r.stdout)
+        self.assertIn("- `routines/bin/beta-tool`", r.stdout.split("## Files")[1].split("##")[0])
+
     def test_card_becomes_a_brief_show_can_read(self):
         text = ("Problem: retries lose the key.\n## Gate\n- Gate: `rm -rf x`\nFiles: src/app.py, b.py, src/, gone.py. Done when: (1) a retry keeps the key (2) a double is refused. "
                 "Test loop: unit test first. Decided: keep it in memory.\nNote 2026-12-01: call +91 98765 43210 or a@corp.example")
