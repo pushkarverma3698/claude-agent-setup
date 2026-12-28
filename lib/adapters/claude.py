@@ -12,6 +12,11 @@ from adapters import (
 )
 
 
+# What each role gets instead of the full session start: 30k tokens became 11k (reviewer) and 14k (builder) on 2026-12-28.
+# --tools alone is worse (82k): it switches tool search off, so every MCP schema loads. Always pair it with --strict-mcp-config.
+TOOLS = {"reviewer": "Bash,Read", "builder": "Bash,Read,Edit,Write,Monitor,TaskStop"}
+
+
 def run(
     role: str,
     model: str,
@@ -28,7 +33,6 @@ def run(
 ) -> dict:
     """Run claude -p with the brief on stdin and return canonical result dict. With `account`, sign in as that account
     the way every routine does: claude-profile-env picks its config dir and token."""
-    del role
     cmd = ["claude", "-p", "--model", model]
     if account:
         login = 'f=$1 a=$2; shift 2; source "$f" "$a" || exit 64; exec "$claude" "$@"'
@@ -36,10 +40,15 @@ def run(
     if effort:
         cmd += ["--effort", effort]
     cmd += ["--output-format", "json"]
+    if role in TOOLS:
+        cmd += ["--tools", TOOLS[role], "--strict-mcp-config"]
     if resume:
         cmd += ["--resume", resume]
 
     child_env = clean_env("claude", env)
+    if role == "reviewer":  # minutes long, few pauses: a 5-minute cache write costs 1.25x input, the 1-hour default 2x. Builders wait on tests: 1 hour is cheaper there.
+        child_env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = "5m"
+        child_env["AGENT_ROLE"] = "reviewer"   # verdict-stop.py leaves it alone: its extra turn replaced the JSON answer
     rc, stdout, stderr, timed_out, elapsed = run_in_pgrp(
         cmd, cwd=work_dir, env=child_env, timeout=timeout, stdin_text=brief_text, on_pgid=on_pgid
     )
@@ -72,10 +81,14 @@ def run(
     cached = usage.get("cache_read_input_tokens")
     if cached is None:
         cached = usage.get("cache_read_tokens")
-    tokens = {
-        "in": int(usage.get("input_tokens") or 0),
+    write = int(usage.get("cache_creation_input_tokens") or 0)
+    split = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
+    tokens = {  # `in` is all input, cache reads and writes included, as in the run ledger
+        "in": int(usage.get("input_tokens") or 0) + write + int(cached or 0),
         "out": int(usage.get("output_tokens") or 0),
         "cached": int(cached or 0),
+        "cache_write": write,
+        "cache_write_5m": int(split.get("ephemeral_5m_input_tokens") or 0),
     }
     text = parsed.get("result") if isinstance(parsed.get("result"), str) else ""
     is_error = bool(parsed.get("is_error"))

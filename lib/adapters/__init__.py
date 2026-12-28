@@ -242,6 +242,7 @@ def make_result(
             "in": int(tok.get("in") or 0),
             "out": int(tok.get("out") or 0),
             "cached": int(tok.get("cached") or 0),
+            **{k: int(tok[k]) for k in ("cache_write", "cache_write_5m") if tok.get(k)},
         },
         "seconds": round(float(seconds), 3),
         "text": str(text or ""),

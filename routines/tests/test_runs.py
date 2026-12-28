@@ -496,6 +496,24 @@ class Ledger(unittest.TestCase):
         self.assertEqual(len(out.strip().splitlines()), 1)
         self.assertEqual(json.loads(self.runs("score", "--json")), [])
 
+    def test_cache_writes_are_billed_above_plain_input(self):
+        prices = self.t / "prices.json"
+        prices.write_text(json.dumps({"models": {"m": {"in": 4.0, "out": 20.0, "cached": 0.2}}}))
+        env = dict(self.env, RUNS_PRICES=str(prices))
+        # 100k in = 10k plain + 40k read + 50k written, of which 20k in the 5-minute cache; 1k out; merged on PR 1
+        subprocess.run([str(RUNS), "add", "--project", "p", "--task", "T-1", "--harness", "claude", "--step", "review", "--model", "m", "--verdict", "pass",
+                        "--pr", "1", "--tokens-in", "100000", "--tokens-out", "1000", "--tokens-cached", "40000",
+                        "--tokens-cache-write", "50000", "--tokens-cache-write-5m", "20000"], env=env, check=True, capture_output=True)
+        (row,) = self.rows()
+        self.assertEqual((row["tokens_cache_write"], row["tokens_cache_write_5m"]), (50000, 20000))
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("runs_mod", str(RUNS))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        want = (10000 * 4 + 40000 * 0.2 + 30000 * 8 + 20000 * 5 + 1000 * 20) / 1e6
+        self.assertAlmostEqual(mod.row_cost(row, json.loads(prices.read_text())["models"]), want)
+
     def test_score_two_harnesses_exact_table_and_prices(self):
         now_ts = datetime.datetime(2026, 12, 20, 12, 0, 0, tzinfo=datetime.timezone.utc)
         prices = self.t / "prices.json"

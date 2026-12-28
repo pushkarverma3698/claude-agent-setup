@@ -356,7 +356,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         good_ans = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
         agent = self.make_fake_agent_run([
             {"text": "not json at all", "session_id": "sess-98", "tokens": {"in": 50, "out": 10, "cached": 5}, "seconds": 1.0},
-            {"text": good_ans, "session_id": "sess-98", "tokens": {"in": 60, "out": 20, "cached": 5}, "seconds": 2.0},
+            {"text": good_ans, "session_id": "sess-98", "tokens": {"in": 60, "out": 20, "cached": 5, "cache_write": 40, "cache_write_5m": 30}, "seconds": 2.0},
         ])
         p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
                             "--project", "demo", "--task", "T-101", agent_run=agent)
@@ -366,6 +366,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual([(r["project"], r["task"], r["verdict"], r.get("result")) for r in rows],
                          [("demo", "T-101", "fail", "unusable"), ("demo", "T-101", "pass", None)])
         self.assertEqual(rows[0]["tokens_in"], 50)
+        self.assertEqual([(r.get("tokens_cache_write"), r.get("tokens_cache_write_5m")) for r in rows], [(None, None), (40, 30)])  # T-363
 
     def test_a_reviewer_that_could_not_start_is_a_row_and_the_next_one_is_another(self):  # T-306
         repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "ledger-limit")
