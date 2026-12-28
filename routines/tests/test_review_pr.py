@@ -170,6 +170,7 @@ class ReviewPrTest(unittest.TestCase):
         env["RUNS_BIN"] = str(RUNS)
         env["RUNS_FILE"] = str(self.t / "runs.jsonl")
         env["REVIEW_PR_STATE_DIR"] = str(self.t / "review-state")
+        env["REVIEW_PR_VERDICT_DIR"] = tempfile.mkdtemp(prefix="verdicts-", dir=self.t)  # a fresh one per run: T-310 tests share one on purpose
         env["TRACKER_BIN"] = str(write_exe(self.bin / "tracker-default", "#!/usr/bin/env python3\nimport json, pathlib\n"
                                            f"f = pathlib.Path({str(self.t / 'card.txt')!r})\n"
                                            "print(json.dumps({'columns': [['Acceptance criteria', f.read_text() if f.exists() else 'x']]}))\n"))
@@ -429,6 +430,70 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual((p.returncode, calls), (0, 1), p.stderr)
         self.assertIn("review cap was not checked", p.stderr)
 
+    def reviewed(self, name, fixture="01-clean", *flags, empty_commit=False, card_extra="", gate=None, answer=None, status="ok", gh_head=None):
+        """One review run of a fixture in its own clone, sharing the verdict state of the test. Returns (proc, model calls, head sha)."""
+        repo, base_sha, head, doc_path, meta = build_fixture_repo(FIXTURES / fixture, self.t / name)
+        if empty_commit:  # a new head with the same diff against its base
+            git(repo, "commit", "-q", "--allow-empty", "-m", "rebuilt")
+            head = git(repo, "rev-parse", "HEAD")
+        if card_extra:
+            doc_path.write_text(doc_path.read_text(encoding="utf-8") + card_extra, encoding="utf-8")
+        extra = []
+        if gate is not None:
+            g = self.t / f"{name}-gate.log"
+            g.write_text(gate, encoding="utf-8")
+            extra = ["--gate-log", str(g)]
+        before = len(self.read_jsonl(self.calls_log))
+        agent = self.make_fake_agent_run([{"text": answer or (FIXTURES / fixture / "answer.json").read_text(encoding="utf-8"), "status": status}])
+        kw = {"gh": self.make_fake_gh(gh_head or head)} if "--post" in flags else {}
+        kw["extra_env"] = {"REVIEW_PR_VERDICT_DIR": str(self.t / "kept")}
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"], *self.CARD, *extra, *flags, agent_run=agent, **kw)
+        return p, len(self.read_jsonl(self.calls_log)) - before, head
+
+    def test_the_same_diff_card_and_builder_gets_its_verdict_back_without_a_model_call(self):  # T-310
+        p1, calls1, head1 = self.reviewed("first", "01-clean")
+        self.assertEqual((p1.returncode, calls1), (0, 1), p1.stderr)
+        first = json.loads(p1.stdout)
+        p2, calls2, head2 = self.reviewed("second", "01-clean", "--pr", "17", "--repo", "acme/demo", "--post", empty_commit=True)
+        self.assertNotEqual(head1, head2)
+        self.assertEqual((p2.returncode, calls2), (0, 0), p2.stdout + p2.stderr)
+        again = json.loads(p2.stdout)
+        self.assertEqual((again["verdict"], again["lines"], again["findings"], again["sha"]), (first["verdict"], first["lines"], first["findings"], head2))
+        self.assertEqual(again["tokens"], {"in": 0, "out": 0, "cached": 0})
+        status = [c for c in self.read_jsonl(self.gh_log) if c[:1] == ["api"]]
+        self.assertEqual(len(status), 1)
+        self.assertEqual(status[0][1], f"repos/acme/demo/statuses/{head2}")
+        self.assertIn("state=success", " ".join(status[0]))
+
+    def test_a_changed_diff_card_or_gate_log_is_a_new_review(self):  # T-310
+        self.assertEqual(self.reviewed("a", "01-clean", gate="ok 1\n")[1], 1)
+        self.assertEqual(self.reviewed("b", "01-clean", gate="ok 1\n")[1], 0)
+        self.assertEqual(self.reviewed("c", "01-clean", gate="FAIL 1\n")[1], 1, "another gate log")
+        self.assertEqual(self.reviewed("d", "01-clean", gate="ok 1\n", card_extra="\nNote: Decided: x\n")[1], 1, "another card text")
+        self.assertEqual(self.reviewed("e", "02-missing-refuse", gate="ok 1\n")[1], 1, "another diff")
+        self.assertEqual(self.reviewed("f", "01-clean", "--no-ledger", gate="ok 1\n")[1], 1, "--no-ledger (eval) always calls the model")
+
+    def test_a_review_that_gave_no_verdict_is_never_kept(self):  # T-310
+        for k, st in enumerate(("limit", "auth", "error")):
+            p, calls, _ = self.reviewed(f"bad{k}", "01-clean", status=st)
+            self.assertGreaterEqual(calls, 1, (st, p.stderr))
+        p, calls, _ = self.reviewed("junk", "01-clean", answer="not json at all")
+        self.assertEqual((p.returncode, calls), (3, 2), p.stdout)  # the call and its retry
+        self.assertEqual(list((self.t / "kept").glob("*.json")), [])
+        p, calls, _ = self.reviewed("good", "01-clean")
+        self.assertEqual((p.returncode, calls), (0, 1), "nothing was kept from the failures")
+
+    def test_a_reuse_is_its_own_row_with_no_tokens_and_is_not_a_failed_review(self):  # T-310
+        self.reviewed("one", "02-missing-refuse")
+        self.reviewed("two", "02-missing-refuse")
+        rows = self.ledger_rows()
+        self.assertEqual([r.get("result") for r in rows], [None, "reused"], rows)
+        self.assertEqual((rows[0]["verdict"], rows[1]["verdict"]), ("fail", "fail"))
+        self.assertEqual((rows[1].get("tokens_in"), rows[1].get("tokens_out")), (0, 0))
+        n = subprocess.run(["python3", str(RUNS), "reviews", "--project", "demo", "--task", "T-101"], capture_output=True, text=True,
+                           env={**os.environ, "RUNS_FILE": str(self.t / "runs.jsonl")})
+        self.assertEqual(n.stdout.strip(), "1", "the reuse is not a failed review of its own")
+
     def test_missing_and_unknown_id_become_unusable_after_retry(self):
         repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "bad-ids")
         bad = json.dumps({"lines": [{"id": "D1", "status": "met", "evidence": "calc.py:5"}, {"id": "X9", "status": "met", "evidence": "calc.py:5"}], "findings": []})
@@ -615,7 +680,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertEqual(p.returncode, 0, p.stderr)
         status = self.read_jsonl(self.gh_log)[2]
         desc = next(a for a in status if a.startswith("description="))
-        self.assertEqual(desc, "description=review-pr: pass (opus; built by gemini-helium-high)")
+        self.assertEqual(desc, "description=review-pr: pass (claude-opus-5-5-high; built by gemini-helium-high)")
 
     def test_description_is_cut_to_140_characters(self):
         repo, base_sha, head_sha, doc_path, _meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "desc140")
@@ -815,7 +880,7 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
     def test_one_command_names_an_earlier_gemini_builder_from_the_card(self):
         p, _clone, _sha = self.one_command("oc-mixed", self.one_command_answer(), agent_col="agy/helium-high@vps, claude/sonnet@vps")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual({c["opts"]["harness"] for c in self.read_jsonl(self.calls_log)}, {"claude"})
+        self.assertEqual({c["opts"]["model"] for c in self.read_jsonl(self.calls_log)}, {"claude-opus-5-5-high"})
         self.assertIn("built by agy/helium-high@vps,claude/sonnet@vps", str(self.read_jsonl(self.gh_log)))
 
     def test_one_command_marks_risky_paths_risky(self):
@@ -967,6 +1032,94 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         )
         self.assertEqual(p2.returncode, 4, f"different tree must not be posted: {p2.stdout} {p2.stderr}")
         self.assertEqual(self.read_jsonl(self.gh_log), [])
+
+    def test_card_wrong_posts_fail_and_records_why_in_ledger(self):
+        repo, base_sha, head_sha, doc_path, meta = build_fixture_repo(FIXTURES / "02-missing-refuse", self.t / "cw-fail")
+        ans = json.loads((FIXTURES / "02-missing-refuse" / "answer.json").read_text(encoding="utf-8"))
+        reason = "The latest decision cancelled this work."
+        ans["card_wrong"] = reason
+        agent = self.make_fake_agent_run([{"text": json.dumps(ans)}])
+        p = self.run_review(*self.post_args(repo, base_sha, doc_path, meta["built_by"], *self.CARD),
+                            agent_run=agent, gh=self.make_fake_gh(head_sha))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        out = self.parse_json_stdout(p)
+        self.assertEqual(out["verdict"], "fail")
+        self.assertEqual(out["card_wrong"], reason)
+        status = [c for c in self.read_jsonl(self.gh_log) if c[:1] == ["api"]][0]
+        self.assertIn("state=failure", " ".join(status))
+        rows = self.ledger_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["why"], reason)
+
+        # Reply without card_wrong behaves as today, with first non-minor finding as why
+        self.gh_log.unlink()
+        ans_plain = json.loads((FIXTURES / "02-missing-refuse" / "answer.json").read_text(encoding="utf-8"))
+        p2 = self.run_review(*self.post_args(repo, base_sha, doc_path, meta["built_by"], *self.CARD),
+                             agent_run=self.make_fake_agent_run([{"text": json.dumps(ans_plain)}]),
+                             gh=self.make_fake_gh(head_sha))
+        self.assertEqual(p2.returncode, 1, p2.stdout + p2.stderr)
+        out2 = self.parse_json_stdout(p2)
+        self.assertNotIn("card_wrong", out2)
+        rows = self.ledger_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[1]["why"] and len(rows[1]["why"]) <= 300, rows[1])
+        first_non_minor = next(f["problem"] for f in ans_plain["findings"] if f["severity"] != "minor")
+        self.assertEqual(rows[1]["why"], " ".join(first_non_minor.split())[:300])
+
+    def test_card_wrong_on_passing_review_is_ignored_and_logged(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "cw-pass")
+        ans = json.loads((FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8"))
+        ans["card_wrong"] = "Mistaken card wrong flag on a pass."
+        p = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                            *self.CARD, agent_run=self.make_fake_agent_run([{"text": json.dumps(ans)}]))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = self.parse_json_stdout(p)
+        self.assertEqual(out["verdict"], "pass")
+        self.assertNotIn("card_wrong", out)
+        self.assertIn("card_wrong", p.stderr)
+
+    def test_every_failed_review_ledger_row_has_non_empty_why_max_300(self):
+        repo, base_sha, _head, doc_path, meta = build_fixture_repo(FIXTURES / "01-clean", self.t / "why-long")
+        long_problem = "B" * 450
+        ans_long = {
+            "lines": [{"id": "D1", "status": "not_met", "evidence": "calc.py:1"}, *({"id": i, "status": "met", "evidence": "calc.py:1"} for i in ("D2", "R1", "C1"))],
+            "findings": [
+                {"severity": "minor", "file": "calc.py", "line": 1, "problem": "minor ignored", "scenario": "x"},
+                {"severity": "blocker", "file": "calc.py", "line": 1, "problem": long_problem, "scenario": "x"},
+            ],
+        }
+        p1 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                             *self.CARD, agent_run=self.make_fake_agent_run([{"text": json.dumps(ans_long)}]))
+        self.assertEqual(p1.returncode, 1, p1.stdout + p1.stderr)
+
+        # Unmet line with no non-minor findings
+        ans_unmet = {
+            "lines": [{"id": "D1", "status": "not_met", "evidence": "calc.py:1"}, *({"id": i, "status": "met", "evidence": "calc.py:1"} for i in ("D2", "R1", "C1"))],
+            "findings": [],
+        }
+        p2 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                             *self.CARD, agent_run=self.make_fake_agent_run([{"text": json.dumps(ans_unmet)}]))
+        self.assertEqual(p2.returncode, 1, p2.stdout + p2.stderr)
+
+        # Unusable response (retried once -> 2 failed rows)
+        p3 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                             *self.CARD, agent_run=self.make_fake_agent_run([{"text": "not json", "session_id": "s1"}, {"text": "still not json", "session_id": "s1"}]))
+        self.assertEqual(p3.returncode, 3, p3.stdout + p3.stderr)
+
+        # Unstarted limit response (falls back to next model which passes)
+        good_ans = (FIXTURES / "01-clean" / "answer.json").read_text(encoding="utf-8")
+        p4 = self.run_review("--dir", str(repo), "--base", base_sha, "--doc", str(doc_path), "--built-by", meta["built_by"],
+                             *self.CARD, agent_run=self.make_fake_agent_run([{"status": "limit", "session_id": "", "error": "quota hit"}, {"text": good_ans}]))
+        self.assertEqual(p4.returncode, 0, p4.stdout + p4.stderr)
+
+        fails = [r for r in self.ledger_rows() if r.get("verdict") == "fail"]
+        self.assertEqual(len(fails), 5, fails)
+        for r in fails:
+            self.assertTrue(isinstance(r.get("why"), str) and r["why"].strip(), f"missing why on {r}")
+            self.assertLessEqual(len(r["why"]), 300, f"why too long on {r}")
+        self.assertEqual(fails[0]["why"], "B" * 300)
+        self.assertIn("D1", fails[1]["why"])
+        self.assertIn("quota hit", fails[4]["why"])
 
 
 if __name__ == "__main__":

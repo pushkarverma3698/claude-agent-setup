@@ -3,6 +3,7 @@
 # install-laptop: put this repo's Claude Code hooks, skills and tools on a laptop, in one idempotent run (T-160).
 #
 #   ~/.claude/hooks/        token-guard.py + token_guard/, guard-bash.sh, verdict-stop.py, wip-save.py (copies)
+#   git pre-commit          gitleaks on staged changes: in the global core.hooksPath dir, or ~/.claude/git-hooks (set as core.hooksPath) when none
 #   ~/.claude/skills/       work-the-tracker, onboard-repo (copies; a skill that is a symlink is yours and left alone)
 #   ~/.local/bin/           tracker, claim-branch, worktree-holds, pr-watch, runs, task-doc (links into this clone)
 #   ~/.claude/settings.json the hooks registered; an existing file keeps every other key and hook, and a backup
@@ -45,6 +46,33 @@ if ! diff -rq -x __pycache__ "$HERE/claude-remote-hooks/token_guard" "$CLAUDE_DI
     rm -rf "$CLAUDE_DIR/hooks/token_guard"; mv "$CLAUDE_DIR/hooks/token_guard.new" "$CLAUDE_DIR/hooks/token_guard"
   fi
 fi
+
+# Global git pre-commit (gitleaks on staged changes, T-74/T-136): installed as `pre-commit` in the global core.hooksPath dir,
+# or in ~/.claude/git-hooks (which then becomes core.hooksPath) when none is set. A pre-commit that is not ours is left alone.
+echo "== git pre-commit (gitleaks)"
+gp="$(git config --global --get core.hooksPath 2>/dev/null || true)"
+case "$gp" in "~/"*) gp="$HOME/${gp#\~/}";; esac
+ghd="${gp:-$CLAUDE_DIR/git-hooks}"
+src="$HERE/claude-remote-hooks/git-pre-commit"; dst="$ghd/pre-commit"
+if [ -e "$dst" ] && ! grep -q '^# Global pre-commit (core.hooksPath)' "$dst"; then
+  echo "  WARNING: $dst exists and is not ours: left alone, so staged changes are NOT scanned for secrets until it runs gitleaks" >&2
+elif ! { cmp -s "$src" "$dst" && [ -x "$dst" ]; }; then
+  would "install git pre-commit -> $ghd"
+  [ "$CHECK" = 1 ] || { mkdir -p "$ghd"; cp "$src" "$dst.new"; chmod 755 "$dst.new"; mv -f "$dst.new" "$dst"; }
+fi
+if [ -z "$gp" ]; then
+  # A global core.hooksPath stops git running a repo's own .git/hooks/*, so every other hook name gets a shim that chains to it.
+  for h in applypatch-msg pre-applypatch post-applypatch prepare-commit-msg commit-msg post-commit pre-merge-commit post-merge \
+           pre-rebase post-checkout post-rewrite pre-push pre-auto-gc reference-transaction push-to-checkout; do
+    cmp -s "$HERE/claude-remote-hooks/git-pre-commit" "$ghd/$h" && [ -x "$ghd/$h" ] && continue
+    [ -e "$ghd/$h" ] && { say "$ghd/$h exists: left alone"; continue; }
+    would "install git hook shim $h (runs the repo's own $h)"
+    [ "$CHECK" = 1 ] || { mkdir -p "$ghd"; cp "$HERE/claude-remote-hooks/git-pre-commit" "$ghd/$h"; chmod 755 "$ghd/$h"; }
+  done
+  would "set global core.hooksPath to $ghd"
+  [ "$CHECK" = 1 ] || git config --global core.hooksPath "$ghd"
+fi
+command -v gitleaks >/dev/null 2>&1 || say "note: gitleaks is not on PATH; the pre-commit hook warns and skips the scan until it is (brew install gitleaks)"
 
 echo "== skills -> ${CLAUDE_DIR/#$HOME/~}/skills"
 for s in work-the-tracker onboard-repo; do

@@ -1,0 +1,9 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+[Unit]
+Description=Every 4 h: promotion PR for build-task lanes (T-148)
+
+[Timer]
+OnCalendar=*-*-* 00/4:23:00
+
+[Install]
+WantedBy=timers.target

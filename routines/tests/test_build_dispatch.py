@@ -44,8 +44,10 @@ class AgentQuotaTests(unittest.TestCase):
             'exit "$rc"\n'
         )
         self.fake_cmd.chmod(0o755)
+        (t / "home").mkdir()
         self.env = dict(
-            os.environ,
+            {k: v for k, v in os.environ.items() if k != "AGENT_QUOTA_TTL"},
+            HOME=str(t / "home"),
             FAKE_DIR=str(t),
             AGENT_QUOTA_CMD=str(self.fake_cmd),
             AGENT_QUOTA_CACHE_DIR=str(t / "cache"),
@@ -65,6 +67,24 @@ class AgentQuotaTests(unittest.TestCase):
     def calls(self):
         p = self.t / "calls.log"
         return p.read_text().splitlines() if p.exists() else []
+
+    GROUPS = (
+        "Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-25T00:00:00Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\tdisabled\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t30%\t2026-12-26T00:00:00Z\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\t99%\t2026-12-20T15:00:00Z\n"
+    )
+
+    def test_reports_each_model_group_and_disabled_is_zero(self):
+        self.set_out("g1", self.GROUPS)
+        p = self.run_quota("--user", "g1", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        d = json.loads(p.stdout)
+        self.assertEqual((d["weekly"], d["five_hour"]), (0, 0), d)   # top level stays Gemini, never Claude's 99%
+        self.assertEqual((d["groups"]["gemini"]["weekly"], d["groups"]["gemini"]["five_hour"]), (0, 0))
+        self.assertEqual((d["groups"]["claude"]["weekly"], d["groups"]["claude"]["five_hour"]), (30, 99))
+        text = self.run_quota("--user", "g1").stdout
+        self.assertIn("claude weekly=30% five_hour=99%", text)
 
     def test_parses_tab_lines_and_caches_10_minutes_per_user(self):
         self.set_out(
@@ -142,7 +162,7 @@ class BuildDispatchTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         t = self.t = Path(self.tmp.name)
-        for d in ("conf", "next", "state", "logs", "quota", "bin"):
+        for d in ("conf", "next", "state", "logs", "quota", "bin", "bt-state", "home", "proc", "clones", "cgroup"):
             (t / d).mkdir()
 
         # routines.env: two agy accounts + one claude account
@@ -234,13 +254,29 @@ class BuildDispatchTests(unittest.TestCase):
             "#!/bin/bash\n"
             'echo "$1 $DISPATCH_PROFILE" >> "$FAKE/claude_starts.log"\n'
         )
+        # wrapper for agent-accounts inside the temp dir so AGENT_ACCOUNTS_BIN never leaks to the host
+        (t / "bin" / "agent-accounts").write_text(
+            f'#!/bin/bash\nexec "{BIN / "agent-accounts"}" "$@"\n'
+        )
         for f in (t / "bin").iterdir():
             f.chmod(0o755)
 
+        strip_env = {
+            "MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST", "MODEL_FOR_OUT_GROUPS",
+            "MODEL_FOR_ROUTING", "AGENT_LIB_DIR",
+            "CLAUDE_PROFILES", "AGY_LANES", "AGY_UNTIL",
+            "AGENT_QUOTA_TTL", "RUNS_PRICES", "PR_INTAKE_CONF_DIR",
+            "BUILD_DISPATCH_DISK_PATH", "BUILD_DISPATCH_MIN_FREE_GB", "BUILD_DISPATCH_MAX_MACHINE",
+            "BUILD_DISPATCH_MODEL_FOR", "BUILD_DISPATCH_TASK_DOC",
+            "DISPATCH_LIMIT_HOURS", "SWITCH_SYSTEMCTL", "SWITCH_TASK_DOC",
+        }
         self.now_str = "2026-12-20T10:00:00Z"
         self.env = dict(
-            {k: v for k, v in os.environ.items() if k not in ("MODEL_FOR_HARNESS", "AGENT_ACCOUNT_FIRST")},  # a builder's routing pin must not change a fixture
+            {k: v for k, v in os.environ.items() if k not in strip_env},  # a host/builder pin must not change a fixture
+            HOME=str(t / "home"),
             FAKE=str(t),
+            BUILD_TASK_STATE_DIR=str(t / "bt-state"),
+            AGENT_ACCOUNTS_BIN=str(t / "bin" / "agent-accounts"),
             BUILD_DISPATCH_CONF_DIR=str(t / "conf"),
             BUILD_DISPATCH_STATE=str(t / "state"),
             BUILD_DISPATCH_LOG_DIR=str(t / "logs"),
@@ -262,10 +298,15 @@ class BuildDispatchTests(unittest.TestCase):
             AGENT_QUOTA_NOW=self.now_str,
             AGENT_ACCOUNTS_ENV=str(t / "conf" / "routines.env"),
             RUNS_FILE=str(t / "runs.jsonl"),
+            RUNS_CGROUP=str(t / "cgroup"),
             RUNS_NOW=self.now_str,
             SWITCH_FILE=str(t / "state" / "switch.json"),
+            SWITCH_AUDIT=str(t / "state" / "switch-audit.jsonl"),
             SWITCH_CONF_DIR=str(t / "conf"),
             SWITCH_NOTIFY=str(t / "bin" / "claude-notify"),
+            SWITCH_TRACKER=str(t / "bin" / "tracker"),
+            TASK_DOC_CLONES=str(t / "clones"),
+            TRACKER_BIN=str(t / "bin" / "tracker"),
             # For routine-dispatch tests
             DISPATCH_CONF_DIR=str(t / "conf"),
             DISPATCH_HOME=str(t / "home"),
@@ -276,12 +317,12 @@ class BuildDispatchTests(unittest.TestCase):
             DISPATCH_NOTIFY=str(t / "bin" / "claude-notify"),
             DISPATCH_CANARY=str(t / "bin" / "gh-push-canary"),
             DISPATCH_MERGE_PATH=str(t / "bin" / "merge-path-check"),
+            DISPATCH_GH=str(t / "bin" / "gh"),
+            DISPATCH_LANE_GATE=str(t / "bin" / "lane-gate"),
             DISPATCH_SWITCH=str(ROUTINE_SWITCH),
             DISPATCH_PROC=str(t / "proc"),
             DISPATCH_SLOTS="2",
         )
-        (t / "home").mkdir()
-        (t / "proc").mkdir()
 
     def add_lane(self, name, repo=None, code_repo=None, runner=None, task="T-10", doc="docs/t10.md",
                  kind="NEW", prio="P1", updated="2026-12-19T00:00Z", extra_conf="", gate="bash t.sh"):
@@ -335,17 +376,70 @@ class BuildDispatchTests(unittest.TestCase):
         self.assertEqual(p.returncode, rc, p.stderr + p.stdout)
         return p.stdout
 
+    @staticmethod
+    def _build_state_key(sf, st, data):
+        run_id = data.get("run")
+        return ("run", run_id) if run_id else ("stat", st.st_ino, st.st_mtime_ns)
+
+    def _build_state_snapshot(self):
+        builds_dir = self.t / "state" / "builds"
+        snap = {}
+        if builds_dir.is_dir():
+            for sf in builds_dir.glob("*.json"):
+                try:
+                    st = sf.stat()
+                    data = json.loads(sf.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                snap[sf] = self._build_state_key(sf, st, data)
+        return snap
+
+    def wait_for_builds(self, before=None, timeout=10.0):
+        """Wait up to timeout seconds for builds started after `before` to leave 'running'."""
+        before = {} if before is None else before
+        builds_dir = self.t / "state" / "builds"
+        deadline = time.monotonic() + timeout
+        while True:
+            pending = []
+            if builds_dir.is_dir():
+                for sf in sorted(builds_dir.glob("*.json")):
+                    try:
+                        st = sf.stat()
+                        data = json.loads(sf.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if before.get(sf) == self._build_state_key(sf, st, data):
+                        continue
+                    if data.get("status") == "running":
+                        pending.append(sf.name)
+            if not pending:
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"build(s) still running after {timeout}s: {', '.join(pending)}")
+            time.sleep(0.02)
+
+    def wait_for_lines(self, path, count=1, timeout=10.0):
+        """Wait up to timeout seconds until `path` contains at least `count` lines."""
+        deadline = time.monotonic() + timeout
+        while True:
+            lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+            if len(lines) >= count:
+                return lines
+            if time.monotonic() >= deadline:
+                self.fail(f"{path.name} had {len(lines)} line(s) after {timeout}s, expected >= {count}")
+            time.sleep(0.02)
+
     def run_build(self, *args, now=None, env_extra=None, wait_builds=True):
         env = dict(self.env, **(env_extra or {}))
         if now:
             env["BUILD_DISPATCH_NOW"] = now
             env["AGENT_QUOTA_NOW"] = now
             env["RUNS_NOW"] = now
+        before = self._build_state_snapshot() if wait_builds else None
         p = subprocess.run([sys.executable, str(BUILD_DISPATCH), *args], env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         if wait_builds:
-            # Let fast detached fake build-task wrappers flush their log/state
-            time.sleep(0.25)
+            self.wait_for_builds(before)
         return p.stdout
 
     def run_claude_dispatch(self):
@@ -372,6 +466,43 @@ class BuildDispatchTests(unittest.TestCase):
     def tracker_calls(self):
         p = self.t / "tracker.log"
         return p.read_text().splitlines() if p.exists() else []
+
+    def set_groups(self, user, gemini, claude):
+        rows = []
+        for group, (weekly, five) in (("Gemini Models", gemini), ("Claude and GPT models", claude)):
+            rows.append(f"{group}\tWeekly Limit Remaining\t{weekly}%\t2026-12-27T00:00:00Z\n")
+            rows.append(f"{group}\tFive Hour Limit Remaining\t{five}%\t2026-12-20T14:30:00Z\n")
+        (self.t / "quota" / f"{user}.out").write_text("".join(rows))
+
+    def test_gemini_out_starts_agy_with_its_claude_model(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.set_groups("g1", (0, 0), (30, 99))
+        self.set_groups("g2", (0, 0), (30, 99))
+        self.assertIn("would start alpha (T-1) on g1 (model claude-sonnet-5-5-medium)", self.run_build("--dry-run"))
+        (self.t / "bin" / "build-task").write_text('#!/bin/bash\necho "$* out=${MODEL_FOR_OUT_GROUPS:-}" >> "$FAKE/builds.log"\n')
+        self.run_build()
+        self.assertEqual(self.builds(), ["T-1 --project alpha --user g1 out=gemini"])
+
+    def test_claude_group_keeps_a_reserve_for_reviews(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.set_groups("g1", (0, 0), (19, 99))
+        self.set_groups("g2", (0, 0), (19, 99))
+        out = self.run_build("--dry-run")
+        self.assertNotIn("on g1", out)
+        self.assertNotIn("on g2", out)
+
+    def test_both_groups_out_is_no_agy_build(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.set_groups("g1", (0, 0), (0, 0))
+        self.set_groups("g2", (0, 0), (0, 0))
+        out = self.run_build("--dry-run")  # a real tick starts its build detached and late: its absence proves nothing
+        self.assertNotIn("on g1", out)
+        self.assertNotIn("on g2", out)
+
+    def test_gemini_with_quota_stays_first_choice(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.set_groups("g1", (50, 50), (0, 0))
+        self.assertIn("would start alpha (T-1) on g1 (model gemini-helium-high)", self.run_build("--dry-run"))
 
     def test_both_runners_and_rollback(self):
         self.add_lane("alpha", runner="build-task", task="T-1")
@@ -567,10 +698,6 @@ class BuildDispatchTests(unittest.TestCase):
             }) + "\n"
         )
         self.run_build(now="2026-12-20T10:20:00Z")
-        for _ in range(100):
-            if (self.t / "builds.log").exists() and (self.t / "builds.log").read_text().strip():
-                break
-            time.sleep(0.05)
         self.assertEqual(self.builds(), ["T-10 --project alpha only=claude first=alt"])
 
         # failed:billing benches alt (even if a later account-check returns failed:unknown), so build-dispatch picks alt2
@@ -588,10 +715,6 @@ class BuildDispatchTests(unittest.TestCase):
             }) + "\n"
         )
         self.run_build(now="2026-12-20T10:30:00Z")
-        for _ in range(100):
-            if (self.t / "builds.log").exists() and (self.t / "builds.log").read_text().strip():
-                break
-            time.sleep(0.05)
         self.assertEqual(self.builds(), ["T-10 --project alpha only=claude first=alt2"])
 
     def test_gemini_out_builds_carry_on_with_claude_builder_accounts_never_the_planner(self):
@@ -600,30 +723,22 @@ class BuildDispatchTests(unittest.TestCase):
         (self.t / "bin" / "build-task").write_text(
             '#!/bin/bash\necho "$* only=${MODEL_FOR_HARNESS:-} first=${AGENT_ACCOUNT_FIRST:-}" >> "$FAKE/builds.log"\n')
         self.add_lane("alpha", runner="build-task", task="T-10")
-        def log(n=1):  # the build starts detached: wait for its line
-            for _ in range(100):
-                ls = (self.t / "builds.log").read_text().splitlines() if (self.t / "builds.log").exists() else []
-                if len(ls) >= n:
-                    break
-                time.sleep(0.05)
-            time.sleep(0.2)
-            return ls
         self.run_build()
-        self.assertEqual(log(), ["T-10 --project alpha --user g1 only= first="], "Gemini first while it has quota")
+        self.assertEqual(self.builds(), ["T-10 --project alpha --user g1 only= first="], "Gemini first while it has quota")
         self.set_quota("g1", 80, 0); self.set_quota("g2", 80, 0)
         later = "2026-12-20T10:20:00Z"
         self.run_build(now=later)
-        self.assertEqual(log(2)[-1], "T-10 --project alpha only=claude first=alt")
+        self.assertEqual(self.builds()[-1], "T-10 --project alpha only=claude first=alt")
         row = {"run": "x1", "start": later, "end": later, "routine": "alpha", "project": "alpha", "harness": "claude", "result": "limit"}
         with open(self.t / "runs.jsonl", "a") as fh:
             fh.write(json.dumps({**row, "account": "alt"}) + "\n")
         self.run_build(now="2026-12-20T10:40:00Z")
-        self.assertEqual(log(3)[-1], "T-10 --project alpha only=claude first=alt2")
+        self.assertEqual(self.builds()[-1], "T-10 --project alpha only=claude first=alt2")
         with open(self.t / "runs.jsonl", "a") as fh:
             fh.write(json.dumps({**row, "run": "x2", "account": "alt2", "start": "2026-12-20T10:41:00Z", "end": "2026-12-20T10:41:00Z"}) + "\n")
-        n = len(log())
+        n = len(self.builds())
         out = self.run_build(now="2026-12-20T10:50:00Z")
-        self.assertEqual(len(log()), n, "both builders out: wait, never the planner's account")
+        self.assertEqual(len(self.builds()), n, "both builders out: wait, never the planner's account")
         self.assertIn("waits", out)
 
     def test_end_date_near_weekly_digest_and_passed_skips_account(self):
@@ -737,9 +852,6 @@ class BuildDispatchTests(unittest.TestCase):
             return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60 * minutes))
         for m in (1, 11):
             self.run_build(now=at(m))
-            sf, end = self.t / "state" / "builds" / "alpha.json", time.time() + 10
-            while json.loads(sf.read_text())["status"] == "running" and time.time() < end:
-                time.sleep(0.05)
         self.assertEqual([b.split("--user ")[1].split()[0] for b in self.builds()], ["g1", "g2"])
         out = self.run_build(now=at(21))  # both hit their limit: wait, no third start, nothing given up
         self.assertEqual(len(self.builds()), 2, out)
@@ -770,6 +882,21 @@ class BuildDispatchTests(unittest.TestCase):
         rows[1]["answered"] = "2026-12-20T10:01Z"; write()   # tracker unblock stamps only this
         self.assertIn("would start alpha (T-2)", self.run_build("--dry-run", now="2026-12-20T23:10:00Z", env_extra=extra))
 
+    def test_a_card_claim_keeps_refusing_gives_way_to_the_next(self):
+        """T-322: T-318 was started 114 times and refused every time."""
+        rows = [{"task": t, "priority": "P1", "type": "feature", "updated": "2026-12-20T09:00:00Z", "doc": f"docs/{t}.md"} for t in ("T-1", "T-2")]
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        (self.t / "next" / "alpha.json").write_text(json.dumps({"next": {"kind": "NEW", "task": "T-1"}, "new": rows, "leftover": []}))
+        def ledger(*results):
+            (self.t / "runs.jsonl").write_text("".join(json.dumps({"run": f"r{i}", "routine": "alpha", "tasks": ["T-1"], "account": "agy-1",
+                "start": f"2026-12-20T10:{i:02d}:00Z", "end": f"2026-12-20T10:{i:02d}:30Z", "result": r}) + "\n" for i, r in enumerate(results)))
+        run = lambda now="2026-12-20T10:30:00Z": self.run_build("--dry-run", now=now)
+        ledger("skipped:held", "skipped:held"); self.assertIn("would start alpha (T-1)", run())
+        ledger(*["skipped:held"] * 3)
+        out = run(); self.assertIn("T-1 refused by claim 3 times", out); self.assertIn("would start alpha (T-2)", out)
+        self.assertIn("would start alpha (T-1)", run("2026-12-20T17:00:00Z"), "tried again once the refusals are old")
+        ledger("skipped:held", "skipped:held", "done", "skipped:held"); self.assertIn("would start alpha (T-1)", run())
+
     def test_in_review_leftover_with_a_pr_is_left_to_pr_watch_but_a_requeued_one_resumes(self):
         old = {"task": "T-1", "priority": "P0", "type": "feature", "updated": "2026-12-10T09:00:00Z",
                "doc": "docs/T-1.md", "status": "In review", "pr": "77"}
@@ -790,9 +917,10 @@ class BuildDispatchTests(unittest.TestCase):
         self.add_lane("alpha", runner="build-task", task="T-42")
         sw = self.t / "bin" / "broken-switch"
         sw.write_text('#!/bin/bash\n[ "$1" = runner ] && { echo build-task; exit 0; }\nexit 1\n'); sw.chmod(0o755)
+        before = self._build_state_snapshot()
         p = subprocess.run([sys.executable, str(BUILD_DISPATCH)], env=dict(self.env, BUILD_DISPATCH_SWITCH=str(sw)), capture_output=True, text=True)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        time.sleep(0.25)
+        self.wait_for_builds(before)
         self.assertEqual(self.builds(), [])
 
     def test_dead_build_resumed_twice_then_stopped_with_note_and_log(self):
@@ -837,13 +965,12 @@ class BuildDispatchTests(unittest.TestCase):
         self.add_lane("alpha-two", repo="repo1", code_repo="org/repo1", runner="build-task", task="T-11", prio="P0")
         self.add_lane("beta", repo="repo2", code_repo="org/repo2", runner="build-task", task="T-2", prio="P1")
         self.add_lane("gamma", repo="repo3", code_repo="org/repo3", runner="build-task", task="T-3", prio="P2")
-        (self.t / "build.sleep").write_text("5")
+        (self.t / "build.sleep").write_text("60")
 
         try:
             # Tick 1: starts alpha (repo1) and beta (repo2); alpha-two shares repo1 so skipped, gamma hits 2/machine cap
             out1 = self.run_build(wait_builds=False)
-            time.sleep(0.3)
-            started = self.builds()
+            started = self.wait_for_lines(self.t / "builds.log", 2)
             self.assertEqual(len(started), 2, out1)
             self.assertTrue(any("--project alpha " in b for b in started), started)
             self.assertTrue(any("--project beta " in b for b in started), started)
@@ -851,19 +978,44 @@ class BuildDispatchTests(unittest.TestCase):
             self.assertIn("alpha-two", out1)
             self.assertIn("gamma", out1)
 
-            # Tick 2 while alpha & beta are still live: neither gets a second build, gamma still waits
-            out2 = self.run_build(wait_builds=False)
-            time.sleep(0.2)
+            # Tick 2 while alpha & beta are still live: neither gets a second build, gamma still waits.
+            # wait_builds=True skips the pre-existing alpha/beta state files from tick 1.
+            out2 = self.run_build()
             self.assertEqual(len(self.builds()), 2, out2)
         finally:
-            # Clean up sleeping fake build processes
+            # Clean up sleeping fake build processes and wait for them to exit
+            pids = []
             for sf in (self.t / "state" / "builds").glob("*.json"):
                 try:
                     pid = json.loads(sf.read_text()).get("pid")
                     if pid:
+                        pids.append(pid)
                         os.killpg(os.getpgid(pid), signal.SIGTERM)
                 except OSError:
                     pass
+            deadline = time.monotonic() + 10.0
+            while pids and time.monotonic() < deadline:
+                alive = []
+                for pid in pids:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        continue
+                    except PermissionError:
+                        alive.append(pid)
+                        continue
+                    stat_path = Path(f"/proc/{pid}/stat")
+                    if stat_path.is_file():
+                        try:
+                            after = stat_path.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[-1].split()
+                            if after and after[0] == "Z":
+                                continue
+                        except OSError:
+                            continue
+                    alive.append(pid)
+                pids = alive
+                if pids:
+                    time.sleep(0.02)
 
     def test_merged_pr_writes_release_ledger_line_once_and_populates_cost_per_pr(self):
         self.add_lane("alpha", repo="repo1", code_repo="org/repo1", runner="build-task", task=None)
@@ -900,6 +1052,88 @@ class BuildDispatchTests(unittest.TestCase):
         self.assertIn("would start alpha (T-10) on g1", out)
         self.assertEqual(self.builds(), [])
         self.assertEqual(self.ledger_rows(), [])
+
+    def test_setup_isolates_host_planner_marker_and_agy_account(self):
+        fake_home = self.t / "outer-home"
+        marker = fake_home / ".local" / "state" / "build-task" / "planner" / "alpha.T-10"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("sent back\n")
+        future = time.time() + 3600
+        os.utime(marker, (future, future))
+
+        fake_bin = self.t / "outer-bin"
+        fake_bin.mkdir()
+        fake_accounts = fake_bin / "agent-accounts"
+        fake_accounts.write_text("#!/bin/bash\necho host-agy\n")
+        fake_accounts.chmod(0o755)
+
+        outer_env = {
+            "HOME": str(fake_home),
+            "AGENT_ACCOUNTS_BIN": str(fake_accounts),
+            "CLAUDE_PROFILES": "host-agy:agy",
+        }
+        old_env = os.environ.copy()
+        try:
+            os.environ.pop("BUILD_TASK_STATE_DIR", None)
+            os.environ.update(outer_env)
+            case = BuildDispatchTests("test_dry_run_starts_nothing_and_writes_nothing")
+            case.setUp()
+            try:
+                case.add_lane("alpha", runner="build-task", task="T-10")
+                out = case.run_build("--dry-run", wait_builds=False)
+                self.assertNotIn("waits for its planner", out)
+                self.assertNotIn("host-agy", out)
+                self.assertIn("would start alpha (T-10) on g1", out)
+            finally:
+                case.doCleanups()
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    def test_explicit_missing_agent_accounts_bin_does_not_fall_back_to_host(self):
+        self.add_lane("alpha", runner="build-task", task="T-10")
+        missing = self.t / "no-such-agent-accounts"
+        fake_path_dir = self.t / "path-bin"
+        fake_path_dir.mkdir()
+        path_accounts = fake_path_dir / "agent-accounts"
+        path_accounts.write_text("#!/bin/bash\necho path-agy\n")
+        path_accounts.chmod(0o755)
+        env = dict(
+            self.env,
+            AGENT_ACCOUNTS_BIN=str(missing),
+            PATH=f"{fake_path_dir}:{self.env.get('PATH', '')}",
+        )
+        p = subprocess.run(
+            [sys.executable, str(BUILD_DISPATCH), "--dry-run"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertIn("agent-accounts missing", p.stderr)
+        self.assertNotIn("on g1", p.stdout)
+        self.assertNotIn("on path-agy", p.stdout)
+
+    def test_run_build_does_not_wait_on_preseeded_running_state_file(self):
+        builds_dir = self.t / "state" / "builds"
+        builds_dir.mkdir(parents=True, exist_ok=True)
+        pre = builds_dir / "pre.json"
+        pre.write_text(json.dumps({
+            "lane": "pre",
+            "project": "pre",
+            "repo": "org/pre",
+            "task": "T-99",
+            "user": "g2",
+            "run": "preseed1",
+            "status": "running",
+            "pid": os.getpid(),
+        }))
+        self.add_lane("alpha", repo="alpha", code_repo="org/alpha", runner="build-task", task="T-10")
+        t0 = time.monotonic()
+        self.run_build()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 5.0, f"run_build waited on pre-seeded running build ({elapsed:.2f}s)")
+        self.assertEqual(json.loads(pre.read_text())["status"], "running")
+        self.assertEqual(json.loads((builds_dir / "alpha.json").read_text())["status"], "done")
+        self.assertEqual(self.builds(), ["T-10 --project alpha --user g1"])
 
 
 if __name__ == "__main__":

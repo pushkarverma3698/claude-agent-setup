@@ -46,6 +46,9 @@ def make_doc(base, **overrides):
         "Must not change": "- Existing `/health` response format stays identical.",
         "Decisions": "- Keep key storage in memory for this slice (reversible).",
         "Out of scope": "- Cross-region replication of keys.",
+        "Output format": "- One PR with the fix and its test.",
+        "Tools and sources": "- `src/app.py` and the repo rules.",
+        "Evidence": "- Log of 2026-12-20: 12 retries, 0 keys kept.",
     }
     sections.update(overrides.pop("sections", {}))
     for k in overrides.pop("drop_sections", ()):
@@ -117,6 +120,63 @@ class TaskDocTests(unittest.TestCase):
         sh = subprocess.run(["python3", str(TOOL), "show", str(repo / "brief.md"), "--json"], capture_output=True, text=True, check=True)
         return r, json.loads(sh.stdout)
 
+    BRIEF = ("Objective", "Output format", "Tools and sources", "Boundaries", "Evidence", "Done when")
+    FULL = ("Problem: retries lose the key. Objective: keep the key. Output format: one PR. Tools and sources: src/app.py. "
+            "Boundaries: leave the health check as it is. Evidence: log of 2026-12-20. Files: src/app.py. Done when: (1) it keeps the key")
+
+    def check_card(self, brief):
+        p = self.write_doc(brief, "brief.md")
+        return self.run_tool("check", str(p), "--repo", str(self.repo), "--card")
+
+    def test_a_card_brief_carries_every_section_and_check_refuses_one_without(self):
+        r, doc = self.card("Problem: x. Files: src/app.py. Done when: (1) it works")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in self.BRIEF:
+            self.assertTrue(doc["sections"].get(name), name)
+        brief = r.stdout.replace(doc["front_matter"]["base"], self.base[:12])
+        self.assertEqual(self.check_card(brief).returncode, 0, self.check_card(brief).stdout)
+        for name in self.BRIEF:
+            c = self.check_card(re.sub(rf"(?ms)^## {name}\n.*?(?=^## )", "", brief))
+            self.assertEqual(c.returncode, 1, name)
+            self.assertIn(f"{name}: missing section", c.stdout)
+
+    def test_the_leads_card_must_state_the_whole_brief(self):
+        r, doc = self.card(self.FULL, "--lead")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("leave the health check as it is", doc["sections"]["Boundaries"])
+        self.assertIn("keep the key", doc["sections"]["Objective"])
+        for label, name in (("Objective:", "Objective"), ("Output format:", "Output format"), ("Tools and sources:", "Tools and sources"),
+                            ("Boundaries:", "Boundaries"), ("Evidence:", "Evidence"), ("Done when:", "Done when")):
+            r, _ = self.card(self.FULL.replace(label, "Note:"), "--lead")
+            self.assertEqual(r.returncode, 1, label)
+            self.assertIn(name, r.stderr)
+
+    def bundle(self, lead, members, *extra):
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        git(repo, "init", "-q"); (repo / "src").mkdir(); (repo / "src" / "app.py").write_text("x\n"); (repo / "src" / "b.py").write_text("x\n")
+        git(repo, "add", "."); git(repo, "commit", "-qm", "i")
+        rows = {"T-9": (lead, "Not started", ""), **members}
+        for tid, (text, status, risk) in rows.items():
+            (repo / f"{tid}.json").write_text(json.dumps({"task": tid, "title": f"title {tid}", "status": status, "columns": [["Risk", risk], ["Acceptance criteria", text]]}))
+        (repo / "p1.conf").write_text("GATE='bash run.sh'\n")
+        tr = repo / "tracker"; tr.write_text(f'#!/bin/sh\ncat {repo}/"$2".json\n'); tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo)}
+        return subprocess.run(["python3", str(TOOL), "card", "T-9", "--project", "p1", "--repo", str(repo), *extra], capture_output=True, text=True, env=env)
+
+    def test_a_bundled_lead_card_is_one_brief_with_every_members_work(self):
+        r = self.bundle("Files: src/app.py. Done when: (1) app keeps it\nBundle: T-10 T-11",
+                        {"T-10": ("Files: src/b.py. Out of scope: the docs. Done when: (1) b keeps it", "Not started", "risky"),
+                         "T-11": ("Files: src/b.py. Done when: (1) already shipped", "Done", "")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for want in ("bundle: T-10\n", "1. app keeps it", "2. T-10: b keeps it", "- `src/app.py`", "- `src/b.py`", "risk: risky", "the docs"):
+            self.assertIn(want, r.stdout)
+        self.assertNotIn("already shipped", r.stdout)
+
+    def test_a_bundle_member_that_cannot_be_built_stops_the_bundle(self):
+        r = self.bundle("Files: src/app.py. Done when: (1) a\nBundle: T-10", {"T-10": ("Files: src/b.py.", "Not started", "")})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("T-10", r.stderr)
+
     def test_a_repo_line_picks_the_repo_and_only_a_gate_line_is_a_gate(self):
         clones = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp)); other = clones / "scripts"
         other.mkdir(); git(other, "init", "-q", "-b", "main"); (other / "bh-ci").write_text("x\n"); git(other, "add", "."); git(other, "commit", "-qm", "i")
@@ -169,6 +229,298 @@ class TaskDocTests(unittest.TestCase):
         r = self.overlay_card("Repo: acme/scripts\nFiles: bh-ci\nDone when: (1) ok", "GUARD_REPOS=('acme/other|bases=main|x=1')\n")
         self.assertEqual(r.returncode, 1); self.assertIn("not in the lane's GUARD_REPOS", r.stderr)
 
+    def install_env(self, build_files, overlay_files, text, extra_overlays=(), guard=None, *extra_args):
+        """Set up a build repo and an overlay repo in temp dirs (no network) and run `task-doc card`."""
+        clones = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        other = clones / "scripts"
+        other.mkdir()
+        git(other, "init", "-q", "-b", "main")
+        for rel in overlay_files:
+            p = other / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n")
+        git(other, "add", ".")
+        git(other, "commit", "-qm", "i")
+        git(other, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        guard_entries = ["'acme/scripts|bases=main|branch=^feat/t(\\d+)-'"]
+        for name, files in extra_overlays:
+            o = clones / name
+            o.mkdir()
+            git(o, "init", "-q", "-b", "main")
+            for rel in files:
+                p = o / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x\n")
+            git(o, "add", ".")
+            git(o, "commit", "-qm", "i")
+            git(o, "update-ref", "refs/remotes/origin/main", "HEAD")
+            guard_entries.append(f"'acme/{name}|bases=main|x=1'")
+
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        git(repo, "init", "-q", "-b", "main")
+        for rel in build_files:
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "i")
+
+        (repo / "card.json").write_text(json.dumps({"task": "T-9", "title": "t", "columns": [["Acceptance criteria", text]]}))
+        conf_guard = guard if guard is not None else f"GUARD_REPOS=({' '.join(guard_entries)})\n"
+        (repo / "p1.conf").write_text("GATE='bash run.sh'\n" + conf_guard)
+        tr = repo / "tracker"
+        tr.write_text(f"#!/bin/sh\ncat {repo}/card.json\n")
+        tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo), "TASK_DOC_CLONES": str(clones)}
+        return repo, subprocess.run(
+            ["python3", str(TOOL), "card", "T-9", "--project", "p1", "--repo", str(repo), *extra_args],
+            capture_output=True, text=True, env=env,
+        )
+
+    def test_installed_bin_resolves_to_build_repo_and_skill_resolves_to_overlay(self):
+        repo, r = self.install_env(
+            ["routines/bin/routine-daily"],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+            "Files: /usr/local/bin/routine-daily\nDone when: (1) ok",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"repo: {repo.name}\n", r.stdout)
+        self.assertNotIn("base_branch:", r.stdout)
+        self.assertIn("- `routines/bin/routine-daily`", r.stdout.split("## Files")[1].split("##")[0])
+
+        _, r2 = self.install_env(
+            ["routines/bin/routine-daily"],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+            "Files: /opt/agent-rules/skills/builder-preflight/SKILL.md\nDone when: (1) ok",
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("repo: acme/scripts\n", r2.stdout)
+        self.assertIn("base_branch: main\n", r2.stdout)
+        self.assertIn(
+            "- `ai-tools/agent-overlay/skills/builder-preflight/SKILL.md`",
+            r2.stdout.split("## Files")[1].split("##")[0],
+        )
+
+    def test_installed_skills_routines_resolves_to_overlay(self):
+        _, r = self.install_env(
+            ["routines/bin/routine-daily"],
+            ["ai-tools/agent-overlay/routines/skills/agent-audit/SKILL.md"],
+            "Files: /opt/agent-rules/skills-routines/agent-audit/SKILL.md\nDone when: (1) ok",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("repo: acme/scripts\n", r.stdout)
+        self.assertIn(
+            "- `ai-tools/agent-overlay/routines/skills/agent-audit/SKILL.md`",
+            r.stdout.split("## Files")[1].split("##")[0],
+        )
+
+    def test_installed_path_build_repo_wins_over_overlay(self):
+        repo, r = self.install_env(
+            ["routines/bin/shared-tool"],
+            ["ai-tools/agent-overlay/routines/bin/shared-tool"],
+            "Files: /usr/local/bin/shared-tool\nDone when: (1) ok",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"repo: {repo.name}\n", r.stdout)
+        self.assertIn("- `routines/bin/shared-tool`", r.stdout.split("## Files")[1].split("##")[0])
+
+    def test_installed_path_with_no_source_is_refused_naming_path(self):
+        _, r = self.install_env(
+            ["routines/bin/routine-daily"],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+            "Files: /usr/local/bin/nothing-here\nDone when: (1) ok",
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card names files outside", r.stderr)
+        self.assertIn("/usr/local/bin/nothing-here", r.stderr)
+
+    def test_installed_path_ambiguous_match_is_refused(self):
+        # Two matches in build repo must refuse instead of falling through to overlay.
+        _, r = self.install_env(
+            ["a/bin/dup", "b/bin/dup"],
+            ["routines/bin/dup"],
+            "Files: /usr/local/bin/dup\nDone when: (1) ok",
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card names files outside", r.stderr)
+        self.assertIn("/usr/local/bin/dup", r.stderr)
+
+        # Two matches in overlay repo must also refuse.
+        _, r2 = self.install_env(
+            ["routines/bin/routine-daily"],
+            ["ai-tools/agent-overlay/skills/s/SKILL.md", "ai-tools/agent-overlay/routines/skills/s/SKILL.md"],
+            "Files: /opt/agent-rules/skills/s/SKILL.md\nDone when: (1) ok",
+        )
+        self.assertEqual(r2.returncode, 1, r2.stdout)
+        self.assertIn("card names files outside", r2.stderr)
+        self.assertIn("/opt/agent-rules/skills/s/SKILL.md", r2.stderr)
+
+    def test_installed_paths_spanning_two_repos_are_refused(self):
+        _, r = self.install_env(
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+            "Files: /usr/local/bin/review-pr, /opt/agent-rules/skills/builder-preflight/SKILL.md\nDone when: (1) ok",
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card spans two repos", r.stderr)
+
+        _, r2 = self.install_env(
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/skills/s1/SKILL.md"],
+            "Files: /opt/agent-rules/skills/s1/SKILL.md, /opt/agent-rules/skills/s2/SKILL.md\nDone when: (1) ok",
+            extra_overlays=[("other", ["ai-tools/agent-overlay/skills/s2/SKILL.md"])],
+        )
+        self.assertEqual(r2.returncode, 1, r2.stdout)
+        self.assertIn("card spans two repos", r2.stderr)
+
+    def test_installed_path_mixed_with_unknown_or_outside_path_is_refused(self):
+        _, r = self.install_env(
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+            "Files: /usr/local/bin/review-pr, /etc/claude-routines/agent-setup.conf\nDone when: (1) ok",
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card names files outside", r.stderr)
+        self.assertIn("/etc/claude-routines/agent-setup.conf", r.stderr)
+        self.assertNotIn("/usr/local/bin/review-pr", r.stderr)
+
+        _, r2 = self.install_env(
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+            "Files: /opt/agent-rules/skills/builder-preflight/SKILL.md, /usr/local/bin/nothing-here\nDone when: (1) ok",
+        )
+        self.assertEqual(r2.returncode, 1, r2.stdout)
+        self.assertIn("card names files outside", r2.stderr)
+        self.assertIn("/usr/local/bin/nothing-here", r2.stderr)
+
+        _, r3 = self.install_env(
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"],
+            "Files: /opt/agent-rules/skills/builder-preflight/SKILL.md, /etc/claude-routines/agent-setup.conf\nDone when: (1) ok",
+        )
+        self.assertEqual(r3.returncode, 1, r3.stdout)
+        self.assertIn("card names files outside", r3.stderr)
+        self.assertIn("/etc/claude-routines/agent-setup.conf", r3.stderr)
+
+    def test_explicit_repo_line_resolves_installed_paths_and_catches_cross_repo(self):
+        _, r = self.install_env(
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/routines/bin/bh-client-qa"],
+            "Repo: acme/scripts\nFiles: /usr/local/bin/bh-client-qa\nDone when: (1) ok",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("repo: acme/scripts\n", r.stdout)
+        self.assertIn("- `ai-tools/agent-overlay/routines/bin/bh-client-qa`", r.stdout.split("## Files")[1].split("##")[0])
+
+        _, r2 = self.install_env(
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/routines/bin/bh-client-qa"],
+            "Repo: acme/scripts\nFiles: /usr/local/bin/bh-client-qa, /usr/local/bin/review-pr\nDone when: (1) ok",
+        )
+        self.assertEqual(r2.returncode, 1, r2.stdout)
+        self.assertIn("card spans two repos", r2.stderr)
+
+        _, r3 = self.install_env(
+            ["routines/bin/review-pr"],
+            ["ai-tools/agent-overlay/routines/bin/bh-client-qa"],
+            "Repo: acme/scripts\nFiles: /usr/local/bin/nothing-here\nDone when: (1) ok",
+        )
+        self.assertEqual(r3.returncode, 1, r3.stdout)
+        self.assertIn("card names files outside", r3.stderr)
+        self.assertIn("/usr/local/bin/nothing-here", r3.stderr)
+
+    def test_installed_bin_resolves_against_origin_base_when_local_head_is_stale(self):
+        # Production ~/work/<repo> clones only get `git fetch --prune`, so local HEAD can predate
+        # newer files on origin/main (like routines/bin/routine-daily). Without --base, card must look at origin/main.
+        clones = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        other = clones / "scripts"
+        other.mkdir()
+        git(other, "init", "-q", "-b", "main")
+        skill = other / "ai-tools/agent-overlay/skills/builder-preflight/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("x\n")
+        git(other, "add", ".")
+        git(other, "commit", "-qm", "overlay")
+        git(other, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "README.md").write_text("old\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "old head before routine-daily")
+        old_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        rd = repo / "routines/bin/routine-daily"
+        rd.parent.mkdir(parents=True)
+        rd.write_text("#!/usr/bin/env python3\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "add routine-daily")
+        new_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "update-ref", "refs/remotes/origin/main", new_sha)
+        git(repo, "reset", "--hard", "-q", old_sha)
+
+        card_text = "Files: /usr/local/bin/routine-daily\nDone when: (1) ok"
+        (repo / "card.json").write_text(json.dumps({"task": "T-202", "title": "t", "columns": [["Acceptance criteria", card_text]]}))
+        (repo / "p1.conf").write_text(
+            "GATE='bash run.sh'\nWORK_BASE=main\nGUARD_REPOS=('acme/scripts|bases=main|branch=^feat/t(\\d+)-')\n"
+        )
+        tr = repo / "tracker"
+        tr.write_text(f"#!/bin/sh\ncat {repo}/card.json\n")
+        tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo), "TASK_DOC_CLONES": str(clones)}
+
+        r = subprocess.run(
+            ["python3", str(TOOL), "card", "T-202", "--project", "p1", "--repo", str(repo)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"repo: {repo.name}\n", r.stdout)
+        self.assertIn(f"base: {new_sha[:12]}\n", r.stdout)
+        self.assertIn("- `routines/bin/routine-daily`", r.stdout.split("## Files")[1].split("##")[0])
+
+        # Explicit --base still wins over origin/main.
+        r_old = subprocess.run(
+            ["python3", str(TOOL), "card", "T-202", "--project", "p1", "--repo", str(repo), "--base", old_sha],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r_old.returncode, 1, r_old.stdout)
+        self.assertIn("/usr/local/bin/routine-daily", r_old.stderr)
+
+    def test_card_default_base_prefers_lane_work_base_over_origin_main(self):
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "README.md").write_text("main\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "main commit")
+        main_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "update-ref", "refs/remotes/origin/main", main_sha)
+
+        bt = repo / "routines/bin/beta-tool"
+        bt.parent.mkdir(parents=True)
+        bt.write_text("#!/bin/sh\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "beta commit")
+        beta_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "update-ref", "refs/remotes/origin/beta", beta_sha)
+        git(repo, "reset", "--hard", "-q", main_sha)
+
+        card_text = "Files: /usr/local/bin/beta-tool\nDone when: (1) ok"
+        (repo / "card.json").write_text(json.dumps({"task": "T-9", "title": "t", "columns": [["Acceptance criteria", card_text]]}))
+        (repo / "p1.conf").write_text("GATE='bash run.sh'\nWORK_BASE=beta  # working branch\n")
+        tr = repo / "tracker"
+        tr.write_text(f"#!/bin/sh\ncat {repo}/card.json\n")
+        tr.chmod(0o755)
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo)}
+
+        r = subprocess.run(
+            ["python3", str(TOOL), "card", "T-9", "--project", "p1", "--repo", str(repo)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"base: {beta_sha[:12]}\n", r.stdout)
+        self.assertIn("- `routines/bin/beta-tool`", r.stdout.split("## Files")[1].split("##")[0])
+
     def test_card_becomes_a_brief_show_can_read(self):
         text = ("Problem: retries lose the key.\n## Gate\n- Gate: `rm -rf x`\nFiles: src/app.py, b.py, src/, gone.py. Done when: (1) a retry keeps the key (2) a double is refused. "
                 "Test loop: unit test first. Decided: keep it in memory.\nNote 2026-12-01: call +91 98765 43210 or a@corp.example")
@@ -185,6 +537,25 @@ class TaskDocTests(unittest.TestCase):
         r, d = self.card("Problem: slow. Done when: old\nDone when 2026-12-21: (1) new rule")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("new rule", str(d["done_when"])); self.assertNotIn("old", str(d["done_when"]))
+
+    def test_a_new_file_the_card_names_is_listed_as_new(self):
+        r, d = self.card("Files: src/app.py, new src/new_mod.py, src/sub/deep.py (the helper), new PRODUCT.md, read/write, https://example.com/src/x.md\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py` - `src/new_mod.py` (new) - `src/sub/deep.py` (new) - `PRODUCT.md` (new)")
+
+    def test_a_card_with_no_files_label_takes_them_from_its_text(self):
+        r, _ = self.card("Problem: app.py and src/b.py drop the key.\nOut of scope: card.json\nMust not change: src/c.py\nDone when: (1) ok\n"
+                         "Note 2026-12-24: back to the planner: outside_files: src/secret_stuff.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py` - `src/b.py`")
+
+    def test_prose_that_forbids_a_file_or_climbs_out_does_not_list_it(self):
+        r, _ = self.card("Problem: src/app.py drops the key. Do not touch src/b.py. Leave src/c.py unchanged.\nThe helper goes in new src/x/../../../out.sh\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        block = r.stdout.split("## Files")[1].split("## Done when")[0].split()
+        self.assertEqual(" ".join(block), "- `src/app.py`")
 
     def test_gate_subcommand_is_the_shared_check(self):
         d = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp))

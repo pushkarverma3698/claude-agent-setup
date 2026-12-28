@@ -35,3 +35,12 @@ On 2026-12-20, 3 empty inputs raised confusing messages in parse_price.
 
 ## Out of scope
 - Locale-specific decimal separators.
+
+## Output format
+- One PR with the change and its test.
+
+## Tools and sources
+- The code named under Files.
+
+## Evidence
+- Seen on the real run.

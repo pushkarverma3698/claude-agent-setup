@@ -54,6 +54,16 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "run-error|2026-12-16T01:00:00 bh-morning failed:error: tests hit the limit of 3 retries" \
          "ignored|2026-12-16T01:00:00 bh blocked:limit: hit your session limit" \
          "org-disabled|2026-12-16T09:25:41+00:00 host claude-routine[1]: skip alt2: login expired or invalid, run /login for this account (Your organization has disabled Claude subscription access for Claude Code)" \
+         "run-planner|2026-12-25T06:19:12 founderos-jobs failed:planner: build-task exited 5: back to the planner: diff_too_large: 1201 changed lines exceeds 800, log /home/claude-agent/work/FounderOS/.git/worktrees/feat-t129-cloudflare-turnstile-12-rows-7d-probe-to/gate-r" \
+         "run-died|2026-12-25T17:45:55 founderos-jobs failed:died: build-task exited 2: tracker: git merge origin/feat/t129-cloudflare-turnstile-12-rows-7d-probe-to in /home/claude-agent/work/FounderOS/.claude/worktrees/feat-t129-cloudflare-turnstile-12-rows-7d-probe" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: exception in src/probe.py" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: probe.ts threw" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: failed to read feat/t129-probe/data" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: reprobe failed" \
+         "run-error|2026-12-25T17:45:55 founderos-jobs failed:error: my_probe failed" \
+         "probe|2026-12-25T17:45:55 founderos-jobs failed:unknown: probe failed" \
+         "probe|2026-12-25T17:45:55 founderos-jobs failed:unknown: probe: no answer" \
+         "probe|2026-12-25T17:45:55 founderos-jobs failed:unknown: account probe." \
          "unclassified|something odd happened"; do
   want=${p%%|*}; got=$(cls "${p#*|}"); [ "$got" = "$want" ] && ok "class $want" || no "class $want, got $got"
 done
@@ -109,4 +119,46 @@ export DUP_TITLE="Repeated friction: env in founderos-jobs"; : >"$CALLS"; rm -f 
 export DUP_TITLE="Repeated friction: tool in founderos-jobs"; : >"$CALLS"; rm -f "$T/st.json"
 { g 1; g 2; g 3; } | python3 "$FC" >"$T/out" 2>&1; r=$?
 [ $r = 0 ] && [ "$(grep -c '^add' "$CALLS")" = 1 ] && grep -q '^note .*T-269 repeat' "$CALLS" && ok "its own open card: noted, no second one" || no "own card r=$r $(cat "$T/out" "$CALLS")"
+# T-327: every card failure-classes files passes `task-doc card --lead` with no planner edit
+TD="$HERE/../bin/task-doc"; REPO="$HERE/../.."
+mkdir -p "$T/conf"; printf "GATE='bash routines/tests/run-changed.sh'\n" >"$T/conf/agent-setup.conf"
+cat >"$T/card-tracker" <<'X'
+#!/usr/bin/env python3
+import json, os, sys
+p = os.environ["CARD_JSON"]
+if sys.argv[1] == "add":
+    notes = sys.argv[sys.argv.index("--notes") + 1]
+    title = sys.argv[-1]
+    json.dump({"task": "T-900", "title": title, "status": "Not started",
+               "columns": [["Risk", "normal"], ["Acceptance criteria", notes]]}, open(p, "w"))
+    print("added T-900")
+elif sys.argv[1] == "show":
+    sys.stdout.write(open(p).read())
+X
+chmod +x "$T/card-tracker"
+check_lead_card() {
+  local label="$1" lines="$2" want_in="${3:-}"
+  rm -f "$T/st.json" "$T/card.json"
+  printf '%s\n' "$lines" | CARD_JSON="$T/card.json" FAILURE_TRACKER="$T/card-tracker" python3 "$FC" >/dev/null
+  [ -s "$T/card.json" ] || { no "task-doc --lead ($label): no card filed"; return; }
+  out=$(CARD_JSON="$T/card.json" TRACKER_BIN="$T/card-tracker" PR_INTAKE_CONF_DIR="$T/conf" \
+        python3 "$TD" card T-900 --lead --project agent-setup --repo "$REPO" 2>&1)
+  r=$?
+  if [ $r != 0 ]; then
+    no "task-doc --lead ($label) exited $r: $out"
+  elif [ -n "$want_in" ] && ! grep -qF -- "$want_in" <<<"$out"; then
+    no "task-doc --lead ($label): missing '$want_in'"
+  else
+    ok "task-doc --lead ($label): exit 0"
+  fi
+}
+check_lead_card "unmapped run failure" \
+  $'2026-12-01T01:00:00 founderos-jobs failed:unknown: Apify token invalid (a)\n2026-12-02T01:00:00 founderos-jobs failed:unknown: Apify token invalid (b)' \
+  "Apify token invalid"
+check_lead_card "run-died maps to build-task" \
+  $'2026-12-01T01:00:00 founderos-jobs failed:died: build-task exited 2 (a)\n2026-12-02T01:00:00 founderos-jobs failed:died: build-task exited 2 (b)' \
+  "- \`routines/bin/build-task\`"
+check_lead_card "friction card" \
+  $'2026-12-01T01:00:00 agent-setup friction:guard: token-guard refused (1)\n2026-12-02T01:00:00 agent-setup friction:guard: token-guard refused (2)\n2026-12-03T01:00:00 agent-setup friction:guard: token-guard refused (3)' \
+  "token-guard refused"
 exit $fail

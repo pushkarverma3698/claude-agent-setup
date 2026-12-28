@@ -5,7 +5,7 @@ No network, stdlib only. Usage: python3 routines/tests/test_tracker_claim_repo.p
 import os
 import unittest
 
-from test_tracker_audit import AuditSandbox, readf, row, sh, writef
+from test_tracker_audit import AuditSandbox, ago, readf, row, sh, writef
 
 
 class TestClaimRepo(AuditSandbox):
@@ -36,6 +36,19 @@ class TestClaimRepo(AuditSandbox):
         r = self.run_tracker("claim", "T-9", "--project", "proj-a", "--repo", "acme/nowhere")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("no clone of acme/nowhere", r.stderr)
+
+    def test_a_leftover_the_projects_own_repo_holds_does_not_refuse_a_card_for_another_repo(self):
+        # T-118: the leftover check looked for held worktrees and merged PRs in the card's repo, so it refused every run
+        sh("git", "worktree", "add", "-q", "-b", "feat/t8-held", os.path.join(self.d, "wt-t8"), "origin/main", cwd=self.repo)
+        writef(os.path.join(self.d, "wt-t8", "unsaved.txt"), "x\n")
+        self.put_csv([row("T-8", status="Claimed", Holder="", Branch="feat/t8-held", Updated=ago(10)), row("T-9", status="Not started")])
+        r = self.run_tracker("claim", "T-9", "--project", "proj-a", "--repo", "acme/scripts", "--base", "dev")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_free_leftover_still_comes_first(self):
+        self.put_csv([row("T-8", status="Claimed", Holder="", Branch="", Updated=ago(10)), row("T-9", status="Not started")])
+        r = self.run_tracker("claim", "T-9", "--project", "proj-a", "--repo", "acme/scripts", "--base", "dev")
+        self.assertEqual(r.returncode, 4, r.stderr)
 
 
 if __name__ == "__main__":

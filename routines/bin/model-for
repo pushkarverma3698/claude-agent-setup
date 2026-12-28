@@ -5,6 +5,8 @@ Picks the harness, model, effort and next fallback for one workflow step from li
 Prints one JSON line {harness, model, effort, next} (plus any step extra fields, e.g. review).
 Exits 2 with one plain stderr line on unknown input or broken routing.json; never returns a default.
 Env (override/tests): MODEL_FOR_ROUTING, AGENT_LIB_DIR. MODEL_FOR_HARNESS=claude: only models of that tool (Gemini is out).
+MODEL_FOR_OUT_GROUPS=gemini,claude: build models whose routing.json "quota" group is listed are skipped (T-315).
+Reviews are never filtered: they run on the reserve build-dispatch keeps.
 Written by setup-claude-routines on the founder's laptop; edit it there.
 """
 import argparse
@@ -234,6 +236,8 @@ def main() -> None:
         if not resolved:
             die(f"no reviewer model available distinct from --built-by {args.built_by!r}" + (f" on a {only} lane" if only else ""))
 
+    # out-of-quota groups skip builds only; --after is still found in the whole chain (a build stops on a model that is now out)
+    out_groups = set(os.environ.get("MODEL_FOR_OUT_GROUPS", "").split(",")) - {""} if args.step == "build" else set()
     idx = 0
     if args.after is not None:
         after_norm = normalize_model(args.after)
@@ -248,7 +252,7 @@ def main() -> None:
         if idx >= len(resolved):
             die(f"no fallback after {args.after!r} for step {args.step!r}")
 
-    rest = resolved[idx:]
+    rest = [r for r in resolved[idx:] if r[0].get("quota") not in out_groups]
     if not rest:
         die(f"no {only} model for step {args.step!r} risk={effective_risk} size={args.size}")
     chosen_spec, label = rest[0]

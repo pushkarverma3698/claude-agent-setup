@@ -36,6 +36,8 @@ def contents_target(args):
     if path.startswith("proofs/"):
         return os.path.join(D, path), True
     return (D + "/other.csv" if "other.csv" in url else csvp), False
+if a[:2] == ["pr", "list"] and os.path.exists(D + "/pr_list.err"):
+    sys.stderr.write(open(D + "/pr_list.err").read()); sys.exit(1)
 if a[:2] in (["pr", "list"], ["pr", "view"]) and (os.environ.get("FAKE_GH_PR_FAIL") or os.path.exists(D + "/pr.fail")):
     sys.stderr.write("error connecting to api.github.com\n"); sys.exit(1)
 if a[:2] == ["pr", "list"]:
@@ -105,6 +107,14 @@ elif a[:2] == ["pr", "view"]:
         print(json.dumps(info))
 elif a[0] == "api" and "/git/commits/" in a[-1]:
     print(json.dumps({"committer": {"date": json.load(open(D + "/commits.json"))[a[-1].rsplit("/", 1)[1]]}}))
+elif a[0] == "api" and "/pulls?" in a[-1]:
+    if os.path.exists(D + "/rest_pulls.err"):
+        sys.stderr.write(open(D + "/rest_pulls.err").read()); sys.exit(1)
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(a[-1]).query)
+    page = int((q.get("page") or ["1"])[0])
+    per_page = int((q.get("per_page") or ["100"])[0])
+    items = json.load(open(D + "/rest_pulls.json")) if os.path.exists(D + "/rest_pulls.json") else []
+    print(json.dumps(items[(page - 1) * per_page:page * per_page]))
 else:
     sys.stderr.write("fake gh: unexpected " + " ".join(a) + "\n"); sys.exit(1)
 '''
@@ -317,6 +327,22 @@ class Behaviour(Sandbox):
         claim = json.loads(readf(os.path.join(sh("git", "rev-parse", "--absolute-git-dir", cwd=wt), "tracker-claim")))
         self.assertEqual((claim["task"], claim["holder"], claim["project"]), ("T-101", got["Holder"], "proj-a"))
         self.assertEqual(self.tracker("next", who="B").stdout.splitlines()[0], "NEXT NEW T-102")
+
+    def test_04z_a_leftover_waiting_for_its_planner_does_not_refuse_another_claim(self):
+        """T-322: build-dispatch skips it, so refusing the row it picked instead stopped the whole lane."""
+        self.branch_on_remote("feat/t101-thing", 9)
+        self.put([row("T-101", status="Building", Holder="x:y:z", Branch="feat/t101-thing", Updated=ago(9)), row("T-102", "Next one")])
+        state = os.path.join(self.env["HOME"], "bts"); os.makedirs(os.path.join(state, "planner"))
+        mk = os.path.join(state, "planner", "proj-a.T-101")
+        with open(mk, "w") as fh:
+            fh.write("back")
+        env = {"BUILD_TASK_STATE_DIR": state}
+        old = time.time() - 10 * 3600; os.utime(mk, (old, old))   # the card changed after it was sent back: ready again, so first
+        c = self.tracker("claim", "T-102", env=env)
+        self.assertEqual(c.returncode, 4, c.stderr); self.assertIn("leftover first: T-101", c.stderr)
+        os.utime(mk)
+        c = self.tracker("claim", "T-102", env=env)
+        self.assertEqual(c.returncode, 0, c.stderr)
 
     def test_04a_leftover_resumes_its_branch_from_an_older_branch_format(self):
         # 2026-11-27: Oplify moved task/issue-N-* to feat/tN-*; an in-review row on the old branch must resume it, not start over
@@ -1137,10 +1163,13 @@ class PriorityAndAgent(Sandbox):
         spec.loader.exec_module(m)
         keep = dict(os.environ)
         try:
-            for k in [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "TRACKER_", "ANTHROPIC_MODEL", "CURSOR"))]:
+            for k in [k for k in os.environ if k.startswith(("CLAUDE", "CODEX_", "TRACKER_", "ANTHROPIC_MODEL", "CURSOR", "AGY_", "ANTIGRAVITY_"))]:
                 del os.environ[k]
             os.environ["TRACKER_ENV"] = "vps"
             self.assertEqual(m.agent_name({}), "manual@vps")
+            os.environ["AGY_SESSION_ID"] = "s1"
+            self.assertEqual(m.agent_name({}), "agy@vps")
+            del os.environ["AGY_SESSION_ID"]
             os.environ.update(CLAUDECODE="1", ANTHROPIC_MODEL="opus")
             self.assertEqual(m.agent_name({}), "claude/opus@vps")
             os.environ["TRACKER_AGENT"] = "cursor"
@@ -1285,6 +1314,18 @@ class TaskContext(Sandbox):
         for i in range(len(ready) + 1, len(ready) + len(gated) + 1):
             self.assertTrue(any(l.startswith(f"NOT READY T-{i} | waits on a decision") for l in out), (i, out))
 
+    def test_62c_a_dated_record_line_is_not_a_request_but_the_same_words_in_the_problem_are(self):
+        """T-119/T-339: T-74 waited on the words of its own answer, T-188 on its evidence, T-114 on "founder answer" inside his answer."""
+        ready = ["Problem: x. Done when: it works\nAnswer 2026-12-25: founder on Telegram: go; the founder decides nothing else",
+                 "Problem: x. Done when: it works\nEvidence 2026-12-20: the card said it needs the founder's ok",
+                 "Problem: needs the founder's ok on fees.\nAnswer 2026-12-20: yes\nEvidence 2026-12-21: it had said needs the founder's ok"]
+        gated = ["Problem: needs the founder's ok on fees.\nEvidence 2026-12-21: seen at f.txt:1",
+                 "Answer 2026-12-20: yes, start\nProblem: needs the founder's ok on fees. Done when: it works"]
+        self.put([row(f"T-{i}", **{"Acceptance criteria": t}) for i, t in enumerate(ready + gated, 1)], header=self.AC)
+        out = self.tracker("next").stdout.splitlines()
+        for i in range(1, 6):
+            self.assertEqual(any(l.startswith(f"NOT READY T-{i} | waits on a decision") for l in out), i > 3, (i, out))
+
     def test_63_claim_prints_the_card_after_the_claimed_line_and_show_reprints_it(self):
         self.put([row("T-100", status="Done"), row("T-101", **{"Acceptance criteria": "returns 200\nwrites an audit row", "Tables": "users",
                                                                 "Depends on": "T-100"})], header=self.AC)
@@ -1325,7 +1366,9 @@ class SetParkReopen(Sandbox):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "set T-102 Next step")
         got = self.rows()["T-102"]
-        self.assertEqual((got["Next step"], got["Updated"], got["Status"]), ("wire the webhook, then test", "2026-11-01T10:00Z", "Not started"))
+        self.assertEqual((got["Next step"], got["Status"]), ("wire the webhook, then test", "Not started"))
+        self.assertNotEqual(got["Updated"], "2026-11-01T10:00Z")
+        self.assertRegex(got["Updated"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$")
         after = readf(os.path.join(self.fake, "tracker.csv"))
         self.assertEqual(after.split("\nT-102")[0], before.split("\nT-102")[0])  # header and T-101 byte-identical
         n = self.puts()
@@ -1891,6 +1934,149 @@ class WaitNotPark(Sandbox):
         self.assertEqual(self.rows()["T-103"]["Status"], "Parked")
 
 
+class WaitingSync(Sandbox):
+    """T-200: `tracker sync` must keep a Waiting row's verify-after-deploy Next step and must not flip a Waiting row back to Done."""
+
+    def test_200a_part_of_sync_and_pr_body_edit_keep_waiting_verify_next(self):
+        merged_now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prs_path = os.path.join(self.fake, "prs.json")
+        writef(prs_path, json.dumps([
+            {"number": 17, "headRefName": "feat/t101-thing", "mergedAt": merged_now,
+             "body": "Part of T-101\nLeft: initial leftover text\n"},
+        ]))
+        self.put([row("T-101", status="Building", PR="#17", Updated=ago(10)), row("T-102")])
+        r = self.tracker("wait", "T-101", "--pr", "17", "--check", "check /health on prod", "--from", "2099-01-02")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        expected = "verify after deploy: from 2099-01-02: check /health on prod"
+        self.assertEqual(self.rows()["T-101"]["Next step"], expected)
+
+        # First sync right after wait (same minute as merge) must preserve Waiting and Next step.
+        s1 = self.tracker("sync")
+        self.assertEqual(s1.returncode, 0, s1.stderr)
+        self.assertEqual(s1.stdout.strip(), "nothing to sync")
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["PR"], got["Next step"]), ("Waiting", "#17", expected))
+
+        # Editing the PR body's Left: line later (and a second Part-of PR merging) must not overwrite Next step or PR.
+        writef(prs_path, json.dumps([
+            {"number": 17, "headRefName": "feat/t101-thing", "mergedAt": merged_now,
+             "body": "Part of T-101\nLeft: edited leftover text after wait\n"},
+            {"number": 18, "headRefName": "feat/t101-followup", "mergedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "body": "Part of T-101\nLeft: second pr leftover\n"},
+        ]))
+        s2 = self.tracker("sync")
+        self.assertEqual(s2.returncode, 0, s2.stderr)
+        self.assertEqual(s2.stdout.strip(), "nothing to sync")
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["PR"], got["Next step"]), ("Waiting", "#17", expected))
+
+        # Waiting row must not become a leftover or block claiming another task.
+        nxt = json.loads(self.tracker("next", "--json").stdout)
+        self.assertEqual(([x["task"] for x in nxt["waiting"]], nxt["leftover"], nxt["next"]["task"]), (["T-101"], [], "T-102"))
+        self.assertEqual(self.tracker("claim", "T-102").returncode, 0)
+
+    def test_200b_reopened_and_hand_set_waiting_rows_stay_waiting_through_sync(self):
+        self.put([
+            row("T-101", status="Done", PR="#1570", Updated="2026-12-23T10:00Z"),
+            row("T-102", status="Done", PR="#1571", Updated="2026-12-23T10:00Z"),
+            row("T-103", status="Done", PR="#1572", Updated="2026-12-23T10:00Z"),
+            row("T-104", status="Waiting", PR="", Updated="2026-12-23T10:05Z", **{"Next step": "wait for staging"}),
+        ])
+        pid = subprocess.run(
+            [sys.executable, TRACKER, "prove", "T-103", "--conf", os.path.join(self.d, "conf", "proj-a.conf"),
+             "--", sys.executable, "-c", "print('ok')"],
+            cwd=os.path.join(self.d, "cwd"),
+            env={**self.env, "TRACKER_ENV": "laptop", "TRACKER_RUN": "runA"},
+            capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertRegex(pid, r"^p-[0-9a-f]{8}$")
+        merged_same_min = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prs_path = os.path.join(self.fake, "prs.json")
+        prs = [
+            {"number": 1570, "headRefName": "feat/t101-closes", "mergedAt": "2026-12-23T10:00:00Z",
+             "body": "Closes T-101\n"},
+            {"number": 1571, "headRefName": "feat/t102-part", "mergedAt": merged_same_min,
+             "body": "Part of T-102\nLeft: check rows on prod\n"},
+            {"number": 1572, "headRefName": "feat/t103-proved", "mergedAt": "2026-12-23T10:00:00Z",
+             "body": "Closes T-103\nVerify after deploy: ping\n"},
+            {"number": 1573, "headRefName": "feat/t104-hand", "mergedAt": "2026-12-23T10:00:00Z",
+             "body": "Closes T-104\n"},
+        ]
+        writef(prs_path, json.dumps(prs))
+        for tid, prn in (("T-101", "1570"), ("T-102", "1571"), ("T-103", "1572")):
+            self.assertEqual(self.tracker("reopen", tid).returncode, 0)
+            self.assertEqual(self.tracker("wait", tid, "--pr", prn, "--check", f"re-check {tid}", "--from", "2099-01-05").returncode, 0)
+
+        s = self.tracker("sync")
+        self.assertEqual(s.returncode, 0, s.stderr)
+        self.assertEqual(s.stdout.strip(), "nothing to sync")
+        rows = self.rows()
+        for tid, prn in (("T-101", "#1570"), ("T-102", "#1571"), ("T-103", "#1572")):
+            self.assertEqual(
+                (rows[tid]["Status"], rows[tid]["PR"], rows[tid]["Next step"]),
+                ("Waiting", prn, f"verify after deploy: from 2099-01-05: re-check {tid}"),
+            )
+        self.assertEqual((rows["T-104"]["Status"], rows["T-104"]["Next step"]), ("Waiting", "wait for staging"))
+
+        # A newer Closes PR merged after the wait still closes the task.
+        future = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prs.append({"number": 1580, "headRefName": "feat/t101-fix", "mergedAt": future, "body": "Closes T-101\n"})
+        writef(prs_path, json.dumps(prs))
+        s2 = self.tracker("sync")
+        self.assertEqual(s2.returncode, 0, s2.stderr)
+        self.assertEqual((self.rows()["T-101"]["Status"], self.rows()["T-101"]["PR"]), ("Done", "#1580"))
+
+    def test_200c_earlier_part_of_does_not_overwrite_waiting_from_closes_in_same_sync(self):
+        self.put([row("T-101", status="Building", PR="", Updated="2026-12-23T08:00Z")])
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([
+            {"number": 10, "headRefName": "feat/t101-part", "mergedAt": "2026-12-23T09:00:00Z",
+             "body": "Part of T-101\nLeft: build ui\n"},
+            {"number": 11, "headRefName": "feat/t101-done", "mergedAt": "2026-12-23T10:00:00Z",
+             "body": "Closes T-101\nVerify after deploy: curl /ok\n"},
+        ]))
+        s = self.tracker("sync")
+        self.assertEqual(s.returncode, 0, s.stderr)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["PR"], got["Next step"]), ("Waiting", "#11", "verify after deploy: curl /ok"))
+
+    def test_200d_sync_closes_waiting_row_once_usable_proof_lands(self):
+        self.put([row("T-101", "With check")])
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([
+            {"number": 60, "headRefName": "feat/t101-code", "mergedAt": "2026-12-23T10:00:00Z",
+             "body": "Closes T-101\nVerify after deploy: curl /ping\n"},
+        ]))
+        s1 = self.tracker("sync")
+        self.assertEqual(s1.returncode, 0, s1.stderr)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["PR"], got["Next step"]), ("Waiting", "#60", "verify after deploy: curl /ping"))
+
+        pid = subprocess.run(
+            [sys.executable, TRACKER, "prove", "T-101", "--conf", os.path.join(self.d, "conf", "proj-a.conf"),
+             "--", sys.executable, "-c", "print('ok')"],
+            cwd=os.path.join(self.d, "cwd"),
+            env={**self.env, "TRACKER_ENV": "laptop", "TRACKER_RUN": "runA"},
+            capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertRegex(pid, r"^p-[0-9a-f]{8}$")
+
+        s2 = self.tracker("sync")
+        self.assertEqual(s2.returncode, 0, s2.stderr)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["PR"], got["Next step"]), ("Done", "#60", ""))
+
+    def test_200e_waiting_without_verify_next_still_takes_newer_part_of_pr(self):
+        self.put([row("T-101", status="Waiting", PR="", Branch="feat/t101-ui", Updated="2026-12-23T09:00Z",
+                      **{"Next step": "wait for staging"})])
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([
+            {"number": 30, "headRefName": "feat/t101-ui", "mergedAt": "2026-12-23T10:00:00Z",
+             "body": "Part of T-101\nLeft: wire the UI\n"},
+        ]))
+        s = self.tracker("sync")
+        self.assertEqual(s.returncode, 0, s.stderr)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["PR"], got["Next step"]), ("Waiting", "#30", "wire the UI"))
+
+
 class StaleBlocked(Sandbox):
     """T-108, 2026-12-09: rows stayed Blocked after the task they waited on closed (a dependency written as a block), after his
     answer was added as a note, and after the code merged with only a check left. A card was even filed Blocked by its own quote."""
@@ -1947,6 +2133,19 @@ class StaleBlocked(Sandbox):
         self.assertEqual(self.log("gh.log").count("-X PUT"), 1)
         self.assertEqual(self.tracker("note", "T-102", "fyi", "--label", "Answer").stdout.strip(), "noted T-102")
         self.assertEqual(self.rows()["T-102"]["Status"], "Building")
+
+    def test_339_his_question_back_keeps_the_row_blocked_and_stamps_it(self):
+        old = "2026-12-01T00:00Z"
+        self.put([row("T-101", status="Blocked", Blocker="needs founder: buy the plan?", Asked=ago(5), Updated=old, Notes="n"),
+                  row("T-102", status="Blocked", Blocker="needs founder: buy it?", Asked=ago(5), Updated=old, Notes="n")], header=self.ASK)
+        r = self.tracker("note", "T-101", "founder on Telegram: why do we need it?", "--label", "Founder asks")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.tracker("note", "T-102", "seen at f.txt:1", "--label", "Evidence").returncode, 0)
+        got = self.rows()
+        self.assertEqual((got["T-101"]["Status"], got["T-101"]["Blocker"]), ("Blocked", "needs founder: buy the plan?"))
+        self.assertRegex(got["T-101"]["Notes"], r"Founder asks \d{4}-\d\d-\d\d: founder on Telegram: why do we need it\?$")
+        self.assertGreater(got["T-101"]["Updated"], old)
+        self.assertEqual(got["T-102"]["Updated"], old)   # an ordinary note does not wake the lead
 
     def test_108d_a_check_after_a_merged_pr_goes_to_verify_after_deploy(self):
         writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing", "mergedAt": "2026-10-30T11:00:00Z",
@@ -3072,6 +3271,104 @@ class TestT210AndT212(Sandbox):
         j_on = json.loads(self.tracker("next", "--json").stdout)
         self.assertEqual(j_on["next"]["task"], "T-102")
         self.assertEqual([x["task"] for x in j_on["needs_doc"]], ["T-101"])
+
+
+class GhRateLimit(Sandbox):
+    """T-319: GraphQL rate-limit errors from `gh pr list` must fall back to REST and never break `tracker show`."""
+    AC = HEADER + ["Acceptance criteria"]
+    GQL_LIMIT = "GraphQL: API rate limit already exceeded for user ID 168410412.\n"
+
+    def test_show_survives_when_graphql_and_rest_both_rate_limit(self):
+        self.put([row("T-101", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "pr_list.err"), self.GQL_LIMIT)
+        writef(os.path.join(self.fake, "rest_pulls.err"), "API rate limit exceeded for user ID 168410412.\n")
+        r = self.tracker("show", "T-101", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual((d["task"], d["title"], d["status"], d["prs"]), ("T-101", "Thing", "Not started", []))
+        self.assertIn(["Acceptance criteria", "works"], d["columns"])
+        self.assertIn("earlier PRs unavailable", r.stderr)
+        h = self.tracker("show", "T-101")
+        self.assertEqual(h.returncode, 0, h.stderr)
+        self.assertIn("TASK CARD T-101 | Thing", h.stdout)
+        self.assertIn("Acceptance criteria: works", h.stdout)
+        self.assertNotIn("Earlier PRs:", h.stdout)
+
+    def test_show_uses_rest_fallback_when_graphql_rate_limited(self):
+        self.put([row("T-101", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "pr_list.err"), self.GQL_LIMIT)
+        # 100 closed items on page 1 (all unmerged except one unrelated) force page 2 to be read
+        page1 = [{"number": 1000 + i, "body": "Part of T-101", "head": {"ref": f"closed-{i}"},
+                  "merged_at": None, "merge_commit_sha": None} for i in range(99)]
+        page1.append({"number": 50, "body": "Closes T-999", "head": {"ref": "feat/t999-other"},
+                      "merged_at": "2026-12-20T10:00:00Z", "merge_commit_sha": "b" * 40})
+        page2 = [{"number": 9, "body": "Part of T-101\nLeft: follow-up\n", "head": {"ref": "feat/t101-first"},
+                  "merged_at": "2026-12-24T12:00:00Z", "merge_commit_sha": "a" * 40}]
+        writef(os.path.join(self.fake, "rest_pulls.json"), json.dumps(page1 + page2))
+        r = self.tracker("show", "T-101", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual(d["prs"], [{"number": 9, "kind": "Part of", "merged": "2026-12-24",
+                                     "head": "feat/t101-first", "left": "follow-up"}])
+        gh_lines = self.log("gh.log").splitlines()
+        self.assertTrue(any("repos/acme/app/pulls?" in l and "page=1" in l for l in gh_lines), gh_lines)
+        self.assertTrue(any("repos/acme/app/pulls?" in l and "page=2" in l for l in gh_lines), gh_lines)
+
+    def test_claim_uses_rest_fallback_when_graphql_rate_limited(self):
+        self.put([row("T-101", "Thing", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "pr_list.err"), self.GQL_LIMIT)
+        writef(os.path.join(self.fake, "rest_pulls.json"), json.dumps([
+            {"number": 7, "body": "Part of T-101", "head": {"ref": "feat/t101-thing"},
+             "merged_at": "2026-12-24T12:00:00Z", "merge_commit_sha": "c" * 40},
+        ]))
+        r = self.tracker("claim", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.splitlines()[0].startswith("CLAIMED T-101 branch feat/t101-thing-2 "), r.stdout)
+
+    def test_non_rate_limit_pr_list_error_does_not_fall_back(self):
+        self.put([row("T-101", "Thing")])
+        writef(os.path.join(self.fake, "pr_list.err"), "error connecting to api.github.com\n")
+        r = self.tracker("next")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(any("repos/acme/app/pulls?" in l for l in self.log("gh.log").splitlines()))
+
+    def test_show_happy_path_does_not_call_rest_pulls(self):
+        self.put([row("T-101", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([
+            {"number": 9, "headRefName": "feat/t101-first", "mergedAt": "2026-10-30T10:00:00Z", "body": "Part of T-101\n"},
+        ]))
+        r = self.tracker("show", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Earlier PRs:", r.stdout)
+        self.assertFalse(any("repos/acme/app/pulls?" in l for l in self.log("gh.log").splitlines()))
+
+    def test_claim_leftover_lists_repo_prs_at_most_once(self):
+        # A stale Building row makes cmd_claim call merged_prs for leftover filtering AND again for branch selection.
+        self.put([row("T-101", "Thing", status="Building", Holder="old:1:a", Updated=ago(10),
+                      Branch="feat/t101-old", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([
+            {"number": 7, "headRefName": "feat/t101-earlier", "mergedAt": "2026-12-24T12:00:00Z", "body": "Part of T-101\n"},
+        ]))
+        r = self.tracker("claim", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pr_lists = [l for l in self.log("gh.log").splitlines() if l.startswith("pr list -R acme/app ")]
+        self.assertEqual(len(pr_lists), 1, f"expected 1 pr list per run, got {len(pr_lists)}: {pr_lists}")
+
+    def test_gh_call_log_records_caller_and_rate_limit(self):
+        self.put([row("T-101", **{"Acceptance criteria": "works"})], header=self.AC)
+        writef(os.path.join(self.fake, "pr_list.err"), self.GQL_LIMIT)
+        writef(os.path.join(self.fake, "rest_pulls.json"), "[]")
+        log_path = os.path.join(self.tmp.name, "gh-calls.jsonl")
+        env = {"GH_CALLER": "build-dispatch", "GH_CALL_LOG": log_path}
+        r = self.tracker("show", "T-101", "--json", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        entries = [json.loads(l) for l in open(log_path, encoding="utf-8") if l.strip()]
+        self.assertTrue(entries)
+        self.assertTrue(all(e["caller"] == "build-dispatch" for e in entries), entries)
+        rl = [e for e in entries if e["cmd"] == "pr list"]
+        self.assertEqual(len(rl), 1, entries)
+        self.assertTrue(rl[0]["rate_limit"], rl[0])
+        self.assertEqual(rl[0]["repo"], "acme/app")
 
 
 if __name__ == "__main__":

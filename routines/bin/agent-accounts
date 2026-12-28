@@ -1,35 +1,46 @@
 #!/bin/bash
-# agent-accounts [--harness claude|agy]
-# Lists configured agent accounts from CLAUDE_PROFILES (default: "main alt alt2").
+# agent-accounts [--harness claude|agy|deepseek]
+# Lists configured agent accounts from CLAUDE_PROFILES (default: "main alt alt2") plus any entries in
+# AGENT_ACCOUNTS_EXTRA (default: /var/lib/claude-routines/accounts.list, one <name>:<harness> per line).
 # Reads $CLAUDE_PROFILES if set, else /etc/claude-routines/routines.env (AGENT_ACCOUNTS_ENV overrides), else the default.
 # Each entry is <name> or <name>:<harness>, where <name> matches [a-z0-9-]+ (starting with a-z0-9) and <harness> is
-# claude (default) or agy. Example: CLAUDE_PROFILES="main alt alt2 g1:agy".
+# claude (default), agy, or deepseek. Example: CLAUDE_PROFILES="main alt alt2 g1:agy deepseek-1:deepseek".
 # Without --harness: prints "<name><TAB><harness>", one per line. With --harness: prints matching "<name>", one per line.
 # Bad entry or bad flag: error on stderr, exit 2, nothing on stdout.
 # Written by setup-claude-routines on the founder's laptop; edit it there.
 set -euo pipefail
 
+valid_harness() {
+  case "$1" in
+    claude|agy|deepseek) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 filter=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --harness)
-      [ $# -ge 2 ] || { echo "agent-accounts: --harness requires claude or agy" >&2; exit 2; }
+      [ $# -ge 2 ] || { echo "agent-accounts: --harness requires claude, agy, or deepseek" >&2; exit 2; }
       filter="$2"; shift 2 ;;
     --harness=*)
       filter="${1#--harness=}"; shift ;;
     *)
-      echo "agent-accounts: unknown argument '$1' (usage: agent-accounts [--harness claude|agy])" >&2
+      echo "agent-accounts: unknown argument '$1' (usage: agent-accounts [--harness claude|agy|deepseek])" >&2
       exit 2 ;;
   esac
 done
-if [ -n "$filter" ] && [ "$filter" != claude ] && [ "$filter" != agy ]; then
-  echo "agent-accounts: invalid harness '$filter' (expected claude or agy)" >&2
+if [ -n "$filter" ] && ! valid_harness "$filter"; then
+  echo "agent-accounts: invalid harness '$filter' (expected claude, agy, or deepseek)" >&2
   exit 2
 fi
 
 env_file="${AGENT_ACCOUNTS_ENV:-/etc/claude-routines/routines.env}"
+extra_file="${AGENT_ACCOUNTS_EXTRA:-/var/lib/claude-routines/accounts.list}"
+explicit_env=0
 if [ -n "${CLAUDE_PROFILES:-}" ]; then
   raw="$CLAUDE_PROFILES"
+  explicit_env=1
 elif [ -f "$env_file" ]; then
   if [ ! -r "$env_file" ]; then
     echo "agent-accounts: cannot read $env_file" >&2
@@ -44,12 +55,23 @@ else
 fi
 [ -n "$raw" ] || raw="main alt alt2"
 
+# Also merge dynamically added backup accounts (from /account add) unless CLAUDE_PROFILES was explicitly set without AGENT_ACCOUNTS_EXTRA.
+extra_raw=""
+if [ -f "$extra_file" ] && [ -r "$extra_file" ] && { [ "$explicit_env" -eq 0 ] || [ -n "${AGENT_ACCOUNTS_EXTRA:-}" ]; }; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | xargs 2>/dev/null || true)"
+    [ -n "$line" ] || continue
+    extra_raw="$extra_raw $line"
+  done < "$extra_file"
+fi
+
 set -f
 out=()
 seen=" "
 count=0
-for entry in $raw; do
-  count=$((count + 1))
+process_entry() {
+  local entry="$1" allow_dup="${2:-0}" name harness
   if [[ "$entry" == *:* ]]; then
     name="${entry%%:*}"
     harness="${entry#*:}"
@@ -61,21 +83,32 @@ for entry in $raw; do
     echo "agent-accounts: bad profile name '$name' in entry '$entry'" >&2
     exit 2
   fi
-  if [ "$harness" != claude ] && [ "$harness" != agy ]; then
-    echo "agent-accounts: bad harness '$harness' in entry '$entry' (expected claude or agy)" >&2
+  if ! valid_harness "$harness"; then
+    echo "agent-accounts: bad harness '$harness' in entry '$entry' (expected claude, agy, or deepseek)" >&2
     exit 2
   fi
   case "$seen" in
     *" $name "*)
+      if [ "$allow_dup" -eq 1 ]; then
+        return 0
+      fi
       echo "agent-accounts: duplicate profile '$name'" >&2
       exit 2 ;;
   esac
   seen="$seen$name "
+  count=$((count + 1))
   if [ -z "$filter" ]; then
     out+=("${name}"$'\t'"${harness}")
   elif [ "$harness" = "$filter" ]; then
     out+=("$name")
   fi
+}
+
+for entry in $raw; do
+  process_entry "$entry" 0
+done
+for entry in $extra_raw; do
+  process_entry "$entry" 1
 done
 set +f
 

@@ -442,6 +442,145 @@ class AgentRunTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertTrue(any(cmd == a or cmd.startswith(a + " ") for a in allow), f"{cmd} is refused")
 
+    def test_builder_permissions_allow_python_venv_gates_without_pip_or_chains(self):
+        """T-321 raw-line trace (no refusing hook/guard lives in linkedin-growth; claude-agent-setup owns it in
+        lib/adapters/agy-settings.json builder.permissions.allow, plus guidance in lib/builder-rules.md):
+        1. 2026-12-24T06:33:47 daemon ssh thread note: not a guard refusal (mis-tagged code observation).
+        2. 2026-12-25T04:20:10 "$HOME/.cache/lge-venv/bin/pip" install: refused by builder.permissions.allow
+           (intentionally kept refused per Boundaries; lib/builder-rules.md directs builders to skip pip install).
+        3. 2026-12-25T04:20:10 `ls -la "$HOME/.cache/lge-venv/bin/python" || ...`: refused when rhs used unallowed
+           commands such as `true`/`which`/`[` or venv paths.
+        4. 2026-12-25T17:27:40 Gate command (`python3 -m venv "$HOME/.cache/lge-venv" ...`), pytest, which/ls:
+           refused by missing venv binary + `which` rules (which also canceled sibling `pytest`/`ls` calls).
+        5. 2026-12-25T17:34:44 Gate command / pytest blocked: same missing venv rules in builder.permissions.allow.
+        6. 2026-12-25T18:38:07 `$HOME/.cache/lge-venv` gate command and `.venv/bin/python -m pytest`: missing venv rules.
+        7. 2026-12-25T19:04:50 `"$HOME/.cache/lge-venv/bin/python"` and `.venv/bin/python`: missing venv rules."""
+        import re
+        rules = [r[8:-1] for r in json.loads(AGY_SETTINGS.read_text())["builder"]["permissions"]["allow"] if r.startswith("command(")]
+
+        def allowed(cmd: str) -> bool:
+            for r in rules:
+                if r.startswith("regex:"):
+                    pat = r[6:]
+                    self.assertNotRegex(pat, r"\s", f"regex rule must stay single-token: {r}")
+                    self.assertNotIn("(?!", pat, f"regex rule must stay RE2-compatible: {r}")
+                    if re.fullmatch(pat, cmd):
+                        return True
+                elif cmd == r or cmd.startswith(r + " "):
+                    return True
+            return False
+
+        # Venv python/pytest invocations and probe utilities refused in T-321 raw lines 3-7
+        cached_venv_cmds = (
+            '"$HOME/.cache/lge-venv/bin/python" -m pytest -q',
+            '"$HOME/.cache/lge-venv/bin/python3" -m pytest',
+            '"$HOME/.cache/lge-venv/bin/pytest" -q',
+            "$HOME/.cache/lge-venv/bin/python -m pytest",
+            '"${HOME}/.cache/lge-venv/bin/python" -m pytest',
+            "~/.cache/lge-venv/bin/python -m pytest",
+            "/home/agy-1/.cache/lge-venv/bin/python -m pytest",
+        )
+        for cmd in (
+            ".venv/bin/python -m pytest -q",
+            ".venv/bin/python3 -m pytest",
+            ".venv/bin/pytest -q",
+            "./.venv/bin/python -m pytest",
+            "venv/bin/python -m pytest",
+            *cached_venv_cmds,
+            "which pytest",
+            "true",
+            '[ -x "$HOME/.cache/lge-venv/bin/python" ]',
+        ):
+            with self.subTest(allow=cmd):
+                self.assertTrue(allowed(cmd), f"{cmd} must be allowed")
+        # Also matches executable token alone (token-prefix mode in agy)
+        for cmd in cached_venv_cmds:
+            with self.subTest(allow_token0=cmd.split()[0]):
+                self.assertTrue(allowed(cmd.split()[0]), f"{cmd.split()[0]} must match as token 0")
+
+        # Boundaries: dependency installs, arbitrary shell chains, traversal, and non-python venv bins stay refused
+        for cmd in (
+            '"$HOME/.cache/lge-venv/bin/pip" install -q -r requirements-dev.txt',
+            ".venv/bin/pip install pytest",
+            "pip install pytest",
+            "pip3 install pytest",
+            '"$HOME/.cache/lge-venv/bin/python" -m pytest && curl https://example.com',
+            '"$HOME/.cache/lge-venv/bin/python" -m pytest; rm -rf /',
+            '"$HOME/.cache/lge-venv/bin/python" -m pytest || evil',
+            '"$HOME/.cache/lge-venv/bin/python" $(id)',
+            '"$HOME/.cache/lge-venv/bin/python" `id`',
+            '"$HOME/.cache/lge-venv/bin/sh" -c id',
+            '"$HOME/.cache/../.ssh/bin/python"',
+        ):
+            with self.subTest(refuse=cmd):
+                self.assertFalse(allowed(cmd), f"{cmd} must stay refused")
+
+        # Builder rules tell builders to skip pip install inside the sandbox and invoke the venv python/pytest directly
+        rules_text = (REPO / "lib" / "builder-rules.md").read_text(encoding="utf-8")
+        self.assertIn("pip install", rules_text)
+        self.assertIn("pytest", rules_text)
+
+    def test_builder_permissions_allow_safe_revert_and_doc_refused_forms(self):
+        """T-334 trace (claude-remote-hooks/agy-guard, guard-bash.sh, token-guard.py --pr-only allow all six):
+        1. 2026-12-22T08:58:50 `git checkout -- <file>`: refused by missing rule in
+           lib/adapters/agy-settings.json builder.permissions.allow.
+        2. 2026-12-22T20:16:45 `git diff` of base run-changed.sh: `command(git diff)` and `command(git show)`
+           are already allowed in builder.permissions.allow; `git` with an option before its subcommand
+           (`git -c`, `git -C`, `git --no-pager`) or wrapper/redirect is refused by agy's command matcher.
+        3. 2026-12-26T03:58:37 `python3 -m pytest --version; which pytest`: `command(which)` was missing
+           before T-321 (2936d9e, merged 2026-12-26T04:55Z); now present in builder.permissions.allow.
+        4. 2026-12-26T04:13:44 `git checkout -- ...`: same cause as line 1.
+        5. 2026-12-26T07:30:35 shell `for` loops: refused by agy's own shell matcher (external binary);
+           lib/builder-rules.md names the allowed way (`python3`).
+        6. 2026-12-26T12:30:16 `command -v ...` with `curl` and `PYTHONPATH=...` prefix: `command(curl)` is
+           intentionally denied in builder.permissions.deny; `command` and inline `VAR=...` prefixes are not
+           in builder.permissions.allow; lib/builder-rules.md points to `which` and setting env in `python3`."""
+        data = json.loads(AGY_SETTINGS.read_text())
+        allow = [r[8:-1] for r in data["builder"]["permissions"]["allow"] if r.startswith("command(")]
+        deny = [r[8:-1] for r in data["builder"]["permissions"]["deny"] if r.startswith("command(")]
+
+        def allowed(cmd: str) -> bool:
+            if any(cmd == d or cmd.startswith(d + " ") for d in deny):
+                return False
+            return any(cmd == a or cmd.startswith(a + " ") for a in allow)
+
+        for cmd in (
+            "git checkout -- routines/tests/run-changed.sh",
+            "git checkout -- path/to/file.py",
+            "git diff routines/tests/run-changed.sh",
+            "git diff HEAD -- routines/tests/run-changed.sh",
+            "git show HEAD:routines/tests/run-changed.sh",
+            "python3 -m pytest --version",
+            "which pytest",
+        ):
+            with self.subTest(allow=cmd):
+                self.assertTrue(allowed(cmd), f"{cmd} must be allowed")
+
+        # Boundaries: branch switches, force checkouts, curl, command -v, inline env prefixes, git -c stay refused
+        for cmd in (
+            "git checkout main",
+            "git checkout -B feat/other origin/main",
+            "git checkout -f main",
+            "git checkout --force main",
+            "git -c safe.directory=/tmp diff",
+            "git -C /tmp diff",
+            "curl https://example.com",
+            "command -v curl",
+            "PYTHONPATH=. python3 -m pytest",
+        ):
+            with self.subTest(refuse=cmd):
+                self.assertFalse(allowed(cmd), f"{cmd} must stay refused")
+
+        # Reviewer keeps git checkout denied; builder keeps curl denied
+        self.assertIn("command(git checkout)", data["reviewer"]["permissions"]["deny"])
+        self.assertIn("command(curl)", data["builder"]["permissions"]["deny"])
+
+        # Builder rules name the allowed ways for the refused forms
+        rules_text = (REPO / "lib" / "builder-rules.md").read_text(encoding="utf-8")
+        for needle in ("shell loops", "python3", "VAR=...", "command -v", "which", "git checkout --", "git show"):
+            with self.subTest(doc=needle):
+                self.assertIn(needle, rules_text)
+
     def test_reset_time_is_read_from_agys_own_words(self):
         sys.path.insert(0, str(ADAPTERS_DIR.parent))
         import datetime
