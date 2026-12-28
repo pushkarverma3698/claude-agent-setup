@@ -1337,18 +1337,49 @@ def worktree_of(repo_dir, branch):
     return next((p for p, b in worktree_branches(repo_dir) if b == branch), None)
 
 
+def other_repo(cfg, repo, base="main"):
+    """cfg for a branch and worktree in the clone of `repo` (OWNER/NAME) in place of the project's own repo."""
+    name = repo.split("/")[-1]
+    roots = [x for x in (os.environ.get("TASK_DOC_CLONES") or "").split(":") if x] + [os.path.expanduser("~/work"), os.path.expanduser("~/Projects")]   # the folders task-doc and build-task use
+    rd = next((os.path.join(r, name) for r in roots if os.path.isdir(os.path.join(r, name))), "")
+    if not rd:
+        raise Fail(2, f"no clone of {repo} in ~/work or ~/Projects")
+    return {**cfg, "CODE_REPO": repo, "REPO_DIR": rd, "WORK_BASE": base, "WORKTREE_ROOT": os.path.join(rd, ".claude", "worktrees")}
+
+
+def claim_places(cfg, t, rec):
+    """cfgs whose clone may hold the row's worktree: the project's own repo, then the one on the card's `Repo:` line, where `claim --repo` cut it."""
+    yield cfg
+    col = notes_col(t, "", "")
+    m = re.search(r"(?m)^[ \t]*(?:[-*][ \t]+)?Repo:[ \t]*`?([\w.-]+/[\w-]+(?:\.[\w-]+)*)", t.get(rec, col) if col else "")
+    if m and m.group(1) != cfg["CODE_REPO"]:
+        try:
+            yield other_repo(cfg, m.group(1))
+        except Fail:  # allow-failopen: no clone of it here, so no claim here either
+            return
+
+
+def claim_cfg(cfg, claim):
+    """cfg of the repo the claim was cut in (T-118: release and beat asked the project's repo, so the row stayed held for the whole lease)."""
+    repo = (claim or {}).get("repo") or cfg["CODE_REPO"]
+    return cfg if repo == cfg["CODE_REPO"] else other_repo(cfg, repo)
+
+
 def find_claim(cfg, task, table=None):
-    """The claim for `task`: the cwd's git dir first, else the worktree of REPO_DIR that has the row's Branch checked out."""
+    """The claim for `task`: the cwd's git dir first, else the worktree of the row's repo that has its Branch checked out."""
     gd = git_dir(os.getcwd())
     c = gd and read_claim(gd)
     if c and c.get("task") == task:
         return c, gd
     rec = table.find(task) if table else None
     branch = table.get(rec, "Branch") if rec else ""
-    wt = branch and cfg.get("REPO_DIR") and worktree_of(cfg["REPO_DIR"], branch)
-    gd = wt and git_dir(wt)
-    c = gd and read_claim(gd)
-    return (c, gd) if c and c.get("task") == task else (None, None)
+    for at in claim_places(cfg, table, rec) if branch else ():
+        wt = at.get("REPO_DIR") and worktree_of(at["REPO_DIR"], branch)
+        gd = wt and git_dir(wt)
+        c = gd and read_claim(gd)
+        if c and c.get("task") == task:
+            return {"repo": at["CODE_REPO"], **c}, gd
+    return None, None
 
 
 def holder_guard(t, rec, task, claim, allow_unheld=False):
@@ -2649,12 +2680,7 @@ def cmd_claim(cfg, a):
     task, idc = a.task, cfg["ID_COL"]
     own = cfg   # the leftovers are the project's own rows: their PRs and worktrees are in its repo, not in the card's `Repo:` (T-118)
     if a.repo:
-        name = a.repo.split("/")[-1]
-        roots = [x for x in (os.environ.get("TASK_DOC_CLONES") or "").split(":") if x] + [os.path.expanduser("~/work"), os.path.expanduser("~/Projects")]   # the folders task-doc and build-task use
-        rd = next((os.path.join(r, name) for r in roots if os.path.isdir(os.path.join(r, name))), "")
-        if not rd:
-            raise Fail(2, f"no clone of {a.repo} in ~/work or ~/Projects")
-        cfg = {**cfg, "CODE_REPO": a.repo, "REPO_DIR": rd, "WORK_BASE": a.base, "WORKTREE_ROOT": os.path.join(rd, ".claude", "worktrees")}
+        cfg = other_repo(cfg, a.repo, a.base)
     t = fetch(cfg)[1]
     if t.missing():
         raise Fail(2, f"the tracker has no {', '.join(t.missing())} column(s): run `tracker migrate` first")
@@ -2771,7 +2797,7 @@ def cmd_claim(cfg, a):
         raise
     gd = git_dir(wt)
     with open(os.path.join(gd, "tracker-claim"), "w") as fh:
-        json.dump({"project": cfg["PROJECT"], "conf": cfg["CONF"], "task": task, "holder": holder, "branch": branch, "claim": sha, "claimed_at": stamp()}, fh)
+        json.dump({"project": cfg["PROJECT"], "conf": cfg["CONF"], "task": task, "holder": holder, "branch": branch, "repo": cfg["CODE_REPO"], "claim": sha, "claimed_at": stamp()}, fh)
     print(f"CLAIMED {task} branch {branch} claim {sha} worktree={wt} holder={holder}")
     try:  # the claim is written: a card that cannot be built must not fail it, the builder runs `tracker show` again
         print("\n".join(card_lines(cfg, fetch(cfg)[1], task)))
@@ -2939,14 +2965,15 @@ def cmd_beat(cfg, a):
         claim0, _ = find_claim(cfg, a.task, t0)
         holder_guard(t0, rec0, a.task, claim0)
         row_branch = t0.get(rec0, "Branch")
-        st, info = view_pr(cfg["CODE_REPO"], num)
+        repo = claim_cfg(cfg, claim0)["CODE_REPO"]
+        st, info = view_pr(repo, num)
         if st == "missing":
-            raise Fail(2, f"PR #{num} does not exist in {cfg['CODE_REPO']}")
+            raise Fail(2, f"PR #{num} does not exist in {repo}")
         if st == "ok":
             head = (info.get("headRefName") or "").strip()
             if not row_branch or head != row_branch:
                 raise Fail(2, f"PR #{num} head branch {head!r} does not match {a.task} branch {row_branch!r}")
-            pr_to_set = f"#{num}"
+            pr_to_set = f"#{num}" if repo == cfg["CODE_REPO"] else f"{repo}#{num}"
         else:
             pr_note = f" (PR #{num} left out: GitHub unreachable)"
             log(f"GitHub unreachable, leaving PR #{num} out of beat for {a.task}")
@@ -3230,12 +3257,28 @@ def free_kept_branch(cfg, branch):
         log(f"deleted the empty snapshot {wip}" if r.returncode == 0 else f"{wip} was pushed again meanwhile, kept")
 
 
+def release_expired(cfg, task):
+    """T-330: a holder that left no claim file cannot release its row. Past the lease anyone may claim that row, so its holder is cleared
+    as free-run does. False: the row has a live lease or no holder, and the holder check decides."""
+    def fn(t):
+        rec = need_row(t, task)
+        if t.status(rec) not in ACTIVE or t.state(rec) == "held" or not t.get(rec, "Holder"):
+            return False, False
+        t.setmany(rec, Holder="", Environment="", Run="", Updated="")
+        return True, True
+    return mutate(cfg, f"tracker: release {task}, lease run out ({identity(cfg)[2]})", fn)[0]
+
+
 def cmd_release(cfg, a):
     t0 = fetch(cfg)[1]
     claim, gd = find_claim(cfg, a.task, t0)
     rec0 = need_row(t0, a.task)
+    if not claim and release_expired(cfg, a.task):
+        print(f"released {a.task}: its lease had run out and it has no claim file here; branch and PR stay, row is a leftover")
+        return
     holder_guard(t0, rec0, a.task, claim)
-    r = subprocess.run([claim_branch_bin(), "--release", cfg["CODE_REPO"], t0.get(rec0, "Branch") or claim["branch"],
+    at = claim_cfg(cfg, claim)
+    r = subprocess.run([claim_branch_bin(), "--release", at["CODE_REPO"], t0.get(rec0, "Branch") or claim["branch"],
                         *filter(None, [(claim or {}).get("claim")])], capture_output=True, text=True)
     if r.returncode not in (0, 3):
         raise Fail(2, f"claim-branch --release failed: {r.stderr.strip()}")
@@ -3243,7 +3286,7 @@ def cmd_release(cfg, a):
     kept = r.returncode == 3  # the branch carries work or a PR: keep it, the row becomes a leftover (empty Holder and Updated)
     if kept:  # while the row is still ours: once it is free, the next holder may adopt this worktree
         try:
-            free_kept_branch(cfg, t0.get(rec0, "Branch") or claim["branch"])
+            free_kept_branch(at, t0.get(rec0, "Branch") or claim["branch"])
         except (OSError, subprocess.TimeoutExpired) as e:
             raise Fail(2, f"cleanup failed, the row is still yours: run release again ({e})")
 
