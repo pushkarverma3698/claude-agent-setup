@@ -11,7 +11,7 @@ run() { # run <MCP_SERVERS>: prints the flags, one per line
   MCP_SERVERS="$1" CLAUDE_CONFIG_DIR="$T/cfg" L="$T/L" name=demo profile=alt bash -c 'set -euo pipefail; . "$1"; lean_start; printf "%s\n" "${lean[@]}"' _ "$T/block.sh" 2>"$T/err"
 }
 f="$T/L/mcp-demo-alt.json"
-out=$(run "") && [ -z "$out" ] && [ ! -e "$f" ] && ok "no MCP_SERVERS: a full start" || bad "no MCP_SERVERS: $out"
+out=$(run "") && [ -z "$out" ] && [ ! -e "$f" ] && grep -q 'full start: MCP_SERVERS is not set' "$T/err" && ok "no MCP_SERVERS: a full start, and it says so" || bad "no MCP_SERVERS: $out"
 out=$(run "brain")
 [ "$(sed -n 1,4p <<<"$out" | tr '\n' ' ')" = "--strict-mcp-config --mcp-config $f --tools " ] && grep -q '^Bash,Read,.*Agent' <<<"$out" && ok "lean flags" || bad "flags: $out"
 [ "$(jq -c . "$f")" = '{"mcpServers":{"brain":{"command":"b","env":{"K":"v"}}}}' ] && ok "only the named server is copied" || bad "copy: $(cat "$f")"

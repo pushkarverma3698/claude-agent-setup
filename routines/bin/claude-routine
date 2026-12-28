@@ -428,11 +428,11 @@ LEAD_TOOLS=${LEAD_TOOLS:-Bash,Read,Edit,Write,Skill,Agent,SendMessage,Monitor,Ta
 lean_start() { # sets $lean, the extra claude flags
   local src="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" f="$L/mcp-$name-$profile.json" err
   lean=()
-  [ -n "${MCP_SERVERS:-}" ] || return 0
+  [ -n "${MCP_SERVERS:-}" ] || { echo "claude-routine: $name gets a full start: MCP_SERVERS is not set" >&2; return 0; }
   # The copy can hold a server's keys, like its source: mode 600, outside every repo. It stays, a restarted job reads it again.
   if err=$( (umask 077; jq --arg want "$MCP_SERVERS" '($want | split(" ") | map(select(. != ""))) as $w | (.mcpServers // {}) as $have
         | ($w - ($have | keys)) as $gone | if $gone != [] then error("no MCP server " + ($gone | join(", "))) else . end
-        | {mcpServers: ($have | with_entries(select(.key as $k | $w | index($k))))}' "$src" >"$f.new" && mv "$f.new" "$f") 2>&1); then
+        | {mcpServers: ($have | with_entries(select(.key as $k | $w | index($k))))}' "$src" >"$f.new" && chmod 600 "$f.new" && mv "$f.new" "$f") 2>&1); then
     lean=(--strict-mcp-config --mcp-config "$f" --tools "$LEAD_TOOLS")
   else rm -f "$f.new"; echo "claude-routine: $name gets a full start, not a lean one: $(tr '\n' ' ' <<<"$err" | cut -c1-160)" >&2; fi
 }
