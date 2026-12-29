@@ -4,7 +4,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 AM="$HERE/../bin/pr-automerge"
-T=$(mktemp -d); trap 'rm -r -- "$T"' EXIT
+T=$(mktemp -d); trap 'rm -rf -- "$T"' EXIT
 fails=0
 ok()  { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fails=$((fails+1)); }
