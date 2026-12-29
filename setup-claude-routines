@@ -66,7 +66,7 @@
 #     claude-agent-fetch.timer          every 15 min: git fetch --prune in each ~/work repo, so worktree bases stay fresh
 #     claude-clutter-clean.timer        daily 03:40: caches, old builds, stale worktrees and review checkouts (claude-clutter-clean)
 #     claude-disk-guard.timer           every 10 min: below DISK_MIN_FREE_GB free on / (default 10), prune docker build cache,
-#                                       then unused images older than 72h, then the npm cache (2026-12-01: / hit 11 MB free)
+#                                       then unused images, caches, last unnamed volumes unused over 24h (2026-12-01: / hit 11 MB free)
 #     claude-login.socket               /run/claude-login.sock (group users, 0660): the jobs bot's /login sends one JSON line per
 #                                       connection; claude-login@.service runs routines/bin/claude-login as claude-agent
 #     gh-login.socket                   /run/gh-login.sock (group users, 0660): the jobs bot's /github, same shape;
