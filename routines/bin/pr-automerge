@@ -41,6 +41,8 @@
 #   - T-227: for a repo in RELEASE_REVIEW (routines.env, space-separated `owner/repo`), a promotion also needs the newest
 #     `routine/release` status on the exact head to be success with a matching `Release review: APPROVE <sha>` comment
 #     (release-verdict writes both). Unlisted repos merge as before; a founder tap bypasses a missing review.
+#   - T-371: before merging into the PROD_BRANCH of a conf that has CI_HOURS, skip when now is outside CI_HOURS or fewer
+#     than 90 minutes remain (reuses parse_ci_hours from merge-path-check). Empty/malformed CI_HOURS or other bases change nothing.
 # Each merge pins --match-head-commit to the sha whose checks were read, so a push after the read fails the merge.
 # One Telegram per run lists what merged; a green PR refused for its body is sent once per head sha.
 # --dry-run prints each decision and merges, sends and writes nothing.
@@ -222,6 +224,68 @@ conf_project() {
   return 1
 }
 
+# ci_hours_for_prod <repo> <base>: prints CI_HOURS of the conf whose CODE_REPO is <repo> and PROD_BRANCH is <base>, or empty.
+ci_hours_for_prod() {
+  local repo=$1 base=$2 cf val
+  [ -d "$CONFD" ] || return 0
+  for cf in "$CONFD"/*.conf; do
+    [ -f "$cf" ] || continue
+    val=$(
+      set +u
+      CODE_REPO=""; PROD_BRANCH=""; CI_HOURS=""
+      # shellcheck disable=SC1090
+      . "$cf" >/dev/null 2>&1 || exit 0
+      if [ "${CODE_REPO:-}" = "$repo" ] && [ "${PROD_BRANCH:-}" = "$base" ] && [ -n "${CI_HOURS:-}" ]; then
+        printf '%s' "$CI_HOURS"
+      fi
+    )
+    if [ -n "$val" ]; then printf '%s\n' "$val"; return 0; fi
+  done
+}
+
+# ci_hours_skip <repo> <base>: prints a skip reason (exit 0) when <base> is the PROD_BRANCH of a conf with CI_HOURS
+# and now is outside CI_HOURS or fewer than 90 min remain. Reuses parse_ci_hours from merge-path-check (T-371).
+ci_hours_skip() {
+  local spec
+  spec=$(ci_hours_for_prod "$1" "$2")
+  [ -n "$spec" ] || return 1
+  [ -f "$HERE/merge-path-check" ] || { echo "pr-automerge: no $HERE/merge-path-check: skipping CI_HOURS check" >&2; return 1; }
+  python3 - "$HERE/merge-path-check" "$spec" <<'PY'
+import datetime, importlib.machinery, importlib.util, os, sys
+mp_path, raw_spec = sys.argv[1], sys.argv[2]
+spec = raw_spec.strip()
+if not spec:
+    sys.exit(1)
+loader = importlib.machinery.SourceFileLoader("merge_path_check", mp_path)
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(mod)
+try:
+    days, start_min, end_min, tz = mod.parse_ci_hours(spec)
+except ValueError as e:
+    print(f"pr-automerge: ignoring malformed CI_HOURS={spec!r}: {e}", file=sys.stderr)
+    sys.exit(1)
+raw_now = os.environ.get("AUTOMERGE_NOW")
+now = None
+if raw_now:
+    now = mod.parse_iso(raw_now)
+    if now is None:
+        print(f"pr-automerge: bad AUTOMERGE_NOW={raw_now!r}; using current time", file=sys.stderr)
+if now is None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+local = now.astimezone(tz)
+cur_min = local.hour * 60 + local.minute
+if local.weekday() not in days or not (start_min <= cur_min < end_min):
+    print(f"outside CI_HOURS ({spec}); waits for the next window")
+    sys.exit(0)
+left = end_min - cur_min
+if left < 90:
+    close = f"{end_min // 60:02d}:{end_min % 60:02d} {spec.rsplit(None, 1)[-1]}"
+    print(f"only {left} min left in CI_HOURS ({spec}); closes at {close}")
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+
 # deploy_prep <repo> <base>: reads the base's runs once per invocation into $TMPD/deploy-<repo>__<base>: `ok`, `fail`, or
 # `red<TAB>workflow<TAB>url` (first red one). Each deploy workflow is judged by its own latest completed push,
 # scheduled or manual run: held PRs make no new push, so a green re-deploy must lift the hold. Notifies
@@ -375,6 +439,9 @@ for entry in $AUTOMERGE; do
     d=$(decide "$repo" "$promote" "$pr" "$bases" "$need" "$squash" "$opt")
     if [ -n "${one_sha:-}" ] && [[ "$(jq -r .headRefOid <<<"$pr")" != "$one_sha"* ]]; then
       d="skip head $(jq -r '.headRefOid[:7]' <<<"$pr") is not the reviewed ${one_sha:0:7}; review the new commits"
+    fi
+    if [[ "$d" == merge\ * ]] && ci_why=$(ci_hours_skip "$repo" "$pb"); then
+      d="skip $ci_why"
     fi
     case "$d" in
       skip\ *) say "$repo#$n: ${d#skip }"; [ -z "$one" ] || rc=1 ;;

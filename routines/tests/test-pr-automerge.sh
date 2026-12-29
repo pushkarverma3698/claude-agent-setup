@@ -450,5 +450,60 @@ AUTOMERGE_TAPS="$FAKE/taps.jsonl" AUTOMERGE_FOUNDER_TAP=r1 run "" 38 -R acme/app
 [ "$(merged 38)" = 1 ] && ok "a verified founder tap needs no release verdict" || bad "rel_tap: $RC $(cat "$FAKE/out")"
 unset RELEASE_REVIEW
 
+# T-371: a merge into a conf's PROD_BRANCH waits when now is outside CI_HOURS or fewer than 90 min remain.
+mkdir -p "$T/ci-confs"
+printf 'CODE_REPO=acme/prod\nPROD_BRANCH=production\nCI_HOURS="Mon-Fri 09:00-20:00 Asia/Kolkata"\n' >"$T/ci-confs/prod.conf"
+printf 'CODE_REPO=acme/noprod\nPROD_BRANCH=production\n' >"$T/ci-confs/noprod.conf"
+printf 'CODE_REPO=acme/badci\nPROD_BRANCH=production\nCI_HOURS="Funday 99:00-100:00 Mars/Base"\n' >"$T/ci-confs/badci.conf"
+printf 'CODE_REPO=acme/emptyci\nPROD_BRANCH=production\nCI_HOURS="   "\n' >"$T/ci-confs/emptyci.conf"
+cat >"$T/ci-policy.json" <<'EOS'
+{"repos": {"acme/prod": {"bases": ["beta", "production"]}, "acme/noprod": {"bases": ["beta", "production"]},
+           "acme/badci": {"bases": ["beta", "production"]}, "acme/emptyci": {"bases": ["beta", "production"]}}}
+EOS
+run_ci() {
+  PATH="$T/bin:$PATH" AUTOMERGE_NO_SUDO=1 AUTOMERGE="$1" AUTOMERGE_POLICY="$T/ci-policy.json" AUTOMERGE_GUARD="$T/guard.py" \
+    AUTOMERGE_STATE_DIR="$FAKE/state" AUTOMERGE_UNKNOWN_WAIT=0 AUTOMERGE_ROUTING="$T/routing.json" AUTOMERGE_CONF_DIR="$T/ci-confs" \
+    AUTOMERGE_NOW="$2" bash "$AM" "${@:3}" >"$FAKE/out" 2>"$FAKE/err"; RC=$?
+}
+promo_prod() { pr "$1" '.baseRefName = "production" | .headRefName = "chore/promote-x" | .body = ""'; }
+MON_1920=2026-12-28T13:50:00Z   # Monday 19:20 IST (40 min left)
+MON_1831=2026-12-28T13:01:00Z   # Monday 18:31 IST (89 min left)
+MON_1830=2026-12-28T13:00:00Z   # Monday 18:30 IST (90 min left)
+MON_0930=2026-12-28T04:00:00Z   # Monday 09:30 IST
+MON_2100=2026-12-28T15:30:00Z   # Monday 21:00 IST (outside window)
+SAT_1200=2026-12-26T06:30:00Z   # Saturday 12:00 IST (weekend)
+
+fresh ci_1920; promo_prod 200; run_ci acme/prod:promote "$MON_1920"
+[ ! -f "$FAKE/merged" ] && grep -q "acme/prod#200:" "$FAKE/out" && grep -q "20:00 Asia/Kolkata" "$FAKE/out" \
+  && ok "CI_HOURS: promotion at 19:20 IST is skipped and names closing time" || bad "ci_1920: merged=$(cat "$FAKE/merged" 2>/dev/null) out=$(cat "$FAKE/out")"
+fresh ci_1920_one; promo_prod 201; run_ci acme/prod:promote "$MON_1920" 201 -R acme/prod --sha 0123456
+[ $RC = 1 ] && [ ! -f "$FAKE/merged" ] && grep -q "20:00 Asia/Kolkata" "$FAKE/out" \
+  && ok "CI_HOURS: single-PR mode at 19:20 IST exits 1 and names closing time" || bad "ci_1920_one: rc=$RC out=$(cat "$FAKE/out")"
+fresh ci_1831; promo_prod 202; run_ci acme/prod:promote "$MON_1831"
+[ ! -f "$FAKE/merged" ] && grep -q "20:00 Asia/Kolkata" "$FAKE/out" \
+  && ok "CI_HOURS: promotion at 18:31 IST (89 min left) is skipped" || bad "ci_1831: out=$(cat "$FAKE/out")"
+fresh ci_1830; promo_prod 203; run_ci acme/prod:promote "$MON_1830"
+[ "$(merged 203)" = 1 ] && ok "CI_HOURS: promotion at 18:30 IST (90 min left) merges" || bad "ci_1830: out=$(cat "$FAKE/out")"
+fresh ci_0930; promo_prod 204; run_ci acme/prod:promote "$MON_0930"
+[ "$(merged 204)" = 1 ] && ok "CI_HOURS: promotion at 09:30 IST merges" || bad "ci_0930: out=$(cat "$FAKE/out")"
+fresh ci_2100; promo_prod 205; run_ci acme/prod:promote "$MON_2100"
+[ ! -f "$FAKE/merged" ] && grep -q "outside CI_HOURS" "$FAKE/out" \
+  && ok "CI_HOURS: promotion at 21:00 IST (outside window) is skipped" || bad "ci_2100: out=$(cat "$FAKE/out")"
+fresh ci_sat; promo_prod 206; run_ci acme/prod:promote "$SAT_1200"
+[ ! -f "$FAKE/merged" ] && grep -q "outside CI_HOURS" "$FAKE/out" \
+  && ok "CI_HOURS: promotion on Saturday is skipped" || bad "ci_sat: out=$(cat "$FAKE/out")"
+fresh ci_beta; pr 207; run_ci acme/prod:promote "$MON_1920"
+[ "$(merged 207)" = 1 ] && ok "CI_HOURS: PR into beta at 19:20 IST merges as today" || bad "ci_beta: out=$(cat "$FAKE/out")"
+fresh ci_none; promo_prod 208; run_ci acme/noprod:promote "$MON_1920"
+[ "$(merged 208)" = 1 ] && ok "CI_HOURS: promotion in repo with no CI_HOURS merges as today" || bad "ci_none: out=$(cat "$FAKE/out")"
+fresh ci_bad; promo_prod 209; run_ci acme/badci:promote "$MON_1920"
+[ "$(merged 209)" = 1 ] && grep -q "CI_HOURS" "$FAKE/err" \
+  && ok "CI_HOURS: malformed value warns on stderr and merges as today" || bad "ci_bad: merged=$(cat "$FAKE/merged" 2>/dev/null) err=$(cat "$FAKE/err")"
+fresh ci_empty; promo_prod 210; run_ci acme/emptyci:promote "$MON_1920"
+[ "$(merged 210)" = 1 ] && [ ! -s "$FAKE/err" ] \
+  && ok "CI_HOURS: blank value is silent and merges as today" || bad "ci_empty: merged=$(cat "$FAKE/merged" 2>/dev/null) err=$(cat "$FAKE/err")"
+fresh ci_dry; promo_prod 211; run_ci acme/prod:promote "$MON_1920" --dry-run
+[ ! -f "$FAKE/merged" ] && grep -q "20:00 Asia/Kolkata" "$FAKE/out" && ! grep -q "would gh pr merge" "$FAKE/out" \
+  && ok "CI_HOURS: --dry-run prints the skip line instead of would merge" || bad "ci_dry: out=$(cat "$FAKE/out")"
 
 echo; [ $fails = 0 ] && echo "test-pr-automerge: all passed" || { echo "test-pr-automerge: $fails failed"; exit 1; }
