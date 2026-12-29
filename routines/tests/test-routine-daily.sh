@@ -24,7 +24,8 @@ case "$*" in
   "pr list -R o/web"*) echo "[$(pr 1 'feat(cart): T-9 save the cart' 2026-12-14T09:00:00Z dev false),$(pr 2 'chore(claim): reserve x' 2026-12-14T09:00:00Z dev false),$(pr 3 'bump dep' 2026-12-14T09:00:00Z dev true),$(pr 4 'too old' 2026-12-13T09:00:00Z dev false),$(pr 5 'release: dev to main' 2026-12-14T11:00:00Z main false),$(pr 6 'fix: (T-8) faster search' 2026-12-14T12:00:00Z dev false)]" ;;
   "pr list"*) echo "[]" ;;
   "api repos/o/web/compare/c1...main"*) echo '{"status":"ahead"}' ;; "api "*) echo '{"status":"diverged"}' ;;
-  "run list"*) echo "[{\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"failure\",\"createdAt\":\"2026-12-14T11:01:00Z\"},{\"name\":\"Deploy prod\",\"status\":\"completed\",\"conclusion\":\"${FAKE_DEPLOY:-success}\",\"createdAt\":\"2026-12-14T11:02:00Z\"}]" ;;
+  "run list"*) echo "[{\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"failure\",\"createdAt\":\"2026-12-14T11:01:00Z\",\"databaseId\":101},{\"name\":\"Deploy prod\",\"status\":\"completed\",\"conclusion\":\"${FAKE_DEPLOY:-success}\",\"createdAt\":\"2026-12-14T11:02:00Z\",\"databaseId\":102}]" ;;
+  "run view 102"*) [ -z "${FAKE_RUN_VIEW_FAIL:-}" ] || exit 1; j='{"jobs":[{"name":"Check deploy configuration","conclusion":"success"},{"name":"Deploy to EC2 Production","conclusion":"success"}]}'; echo "${FAKE_JOBS:-$j}" ;;
 esac
 EOS
 cat >"$T/bin/claude-notify" <<'EOS'
@@ -71,6 +72,12 @@ run --dry-run FAKE_DEPLOY=failure
 ok "a failed deploy is said, and nothing is called live" 'grep -q "deploy FAILED" <<<"$out" && ! grep -q "(live)" <<<"$out"'
 run --dry-run FAKE_DEPLOY=cancelled
 ok "a cancelled deploy is not called failed" 'grep -q "deploy ended as cancelled" <<<"$out"'
+run --dry-run FAKE_DEPLOY=success FAKE_JOBS='{"jobs":[{"name":"Check deploy configuration","conclusion":"success"},{"name":"Build and push to GHCR","conclusion":"skipped"},{"name":"Deploy to EC2 Production","conclusion":"skipped"}]}'
+ok "a successful deploy run whose deploy job was skipped is waiting for hosting, never live" 'grep -qx "• Save the cart (ready, waiting for hosting)" <<<"$out" && ! grep -q "live" <<<"$out" && grep -qx "Release: web: merged for release; no deploy has run for it" <<<"$out"'
+run --dry-run FAKE_DEPLOY=success FAKE_JOBS='{"jobs":[{"name":"Check deploy configuration","conclusion":"success"},{"name":"Build and push to GHCR","conclusion":"success"},{"name":"Deploy to EC2 Production","conclusion":"success"}]}'
+ok "a successful deploy run whose deploy job succeeded is live" 'grep -qx "• Save the cart (live)" <<<"$out" && grep -q "1 live" <<<"$out" && grep -qx "Release: web: released, and the deploy succeeded" <<<"$out"'
+run --dry-run FAKE_DEPLOY=success FAKE_RUN_VIEW_FAIL=1
+ok "a successful deploy run whose jobs cannot be read is not called live" 'grep -qx "• Save the cart (released)" <<<"$out" && ! grep -q "live" <<<"$out" && grep -qx "Release: web: merged for release; I could not check the deploy" <<<"$out"'
 NOW=2026-12-14T12:05:00Z run --dry-run
 ok "a PR merged in the last minutes waits for the next report" 'grep -q "1 change finished" <<<"$out"'
 run "--dry-run --since 2026-12-12T00:00:00Z"
@@ -119,7 +126,8 @@ case "$*" in
   "pr list"*) echo "[$(pr 10 'feat: work item' 2026-12-16T09:00:00Z)]" ;;
   "api repos/o/one/compare/c4...main"*) echo '{"status":"diverged"}' ;;
   "api "*) echo '{"status":"ahead"}' ;;
-  "run list"*) echo '[{"name":"Deploy prod","status":"completed","conclusion":"success","createdAt":"2026-12-16T07:00:00Z"}]' ;;
+  "run list"*) echo '[{"name":"Deploy prod","status":"completed","conclusion":"success","createdAt":"2026-12-16T07:00:00Z","databaseId":201}]' ;;
+  "run view 201"*) echo '{"jobs":[{"name":"Deploy prod","conclusion":"success"}]}' ;;
 esac
 EOS
 cat >"$D/bin/tracker" <<'EOS'
