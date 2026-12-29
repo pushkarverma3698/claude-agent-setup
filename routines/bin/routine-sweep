@@ -16,7 +16,8 @@
 #     notes. A lane that finished a card in 24 h gets its open stall card closed (T-267). No card while all routines are off; no Telegram (the 19:00 digest carries cards).
 #   - red main (T-263): a failed run on the branch of each SWEEP_CI_REPOS entry, `owner/repo[:branch[:project]]` (set in
 #     routines.env; default claude-agent-setup, main, agent-setup), files ONE P0 card in that project with the failing lines, once per sha +
-#     workflow (marker). A lane with no lead session learns of a red staging deploy only from this card.
+#     workflow (marker). A lane with no lead session learns of a red staging deploy only from this card. A run whose failed/timed_out jobs all
+#     carry the runner shutdown annotation (T-380) is rerun once (`--failed`) in CI_HOURS instead (if at branch head, and staging is green for PROD_BRANCH).
 #   - hook drift (T-39): harness-selftest check 7 on this host; one Telegram per claude-agent-setup origin/main sha.
 #   - Blocked rows: not sent here. `tracker block` sends the first notice and routine-daily lists them in the
 #     evening digest (2026-11-07: the daily re-send here was 66 messages a week, the same row reaching him up to 4 ways a day).
@@ -176,9 +177,72 @@ Found by: routine-sweep lane watchdog (T-240), $day." || { say "lane watchdog: c
   done
 }
 shopt -s nullglob; lane_watchdog
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SHUTDOWN_MSG="The runner has received a shutdown signal"
+# repo_conf <repo> <key>: prints CI_HOURS, BASE or PROD_BRANCH from the conf in $D whose CODE_REPO matches.
+repo_conf() {
+  local target=$1 key=$2 cf val
+  [ -d "$D" ] || return 0
+  for cf in "$D"/*.conf; do
+    [ -f "$cf" ] || continue
+    val=$( set +u; CODE_REPO=; CI_HOURS=; BASE=; PROD_BRANCH=; source "$cf" >/dev/null 2>&1 || exit 0
+      [ "${CODE_REPO:-}" = "$target" ] && printf '%s' "${!key:-}" )
+    if [ -n "$val" ]; then printf '%s\n' "$val"; return 0; fi
+  done
+}
+# in_ci_hours <spec>: 0 when now (or SWEEP_NOW, ISO UTC) is inside CI_HOURS, or when empty/malformed/merge-path-check is absent.
+in_ci_hours() {
+  local spec=$1
+  [ -n "$spec" ] && [ -f "$HERE/merge-path-check" ] || return 0
+  python3 - "$HERE/merge-path-check" "$spec" <<'PY'
+import datetime, importlib.machinery, importlib.util, os, sys
+mp_path, spec = sys.argv[1], sys.argv[2].strip()
+if not spec:
+    sys.exit(0)
+loader = importlib.machinery.SourceFileLoader("merge_path_check", mp_path)
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(mod)
+try:
+    days, start_min, end_min, tz = mod.parse_ci_hours(spec)
+except ValueError as e:
+    print(f"routine-sweep: ignoring malformed CI_HOURS={spec!r}: {e}", file=sys.stderr)
+    sys.exit(0)
+raw_now = os.environ.get("SWEEP_NOW")
+now = mod.parse_iso(raw_now) if raw_now else None
+if raw_now and now is None:
+    print(f"routine-sweep: bad SWEEP_NOW={raw_now!r}; using current time", file=sys.stderr)
+if now is None:
+    now = datetime.datetime.now(datetime.timezone.utc)
+local = now.astimezone(tz)
+cur_min = local.hour * 60 + local.minute
+sys.exit(0 if local.weekday() in days and start_min <= cur_min < end_min else 1)
+PY
+}
+# runner_shutdown <repo> <run id>: 0 when every failed/timed_out job (at least one) carries the shutdown annotation.
+runner_shutdown() {
+  local r=$1 id=$2 jjs fids jid ann
+  jjs=$(gh api "repos/$r/actions/runs/$id/jobs?per_page=100" 2>/dev/null) || return 1
+  fids=$(jq -r '.jobs | arrays | .[] | select(.conclusion | IN("failure", "timed_out")) | .id // empty' <<<"$jjs" 2>/dev/null) || return 1
+  [ -n "$fids" ] || return 1
+  while read -r jid; do
+    [ -n "$jid" ] || continue
+    ann=$(gh api "repos/$r/check-runs/$jid/annotations" 2>/dev/null) || return 1
+    jq -e --arg m "$SHUTDOWN_MSG" 'arrays | any(.[]; (.message // "") | contains($m))' <<<"$ann" >/dev/null 2>&1 || return 1
+  done <<<"$fids"
+}
+# staging_deploy_ok <repo> <staging branch>: 0 when readable and no staging deploy workflow is red (matches pr-automerge T-373).
+staging_deploy_ok() {
+  local sjs
+  sjs=$(gh api "repos/$1/actions/runs?branch=$2&status=completed&per_page=100" 2>/dev/null) || return 1
+  jq -e '.workflow_runs | arrays
+    | [.[] | select((.event // "push") | IN("push", "schedule", "workflow_dispatch"))
+         | select(((.name // "") + " " + (.path // "")) | test("deploy"; "i"))]
+    | group_by(.workflow_id // .path // .name) | map(max_by([.created_at // "", .id // 0]))
+    | any(.[]; .conclusion | IN("failure", "timed_out", "startup_failure")) | not' <<<"$sjs" >/dev/null 2>&1
+}
 # Red main (T-263): see the header. The latest completed push, scheduled or manual run of each workflow that a push starts; red = failure/timed_out.
 main_ci() {
-  local e r br prj js rows id wf sha url mk log notes err crc dup
+  local e r br prj js rows id wf sha url mk rmk ci_hours head base prod log notes err crc dup
   for e in ${SWEEP_CI_REPOS-$( set +u; source "$D/routines.env" >/dev/null 2>&1; echo "${SWEEP_CI_REPOS:-pushkarverma3698/claude-agent-setup}" )}; do
     IFS=: read -r r br prj <<<"$e"; br=${br:-main} prj=${prj:-agent-setup}
     js=$(gh api "repos/$r/actions/runs?branch=$br&status=completed&per_page=100" 2>/dev/null) || { say "$br CI: cannot read runs of $r" >&2; continue; }
@@ -189,6 +253,32 @@ main_ci() {
       [ -n "$id" ] || continue
       mk="${br//\//_}-red-${r//\//_}-${sha:0:12}-${wf//[^A-Za-z0-9_.-]/_}"
       [ ! -e "$S/$mk" ] || continue
+      if runner_shutdown "$r" "$id"; then
+        rmk="rerun-${r//\//_}-$id"
+        [ ! -e "$S/$rmk" ] || continue
+        ci_hours=$(repo_conf "$r" CI_HOURS)
+        if [ -n "$ci_hours" ] && ! in_ci_hours "$ci_hours"; then
+          say "$br CI: runner shutdown on $wf ${sha:0:7} of $r, outside CI hours ($ci_hours); left for next sweep"
+          continue
+        fi
+        head=$(gh api "repos/$r/branches/$br" 2>/dev/null | jq -r '.commit.sha // .object.sha // .sha // empty' 2>/dev/null)
+        if [ -z "$sha" ] || [ -z "$head" ] || [ "$head" != "$sha" ]; then
+          say "$br CI: runner shutdown on $wf ${sha:0:7} of $r, branch head is ${head:-unknown}; not rerun"
+          continue
+        fi
+        base=$(repo_conf "$r" BASE); prod=$(repo_conf "$r" PROD_BRANCH)
+        if [ -n "$prod" ] && [ -n "$base" ] && [ "$br" = "$prod" ] && [ "$base" != "$prod" ] && ! staging_deploy_ok "$r" "$base"; then
+          say "$br CI: runner shutdown on $wf ${sha:0:7} of $r, $base deploy is red or unreadable (T-373); not rerun"
+          continue
+        fi
+        if [ $dry = 1 ]; then say "would rerun failed jobs of $wf ($id) on $br of $r (runner shutdown)"; continue; fi
+        if gh run rerun "$id" -R "$r" --failed >/dev/null 2>&1; then
+          : >"$S/$rmk"; say "$br CI: runner shutdown on $wf ${sha:0:7} of $r, reran failed jobs of run $id"
+        else
+          say "$br CI: rerun of $wf ($id) on $br of $r failed" >&2; rc=1
+        fi
+        continue
+      fi
       if [ $dry = 1 ]; then say "would file a P0 card: CI red on $br of $r: $wf ${sha:0:7}"; continue; fi
       log=$(gh run view "$id" -R "$r" --log-failed 2>/dev/null | grep -E 'FAIL|Error|error|assert' | cut -c1-200 | head -8)
       notes="Problem: the CI run of workflow \"$wf\" on $br of $r failed at ${sha:0:12}: $url
