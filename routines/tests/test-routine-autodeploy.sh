@@ -42,6 +42,7 @@ for f in claude-remote-hooks/token-guard.py claude-remote-hooks/token_guard/merg
 done
 git -C "$T/setup.work" add -A; git -C "$T/setup.work" commit -qm hooks
 mkdir -p "$T/hooks-dest/token_guard" "$T/gskills/caveman"; echo old >"$T/hooks-dest/token_guard/gone.py"; echo keep >"$T/gskills/caveman/SKILL.md"
+mkdir -p "$T/skills-remote"; ln -s ../skills-dest/gone "$T/skills-remote/gone"; ln -s ../gskills/caveman "$T/skills-remote/caveman"
 mkdir -p "$T/skills-dest/gone"; echo old >"$T/skills-dest/gone/SKILL.md"   # a skill deleted upstream, still on the VPS
 printf '%s\n' "$stub" >"$T/setup.work/setup-claude-routines"; chmod +x "$T/setup.work/setup-claude-routines"
 git -C "$T/setup.work" add setup-claude-routines; git -C "$T/setup.work" commit -qm stub; git -C "$T/setup.work" push -q origin HEAD:main
@@ -73,6 +74,11 @@ run
 #     but the VPS kept the old supervisor scan.py until a laptop sync-agent-rules).
 [ "$(cat "$T/skills-dest/sup/SKILL.md" 2>/dev/null)" = v1 ] && [ ! -e "$T/skills-dest/gone" ] \
   && ok "first run syncs routine skills" || { bad "skills sync"; ls -R "$T/skills-dest"; }
+
+# 2b2. T-382: each routine skill is linked where Claude lists skills, a dead link goes, a link to a global skill stays.
+[ "$(cat "$T/skills-remote/sup/SKILL.md" 2>/dev/null)" = v1 ] && [ "$(readlink "$T/skills-remote/sup")" = ../skills-dest/sup ] \
+  && [ ! -L "$T/skills-remote/gone" ] && [ "$(readlink "$T/skills-remote/caveman")" = ../gskills/caveman ] \
+  && ok "first run links routine skills into the skill list" || { bad "skill links"; ls -la "$T/skills-remote"; }
 
 # 2c. T-154: the hooks and the global skills land too; a module gone upstream goes, a skill from elsewhere stays.
 [ "$(cat "$T/hooks-dest/token-guard.py" 2>/dev/null)" = "claude-remote-hooks/token-guard.py v1" ] \
