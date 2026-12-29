@@ -13,10 +13,10 @@ for a in "$@"; do if [ "$a" = --list ]; then list=1; else base="$a"; fi; done
 mb=$(git merge-base HEAD "$base") || { echo "run-changed: no merge base with $base" >&2; exit 2; }
 changed=$( { git diff --name-only --diff-filter=d "$mb"; git ls-files --others --exclude-standard; } | sort -u)
 is_test() { case "${1##*/}" in test_*.py|test-*.sh|test_*.sh) return 0 ;; esac; return 1; }
-# A plain word ("runs", "tracker") counts only as <its folder>/<name> or the whole quoted name; as text it is in almost every test.
+# A plain word ("runs", "tracker") counts only as <its folder>/<name> or "<folder>", "<name>" or `/ "<name>"` (pathlib); a lone quoted "runs" is a dict key or dir name, and as text it is in almost every test.
 names() {
   local n=${1##*/} d=${1%/*}; d=${d##*/}
-  case "$n" in *[!a-z]*) grep -qF -- "$n" "$2" ;; *) grep -qE -- "(^|[^A-Za-z0-9_-])$d/$n(\$|[^A-Za-z0-9_./-])|\"$n\"|'$n'" "$2" ;; esac
+  case "$n" in *[!a-z]*) grep -qF -- "$n" "$2" ;; *) grep -qE -- "(^|[^A-Za-z0-9_-])$d/$n(\$|[^A-Za-z0-9_./-])|[\"']$d[\"'] *, *[\"']$n[\"']|/ *[\"']$n[\"']" "$2" ;; esac
 }
 declare -A want=()
 while read -r cmd; do
