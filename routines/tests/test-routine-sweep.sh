@@ -8,12 +8,20 @@ T=$(mktemp -d); trap 'rm -r -- "$T"' EXIT
 fails=0
 ok()  { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fails=$((fails+1)); }
-mkdir -p "$T/bin"
+mkdir -p "$T/bin"; export TASK_DOC="$HERE/../bin/task-doc" PYTHONDONTWRITEBYTECODE=1
 
-# tracker: prints $FAKE/next.json (exit $FAKE/tracker_rc). claude-routine and claude-notify only log what they got.
+# tracker: prints $FAKE/next.json (exit $FAKE/tracker_rc); refuses a card without the brief labels by task-doc's own list (T-375). claude-routine and claude-notify only log what they got.
 cat >"$T/bin/tracker" <<'EOS'
 #!/bin/bash
-echo "$*" >>"$FAKE/tracker.log"; [ "$1" = list ] && [ -f "$FAKE/list.json" ] && { cat "$FAKE/list.json"; exit 0; }; cat "$FAKE/next.json"; exit "$(cat "$FAKE/tracker_rc" 2>/dev/null || echo 0)"
+echo "$*" >>"$FAKE/tracker.log"
+[ "$1" != add ] || python3 - "$TASK_DOC" "$@" <<'PY' || exit 2
+import sys
+from importlib.machinery import SourceFileLoader
+td = SourceFileLoader("td", sys.argv[1]).load_module(); a = sys.argv[2:]
+gone = td.missing_lead_labels(a[a.index("--notes") + 1])
+if gone: sys.exit("tracker: missing: " + ", ".join(gone))
+PY
+[ "$1" = list ] && [ -f "$FAKE/list.json" ] && { cat "$FAKE/list.json"; exit 0; }; cat "$FAKE/next.json"; exit "$(cat "$FAKE/tracker_rc" 2>/dev/null || echo 0)"
 EOS
 cat >"$T/bin/claude-routine" <<'EOS'
 #!/bin/bash
