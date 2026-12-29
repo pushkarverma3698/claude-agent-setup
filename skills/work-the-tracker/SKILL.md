@@ -7,6 +7,8 @@ description: Use when told "work the tracker" (phone, laptop or a scheduled rout
 
 The tracker (a CSV in its own repo, driven by the `tracker` tool) is the only record of who works on what. The tool enforces the rules: it refuses a claim over a held row and over a leftover, so do not decide either yourself. Pick the project with `--project NAME` on every command (or `TRACKER_PROJECT=NAME`); inside a clone, the conf whose `CODE_REPO` matches it is used. Repo specifics (test commands, PR format, merge target) live in the project's task file; read it before building.
 
+**Before proposing ideas or a plan for a project**, run `tracker recent` and `tracker list` for it, and label each idea `new`, `exists (T-id)` or `shipped (T-id)`. Another agent may have merged it already (2026-12-27: a phone session proposed work agy had merged).
+
 1. `tracker next`. Output starts `NEXT LEFTOVER|NEW T-12` then `TYPE <type>`, or `NEXT NONE` (nothing to do: say so and stop).
    Leftovers (stale work nobody holds) always come before new tasks. HELD rows are someone else's; skip them.
 2. `tracker claim T-12`. It makes the branch and worktree and prints `CLAIMED T-12 branch <b> claim <sha> worktree=… holder=…`, then the task card: every filled column (acceptance criteria, endpoints, tables, rules, dependencies), Next step and Blocker, and earlier merged PRs with what they left. Work only in that worktree.

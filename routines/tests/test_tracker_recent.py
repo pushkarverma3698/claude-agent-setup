@@ -112,6 +112,20 @@ class TestTrackerRecent(AuditSandbox):
         )
         return rows
 
+    def test_recent_cache_writes_json_for_the_session_hooks(self):
+        """T-352: --cache writes every entry as JSON, atomically, and prints nothing."""
+        self.seed_proj_a()
+        cache = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"t352-brief-cache-{os.getpid()}.json")
+        r = self.run_tracker("recent", "--since", "36h", "--project", "proj-a", "--cache", cache)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "")
+        with open(cache) as fh:
+            d = json.load(fh)
+        self.assertEqual([e["task"] for e in d["entries"]], ["T-71", "T-73", "T-70", "T-69", "T-68"])
+        self.assertEqual(d["entries"][0]["project"], "proj-a")
+        self.assertIn("written", d)
+        os.remove(cache)
+
     def test_recent_project_filters_status_window_order_and_real_agent(self):
         self.seed_proj_a()
         r = self.run_tracker("recent", "--since", "36h", "--project", "proj-a")

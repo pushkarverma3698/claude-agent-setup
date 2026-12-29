@@ -37,7 +37,7 @@ mkremote setup; mkremote scripts
 push scripts ai-tools/agent-overlay/routines/skills/sup/SKILL.md v1
 push scripts ai-tools/agent-overlay/skills/ship/SKILL.md ship1
 for f in claude-remote-hooks/token-guard.py claude-remote-hooks/token_guard/merge.py claude-remote-hooks/verdict-stop.py \
-         claude-remote-hooks/wip-save.py claude-remote-hooks/guard-bash.sh claude-remote-hooks/agy-guard claude-remote-hooks/agy-guard.json session-brief skills/work-the-tracker/SKILL.md; do
+         claude-remote-hooks/wip-save.py claude-remote-hooks/guard-bash.sh claude-remote-hooks/agy-guard claude-remote-hooks/agy-guard.json claude-remote-hooks/brief-update session-brief skills/work-the-tracker/SKILL.md; do
   mkdir -p "$(dirname "$T/setup.work/$f")"; echo "$f v1" >"$T/setup.work/$f"
 done
 git -C "$T/setup.work" add -A; git -C "$T/setup.work" commit -qm hooks
@@ -83,7 +83,7 @@ run
 # 2c. T-154: the hooks and the global skills land too; a module gone upstream goes, a skill from elsewhere stays.
 [ "$(cat "$T/hooks-dest/token-guard.py" 2>/dev/null)" = "claude-remote-hooks/token-guard.py v1" ] \
   && [ "$(cat "$T/hooks-dest/token_guard/merge.py" 2>/dev/null)" = "claude-remote-hooks/token_guard/merge.py v1" ] \
-  && [ ! -e "$T/hooks-dest/token_guard/gone.py" ] && [ -x "$T/hooks-dest/verdict-stop.py" ] && [ -f "$T/hooks-dest/session-brief" ] \
+  && [ ! -e "$T/hooks-dest/token_guard/gone.py" ] && [ -x "$T/hooks-dest/verdict-stop.py" ] && [ -f "$T/hooks-dest/session-brief" ] && [ -x "$T/hooks-dest/brief-update" ] \
   && ok "first run installs the hooks" || { bad "hooks sync"; ls -lR "$T/hooks-dest"; }
 [ "$(cat "$T/gskills/work-the-tracker/SKILL.md" 2>/dev/null)" = "skills/work-the-tracker/SKILL.md v1" ] && [ "$(cat "$T/gskills/ship/SKILL.md" 2>/dev/null)" = ship1 ] \
   && [ "$(cat "$T/gskills/caveman/SKILL.md")" = keep ] && ok "first run installs global skills from both repos, others kept" || { bad "global skills"; ls -R "$T/gskills"; }

@@ -129,12 +129,12 @@ sync_hooks() {
   mkdir -p "$HOOKS_DEST" "$HOOKS_DEST/token_guard"
   "${RS[@]}" --delete "$src/token_guard/" "$HOOKS_DEST/token_guard/" || return 1
   for f in "$src/token-guard.py" "$src/verdict-stop.py" "$src/wip-save.py" "$src/guard-bash.sh" \
-           "$src/agy-guard" "$src/agy-guard.json" "$DIR/claude-agent-setup/session-brief"; do
+           "$src/agy-guard" "$src/agy-guard.json" "$src/brief-update" "$DIR/claude-agent-setup/session-brief"; do
     [ -f "$f" ] || { echo "routine-autodeploy: no $f"; return 1; }
     "${RS[@]}" --chmod=Fugo+x "$f" "$HOOKS_DEST/" || return 1
   done
   [ -z "$SKILLS_OWNER" ] || chown -R "$SKILLS_OWNER:$SKILLS_OWNER" "$HOOKS_DEST/token_guard" \
-    "$HOOKS_DEST"/{token-guard.py,verdict-stop.py,wip-save.py,guard-bash.sh,agy-guard,agy-guard.json,session-brief}
+    "$HOOKS_DEST"/{token-guard.py,verdict-stop.py,wip-save.py,guard-bash.sh,agy-guard,agy-guard.json,brief-update,session-brief}
 }
 # T-256: agy refuses to run for a user whose hooks.json has no agy-guard, and only the Mac installer wrote one.
 # Written as that user, never as root: their home is theirs, and a symlink there must not aim a root write.

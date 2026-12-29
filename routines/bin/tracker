@@ -1938,6 +1938,19 @@ def cmd_recent(a):
             if explicit:
                 rc = 2
             continue
+    if getattr(a, "cache", None):
+        # T-352: the session hooks read this file instead of paying the ~15 s history walk; a failed walk keeps the old file
+        if error_lines and not all_entries:
+            return 2
+        rows = [{"project": n, "task": e["task"], "status": e["status"], "pr": e["pr"], "agent": e["agent"],
+                 "ts": stamp(e["ts"]), "title": e["title"]} for n, e in all_entries]
+        rows.sort(key=lambda r: r["ts"], reverse=True)
+        tmp = f"{a.cache}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"written": int(time.time()), "since": a.since, "entries": rows}, fh)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, a.cache)
+        return 0
     if not all_entries and not error_lines:
         if explicit and len(confs) == 1:
             print(f"{confs[0][0]}: nothing since {a.since}")
@@ -4760,6 +4773,7 @@ def main(argv=None):
     lg.add_argument("task"), lg.add_argument("--json", action="store_true")
     rc_p = add("recent")
     rc_p.add_argument("--since", default="36h", help="window such as 90m, 36h, 3d or an ISO time (default 36h)")
+    rc_p.add_argument("--cache", help="write every entry as JSON to this file (atomic) instead of printing; the session hooks read it")
     au = add("audit")
     au.add_argument("--all", action="store_true", help="audit every project conf")
     au.add_argument("--repair", action="store_true", help="repair unambiguous drift (expired dead holders, In review with merged PR -> Done)")

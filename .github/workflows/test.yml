@@ -20,6 +20,7 @@ jobs:
       - run: ./claude-remote-hooks/test-token-guard-golden.sh
       - run: ./claude-remote-hooks/test-pr-rules.sh
       - run: ./claude-remote-hooks/test-verdict-stop.sh
+      - run: ./claude-remote-hooks/test-brief-update.sh
       - run: ./claude-remote-hooks/test-wip-save.sh
       - run: ./claude-remote-hooks/test-guard-bash.sh
       - run: ./claude-remote-hooks/test-agy-guard.sh
