@@ -75,6 +75,32 @@ class TestRequeue(AuditSandbox):
         self.assertEqual(self.run_tracker(*note).returncode, 0)
         self.assertEqual(self.read_rows()["T-239"]["Updated"], old, "a held row's Updated is its lease")
 
+    def test_a_correction_on_a_released_row_ends_the_planner_wait(self):
+        # 2026-12-28: oplify-api T-491 and founderos-jobs T-101 were corrected after the hand-back and still "waits for its planner"
+        loader = importlib.machinery.SourceFileLoader("build_dispatch_mod", BUILD_DISPATCH)
+        bd = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(bd)
+        state = os.path.join(self.d, "bt-state")
+        marker = os.path.join(state, "planner", "proj-a.T-239")
+        writef(marker, "handed back\n")
+        os.utime(marker, (time.time() - 3600,) * 2)
+        note = ("note", "T-239", "Objective: x", "--label", "Objective", "--project", "proj-a")
+        field = ("set", "T-239", "--field", "Next step", "--value", "build it", "--project", "proj-a")
+        held = {"Holder": "vps:r1:a1b2c3", "Updated": ago(1)}
+        with mock.patch.dict(os.environ, {"BUILD_TASK_STATE_DIR": state}):
+            for cmd, status, extra, wakes in (
+                (note, "Claimed", {}, True), (field, "Building", {}, True), (note, "Building", {"Depends_on": "T-1"}, True),
+                (note + ("--quiet",), "Claimed", {}, False), (note, "Building", held, False), (note, "Waiting", {}, False),
+            ):
+                with self.subTest(cmd=cmd[0], status=status, extra=extra):
+                    self.put_csv([row("T-239", status=status, Branch="feat/t239-x", **{k.replace("_", " "): v for k, v in extra.items()}),
+                                  row("T-1", status="Not started")])
+                    self.assertEqual(self.run_tracker(*cmd).returncode, 0)
+                    got = self.read_rows()["T-239"]
+                    self.assertEqual(got["Updated"], extra.get("Updated", ""), "a stamped Updated reads as a live claim")
+                    self.assertEqual(bool(got.get("Answered")), wakes)
+                    self.assertEqual(bd.waits_for_planner("proj-a", {"task": "T-239", "updated": "", "answered": got.get("Answered", "")}), not wakes)
+
     def test_rewriting_the_card_with_set_stamps_a_queued_row(self):
         # T-320/T-322: project-plan corrects a card with `tracker set`, which must wake any Not started row and leave held leases alone
         old = ago(1)

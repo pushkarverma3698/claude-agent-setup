@@ -402,6 +402,30 @@ class TestCommitBodyAndLog(AuditSandbox):
         self.assertEqual((rows["T-143"]["status"], rows["T-143"]["next_step"]), ("In review", "add the export button"))
         self.assertEqual(len(self.written_commits()), 1)
 
+    def test_02c_a_merged_pr_in_the_cards_own_repo_frees_the_slot(self):
+        # 2026-12-29 T-118: its merged PR was in another repo, which sync never read, so the row held the one builder slot
+        held = dict(Holder="vps:r1:a1b2c3", Updated="2026-12-20T08:00:00Z")
+        self.put_csv([row("T-142", status="In review", Branch="feat/t142-a", PR="acme/tools#10", **held),
+                      row("T-143", status="In review", Branch="feat/t143-b", PR="acme/tools#11", **held),
+                      row("T-144", status="In review", Branch="feat/t144-c", PR="acme/tools#12", **held),
+                      row("T-145", status="Not started")])
+        live = "a week of ledger shows blocked-run tokens down"
+        pr = {"state": "MERGED", "mergedAt": "2026-12-20T09:00:00Z"}
+        writef(os.path.join(self.fake, "prs__acme__tools.json"), json.dumps([
+            {**pr, "number": 10, "headRefName": "feat/t142-a", "body": f"Part of T-142\nCloses T-145\nLeft: {live}.\n\nVerify after deploy: {live}."},
+            {**pr, "number": 11, "headRefName": "feat/t143-b", "body": "Closes T-143"},
+            {"number": 12, "state": "OPEN", "mergedAt": None, "headRefName": "feat/t144-c", "body": "Closes T-144"},
+        ]))
+        for _ in range(2):   # the second sync must change nothing
+            r = self.run_tracker("sync", "--project", "proj-a")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        rows = {x["task"]: x for x in json.loads(self.run_tracker("list", "--json", "--project", "proj-a").stdout)}
+        got = {k: (v["status"], v["pr"]) for k, v in rows.items()}
+        self.assertEqual(got, {"T-142": ("Waiting", "acme/tools#10"), "T-143": ("Done", "acme/tools#11"),
+                               "T-144": ("In review", "acme/tools#12"), "T-145": ("Not started", "")})   # another project's T-145 stays
+        self.assertEqual((rows["T-142"]["holder"], rows["T-142"]["next_step"]), ("", f"verify after deploy: from 2026-12-20: {live}."))
+        self.assertEqual(len(self.written_commits()), 1)
+
     def test_03_tracker_log_shows_time_actor_change_newest_last(self):
         r0 = [row("T-142", "Audit log", status="Not started"), row("T-100", "Other", status="Not started")]
         self.commit_tracker(r0, "chore: seed the task tracker (routine-new)", "2026-12-18T10:00:00Z")
