@@ -83,6 +83,44 @@ class Switch(unittest.TestCase):
         self.assertEqual(a[0]["by"], "telegram:1")
         self.assertEqual(len(a[0]["changed"]), len(CONFS) - 1)
 
+    def test_on_keep_paused_keeps_paused_lanes_off(self):
+        # T-229: pause every other lane by name before ending the global off state so client lanes never come on
+        self.sw("focus", "agent-setup", "--for", "2h")
+        self.sw("pause", "oplify-app", "--for", "focus")
+        self.sw("off", "--by", "operator")
+        self.sw("pause", "oplify-api", "--by", "operator")
+        self.sw("pause", "founderos-jobs", "--by", "operator")
+        self.sw("runner", "agent-setup", "build-task")
+        self.sw("on", "--keep-paused", "--by", "operator")
+        s = self.states()
+        self.assertEqual(s["agent-setup"], "on")
+        self.assertEqual(s["supervisor"], "on")
+        self.assertEqual(s["pr-review"], "on")
+        self.assertEqual(s["oplify-api"], "paused")
+        self.assertEqual(s["founderos-jobs"], "paused")
+        self.assertEqual(s["oplify-app"], "on")   # focus ended, so its focus-tied pause dropped
+        self.assertEqual(s["old"], "conf")
+        self.assertEqual(set(self.sw("paused").split()), {"oplify-api", "founderos-jobs"})
+        self.assertIn("paused by operator", self.sw("is-off", "oplify-api"))
+        self.sw("is-off", "agent-setup", rc=1)
+        self.assertEqual(self.sw("runner", "agent-setup").strip(), "build-task")
+        last_audit = self.audit()[-1]
+        self.assertEqual(last_audit["op"], "on")
+        self.assertTrue(last_audit.get("keep_paused"))
+        self.assertIn(["oplify-api", "off", "paused"], last_audit["changed"])
+        self.assertIn(["agent-setup", "off", "on"], last_audit["changed"])
+        # Lanes can now be brought on one at a time while client lanes remain paused
+        self.sw("resume", "founderos-jobs")
+        s = self.states()
+        self.assertEqual(s["founderos-jobs"], "on")
+        self.assertEqual(s["oplify-api"], "paused")
+        # Plain `on` still clears pauses as before
+        self.sw("on")
+        self.assertEqual(self.sw("paused"), "")
+        # --keep-paused is only valid with `on`
+        self.sw("off", "--keep-paused", rc=64)
+        self.sw("pause", "oplify-api", "--keep-paused", rc=64)
+
     def test_pause_resume_one(self):
         self.sw("pause", "oplify-api")
         self.assertEqual(self.sw("paused").split(), ["oplify-api"])
