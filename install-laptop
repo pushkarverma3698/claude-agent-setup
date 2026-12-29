@@ -32,7 +32,7 @@ for t in git python3 jq gh; do command -v "$t" >/dev/null 2>&1 || missing="$miss
 [ -z "$missing" ] || { echo "install-laptop: missing:$missing (install them first; macOS: brew install$missing)" >&2; exit 1; }
 
 echo "== hooks -> ${CLAUDE_DIR/#$HOME/~}/hooks"
-for f in token-guard.py guard-bash.sh verdict-stop.py wip-save.py; do
+for f in token-guard.py guard-bash.sh verdict-stop.py wip-save.py brief-update; do
   src="$HERE/claude-remote-hooks/$f"; dst="$CLAUDE_DIR/hooks/$f"
   if cmp -s "$src" "$dst" && [ -x "$dst" ]; then continue; fi
   would "install $f"
@@ -103,6 +103,8 @@ WANT = [  # event, matcher, file name that identifies the hook, hook entry
     ("PreToolUse", "Bash", "token-guard.py", {"type": "command", "command": H + "token-guard.py --pr-only", "timeout": 30}),
     ("PreToolUse", "Agent|Task", "token-guard.py", {"type": "command", "command": H + "token-guard.py --pr-only", "timeout": 30}),
     ("SessionStart", "startup|clear", "session-brief", {"type": "command", "command": brief, "timeout": 8}),
+    ("UserPromptSubmit", None, "brief-update", {"type": "command", "command": H + "brief-update", "timeout": 6}),
+    ("SessionStart", "compact", "brief-update", {"type": "command", "command": H + "brief-update", "timeout": 6}),
     ("Stop", None, "verdict-stop.py", {"type": "command", "command": H + "verdict-stop.py", "timeout": 10}),
     ("Stop", None, "wip-save.py", {"type": "command", "command": H + "wip-save.py", "async": True, "timeout": 120}),
     ("StopFailure", None, "wip-save.py", {"type": "command", "command": H + "wip-save.py", "async": True, "timeout": 120}),

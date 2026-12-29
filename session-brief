@@ -8,6 +8,8 @@
 # Installed on the laptop (~/.claude/settings.json) and, through sync-agent-rules, on the VPS at
 # /opt/agent-rules/hooks/session-brief for the claude-agent profiles.
 #
+# Outside a repo that holds clones it prints the tracker cache instead (T-352; brief-update --list).
+#
 # Never fails the session: exit 0 always, whole run under ~6s, output at most 40 lines. Every
 # network step has a timeout; fetch, gh and the brain call run in parallel.
 #
@@ -38,19 +40,29 @@ elif command -v gtimeout >/dev/null 2>&1; then to() { gtimeout "$@"; }
 else to() { local s="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }; fi
 
 # ---- hook input (JSON on stdin: cwd, source). Optional; a terminal run has none ----
-cwd="$PWD"; model="${SESSION_BRIEF_MODEL:-}"
+cwd="$PWD"; model="${SESSION_BRIEF_MODEL:-}"; sid=""
 if [ ! -t 0 ]; then
   in=$(to 1 cat 2>/dev/null || true)
   if [ -n "$in" ] && command -v jq >/dev/null 2>&1; then
     c=$(printf '%s' "$in" | jq -r '.cwd // empty' 2>/dev/null || true)
     [ -n "$c" ] && [ -d "$c" ] && cwd="$c"
     model=$(printf '%s' "$in" | jq -r '.model // empty' 2>/dev/null || true)
+    sid=$(printf '%s' "$in" | jq -r '.session_id // empty' 2>/dev/null || true)
   fi
 fi
 cd "$cwd" 2>/dev/null || { echo "session-brief: cannot enter $cwd"; exit 0; }
 
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "session-brief: $(basename "$cwd") is not a git repo; no repo brief."
+  # T-352: a folder of clones (the phone sessions' ~/work) gets what other agents shipped, from the cache brief-update reads
+  # (no live tracker call: it takes ~15 s). One level down is enough to tell it holds clones.
+  bu=""
+  for d in "$self_dir" "$self_dir/claude-remote-hooks" "${CLAUDE_HOOKS_DIR:-$HOME/.claude/hooks}"; do
+    [ -x "$d/brief-update" ] && { bu="$d/brief-update"; break; }
+  done
+  if [ -n "$bu" ] && [ -n "$(find "$cwd" -mindepth 2 -maxdepth 2 -name .git -print -quit 2>/dev/null)" ]; then
+    to 4 "$bu" --list 38 "$sid" 2>/dev/null | head -38
+  fi
   exit 0
 fi
 

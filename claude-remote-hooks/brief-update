@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""brief-update: what other agents shipped, read from a cache file (T-352). Never blocks, never calls a model, exit 0 always.
+
+The tracker history walk takes ~15 s on the server, longer than a hook may run, so routine-dispatch refreshes the cache every
+10 min (`tracker recent --since 36h --cache FILE`) and this hook only reads that one JSON file.
+
+Modes:
+  brief-update                 UserPromptSubmit hook (stdin JSON: session_id, hook_event_name, source). Prints the cards that
+                               changed since this session last saw them, at most once per 30 min and 10 lines; nothing when
+                               none changed. The first prompt of a session prints what is there unless session-brief listed it.
+                               A SessionStart with source=compact forgets what the session saw, so the next prompt prints all.
+  brief-update --list [N [SID]] the whole cache (default 30 lines; SID = session that now counts it as seen), for session-brief when it starts outside a git repo.
+Env: BRIEF_CACHE (default /var/tmp/agent-brief-cache.json), BRIEF_STATE_DIR (default ~/.cache/agent-brief), BRIEF_NOW (epoch, tests).
+"""
+import json, os, re, signal, sys, time
+from datetime import datetime, timezone
+
+CACHE = os.environ.get("BRIEF_CACHE") or "/var/tmp/agent-brief-cache.json"
+STATE_DIR = os.environ.get("BRIEF_STATE_DIR") or os.path.expanduser("~/.cache/agent-brief")
+EVERY, STALE, MAX_LINES = 1800, 1800, 10
+
+
+def now():
+    try:
+        return int(os.environ["BRIEF_NOW"])
+    except (KeyError, ValueError):
+        return int(time.time())
+
+
+def load_cache():
+    try:
+        if os.stat(CACHE).st_uid not in (0, os.getuid()):
+            return None, []   # a file planted by another user goes into the model's context: ignore it
+        with open(CACHE, encoding="utf-8") as fh:
+            d = json.load(fh)
+        rows = [r for r in d["entries"] if isinstance(r, dict)]
+        return int(d["written"]), rows
+    except Exception:  # allow-failopen: no cache, or a half-written one, means "no news", never a failed prompt
+        return None, []
+
+
+def ago(ts):
+    try:
+        t = datetime.strptime(ts, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return "?"
+    s = max(0, now() - int(t))
+    return "just now" if s < 60 else f"{s // 60}m ago" if s < 3600 else f"{s // 3600}h ago" if s < 172800 else f"{s // 86400}d ago"
+
+
+def line(r):
+    return " | ".join(str(x) for x in (r.get("project"), r.get("task"), r.get("status"), r.get("pr"), r.get("agent"),
+                                      ago(r.get("ts")), r.get("title")))[:160]
+
+
+def key(r):
+    return f"{r.get('project')}|{r.get('task')}|{r.get('status')}|{r.get('ts')}"
+
+
+def state_path(sid):
+    return os.path.join(STATE_DIR, re.sub(r"[^A-Za-z0-9_-]", "_", sid or "none")[:80] + ".json")
+
+
+def load_state(p):
+    try:
+        with open(p, encoding="utf-8") as fh:
+            s = json.load(fh)
+        return s if isinstance(s, dict) else None
+    except Exception:  # allow-failopen: an unreadable state is a fresh session
+        return None
+
+
+def save_state(p, s):
+    try:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        tmp = f"{p}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(s, fh)
+        os.replace(tmp, p)
+    except OSError:  # allow-failopen: no state dir means no throttle memory, still no failure
+        pass
+
+
+def listing(n, sid=""):
+    written, rows = load_cache()
+    if sid and rows:   # what session-brief shows now counts as seen by that session
+        save_state(state_path(sid), {"seen": [key(r) for r in rows], "last": now()})
+    if written is None:
+        print("tracker recent: no cache yet (routine-dispatch writes it every 10 min)")
+        return
+    note = " (brief cache stale)" if now() - written > STALE else ""
+    print(f"-- tracker recent, last 36h, all projects{note}:")
+    for r in rows[:n - 1]:
+        print("  " + line(r))
+    if len(rows) > n - 1:
+        print(f"  ... {len(rows) - n + 1} more; run `tracker recent`")
+    if not rows:
+        print("  (nothing)")
+
+
+def prompt(ev):
+    p = state_path(ev.get("session_id", ""))
+    t = now()
+    if ev.get("hook_event_name") == "SessionStart":
+        if ev.get("source") == "compact":
+            save_state(p, {"seen": [], "last": 0})   # the summary lost the cards: the next prompt lists them all again
+        return
+    written, rows = load_cache()
+    st = load_state(p)
+    if st is None:   # a session session-brief did not list for: show what is in the cache once
+        st = {"seen": [], "last": 0}
+    if t - int(st.get("last", 0)) < EVERY:
+        return
+    if written is None:   # no cache at all (a laptop has none): nothing to say
+        return
+    if t - written > STALE:
+        save_state(p, {**st, "last": t})
+        print("brief cache stale")
+        return
+    seen = set(st.get("seen", []))
+    new = [r for r in rows if key(r) not in seen]
+    save_state(p, {"seen": [key(r) for r in rows], "last": t})
+    if not new:
+        return
+    print("-- cards that changed since this session last looked (tracker recent):")
+    for r in new[:MAX_LINES - 2]:
+        print("  " + line(r))
+    if len(new) > MAX_LINES - 2:
+        print(f"  ... {len(new) - MAX_LINES + 2} more; run `tracker recent`")
+
+
+def main():
+    signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
+    signal.alarm(5)
+    if sys.argv[1:2] == ["--list"]:
+        listing(int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 30, sys.argv[3] if len(sys.argv) > 3 else "")
+        return
+    try:
+        ev = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        ev = {}
+    prompt(ev if isinstance(ev, dict) else {})
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:  # allow-failopen: a hook never blocks a prompt
+        pass
+    sys.exit(0)
