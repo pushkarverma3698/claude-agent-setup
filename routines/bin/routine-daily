@@ -97,15 +97,32 @@ def what_changed(body):
 
 
 def deploy_result(repo, branch, since):
-    """'success', 'failure', 'running', '' when no deploy run started on <branch> after <since>, or None when GitHub did not answer."""
-    runs = run_json([GH, "run", "list", "-R", repo, "--branch", branch, "--limit", "60", "--json", "name,status,conclusion,createdAt"])
+    """'success', 'failure', 'running', '' when no deploy run started or its deploy job skipped on <branch> after <since>, or None when GitHub did not answer."""
+    runs = run_json([GH, "run", "list", "-R", repo, "--branch", branch, "--limit", "60", "--json", "name,status,conclusion,createdAt,databaseId"])
     if runs is None:
         return None
     hits = [r for r in runs if re.search("deploy", r.get("name") or "", re.I) and (parse(r.get("createdAt")) or since) >= since]
     if not hits:
         return ""
     newest = max(hits, key=lambda r: r["createdAt"])
-    return (newest.get("conclusion") or "failure") if newest.get("status") == "completed" else "running"
+    if newest.get("status") != "completed":
+        return "running"
+    conclusion = newest.get("conclusion") or "failure"
+    if conclusion != "success":
+        return conclusion
+    run_id = newest.get("databaseId")
+    if not run_id or isinstance(run_id, bool):
+        return None
+    view = run_json([GH, "run", "view", str(run_id), "-R", repo, "--json", "jobs"])
+    jobs = view.get("jobs") if isinstance(view, dict) else None
+    if not isinstance(jobs, list):
+        return None
+    return "success" if any(
+        re.search("deploy", j.get("name") or "", re.I)
+        and not re.search(r"(?:check|validate|verify).*deploy|deploy.*config", j.get("name") or "", re.I)
+        and j.get("conclusion") == "success"
+        for j in jobs if isinstance(j, dict)
+    ) else ""
 
 
 def kind(title):
