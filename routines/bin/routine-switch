@@ -2,7 +2,8 @@
 """routine-switch: switch scheduled routines off and on, or focus every slot on one routine, at runtime (T-190).
 
   routine-switch [--json] list                       one row per /etc/claude-routines/<name>.conf
-  routine-switch off | on            [--by WHO]      every routine off / everything back on (also ends focus and pauses)
+  routine-switch off | on [--keep-paused] [--by WHO] every routine off / everything back on (ends focus; also clears pauses
+                                                     unless --keep-paused, which keeps live pauses while ending off/focus)
   routine-switch pause | resume NAME [--by WHO]      one routine
   routine-switch pause NAME --for 8h|focus           a pause that ends by itself: after the time, or with the live focus
                                                      (unfocus or its time). A pause without --for is by hand and stays (T-262)
@@ -333,7 +334,7 @@ def audit(by, op, changed, **extra):
     subprocess.run(["logger", "-t", "routine-switch", json.dumps(line)[:900]], capture_output=True)
 
 
-def change(op, by, name=None, target=None, seconds=None, tie_focus=False):
+def change(op, by, name=None, target=None, seconds=None, tie_focus=False, keep_paused=False):
     """Apply one switch under the lock. Returns {op, changed: [[name, before, after]], focus?}."""
     cs = confs()
     keep = keep_list()
@@ -346,8 +347,12 @@ def change(op, by, name=None, target=None, seconds=None, tie_focus=False):
             st["off"] = stamp
         elif op == "on":
             runners = dict(st.get("runners") or {})
+            paused = dict(st.get("paused") or {}) if keep_paused else {}
             st = empty()
             st["runners"] = runners
+            st["paused"] = paused
+            if keep_paused:
+                extra["keep_paused"] = True
         elif op in ("pause", "resume"):
             if name not in cs:
                 raise Refused("unknown_routine", name=name)
@@ -509,6 +514,8 @@ def print_list(rows):
 def main(argv):
     as_json = "--json" in argv
     argv = [a for a in argv if a != "--json"]
+    keep_paused = "--keep-paused" in argv
+    argv = [a for a in argv if a != "--keep-paused"]
     by = who_default()
     if "--by" in argv:
         i = argv.index("--by")
@@ -526,6 +533,9 @@ def main(argv):
             return 64
         del argv[i:i + 2]
     cmd, args = (argv[0], argv[1:]) if argv else ("list", [])
+    if keep_paused and (cmd != "on" or args):
+        print("routine-switch: --keep-paused is only valid with on", file=sys.stderr)
+        return 64
     try:
         if cmd == "serve":
             return serve()
@@ -576,7 +586,7 @@ def main(argv):
                 print("routine-switch: runner takes <name> [build-task|claude]", file=sys.stderr)
                 return 64
         elif cmd in ("off", "on", "unfocus") and not args:
-            r = change(cmd, by)
+            r = change(cmd, by, keep_paused=keep_paused)
         elif cmd in ("pause", "resume") and len(args) == 1:
             timed = "--for" in sys.argv[1:] and cmd == "pause"   # without --for a pause is by hand and never expires
             r = change(cmd, by, name=args[0], seconds=seconds if timed else None, tie_focus=tie_focus and timed)
