@@ -322,6 +322,165 @@ class Ledger(unittest.TestCase):
         self.assertEqual(row["result"], "failed:stalled")
         self.assertEqual(row["why"], "I'll review each PR as it lands.")
 
+    def test_starting_run_without_transcript_is_not_started_and_end_not_before_start(self):
+        """T-237: a run stuck on 'starting…' with no transcript turn is failed:not-started (with account-check cause),
+        never failed:stalled, and its end time is never earlier than its start (job_stuck slept 30 s before ledger start)."""
+        import importlib.machinery
+        import importlib.util
+        base = datetime.datetime(2026, 12, 26, 16, 14, 0, tzinfo=datetime.timezone.utc)
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        start_ts = fmt(base)
+        updated_before = fmt(base - datetime.timedelta(seconds=30))
+        updated_after = fmt(base + datetime.timedelta(minutes=10))
+
+        def load_runs(ledger_path, now_ts):
+            old_file, old_now = os.environ.get("RUNS_FILE"), os.environ.get("RUNS_NOW")
+            os.environ["RUNS_FILE"] = str(ledger_path)
+            os.environ["RUNS_NOW"] = now_ts
+            try:
+                loader = importlib.machinery.SourceFileLoader("runs_t237", str(RUNS))
+                mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+                loader.exec_module(mod)
+                return mod
+            finally:
+                if old_file is None:
+                    os.environ.pop("RUNS_FILE", None)
+                else:
+                    os.environ["RUNS_FILE"] = old_file
+                if old_now is None:
+                    os.environ.pop("RUNS_NOW", None)
+                else:
+                    os.environ["RUNS_NOW"] = old_now
+
+        def write_state(jid, state="working", detail="starting…", updated=updated_before, link=None, timeline=()):
+            d = self.t / "jobs" / jid
+            d.mkdir(parents=True, exist_ok=True)
+            st = {"state": state, "detail": detail, "updatedAt": updated}
+            if link is not None:
+                st["linkScanPath"] = str(link)
+            (d / "state.json").write_text(json.dumps(st))
+            if timeline:
+                (d / "timeline.jsonl").write_text("".join(json.dumps(x) + "\n" for x in timeline))
+            return str(d / "state.json")
+
+        def ac_row(acct, result, why, hours_ago):
+            ts = fmt(base - datetime.timedelta(hours=hours_ago))
+            return {"run": f"ac-{acct}-{hours_ago}", "start": ts, "end": ts, "routine": "account-check",
+                    "project": "accounts", "account": acct, "model": "haiku", "result": result, "why": why,
+                    "tasks": [], "prs": [], "tokens_in": None, "tokens_out": None}
+
+        ledger = self.t / "t237-runs.jsonl"
+        ledger.write_text("".join(json.dumps(r) + "\n" for r in [
+            # Stale limit (>24h ago) must be ignored for stale_acct
+            ac_row("stale", "failed:limit", "old limit", 48),
+            # Valid rows within 24h before start
+            ac_row("lim", "failed:limit", "You've hit your session limit · resets 5pm", 2),
+            ac_row("auth", "failed:auth", "OAuth token has expired. Please run /login", 3),
+            ac_row("org", "failed:auth", "Your organization has disabled Claude subscription access", 1),
+            ac_row("ok", "done", "ok", 4),
+            # Newer-day row (>1 min after start) must NOT overwrite the run's account-check state
+            ac_row("lim", "done", "ok", -2),
+        ]))
+
+        mod = load_runs(ledger, fmt(base + datetime.timedelta(minutes=50)))
+        old_now = os.environ.get("RUNS_NOW")
+        os.environ["RUNS_NOW"] = fmt(base + datetime.timedelta(minutes=50))
+        try:
+            # 1. Direct evaluate(): no linkScanPath, updatedAt 30 s before start, account-check failed:limit
+            row = {"run": "ns1", "start": start_ts, "end": None, "routine": "project-plan", "project": "repo",
+                   "account": "lim", "state_file": write_state("ns1"), "tasks": [], "prs": [], "result": None}
+            out = mod.evaluate(row, True)
+            self.assertEqual(out["result"], "failed:not-started")
+            self.assertIn("starting…", out["why"])
+            self.assertIn("failed:limit", out["why"])
+            self.assertNotIn("account-check lim: ok", out["why"], "later-day account-check must not overwrite")
+            self.assertGreaterEqual(out["end"], start_ts)
+            self.assertEqual(out["end"], start_ts)
+
+            # 2. Direct evaluate(): account-check failed:auth (login)
+            row_auth = {**row, "run": "ns2", "account": "auth", "state_file": write_state("ns2", detail="starting...")}
+            out_auth = mod.evaluate(row_auth, True)
+            self.assertEqual(out_auth["result"], "failed:not-started")
+            self.assertIn("failed:auth", out_auth["why"])
+            self.assertGreaterEqual(out_auth["end"], start_ts)
+
+            # 3. Direct evaluate(): account-check org-disabled
+            row_org = {**row, "run": "ns3", "account": "org", "state_file": write_state("ns3")}
+            out_org = mod.evaluate(row_org, True)
+            self.assertEqual(out_org["result"], "failed:not-started")
+            self.assertIn("org-disabled", out_org["why"])
+
+            # 4. Direct evaluate(): metadata-only transcript (no model turn), account-check ok
+            meta_tr = self.t / "ns4.jsonl"
+            meta_tr.write_text(json.dumps({"type": "custom-title", "customTitle": "routine: project-plan"}) + "\n")
+            row_ok = {**row, "run": "ns4", "account": "ok", "state_file": write_state("ns4", link=meta_tr)}
+            out_ok = mod.evaluate(row_ok, True)
+            self.assertEqual(out_ok["result"], "failed:not-started")
+            self.assertIn("account-check ok: ok", out_ok["why"])
+            self.assertGreaterEqual(out_ok["end"], start_ts)
+
+            # 5. Direct evaluate(): no recent account-check (only 48 h old) -> none
+            row_stale = {**row, "run": "ns5", "account": "stale", "state_file": write_state("ns5")}
+            out_stale = mod.evaluate(row_stale, True)
+            self.assertEqual(out_stale["result"], "failed:not-started")
+            self.assertIn("account-check stale: none", out_stale["why"])
+
+            # 6. Direct evaluate(): reaper stopped a run still in "starting…" with no transcript
+            row_stop = {**row, "run": "ns6", "account": "lim",
+                        "state_file": write_state("ns6", state="stopped", detail="stopped",
+                                                  timeline=[{"state": "working", "detail": "starting…"}])}
+            out_stop = mod.evaluate(row_stop, False)
+            self.assertEqual(out_stop["result"], "failed:not-started")
+            self.assertGreaterEqual(out_stop["end"], start_ts)
+
+            # 7. updatedAt AFTER start is preserved (not clamped down)
+            row_after = {**row, "run": "ns7", "account": "ok",
+                         "state_file": write_state("ns7", updated=updated_after)}
+            out_after = mod.evaluate(row_after, True)
+            self.assertEqual(out_after["result"], "failed:not-started")
+            self.assertEqual(out_after["end"], updated_after)
+
+            # 8. Non-starting detail without transcript stays failed:stalled
+            row_other = {**row, "run": "ns8", "account": "ok",
+                         "state_file": write_state("ns8", detail="starting work on T-42")}
+            self.assertEqual(mod.evaluate(row_other, True)["result"], "failed:stalled")
+
+            # 9. End-to-end CLI `runs close --final` clamps end >= start and records account-check cause
+            sf_cli = write_state("ns-cli", updated=updated_before)
+            cli_rows = [
+                ac_row("lim", "failed:limit", "You've hit your session limit", 1),
+                {"run": "ns-cli", "start": start_ts, "end": None, "routine": "project-plan", "project": "repo",
+                 "account": "lim", "model": "opus", "state_file": sf_cli, "tasks": [], "prs": [],
+                 "tokens_in": None, "tokens_out": None, "result": None, "why": None},
+            ]
+            (self.t / "runs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in cli_rows))
+            env = dict(self.env, RUNS_NOW=fmt(base + datetime.timedelta(minutes=50)))
+            p = subprocess.run([str(RUNS), "close", "--final"], env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            got = [r for r in self.rows() if r["run"] == "ns-cli"][0]
+            self.assertEqual(got["result"], "failed:not-started")
+            self.assertEqual(got["end"], start_ts)
+            self.assertIn("failed:limit", got["why"])
+
+            # 10. Transcript with trailing API error still classifies from the API error
+            err_tr = self.t / "ns-err.jsonl"
+            err_tr.write_text(json.dumps({
+                "timestamp": updated_after, "type": "assistant", "isApiErrorMessage": True,
+                "message": {"content": [{"type": "text", "text": "OAuth token has expired. Please run /login"}]},
+            }) + "\n")
+            row_err = {**row, "run": "ns-err", "account": "ok", "state_file": write_state("ns-err", link=err_tr)}
+            self.assertEqual(mod.evaluate(row_err, True)["result"], "failed:auth")
+
+            # 11. Transcript WITH a model turn (usage) and detail "starting…" stays failed:stalled
+            sf_turn = self.job("ns-turn", state="working", idle=600, detail="starting…")
+            row_turn = {**row, "run": "ns-turn", "account": "lim", "state_file": sf_turn}
+            self.assertEqual(mod.evaluate(row_turn, True)["result"], "failed:stalled")
+        finally:
+            if old_now is None:
+                os.environ.pop("RUNS_NOW", None)
+            else:
+                os.environ["RUNS_NOW"] = old_now
+
     def test_fresh_blocked_run_waits_for_the_founder(self):
         row = self.result_of("e1", state="blocked", idle=1, needs="approve it")
         self.assertIsNone(row["end"])
