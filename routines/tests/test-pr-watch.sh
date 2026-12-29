@@ -349,6 +349,105 @@ setpr_repo plain/repo 90 OPEN $SHA "$rel"; bash "$PW" add 90 -R plain/repo --the
 
 unset PR_WATCH_CONF_DIR PR_WATCH_NOW
 
+# --- T-381: green PR refused for its PR body (token-guard "body lacks:")
+rm -f "$FAKE/tracker" "$FAKE/notify" "$FAKE/kinds" "$FAKE/requeue-rc" "$FAKE/am-fail" "$FAKE/am-out" "$FAKE/automerge" "$T/state/"*.json
+: >"$FAKE/am-fail"
+echo "pr-automerge: acme/app#77: green but token-guard: merge refused: PR 77 body lacks: Risk" >"$FAKE/am-out"
+setpr 77 OPEN $SHA "$green"; bash "$PW" add 77 -R acme/app --then merge --task T-381 --project agent-setup >/dev/null 2>&1
+tick
+[ "$(st 77)" = pending ] && [ "$(grep -c '^requeue ' "$FAKE/tracker" 2>/dev/null)" = 1 ] \
+  && grep -q "^requeue --project agent-setup T-381 --note .*Risk" "$FAKE/tracker" \
+  && [ "$(jq -r '.requeued_sha // ""' "$T/state/acme_app-77.json")" = "$SHA" ] \
+  && [ "$(lines notify)" = 0 ] \
+  && ok "body lacks with task: first tick requeues once with missing section, stays pending, no Telegram" \
+  || bad "body lacks tick 1: state=$(st 77) tracker=$(cat "$FAKE/tracker" 2>&1) notify=$(lines notify) out=$(cat "$T/out")"
+tick
+[ "$(st 77)" = pending ] && [ "$(grep -c '^requeue ' "$FAKE/tracker" 2>/dev/null)" = 1 ] \
+  && ! grep -q '^note ' "$FAKE/tracker" 2>/dev/null \
+  && [ "$(lines notify)" = 0 ] \
+  && ok "body lacks with task: second tick on same head does nothing more" \
+  || bad "body lacks tick 2: state=$(st 77) tracker=$(cat "$FAKE/tracker" 2>&1) notify=$(lines notify) out=$(cat "$T/out")"
+echo "pr-automerge: acme/app#77: green but token-guard: merge refused: PR 77 body lacks: How it was verified" >"$FAKE/am-out"
+tick
+[ "$(st 77)" = pending ] && [ "$(grep -c '^requeue ' "$FAKE/tracker" 2>/dev/null)" = 1 ] \
+  && [ "$(lines notify)" = 1 ] && [ "$(tail -1 "$FAKE/kinds" 2>/dev/null)" = alert ] \
+  && grep -q "How it was verified" "$FAKE/notify" \
+  && ok "body lacks with task: changed missing sections after hand-back alerts once without a second requeue" \
+  || bad "body lacks changed: state=$(st 77) tracker=$(cat "$FAKE/tracker" 2>&1) notify=$(cat "$FAKE/notify" 2>&1) kinds=$(cat "$FAKE/kinds" 2>&1)"
+tick
+[ "$(lines notify)" = 1 ] && [ "$(grep -c '^requeue ' "$FAKE/tracker" 2>/dev/null)" = 1 ] \
+  && ok "body lacks with task: same changed missing sections do not alert again" \
+  || bad "body lacks changed repeat: notify=$(lines notify)"
+rm -f "$FAKE/am-fail" "$FAKE/am-out"; tick
+[ "$(st 77)" = merged ] && [ "$(jq -r .sha "$T/state/acme_app-77.json")" = "$SHA" ] \
+  && ok "body lacks with task: merges on next tick after body is complete, no new commit needed" \
+  || bad "body lacks merge: state=$(st 77) out=$(cat "$T/out")"
+
+# full token-guard message: strips trailing "Fix it ..." instructions and keeps all missing sections
+rm -f "$FAKE/tracker" "$FAKE/notify" "$T/state/"*.json
+: >"$FAKE/am-fail"
+echo "pr-automerge: acme/app#78: green but token-guard: merge refused: PR 78 body lacks: What changed; Risk. Fix it with gh pr edit --body-file <file> first. Format: task-contract.md step 7." >"$FAKE/am-out"
+setpr 78 OPEN $SHA "$green"; bash "$PW" add 78 -R acme/app --then merge --task T-382 --project agent-setup >/dev/null 2>&1
+tick
+grep -q "What changed; Risk" "$FAKE/tracker" && ! grep -q "Fix it with gh pr edit" "$FAKE/tracker" \
+  && ok "body lacks: keeps all missing sections, strips trailing Fix it text" \
+  || bad "body lacks trim: $(cat "$FAKE/tracker" 2>&1)"
+
+# refused requeue (exit 2, e.g. claim still in lease): note once, retry after HANDBACK_RETRY, still merges once body is complete
+rm -f "$FAKE/tracker" "$FAKE/notify" "$T/state/"*.json
+echo 2 >"$FAKE/requeue-rc"; : >"$FAKE/am-fail"
+echo "pr-automerge: acme/app#80: green but token-guard: merge refused: PR 80 body lacks: Risk" >"$FAKE/am-out"
+setpr 80 OPEN $SHA "$green"; bash "$PW" add 80 -R acme/app --then merge --task T-383 --project agent-setup >/dev/null 2>&1
+tick
+[ "$(st 80)" = pending ] && [ "$(grep -c '^note ' "$FAKE/tracker" 2>/dev/null)" = 1 ] \
+  && grep -q '^note --project agent-setup T-383 --label Evidence .*Risk' "$FAKE/tracker" \
+  && [ "$(jq -r '.handback_at // 0' "$T/state/acme_app-80.json")" -gt 0 ] \
+  && [ -z "$(jq -r '.requeued_sha // ""' "$T/state/acme_app-80.json")" ] \
+  && [ "$(lines notify)" = 0 ] \
+  && ok "body lacks with refused requeue: note once, retry scheduled, no Telegram" \
+  || bad "body lacks refused: $(cat "$FAKE/tracker" 2>&1) state=$(cat "$T/state/acme_app-80.json") out=$(cat "$T/out")"
+tick
+[ "$(grep -c '^requeue ' "$FAKE/tracker" 2>/dev/null)" = 1 ] \
+  && [ "$(grep -c '^note ' "$FAKE/tracker" 2>/dev/null)" = 1 ] \
+  && ok "body lacks with refused requeue: second tick before retry due does nothing more" \
+  || bad "body lacks refused tick 2: $(cat "$FAKE/tracker" 2>&1)"
+rm -f "$FAKE/requeue-rc"
+PR_WATCH_NOW=$(( $(date +%s) + 4000 )) bash "$PW" tick >"$T/out" 2>&1
+[ "$(grep -c '^requeue ' "$FAKE/tracker" 2>/dev/null)" = 2 ] \
+  && [ "$(jq -r '.requeued_sha // ""' "$T/state/acme_app-80.json")" = "$SHA" ] \
+  && [ "$(jq -r '.handback_at // "none"' "$T/state/acme_app-80.json")" = none ] \
+  && ok "body lacks with refused requeue: retried once due and recorded" \
+  || bad "body lacks refused retry: $(cat "$FAKE/tracker" 2>&1) state=$(cat "$T/state/acme_app-80.json")"
+rm -f "$FAKE/am-fail" "$FAKE/am-out"; tick
+[ "$(st 80)" = merged ] && ok "body lacks with refused requeue: merges once body is complete" || bad "body lacks refused merge: $(st 80)"
+
+# without --task: one Telegram alert per head sha, stays pending, merges once body is complete
+rm -f "$FAKE/tracker" "$FAKE/notify" "$FAKE/kinds" "$T/state/"*.json
+: >"$FAKE/am-fail"
+echo "pr-automerge: acme/app#79: green but token-guard: merge refused: PR 79 body lacks: Risk" >"$FAKE/am-out"
+setpr 79 OPEN $SHA "$green"; bash "$PW" add 79 -R acme/app --then merge >/dev/null 2>&1
+tick
+[ "$(st 79)" = pending ] && [ "$(lines notify)" = 1 ] && [ "$(tail -1 "$FAKE/kinds" 2>/dev/null)" = alert ] \
+  && grep -q "Risk" "$FAKE/notify" && [ ! -f "$FAKE/tracker" ] \
+  && ok "body lacks without task: one Telegram alert with missing section, stays pending, tracker untouched" \
+  || bad "body lacks no-task tick 1: state=$(st 79) notify=$(cat "$FAKE/notify" 2>&1) kinds=$(cat "$FAKE/kinds" 2>&1) out=$(cat "$T/out")"
+tick
+[ "$(st 79)" = pending ] && [ "$(lines notify)" = 1 ] \
+  && ok "body lacks without task: second tick on same head sends no more Telegram" \
+  || bad "body lacks no-task tick 2: notify=$(lines notify) out=$(cat "$T/out")"
+setpr 79 OPEN $SHA2 "$green"; tick
+[ "$(lines notify)" = 2 ] && [ "$(grep -c '^alert$' "$FAKE/kinds" 2>/dev/null)" = 2 ] \
+  && ok "body lacks without task: new head sha sends one Telegram alert for new head" \
+  || bad "body lacks no-task new sha: notify=$(lines notify) kinds=$(cat "$FAKE/kinds" 2>&1) out=$(cat "$T/out")"
+tick
+[ "$(lines notify)" = 2 ] \
+  && ok "body lacks without task: second tick on new head sends no more Telegram" \
+  || bad "body lacks no-task new sha tick 2: notify=$(lines notify)"
+rm -f "$FAKE/am-fail" "$FAKE/am-out"; tick
+[ "$(st 79)" = merged ] && [ "$(jq -r .sha "$T/state/acme_app-79.json")" = "$SHA2" ] \
+  && ok "body lacks without task: merges on next tick after body is complete" \
+  || bad "body lacks no-task merge: state=$(st 79) out=$(cat "$T/out")"
+
 # --- T-336: noted entry with no hand-back retry due uses REST (0 GraphQL points) and skips gh pr checks
 rm -f "$FAKE/notify" "$FAKE/reruns" "$FAKE/gh.log" "$T/state/"*.json
 setpr 50 OPEN $SHA "$pend"; bash "$PW" add 50 -R acme/app --then merge >/dev/null 2>&1

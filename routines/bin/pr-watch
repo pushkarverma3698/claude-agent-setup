@@ -4,9 +4,13 @@
 # pr-watch list | rm <n> -R <owner/repo> | tick   (tick: every 5 min, pr-watch.timer, T-112)
 # 2026-12-09: 31 of 52 founder re-prompts came right after a session ended `Verdict: NO` while CI, staging or the deploy was
 # still pending. A session now hands the wait to this timer and ends `Verdict: YES (handed to pr-watch #<n>)`.
-# Each tick, per entry (state in $PR_WATCH_DIR, one JSON per PR: repo n then sha added_at reruns rerun_at ns_period state task project requeued_sha handback_at):
+# Each tick, per entry (state in $PR_WATCH_DIR, one JSON per PR: repo n then sha added_at reruns rerun_at ns_period state task project requeued_sha handback_at body_sha body_missing):
 #   checks pending                 nothing
-#   all green                      pr-automerge <n> -R <repo> --sha <head>: the ONLY merge path (never gh pr merge from here)
+#   all green                      pr-automerge <n> -R <repo> --sha <head>: the ONLY merge path (never gh pr merge from here).
+#                                  If refused because the PR body lacks required sections (token-guard, T-381), keeps state=pending
+#                                  so it merges once the body is complete with no new commit; hands back once per head sha with
+#                                  --task/--project (retried after PR_WATCH_HANDBACK_RETRY s on refusal; if missing sections
+#                                  change after hand-back on the same head, sends one alert), else one Telegram alert (body_sha).
 #   never-started CANCELLED (CI_HOURS repo, completedAt - startedAt >= 86000 s)
 #                                  off hours: wait. on hours: `gh run rerun <id> -R <repo>` (no --failed) once per on-period;
 #                                  does not spend the one real rerun
@@ -72,6 +76,7 @@ setf() { # setf <file> <jq filter> [jq args...]: update an entry in place
 }
 
 notify() { claude-notify --kind log "$1" >/dev/null 2>&1 || say "notify failed: $1" >&2; }
+notify_alert() { claude-notify --kind alert "$1" >/dev/null 2>&1 || say "notify failed: $1" >&2; }
 
 # ci_hours_for <owner/repo>: prints CI_HOURS of the conf in $CONF_DIR whose CODE_REPO matches, or empty.
 ci_hours_for() {
@@ -252,6 +257,19 @@ first_failing_line() {
   printf '%s\n' "${l:-no failing line found}"
 }
 
+# body_missing <pr-automerge output>: prints the missing sections from token-guard's refusal, or returns 1 (T-381)
+body_missing() {
+  local flat m
+  flat=$(tr '\n' ' ' <<<"$1")
+  [[ "$flat" =~ token-guard:\ merge\ refused:\ PR\ .*body\ lacks:\ (.*) ]] || return 1
+  m=${BASH_REMATCH[1]}
+  m=${m%%. Fix it *}
+  m=${m%.}
+  m=$(sed -E 's/[[:space:]]+$//' <<<"$m")
+  [ -n "$m" ] || return 1
+  printf '%s\n' "$m"
+}
+
 block_outage() { # block_outage <project> <task> <repo> <cause>: the row joins the shared outage card (T-179)
   tracker block --project "$1" "$2" \
     "GitHub Actions refuses to start jobs for ${3#*/}: the account payment failed or the spending limit is reached. Fix the billing in GitHub." \
@@ -344,8 +362,8 @@ tick_one() {
   # T-227: the release verdict is pr-automerge's gate, not CI: waiting for it or rejected by it is not a red check to rerun
   pr=$(jq -c '.statusCheckRollup |= map(select(.context != "routine/release"))' <<<"$pr")
   if [ "$head" != "$sha" ]; then   # a new commit: the old verdict on the old head no longer counts
-    setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .ns_period = "" | .state = "pending" | del(.handback_at)' --arg h "$head"
-    say "$repo#$n: head moved to ${head:0:7}; watching the new commit"; st=pending; reruns=0; rerun_at=0; ns_period=""
+    setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .ns_period = "" | .state = "pending" | del(.handback_at, .body_missing)' --arg h "$head"
+    say "$repo#$n: head moved to ${head:0:7}; watching the new commit"; st=pending; reruns=0; rerun_at=0; ns_period=""; hb_at=0
   fi
   if [ "$st" = noted ] && [ -n "$task" ] && [ -n "$project" ] && [ "$(jq -r '.handback_at // 0' "$f")" -gt 0 ]; then
     # a refused hand-back (T-239) is retried while the same head stays red, until it succeeds or the watch expires
@@ -381,6 +399,34 @@ tick_one() {
       elif [ "$then" = promote ] && grep -qi "not opted in" <<<"$out"; then
         notify "pr-watch: $repo#$n is a promotion but the repo lacks :promote in AUTOMERGE, so it will not merge itself. Not promotable: repo lacks :promote."
         setf "$f" '.state = "noted"'; say "$repo#$n: not promotable: repo lacks :promote"
+      elif missing=$(body_missing "$out"); then
+        if [ -n "$task" ] && [ -n "$project" ]; then
+          if [ "$(jq -r '.requeued_sha // ""' "$f")" = "$head" ]; then
+            if [ "$(jq -r '.body_missing // ""' "$f")" != "$missing" ]; then
+              notify_alert "pr-watch: $repo#$n is green and was already handed back on ${head:0:7}, but its PR body now lacks: $missing. Fix the body (gh pr edit $n -R $repo --body-file <file>); no new commit is needed."
+              setf "$f" '.body_missing = $m' --arg m "$missing"
+              say "$repo#$n: green, body lacks changed to: $missing; alerted"
+            else
+              say "$repo#$n: green, body lacks: $missing (already handed back for ${head:0:7})"
+            fi
+          elif [ "$hb_at" -gt 0 ] && [ "$now_" -lt "$hb_at" ]; then
+            say "$repo#$n: green, body lacks: $missing (hand-back retry not due)"
+          elif tracker requeue --project "$project" "$task" --note "Fix PR $repo#$n body on ${head:0:7}: body lacks: $missing" >/dev/null 2>&1; then
+            setf "$f" '.requeued_sha = $h | .body_missing = $m | del(.handback_at)' --arg h "$head" --arg m "$missing"
+            say "$repo#$n: green, body lacks: $missing; handed back to builder ($task)"
+          else
+            [ "$hb_at" -gt 0 ] || tracker note --project "$project" "$task" --label Evidence "PR $repo#$n green at ${head:0:7} but body lacks: $missing; hand-back deferred." >/dev/null 2>&1 \
+              || say "$repo#$n: tracker note failed" >&2
+            setf "$f" '.handback_at = $t' --argjson t "$(( now_ + HANDBACK_RETRY ))"
+            say "$repo#$n: green, body lacks: $missing; tracker requeue refused or failed, retry after ${HANDBACK_RETRY}s" >&2
+          fi
+        elif [ "$(jq -r '.body_sha // ""' "$f")" != "$head" ]; then
+          notify_alert "pr-watch: $repo#$n is green but its PR body lacks: $missing. Fix the body (gh pr edit $n -R $repo --body-file <file>); no new commit is needed."
+          setf "$f" '.body_sha = $h' --arg h "$head"
+          say "$repo#$n: green, body lacks: $missing; alerted"
+        else
+          say "$repo#$n: green, body lacks: $missing (already pinged for ${head:0:7})"
+        fi
       else
         say "$repo#$n: green, pr-automerge did not merge: $(tr '\n' ' ' <<<"$out" | cut -c1-200)"
       fi ;;
