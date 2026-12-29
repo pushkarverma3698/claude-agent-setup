@@ -27,20 +27,41 @@ else
 fi
 for p in $profiles; do
   ( source "${ACCOUNT_CHECK_ENV:-/usr/local/bin/claude-profile-env}" "$p"
-    ans=$(cd /tmp && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1 || true)
+    rc=0
+    ans=$(cd /tmp && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1) || rc=$?
     v=$(probe_verdict "$ans")
+    why=$(printf '%s' "$ans" | tr '\n' ' ' | cut -c1-120)
+    empty_note=""
+    # T-354: a fast empty account-check probe (no text, not a timeout/exec/signal failure) on a usage-limited account
+    # wrote failed:unknown with an empty why. Keep probe_verdict returning retry so claude-routine still retries empty
+    # answers once; keep timeouts (124), timeout/exec errors (125-127) and signal kills (>=128) as failed:unknown.
+    # Out of scope here (2026-12-28 decision): the separate 2026-12-22 build-ledger evidence line from
+    # routines/bin/runs:351 ("ended unrecorded; a newer build holds its state file") belongs with T-344.
+    if [ "$v" = retry ] && [ -z "$(printf '%s' "$ans" | tr -d '[:space:]')" ]; then
+      case $rc in
+        124)     why="timed out (exit 124)" ;;
+        12[5-7]) why="failed to run (exit $rc)" ;;
+        *)       if [ "$rc" -ge 128 ]; then
+                   why="killed (exit $rc)"
+                 else
+                   v=limit
+                   why="empty probe answer"
+                   empty_note=" (empty probe answer)"
+                 fi ;;
+      esac
+    fi
     ends=$(printf '%s\n' "$ans" | grep -io -m1 'sign-in ends.*' | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | head -1 || true)
     case $v in
       ok)      line="signed-in yes, usage yes, billing ok"; res=done ;;
-      limit)   line="signed-in yes, usage NO (window resets within 5 h), billing ok"; res=failed:limit ;;
+      limit)   line="signed-in yes, usage NO (window resets within 5 h), billing ok$empty_note"; res=failed:limit ;;
       auth)    line="signed-in NO (run /login), usage ?, billing ?"; res=failed:auth
                [[ "${ans,,}" != *"organization has disabled"* ]] || line="unusable: the organization disabled Claude subscription access (/login does not fix it)" ;;
       billing) line="signed-in yes, usage ?, billing PAST DUE"; res=failed:billing ;;
-      *)       line="no usable answer (empty, overloaded or timeout)"; res=failed:unknown ;;
+      *)       line="no usable answer (overloaded, timeout or killed)"; res=failed:unknown ;;
     esac
     echo "$p: $line${ends:+, sign-in ends $ends}"
     [ $ledger = 0 ] || runs add --routine account-check --project accounts --account "$p" --model haiku --result "$res" \
-      --why "$(printf '%s' "$ans" | tr '\n' ' ' | cut -c1-120)" >/dev/null 2>&1 || echo "account-check: ledger not written for $p" >&2 )
+      --why "$why" >/dev/null 2>&1 || echo "account-check: ledger not written for $p" >&2 )
 done
 
 # T-247: users and profile dirs on the box against the list.

@@ -8,7 +8,7 @@ fails=0
 mkdir -p "$T/bin"
 # fake profile env: the fake claude prints the answer stored for the profile
 printf '%s\n' 'claude="$FAKE/bin/claude"; export FAKE_PROFILE=$1' >"$T/env"
-printf '%s\n' '#!/bin/bash' 'cat "$FAKE/answer-$FAKE_PROFILE"' >"$T/bin/claude"
+printf '%s\n' '#!/bin/bash' 'cat "$FAKE/answer-$FAKE_PROFILE"' '[ ! -f "$FAKE/rc-$FAKE_PROFILE" ] || exit "$(cat "$FAKE/rc-$FAKE_PROFILE")"' >"$T/bin/claude"
 printf '%s\n' '#!/bin/bash' 'echo "$*" >>"$FAKE/ledger"' >"$T/bin/runs"
 chmod +x "$T/bin/claude" "$T/bin/runs"
 echo ok >"$T/answer-main"
@@ -17,8 +17,8 @@ echo "You've hit your usage limit" >"$T/answer-alt2"
 echo "OAuth token has expired. Please run /login" >"$T/answer-x"
 echo "Your payment is past due" >"$T/answer-y"
 echo "Your organization has disabled Claude subscription access for Claude Code" >"$T/answer-z"
-mkdir -p "$T/emptyhome/.claude" "$T/emptyhome/.claude-alt" "$T/emptyhome/.claude-alt2" "$T/emptyhome/.claude-x" "$T/emptyhome/.claude-y" "$T/emptyhome/.claude-z"
-export ACCOUNT_CHECK_HOME="$T/emptyhome" ACCOUNT_CHECK_AGY_USERS="" ACCOUNT_CHECK_AGY_LISTED=""
+mkdir -p "$T/emptyhome/.claude" "$T/emptyhome/.claude-alt" "$T/emptyhome/.claude-alt2" "$T/emptyhome/.claude-x" "$T/emptyhome/.claude-y" "$T/emptyhome/.claude-z" "$T/emptytok"
+export ACCOUNT_CHECK_HOME="$T/emptyhome" ACCOUNT_CHECK_TOKEN_DIR="$T/emptytok" ACCOUNT_CHECK_AGY_USERS="" ACCOUNT_CHECK_AGY_LISTED=""
 out=$(FAKE=$T PATH="$T/bin:$PATH" ACCOUNT_CHECK_ENV="$T/env" ACCOUNT_CHECK_ROUTINE="$HERE/../bin/claude-routine" \
       ACCOUNT_CHECK_PROFILES="main alt alt2 x y z" bash "$HERE/../bin/account-check" 2>&1)
 want="main: signed-in yes, usage yes, billing ok
@@ -30,6 +30,32 @@ z: unusable: the organization disabled Claude subscription access (/login does n
 [ "$out" = "$want" ] && echo "ok   one line per account" || { echo "FAIL lines:"; echo "$out"; fails=$((fails+1)); }
 res=$(grep -oE -- '--account [a-z0-9]+ --model haiku --result [a-z:]+' "$T/ledger" | awk '{print $2, $6}' | tr '\n' ' ')
 [ "$res" = "main done alt done alt2 failed:limit x failed:auth y failed:billing z failed:auth " ] && echo "ok   ledger results" || { echo "FAIL ledger: $res"; fails=$((fails+1)); }
+: >"$T/ledger"
+# T-354: fast empty or whitespace-only probe answers classify as failed:limit, not failed:unknown;
+# timeouts (124), signal kills (>=128), and non-empty retry answers stay failed:unknown.
+: >"$T/answer-empty"
+printf '  \n\t\n' >"$T/answer-blank"
+echo 1 >"$T/rc-blank"
+: >"$T/answer-timedout"
+echo 124 >"$T/rc-timedout"
+: >"$T/answer-killed"
+echo 137 >"$T/rc-killed"
+echo "API Error: 529 overloaded_error" >"$T/answer-overloaded"
+mkdir -p "$T/emptyhome/.claude-empty" "$T/emptyhome/.claude-blank" "$T/emptyhome/.claude-timedout" "$T/emptyhome/.claude-killed" "$T/emptyhome/.claude-overloaded"
+out=$(FAKE=$T PATH="$T/bin:$PATH" ACCOUNT_CHECK_ENV="$T/env" ACCOUNT_CHECK_ROUTINE="$HERE/../bin/claude-routine" \
+      ACCOUNT_CHECK_PROFILES="empty blank timedout killed overloaded" bash "$HERE/../bin/account-check" 2>&1)
+want_empty="empty: signed-in yes, usage NO (window resets within 5 h), billing ok (empty probe answer)
+blank: signed-in yes, usage NO (window resets within 5 h), billing ok (empty probe answer)
+timedout: no usable answer (overloaded, timeout or killed)
+killed: no usable answer (overloaded, timeout or killed)
+overloaded: no usable answer (overloaded, timeout or killed)"
+[ "$out" = "$want_empty" ] && echo "ok   T-354 empty/blank/timeout/killed lines" || { echo "FAIL T-354 lines:"; echo "$out"; fails=$((fails+1)); }
+res=$(grep -oE -- '--account [a-z0-9]+ --model haiku --result [a-z:]+' "$T/ledger" | awk '{print $2, $6}' | tr '\n' ' ')
+[ "$res" = "empty failed:limit blank failed:limit timedout failed:unknown killed failed:unknown overloaded failed:unknown " ] && echo "ok   T-354 empty/blank/timeout/killed ledger results" || { echo "FAIL T-354 ledger: $res"; fails=$((fails+1)); }
+grep -qF -- '--account empty --model haiku --result failed:limit --why empty probe answer' "$T/ledger" \
+  && grep -qF -- '--account timedout --model haiku --result failed:unknown --why timed out (exit 124)' "$T/ledger" \
+  && grep -qF -- '--account killed --model haiku --result failed:unknown --why killed (exit 137)' "$T/ledger" \
+  && echo "ok   T-354 ledger why" || { echo "FAIL T-354 ledger why: $(cat "$T/ledger")"; fails=$((fails+1)); }
 : >"$T/ledger"
 FAKE=$T PATH="$T/bin:$PATH" ACCOUNT_CHECK_ENV="$T/env" ACCOUNT_CHECK_ROUTINE="$HERE/../bin/claude-routine" ACCOUNT_CHECK_PROFILES=main \
   bash "$HERE/../bin/account-check" --no-ledger >/dev/null
