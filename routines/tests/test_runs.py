@@ -229,6 +229,48 @@ class Ledger(unittest.TestCase):
         self.runs("close")
         self.assertEqual({r["run"]: r["result"] for r in self.rows()}["m2"], "merged", "a pr-open build is re-checked")
 
+    def test_build_task_rows_never_become_failed_unknown_and_read_unlinked_result_and_tokens(self):
+        builds = self.t / "state" / "builds"
+        res = builds / "results"
+        res.mkdir(parents=True)
+        sf = builds / "alpha.json"
+        # r1: state file was already unlinked, result file exists with PR #1 (MERGED) and tokens
+        (res / "r1.json").write_text(json.dumps({
+            "run": "r1", "result": "done", "ended_at": iso(10),
+            "prs": ["https://github.com/o/r/pull/1"],
+            "tokens_in": 4500, "tokens_out": 300, "model": "claude-sonnet-4-5",
+        }))
+        # r2: newer build holds state file and r2 has NO result file -> failed:died, never failed:unknown
+        sf.write_text(json.dumps({"run": "r9", "state": "working", "started_at": iso(1), "updatedAt": iso(1)}))
+        # r3: unlinked state file with NO result file -> failed:died, never failed:unknown
+        missing_sf = builds / "beta.json"
+        seed = [
+            {"run": "r1", "start": iso(30), "end": None, "routine": "alpha", "project": "repo",
+             "tasks": ["T-1"], "account": "g1", "harness": "claude", "model": None,
+             "tokens_in": None, "tokens_out": None, "result": None, "prs": [], "why": None,
+             "state_file": str(missing_sf)},
+            {"run": "r2", "start": iso(25), "end": None, "routine": "alpha", "project": "repo",
+             "tasks": ["T-2"], "account": "g1", "harness": "agy", "model": None,
+             "tokens_in": None, "tokens_out": None, "result": None, "prs": [], "why": None,
+             "state_file": str(sf)},
+            {"run": "r3", "start": iso(20), "end": None, "routine": "beta", "project": "repo",
+             "tasks": ["T-3"], "account": "g2", "harness": "agy", "model": None,
+             "tokens_in": None, "tokens_out": None, "result": None, "prs": [], "why": None,
+             "state_file": str(missing_sf)},
+        ]
+        (self.t / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in seed) + "\n")
+        self.runs("close", "--final")
+        by = {r["run"]: r for r in self.rows()}
+        self.assertEqual(by["r1"]["result"], "merged")
+        self.assertEqual(by["r1"]["prs"], ["https://github.com/o/r/pull/1"])
+        self.assertEqual(by["r1"]["tokens_in"], 4500)
+        self.assertEqual(by["r1"]["tokens_out"], 300)
+        self.assertEqual(by["r1"]["model"], "claude-sonnet-4-5")
+        self.assertNotIn("unknown", by["r2"]["result"])
+        self.assertNotIn("unknown", by["r3"]["result"])
+        self.assertEqual(by["r2"]["result"], "failed:died")
+        self.assertEqual(by["r3"]["result"], "failed:died")
+
     def test_live_run_stays_open_until_final(self):
         self.start("d1", self.job("d1", state="working", idle=1))
         self.runs("close")
