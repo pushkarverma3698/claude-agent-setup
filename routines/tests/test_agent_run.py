@@ -609,6 +609,68 @@ class AgentRunTest(unittest.TestCase):
         self.assertAlmostEqual(left, 3 * 3600 + 35 * 60 + 49, delta=5)
         self.assertIsNone(extract_reset_at("no reset named"))
 
+    def test_reset_time_reads_claude_forms_and_ignores_missing(self):
+        sys.path.insert(0, str(ADAPTERS_DIR.parent))
+        import datetime
+        from adapters import extract_reset_at
+        hit = datetime.datetime(2026, 12, 28, 15, 12, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(
+            extract_reset_at("You've hit your 5-hour limit · resets 4pm (UTC)", now=hit),
+            "2026-12-28T16:00:00Z",
+        )
+        # Time with no date means the next such time after the hit.
+        self.assertEqual(
+            extract_reset_at("You've hit your 5-hour limit · resets 6am (UTC)", now=hit),
+            "2026-12-29T06:00:00Z",
+        )
+        early = datetime.datetime(2026, 12, 28, 2, 0, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(
+            extract_reset_at("You've hit your 5-hour limit · resets 6am (UTC)", now=early),
+            "2026-12-28T06:00:00Z",
+        )
+        self.assertEqual(
+            extract_reset_at("You've hit your 5-hour limit · resets 3:12pm (UTC)", now=hit),
+            "2026-12-29T15:12:00Z",
+        )
+        self.assertEqual(
+            extract_reset_at("You've hit your 5-hour limit · resets 12am (UTC)", now=hit),
+            "2026-12-29T00:00:00Z",
+        )
+        self.assertEqual(
+            extract_reset_at("You've hit your 5-hour limit · resets 12pm (UTC)", now=early),
+            "2026-12-28T12:00:00Z",
+        )
+        # Date + time form, including Dec -> Jan year rollover.
+        dec25 = datetime.datetime(2026, 12, 25, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(
+            extract_reset_at("You've hit your weekly limit · resets Dec 28, 6am (UTC)", now=dec25),
+            "2026-12-28T06:00:00Z",
+        )
+        self.assertEqual(
+            extract_reset_at("You've hit your weekly limit · resets Dec 28, 6:30am (UTC)", now=dec25),
+            "2026-12-28T06:30:00Z",
+        )
+        dec29 = datetime.datetime(2026, 12, 29, 10, 0, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(
+            extract_reset_at("You've hit your weekly limit · resets Jan 2, 6am (UTC)", now=dec29),
+            "2027-01-02T06:00:00Z",
+        )
+        # Slightly past same-day explicit date must not jump a year ahead.
+        dec28_after = datetime.datetime(2026, 12, 28, 6, 5, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(
+            extract_reset_at("You've hit your weekly limit · resets Dec 28, 6am (UTC)", now=dec28_after),
+            "2026-12-28T06:00:00Z",
+        )
+        # Without explicit (UTC), still treated as UTC (seen in runs.py tests).
+        self.assertEqual(
+            extract_reset_at("You've hit your session limit · resets 5pm", now=hit),
+            "2026-12-28T17:00:00Z",
+        )
+        # Explicit non-UTC timezone is not guessed as UTC.
+        self.assertIsNone(extract_reset_at("resets 4pm (America/New_York)", now=hit))
+        # No reset time given.
+        self.assertIsNone(extract_reset_at("You've hit your 5-hour limit · out of usage credits", now=hit))
+
     def test_no_guard_no_run(self):
         self.guarded = False
         called = self.t / "called"

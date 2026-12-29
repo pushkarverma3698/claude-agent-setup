@@ -66,11 +66,11 @@ def save_state(sp: Path | None, st: dict) -> None:
         tmp.write_text(json.dumps(st, indent=2), encoding="utf-8")
         os.replace(tmp, sp)
 
-def finish(task: str, status: str, step: str, st: dict, reason: str = "", code: int = 0) -> None:
+def finish(task: str, status: str, step: str, st: dict, reason: str = "", code: int = 0, reset_at=None) -> None:
     shas = st.get("shas") or {}
     sha = shas.get("pushed") or shas.get("committed") or shas.get("reviewed")
     print(json.dumps({"task": task, "status": status, "step": step, "pr": st.get("pr"), "sha": sha,
-                      "rounds": int(st.get("round") or 0), "model": st.get("model"), "reason": reason}, ensure_ascii=False))
+                      "rounds": int(st.get("round") or 0), "model": st.get("model"), "reason": reason, **({"reset_at": reset_at} if reset_at else {})}, ensure_ascii=False))
     sys.exit(code)
 
 def must(r: subprocess.CompletedProcess, task: str, step: str, st: dict, label: str, code: int = 1) -> subprocess.CompletedProcess:
@@ -377,7 +377,7 @@ def stop_without_review(task: str, state: dict, state_path, rev: dict) -> None:
     """No verdict came back (limit, sign-in, bad answer). The build is not at fault: keep it, and the next run only reviews."""
     why = rev["status"] if rev.get("status") in ("limit", "auth", "ci_running") else "error"
     save_state(state_path, state)
-    finish(task, why, "review", state, f"reviewer gave no verdict ({why}): {rev.get('error') or ''}" + (f" reset_at={rev['reset_at']}" if rev.get("reset_at") else ""), 6)
+    finish(task, why, "review", state, f"reviewer gave no verdict ({why}): {rev.get('error') or ''}" + (f" reset_at={rev['reset_at']}" if rev.get("reset_at") else ""), 6, reset_at=rev.get("reset_at") if why == "limit" else None)
 
 def planner_marker(project: str, task: str) -> Path:
     """Exists while a task waits for its planner. build-dispatch skips the task until its card is newer than this file."""
@@ -484,7 +484,7 @@ def gh_pr_create(gh: list[str], cmd: list[str], task: str, st: dict) -> subproce
     reset = next((float(b["reset"]) for b in ((data.get("resources") or {}).get("graphql"), data.get("rate"), (data.get("resources") or {}).get("core")) if isinstance(b, dict) and str(b.get("reset") or "").replace(".", "", 1).isdigit()), None)
     wait_s = max(0.0, min(float(os.environ.get("BUILD_TASK_RATE_LIMIT_MAX_WAIT") or 3700), (max(0.0, reset - now_ts) + pad) if reset is not None and reset >= now_ts - 60 else float(os.environ.get("BUILD_TASK_RATE_LIMIT_WAIT") or 60)))
     print(f"build-task: gh pr create hit rate limit; waiting {wait_s:.1f}s for reset before retrying once", file=sys.stderr, flush=True); time.sleep(wait_s); r = run_cmd(cmd)
-    if r.returncode != 0 and RATE_LIMIT_RE.search((r.stderr or "") + (r.stdout or "")): finish(task, "limit", "pr", st, f"gh pr create failed: {(r.stderr or r.stdout).strip()}" + (f" reset_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(reset))}" if reset else ""), 6)
+    if r.returncode != 0 and RATE_LIMIT_RE.search((r.stderr or "") + (r.stdout or "")): r_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(reset)) if reset else None; finish(task, "limit", "pr", st, f"gh pr create failed: {(r.stderr or r.stdout).strip()}" + (f" reset_at={r_at}" if r_at else ""), 6, reset_at=r_at)
     return must(r, task, "pr", st, "gh pr create failed")
 def ship_pr(task: str, project: str, wt: Path, gd: Path, state: dict, state_path, doc_path: Path, doc_json: dict,
             doc_ref: str, base_ref: str, base_branch: str, code_repo: str, gates: list[str], eff_risk: str) -> None:
@@ -727,7 +727,7 @@ def main() -> None:
                     print(f"build-task: {reason}", file=sys.stderr)
                     # both, or the next run asks claude for a Gemini model
                     save_state(state_path, {**state, "model": state.get("worked"), "harness": state.get("worked_harness")})
-                    finish(task, ares["status"], "build", state, reason, 6)
+                    finish(task, ares["status"], "build", state, reason, 6, reset_at=ares.get("reset_at") if ares["status"] == "limit" else None)
                 state["lead"], state["worked"], state["worked_harness"] = state.get("lead") or mn, mn, h
                 if not only_review:
                     state["builders"] = [b for b in state.get("builders") or [] if b != mn] + [mn]

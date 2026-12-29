@@ -45,6 +45,29 @@ ISO_RE = re.compile(
 
 RESETS_IN_RE = re.compile(r"\bresets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", re.IGNORECASE)
 
+MONTHS = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_MONTH_PAT = "|".join(sorted(MONTHS, key=len, reverse=True))
+RESETS_AT_RE = re.compile(
+    rf"\bresets(?:\s+at)?\s+"
+    rf"(?:(?P<month>{_MONTH_PAT})\.?\s+(?P<day>\d{{1,2}})(?:,?\s+(?P<year>\d{{4}}))?(?:,|\s+at)?\s+)?"
+    rf"(?P<hour>\d{{1,2}})(?::(?P<minute>\d{{2}}))?\s*(?P<ampm>[ap]m)\b"
+    rf"(?:\s*\((?P<tz>[^)]+)\)|\s+(?P<tz2>UTC)\b)?",
+    re.IGNORECASE,
+)
+
 LIMIT_RE = re.compile(
     r"quota|rate[\s_-]?limit|resource_exhausted|limit\s+reached|usage\s+limit|session\s+limit|too\s+many\s+requests|hit\s+your\b.{0,30}\blimit",
     re.IGNORECASE,
@@ -71,8 +94,18 @@ def clean_env(harness: str, base_env=None) -> dict:
     return out
 
 
-def extract_reset_at(text: str):
-    """Return the first valid ISO-8601 timestamp in text, else now plus agy's "Resets in 3h35m49s", or None."""
+def _utc_ref(now=None) -> datetime.datetime:
+    if now is None:
+        return datetime.datetime.now(datetime.timezone.utc)
+    if isinstance(now, str):
+        t = datetime.datetime.fromisoformat(now.replace("Z", "+00:00"))
+        return t.astimezone(datetime.timezone.utc) if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+    return now.astimezone(datetime.timezone.utc) if now.tzinfo else now.replace(tzinfo=datetime.timezone.utc)
+
+
+def extract_reset_at(text: str, now=None):
+    """Return the first valid ISO-8601 timestamp in text, else agy's "Resets in 3h35m49s", else Claude's
+    "resets [Mon D,] H[:MM]am/pm [(UTC)]" relative to now (default UTC now), or None."""
     if not text:
         return None
     for m in ISO_RE.finditer(text):
@@ -82,10 +115,40 @@ def extract_reset_at(text: str):
         except ValueError:
             continue
         return cand
+    ref = _utc_ref(now)
     m = RESETS_IN_RE.search(text)  # agy: "Resets in 3h35m49s."
     if m and any(m.groups()):
         h, mi, se = (int(x or 0) for x in m.groups())
-        at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=h, minutes=mi, seconds=se)
+        at = ref + datetime.timedelta(hours=h, minutes=mi, seconds=se)
+        return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for m in RESETS_AT_RE.finditer(text):  # claude: "resets 4pm (UTC)", "resets Dec 28, 6am (UTC)"
+        tz = (m.group("tz") or m.group("tz2") or "").strip()
+        if tz and tz.upper() != "UTC":
+            continue
+        hour = int(m.group("hour"))
+        minute = int(m.group("minute") or 0)
+        if not (1 <= hour <= 12 and 0 <= minute <= 59):
+            continue
+        hour24 = (hour % 12) + (12 if m.group("ampm").lower() == "pm" else 0)
+        month_s = m.group("month")
+        if month_s:
+            month = MONTHS[month_s.lower()]
+            day = int(m.group("day"))
+            year_s = m.group("year")
+            year = int(year_s) if year_s else ref.year
+            try:
+                at = datetime.datetime(year, month, day, hour24, minute, 0, tzinfo=datetime.timezone.utc)
+            except ValueError:
+                continue
+            if not year_s and at < ref - datetime.timedelta(days=180):
+                try:
+                    at = datetime.datetime(year + 1, month, day, hour24, minute, 0, tzinfo=datetime.timezone.utc)
+                except ValueError:
+                    continue
+        else:
+            at = ref.replace(hour=hour24, minute=minute, second=0, microsecond=0)
+            if at <= ref:
+                at += datetime.timedelta(days=1)
         return at.strftime("%Y-%m-%dT%H:%M:%SZ")
     return None
 

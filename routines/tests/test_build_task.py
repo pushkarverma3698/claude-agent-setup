@@ -1093,6 +1093,7 @@ class BuildTaskTest(unittest.TestCase):
         self.assertIn("2026-12-20T18:30:00Z", p.stdout + p.stderr)
         out = self.parse_last_json(p)
         self.assertEqual(out["rounds"], 0)
+        self.assertEqual(out.get("reset_at"), "2026-12-20T18:30:00Z")
         tcalls = self.read_jsonl(self.tracker_log)
         self.assertFalse(any(c and c[0] in ("release", "block") for c in tcalls))
         wt = self.worktrees / "t42"

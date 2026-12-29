@@ -672,6 +672,81 @@ class BuildDispatchTests(unittest.TestCase):
         self.run_build(now="2026-12-20T10:00:00Z")
         self.assertEqual(self.builds(), ["T-10 --project alpha --user g2"])
 
+    def test_limit_reset_at_stored_and_honored_early_and_weekly(self):
+        # 1. A build ending on limit with reset_at saves it in state, own result, and closed ledger row.
+        self.set_quota("g1", 80, 80); self.set_quota("g2", 80, 80)
+        self.add_lane("alpha", runner="build-task", task="T-42")
+        self.fake_build(
+            6, status="limit", step="build",
+            reason="limit reset_at=2026-12-28T16:00:00Z",
+            reset_at="2026-12-28T16:00:00Z",
+        )
+        self.run_build(now="2026-12-28T15:12:00Z")
+        sf = self.t / "state" / "builds" / "alpha.json"
+        st = json.loads(sf.read_text())
+        self.assertEqual(st.get("reset_at"), "2026-12-28T16:00:00Z")
+        # Next tick closes the waiting row and carries reset_at onto the ledger row.
+        self.run_build(now="2026-12-28T15:13:00Z")
+        closed = [r for r in self.ledger_rows() if r.get("account") == "g1" and r.get("result") == "limit"]
+        self.assertTrue(closed, self.ledger_rows())
+        self.assertEqual(closed[0].get("reset_at"), "2026-12-28T16:00:00Z")
+
+        # 2. A 5-hour limit row at 15:12 UTC with reset_at 16:00 UTC blocks at 15:59 and frees at 16:01 (not 20:12).
+        (self.t / "state" / "builds" / "alpha.json").unlink(missing_ok=True)
+        (self.t / "bin" / "build-task").write_text('#!/bin/bash\necho "$*" >> "$FAKE/builds.log"\n')
+        (self.t / "builds.log").unlink(missing_ok=True)
+        (self.t / "runs.jsonl").write_text(json.dumps({
+            "run": "3ee8afb4", "start": "2026-12-28T15:00:00Z", "end": "2026-12-28T15:12:00Z",
+            "routine": "alpha", "project": "alpha", "account": "g1", "harness": "agy",
+            "result": "limit", "reset_at": "2026-12-28T16:00:00Z",
+        }) + "\n")
+        self.run_build(now="2026-12-28T15:59:00Z")
+        self.assertEqual(self.builds(), ["T-42 --project alpha --user g2"])
+        (self.t / "state" / "builds" / "alpha.json").unlink(missing_ok=True)
+        (self.t / "builds.log").unlink(missing_ok=True)
+        self.run_build(now="2026-12-28T16:01:00Z")
+        self.assertEqual(self.builds(), ["T-42 --project alpha --user g1"])
+
+        # 3. A weekly limit resetting in 3 days keeps the account out at +6 hours.
+        (self.t / "state" / "builds" / "alpha.json").unlink(missing_ok=True)
+        (self.t / "builds.log").unlink(missing_ok=True)
+        weekly = {
+            "run": "w1", "start": "2026-12-28T10:00:00Z", "end": "2026-12-28T10:00:00Z",
+            "routine": "alpha", "project": "alpha", "account": "g1", "harness": "agy",
+            "result": "failed:limit", "reset_at": "2026-12-31T10:00:00Z",
+        }
+        (self.t / "runs.jsonl").write_text(json.dumps(weekly) + "\n")
+        self.run_build(now="2026-12-28T16:00:00Z")
+        self.assertEqual(self.builds(), ["T-42 --project alpha --user g2"])
+
+        # 4. A later passing account-check ends the weekly block early.
+        (self.t / "state" / "builds" / "alpha.json").unlink(missing_ok=True)
+        (self.t / "builds.log").unlink(missing_ok=True)
+        ok_check = {
+            "run": "ok1", "start": "2026-12-28T15:30:00Z", "end": "2026-12-28T15:30:00Z",
+            "routine": "account-check", "project": "accounts", "account": "g1",
+            "result": "done",
+        }
+        (self.t / "runs.jsonl").write_text(json.dumps(weekly) + "\n" + json.dumps(ok_check) + "\n")
+        self.run_build(now="2026-12-28T16:00:00Z")
+        self.assertEqual(self.builds(), ["T-42 --project alpha --user g1"])
+
+        # 5. A limit row without reset_at still blocks for 5 hours (+4h59m blocked, +5h01m free).
+        (self.t / "state" / "builds" / "alpha.json").unlink(missing_ok=True)
+        (self.t / "builds.log").unlink(missing_ok=True)
+        no_reset = {
+            "run": "nr1", "start": "2026-12-28T10:00:00Z", "end": "2026-12-28T10:00:00Z",
+            "routine": "alpha", "project": "alpha", "account": "g1", "harness": "agy",
+            "result": "failed:limit",
+        }
+        (self.t / "runs.jsonl").write_text(json.dumps(no_reset) + "\n")
+        self.run_build(now="2026-12-28T14:59:00Z")
+        self.assertEqual(self.builds(), ["T-42 --project alpha --user g2"])
+        (self.t / "state" / "builds" / "alpha.json").unlink(missing_ok=True)
+        (self.t / "builds.log").unlink(missing_ok=True)
+        self.run_build(now="2026-12-28T15:01:00Z")
+        self.assertEqual(self.builds(), ["T-42 --project alpha --user g1"])
+
     def test_blocked_billing_does_not_cooldown_account_while_failed_billing_does(self):
         """T-141: project/CI blocked:billing must not bench a healthy account for 5 h; account failed:billing still does."""
         self.add_lane("alpha", runner="build-task", task="T-10")

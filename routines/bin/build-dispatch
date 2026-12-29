@@ -122,6 +122,7 @@ reason = str(last.get("reason") or "")
 step = last.get("step")
 model = last.get("model")
 pr = last.get("pr")
+reset_at = last.get("reset_at")
 already_handed_over = (rc == 0 and reason.strip().lower() == "already handed over")
 try:
     with open(sf, encoding="utf-8") as f:
@@ -167,6 +168,8 @@ try:
         }
         if model:
             rec["model"] = model
+        if reset_at:
+            rec["reset_at"] = reset_at
         with open(res_path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(rec, f)
         os.replace(res_path + ".tmp", res_path)
@@ -187,6 +190,8 @@ if pr is not None:
     patch["pr"] = pr
 if model:
     patch["model"] = model
+if reset_at:
+    patch["reset_at"] = reset_at
 if reason:
     patch["reason"] = reason[:200]
 update(patch)
@@ -605,6 +610,9 @@ def close_ledger_run(run_id, ended_at, result, why=None, *, state_data=None, own
                     updated["why"] = why[:200]
                 if prs:
                     updated["prs"] = prs
+                reset_at = next((src["reset_at"] for src in (own, state_data) if isinstance(src, dict) and src.get("reset_at")), None)
+                if reset_at and (final_result == "limit" or final_result.endswith(":limit")):
+                    updated["reset_at"] = reset_at
                 tok = build_tokens(row, state_data, own, ended_at, all_rows)
                 for k, v in tok.items():
                     if v is not None:
@@ -653,6 +661,9 @@ def append_deferred_build_run(state_path, d, own, ended_at, result, why=None, pr
         "why": why[:200] if why else None,
         "state_file": str(state_path),
     }
+    reset_at = next((src["reset_at"] for src in (own, d) if isinstance(src, dict) and src.get("reset_at")), None)
+    if reset_at and (final_result == "limit" or final_result.endswith(":limit")):
+        base_row["reset_at"] = reset_at
     LEDGER.parent.mkdir(parents=True, exist_ok=True)
     lock_path = f"{LEDGER}.lock"
     with open(lock_path, "a", encoding="utf-8") as lf:
@@ -1069,7 +1080,7 @@ def first_buildable(td, nxt, lane, stopped, rows=(), now=None):
 
 
 def ledger_cooldown(acct, rows, now):
-    """Return (reason_kind, reset_dt_or_none, detail) if acct had limit/auth/billing in last 5h, else None."""
+    """Return (reason_kind, reset_dt_or_none, detail) if acct had limit/auth/billing in last 5h (or before reset_at), else None."""
     for r in reversed(rows):
         if r.get("account") != acct:
             continue
@@ -1084,10 +1095,17 @@ def ledger_cooldown(acct, rows, now):
         if when is None:
             continue
         age_s = (now - when).total_seconds()
+        if res == "limit" or res.endswith(":limit"):
+            reset_dt = parse_iso(r.get("reset_at"))
+            if reset_dt is not None:
+                if now < reset_dt:
+                    return ("limit", reset_dt, f"ledger {res} {int(age_s // 60)}m ago, resets {iso(reset_dt)}")
+                return None
+            if age_s < 0 or age_s >= COOLDOWN_SECONDS:
+                return None
+            return ("limit", when + datetime.timedelta(seconds=COOLDOWN_SECONDS), f"ledger {res} {int(age_s // 60)}m ago")
         if age_s < 0 or age_s >= COOLDOWN_SECONDS:
             return None
-        if res == "limit" or res.endswith(":limit"):
-            return ("limit", when + datetime.timedelta(seconds=COOLDOWN_SECONDS), f"ledger {res} {int(age_s // 60)}m ago")
         if res in ("auth", "blocked:login") or res.endswith(":auth"):
             return ("auth", None, f"ledger {res} {int(age_s // 60)}m ago")
         if res in ("billing", "failed:billing"):

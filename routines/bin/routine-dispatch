@@ -185,8 +185,16 @@ def account_blocked(acct, rows, interactive=True):
             continue
         if r.get("routine") == "account-check" and res == "failed:unknown":
             continue
-        if res.endswith(":limit") and age(when) < LIMIT_HOURS * 3600:
-            return f"limit hit {int(age(when) // 60)} min ago, resets ~{reset_at(when)}"
+        if res == "limit" or res.endswith(":limit"):
+            raw_reset = r.get("reset_at")
+            reset_ts = stamp(raw_reset) if raw_reset else None
+            if reset_ts is not None:
+                if time.time() < reset_ts:
+                    return f"limit hit {int(age(when) // 60)} min ago, resets ~{fmt_reset(reset_ts)}"
+                break
+            if age(when) < LIMIT_HOURS * 3600:
+                return f"limit hit {int(age(when) // 60)} min ago, resets ~{reset_at(when)}"
+            break
         # 2026-12-16: main and alt2 answered "organization has disabled" since 12-14 20:44Z; the 1 h window below let
         # dispatch start a dead run on each about hourly. A later passing run (account-check done) ends it early.
         dead = bool(ORG_OFF.search(r.get("why") or "")) or (
@@ -247,6 +255,13 @@ def people_accounts():
         name = Path(cfg).name if cfg else ".claude"
         _PEOPLE.add("main" if name == ".claude" else name.removeprefix(".claude-"))
     return _PEOPLE
+
+
+def fmt_reset(ts):
+    t = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+    if ts - time.time() >= 24 * 3600:
+        return t.strftime("%Y-%m-%d %H:%M UTC")
+    return t.strftime("%H:%M UTC")
 
 
 def reset_at(when):
