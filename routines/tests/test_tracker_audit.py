@@ -402,6 +402,56 @@ class TestCommitBodyAndLog(AuditSandbox):
         self.assertEqual((rows["T-143"]["status"], rows["T-143"]["next_step"]), ("In review", "add the export button"))
         self.assertEqual(len(self.written_commits()), 1)
 
+    def test_02c_a_merged_pr_in_the_cards_own_repo_frees_the_slot(self):
+        # 2026-12-29 T-118: its merged PR was in another repo, which sync never read, so the row held the one builder slot
+        held = dict(Holder="vps:r1:a1b2c3", Updated="2026-12-20T08:00:00Z")
+        self.put_csv([row("T-142", status="In review", Branch="feat/t142-a", PR="acme/tools#10", **held),
+                      row("T-143", status="In review", Branch="feat/t143-b", PR="acme/tools#11", **held),
+                      row("T-144", status="In review", Branch="feat/t144-c", PR="acme/tools#12", **held),
+                      row("T-145", status="Not started")])
+        live = "a week of ledger shows blocked-run tokens down"
+        pr = {"state": "MERGED", "mergedAt": "2026-12-20T09:00:00Z"}
+        writef(os.path.join(self.fake, "prs__acme__tools.json"), json.dumps([
+            {**pr, "number": 10, "headRefName": "feat/t142-a", "body": f"Part of T-142\nCloses T-145\nLeft: {live}.\n\nVerify after deploy: {live}."},
+            {**pr, "number": 11, "headRefName": "feat/t143-b", "body": "Closes T-143"},
+            {"number": 12, "state": "OPEN", "mergedAt": None, "headRefName": "feat/t144-c", "body": "Closes T-144"},
+        ]))
+        for _ in range(2):   # the second sync must change nothing
+            r = self.run_tracker("sync", "--project", "proj-a")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        rows = {x["task"]: x for x in json.loads(self.run_tracker("list", "--json", "--project", "proj-a").stdout)}
+        got = {k: (v["status"], v["pr"]) for k, v in rows.items()}
+        self.assertEqual(got, {"T-142": ("Waiting", "acme/tools#10"), "T-143": ("Done", "acme/tools#11"),
+                               "T-144": ("In review", "acme/tools#12"), "T-145": ("Not started", "")})   # another project's T-145 stays
+        self.assertEqual((rows["T-142"]["holder"], rows["T-142"]["next_step"]), ("", f"verify after deploy: from 2026-12-20: {live}."))
+        self.assertEqual(len(self.written_commits()), 1)
+
+    def test_02d_an_old_merged_pr_does_not_take_a_requeued_row_back(self):
+        # 2026-12-29 T-101: requeued with new work, and the next sync put the PR merged two weeks before on it again
+        self.put_csv([row("T-142", status="Building", PR="#10"), row("T-143", status="Done", PR="#11"),
+                      row("T-144", status="Not started"), row("T-145", status="Not started"),
+                      row("T-146", status="In review", Branch="feat/t146-e", PR="#14", Answered="2026-12-20T09:05Z")], header=HEADER + ["Answered"])
+        pr = {"state": "MERGED", "mergedAt": "2026-12-20T09:00:00Z"}
+        writef(os.path.join(self.fake, "prs__acme__app.json"), json.dumps([
+            {**pr, "number": 10, "headRefName": "feat/t142-a", "body": "Part of T-142\nLeft: watch prod"},
+            {**pr, "number": 11, "headRefName": "feat/t143-b", "body": "Closes T-143"},
+            {**pr, "number": 12, "headRefName": "feat/t144-c", "body": "Part of T-144\nLeft: add the button"},
+            {**pr, "number": 13, "headRefName": "feat/t145-d", "body": "Closes T-145"},
+            {**pr, "number": 14, "headRefName": "feat/t146-e", "body": "Closes T-146"},   # its own PR: a note after the merge changes nothing
+        ]))
+        def run(*cmd):
+            r = self.run_tracker(*cmd, "--project", "proj-a")
+            self.assertEqual(r.returncode, 0, r.stderr)
+        for cmd in (("requeue", "T-142", "--note", "new work"), ("reopen", "T-143", "--note", "it came back"), ("sync",)):
+            run(*cmd)
+        rows = {x["task"]: x["status"] for x in json.loads(self.run_tracker("list", "--json", "--project", "proj-a").stdout)}
+        self.assertEqual(rows, {"T-142": "Not started", "T-143": "Not started", "T-144": "Building", "T-145": "Done", "T-146": "Done"})
+        new = self.read_rows()   # the reopened card is claimed on a new branch: still not closed by its old PR
+        new["T-143"].update({"Status": "Claimed", "Holder": "vps:r1:a1b2c3", "Branch": "feat/t143-new", "Updated": ago(0)})
+        self.put_csv(list(new.values()), header=list(new["T-143"]))
+        run("sync")
+        self.assertEqual(self.read_rows()["T-143"]["Status"], "Claimed")
+
     def test_03_tracker_log_shows_time_actor_change_newest_last(self):
         r0 = [row("T-142", "Audit log", status="Not started"), row("T-100", "Other", status="Not started")]
         self.commit_tracker(r0, "chore: seed the task tracker (routine-new)", "2026-12-18T10:00:00Z")

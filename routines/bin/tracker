@@ -2085,6 +2085,27 @@ def ids(cfg, text):
     return [m.group(0) for m in re.finditer(cfg["ID_RE"], text)]
 
 
+def requeued_since(t, rec, pr, merged_at):
+    """This row went back in the queue after that PR merged and is not on its branch: new work, so the old PR must not take it again.
+    2026-12-29: T-101 was requeued and the next sync gave it back its PR of 2026-12-14; a reopened Done card was closed again."""
+    ts = parse_ts(t.get(rec, "Answered"))
+    return (ts is not None and ts >= merged_at.replace(second=0, microsecond=0) + dt.timedelta(minutes=1)
+            and t.get(rec, "Branch") != pr.get("headRefName"))
+
+
+def foreign_merged(t):
+    """Merged PRs of open rows whose build went to another repo (the card's `Repo:` line, PR column `owner/repo#n`). merged_prs reads
+    CODE_REPO only. 2026-12-29: T-118's merged scripts PR kept agent-setup's one builder slot for the whole lease."""
+    out = []
+    for rec in t.rows():
+        m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", t.get(rec, "PR"))
+        if m and t.status(rec) in ACTIVE - {"Waiting"} and m.group(1).lower() != t.cfg["CODE_REPO"].lower():
+            st, info = view_pr(m.group(1), m.group(2))
+            if st == "ok" and is_pr_merged(info):
+                out.append({**info, "ref": m.group(0), "row": t.get(rec, t.cfg["ID_COL"])})
+    return out
+
+
 def apply_sync(t, prs):
     """Merged PRs win: a `Closes T-1` line with a written check waits for a usable proof (else Done);
     old Done rows are untouched. A `Part of T-1` line (+ `Left: ...`) makes it a leftover."""
@@ -2092,13 +2113,15 @@ def apply_sync(t, prs):
     best_part = {}
     bundled = {m for rec in t.rows() for m in bundle_of(t, rec)}
     epoch = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
-    for pr in prs:
-        n, raw_at = pr["number"], parse_ts(pr.get("mergedAt") or "")
+    for pr in [*prs, *foreign_merged(t)]:
+        n, raw_at = pr.get("ref") or f"#{pr['number']}", parse_ts(pr.get("mergedAt") or "")
         at = raw_at or now()
         closes, part, left = pr_refs(t.cfg, pr.get("body"))
+        if pr.get("row"):   # another repo's PR settles only the row that names it
+            closes, part = ([x for x in ids_ if x == pr["row"]] for ids_ in (closes, part))
         for task in closes:
             rec = t.find(task)
-            if rec is not None and t.status(rec) != "Done":
+            if rec is not None and t.status(rec) != "Done" and not requeued_since(t, rec, pr, at):
                 if t.status(rec) == "Waiting":
                     # T-200: a row put on Waiting after the PR merged stays Waiting (same cutoff as Part of).
                     ts = parse_ts(t.get(rec, "Updated"))
@@ -2107,22 +2130,22 @@ def apply_sync(t, prs):
                 tid = t.get(rec, t.cfg["ID_COL"])
                 check = pr_check_text(t.cfg, pr.get("body"))
                 if not check:
-                    changes.append(f"{task} {t.status(rec)} -> Done (#{n} Closes)")
-                    t.setmany(rec, Status="Done", PR=f"#{n}", Updated=stamp(at), **{"Next step": "", "Blocker": ""})
+                    changes.append(f"{task} {t.status(rec)} -> Done ({n} Closes)")
+                    t.setmany(rec, Status="Done", PR=n, Updated=stamp(at), **{"Next step": "", "Blocker": ""})
                     continue
                 proofs = fetch_proofs(t.cfg, tid)[2]
                 usable = next((p for p in proofs if proof_usable_for_pr(t.cfg, p, pr, branch=t.get(rec, "Branch"))[0]), None)
                 if usable:
-                    changes.append(f"{task} {t.status(rec)} -> Done (#{n} Closes, proof {usable['id']})")
-                    t.setmany(rec, Status="Done", PR=f"#{n}", Updated=stamp(at), **{"Next step": "", "Blocker": ""})
+                    changes.append(f"{task} {t.status(rec)} -> Done ({n} Closes, proof {usable['id']})")
+                    t.setmany(rec, Status="Done", PR=n, Updated=stamp(at), **{"Next step": "", "Blocker": ""})
                 else:
-                    if t.status(rec) == "Waiting" and t.get(rec, "PR") == f"#{n}" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
+                    if t.status(rec) == "Waiting" and t.get(rec, "PR") == n and t.get(rec, "Next step").startswith(VERIFY_NEXT):
                         continue
-                    changes.append(f"{task} {t.status(rec)} -> Waiting (#{n} Closes, no proof)")
+                    changes.append(f"{task} {t.status(rec)} -> Waiting ({n} Closes, no proof)")
                     for c in ASK_COLS:
                         if t.index(c) >= 0:
                             t.set(rec, c, "")
-                    t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=f"#{n}",
+                    t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=n,
                               Updated=stamp(at), **{"Next step": f"{VERIFY_NEXT}{check}"})
         for task in part:
             rec = t.find(task)
@@ -2140,10 +2163,10 @@ def apply_sync(t, prs):
                 # the row's own branch does. Taking side fix #182 hid the task's open PR #181 from the next builder.
                 if t.get(rec, "Branch") and pr.get("headRefName") and pr["headRefName"] != t.get(rec, "Branch"):
                     continue
-            elif st != "Not started":
+            elif st != "Not started" or requeued_since(t, rec, pr, at):
                 continue
             tid = t.get(rec, t.cfg["ID_COL"])
-            key = (raw_at or epoch, n)
+            key = (raw_at or epoch, pr["number"])
             if tid not in best_part or key > best_part[tid][0]:
                 check = verify_check_of(pr.get("body"))
                 best_part[tid] = (key, n, left, at if check and check == clean_check(left) else None)
@@ -2154,21 +2177,21 @@ def apply_sync(t, prs):
             continue
         if live_at and (st in ACTIVE or (st == "Not started" and task in bundled)):   # T-274: only the live check is left; the row kept a one-builder lane's slot with nothing to build
             step = f"{VERIFY_NEXT}from {stamp(live_at)[:10]}: {left}"
-            changes.append(f"{task} {st} -> Waiting (#{n} Part of, only its live check is left)")
+            changes.append(f"{task} {st} -> Waiting ({n} Part of, only its live check is left)")
             for c in ASK_COLS:
                 if t.index(c) >= 0:
                     t.set(rec, c, "")
-            t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=f"#{n}",
+            t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=n,
                       Updated=stamp(live_at), **{"Next step": step})
         elif st == "Not started":
-            changes.append(f"{task} Not started -> Building (#{n} Part of)")
-            t.setmany(rec, Status="Building", Holder="", PR=f"#{n}")
+            changes.append(f"{task} Not started -> Building ({n} Part of)")
+            t.setmany(rec, Status="Building", Holder="", PR=n)
             if left:
                 t.set(rec, "Next step", left)
         elif st in ACTIVE:
-            if t.get(rec, "PR") != f"#{n}" or (left and t.get(rec, "Next step") != left):
-                changes.append(f"{task} {st}: #{n} Part of merged" + (f", left: {left}" if left else ""))
-            t.set(rec, "PR", f"#{n}")
+            if t.get(rec, "PR") != n or (left and t.get(rec, "Next step") != left):
+                changes.append(f"{task} {st}: {n} Part of merged" + (f", left: {left}" if left else ""))
+            t.set(rec, "PR", n)
             if left:
                 t.set(rec, "Next step", left)
     return changes
@@ -3680,9 +3703,13 @@ def append_note(t, rec, label, note):
 
 def touch_queued(t, rec):
     """A planner's note on a waiting card is newer than build-task's hand-back marker, so the loop builds it again. Only a
-    Not started row: on any other, Updated is the claim's lease. 2026-12-22: six corrected cards stayed skipped without it."""
+    Not started row: on any other, Updated is the claim's lease. 2026-12-22: six corrected cards stayed skipped without it.
+    A released row on its branch gets Answered instead, as in requeue(). 2026-12-28: T-491 and T-101 stayed skipped."""
     if t.status(rec) == "Not started" and t.index("Updated") >= 0:
         t.set(rec, "Updated", stamp())
+    elif t.status(rec) in ("Claimed", "Building", "In review") and t.state(rec) != "held":
+        t.add_cols(["Answered"])
+        t.set(rec, "Answered", stamp())
 
 
 def requeue(t, rec):
