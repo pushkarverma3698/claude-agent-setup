@@ -243,4 +243,102 @@ fresh m6; red_runs abababababababababababababababababababab failure; echo 'SWEEP
   SWEEP_HOME="$FAKE/home" bash "$SWEEP" >"$FAKE/out" 2>&1 )
 grep -q '^add --project demo ' "$FAKE/tracker.log" && ok "the list is read from routines.env" || bad "m6: $(cat "$FAKE/tracker.log" "$FAKE/out")"
 
+# T-380: runner shutdown on a push run reruns failed jobs once inside CI hours with no card or note
+cat >"$T/bin/gh" <<'EOS'
+#!/bin/bash
+echo "$*" >>"$FAKE/gh.log"
+case "$1" in
+  api)
+    case "$2" in
+      *actions/runs\?branch=beta*) cat "$FAKE/staging.json" ;;
+      *actions/runs\?branch=*) cat "$FAKE/runs.json" ;;
+      *actions/runs/*/jobs*) cat "$FAKE/jobs.json" ;;
+      *check-runs/101/annotations) cat "$FAKE/ann101.json" ;;
+      *check-runs/102/annotations) cat "$FAKE/ann102.json" ;;
+      *branches/*) cat "$FAKE/branch.json" ;;
+      *) echo '{}' ;;
+    esac ;;
+  run)
+    if [ "${2:-}" = view ]; then printf 'FAIL: test_script_and_rules_line_limits\n'; fi ;;
+esac
+EOS
+chmod +x "$T/bin/gh"
+SHUT_ANN='[{"message":"The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled."}]'
+ERR_ANN='[{"message":"Process completed with exit code 1."}]'
+PROD_CONF='CODE_REPO=acme/app
+BASE=beta
+PROD_BRANCH=production
+CI_HOURS="Mon-Fri 09:00-20:00 Asia/Kolkata"'
+shut_world() { # shut_world <name> [head sha] [staging conclusion]
+  local sha=fed10e40fed10e40fed10e40fed10e40fed10e40
+  fresh "$1" "$PROD_CONF"
+  printf '{"workflow_runs":[{"id":42,"workflow_id":1,"name":"Deploy","event":"push","head_sha":"%s","conclusion":"failure","created_at":"2026-12-28T13:50:00Z","html_url":"https://ci/42"}]}\n' "$sha" >"$FAKE/runs.json"
+  echo '{"jobs":[{"id":101,"name":"Lint & format","conclusion":"failure"},{"id":102,"name":"Deploy","conclusion":"skipped"}]}' >"$FAKE/jobs.json"
+  printf '%s\n' "$SHUT_ANN" >"$FAKE/ann101.json"
+  echo '[]' >"$FAKE/ann102.json"
+  printf '{"commit":{"sha":"%s"}}\n' "${2:-$sha}" >"$FAKE/branch.json"
+  printf '{"workflow_runs":[{"id":7,"workflow_id":2,"name":"Deploy staging","event":"push","head_sha":"1111111111111111111111111111111111111111","conclusion":"%s","created_at":"2026-12-28T12:00:00Z","html_url":"https://ci/7"}]}\n' "${3:-success}" >"$FAKE/staging.json"
+}
+ssweep() { # ssweep <ISO UTC now> [args]
+  local now=$1; shift
+  SWEEP_NOW="$now" CI_REPOS=acme/app:production:demo sweep "$@"
+}
+reruns() { lines gh.log '^run rerun 42 -R acme/app --failed$'; }
+notes_cnt() { lines tracker.log '^note '; }
+
+# (1) inside CI hours: exactly one `gh run rerun <id> -R <repo> --failed` over two sweeps, no card or note
+shut_world s1
+ssweep 2026-12-29T10:00:00Z
+s1_rc1=$RC
+ssweep 2026-12-29T11:00:00Z
+[ "$s1_rc1" = 0 ] && [ "$RC" = 0 ] && [ "$(reruns)" = 1 ] && [ "$(adds)" = 0 ] && [ "$(notes_cnt)" = 0 ] \
+  && ok "T-380 shutdown in CI hours: one rerun over two sweeps, no card or note" \
+  || bad "T-380 s1: rc1=$s1_rc1 rc2=$RC reruns=$(reruns) adds=$(adds) notes=$(notes_cnt) gh=$(cat "$FAKE/gh.log" 2>/dev/null) tr=$(cat "$FAKE/tracker.log" 2>/dev/null) out=$(cat "$FAKE/out")"
+
+# (2) outside CI hours: left for the next sweep (no rerun, no card/note), then rerun once CI hours open
+shut_world s2
+ssweep 2026-12-29T16:00:00Z
+s2_r1=$(reruns); s2_a1=$(adds); s2_n1=$(notes_cnt)
+ssweep 2026-12-30T04:00:00Z
+[ "$s2_r1" = 0 ] && [ "$s2_a1" = 0 ] && [ "$s2_n1" = 0 ] && [ "$(reruns)" = 1 ] && [ "$(adds)" = 0 ] && [ "$(notes_cnt)" = 0 ] \
+  && ok "T-380 shutdown outside CI hours: deferred until next CI window" \
+  || bad "T-380 s2: off=($s2_r1,$s2_a1,$s2_n1) on=($(reruns),$(adds),$(notes_cnt)) out=$(cat "$FAKE/out")"
+
+# (3) normal red run (and mixed real failure + shutdown job) still files its P0 card, never reruns
+shut_world s3
+printf '%s\n' "$ERR_ANN" >"$FAKE/ann101.json"
+ssweep 2026-12-29T10:00:00Z
+[ "$(reruns)" = 0 ] && [ "$(adds)" = 1 ] && grep -q '^add --project demo --type bug --priority P0' "$FAKE/tracker.log" \
+  && ok "T-380 normal red run: no rerun, still files P0 card" \
+  || bad "T-380 s3: reruns=$(reruns) adds=$(adds) tr=$(cat "$FAKE/tracker.log" 2>/dev/null)"
+
+shut_world s3b
+echo '{"jobs":[{"id":101,"name":"Lint & format","conclusion":"failure"},{"id":102,"name":"Unit tests","conclusion":"failure"}]}' >"$FAKE/jobs.json"
+printf '%s\n' "$ERR_ANN" >"$FAKE/ann102.json"
+ssweep 2026-12-29T10:00:00Z
+[ "$(reruns)" = 0 ] && [ "$(adds)" = 1 ] \
+  && ok "T-380 shutdown + real job failure: no rerun, files P0 card" \
+  || bad "T-380 s3b: reruns=$(reruns) adds=$(adds) tr=$(cat "$FAKE/tracker.log" 2>/dev/null)"
+
+# (4a) sha is no longer the branch head: not rerun, no card or note
+shut_world s4a 9999999999999999999999999999999999999999
+ssweep 2026-12-29T10:00:00Z
+[ "$(reruns)" = 0 ] && [ "$(adds)" = 0 ] && [ "$(notes_cnt)" = 0 ] \
+  && ok "T-380 stale sha: not rerun, no card or note" \
+  || bad "T-380 s4a: reruns=$(reruns) adds=$(adds) notes=$(notes_cnt) out=$(cat "$FAKE/out")"
+
+# (4b) production run while staging deploy is red (T-373): not rerun, no card or note
+shut_world s4b fed10e40fed10e40fed10e40fed10e40fed10e40 failure
+ssweep 2026-12-29T10:00:00Z
+[ "$(reruns)" = 0 ] && [ "$(adds)" = 0 ] && [ "$(notes_cnt)" = 0 ] \
+  && ok "T-380 prod shutdown while staging red: not rerun, no card or note" \
+  || bad "T-380 s4b: reruns=$(reruns) adds=$(adds) notes=$(notes_cnt) out=$(cat "$FAKE/out")"
+
+# (5) --dry-run inside CI hours: says it would rerun, does nothing
+shut_world s5
+ssweep 2026-12-29T10:00:00Z --dry-run
+[ "$(reruns)" = 0 ] && [ "$(adds)" = 0 ] && [ ! -e "$FAKE/state" ] && grep -q 'would rerun failed jobs of Deploy (42)' "$FAKE/out" \
+  && ok "T-380 --dry-run: prints rerun decision, no side effects" \
+  || bad "T-380 s5: reruns=$(reruns) adds=$(adds) out=$(cat "$FAKE/out")"
+
 [ "$fails" = 0 ] && { echo "all passed"; exit 0; } || { echo "$fails failed"; exit 1; }
