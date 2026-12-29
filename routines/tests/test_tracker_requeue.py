@@ -90,6 +90,7 @@ class TestRequeue(AuditSandbox):
         with mock.patch.dict(os.environ, {"BUILD_TASK_STATE_DIR": state}):
             for cmd, status, extra, wakes in (
                 (note, "Claimed", {}, True), (field, "Building", {}, True), (note, "Building", {"Depends_on": "T-1"}, True),
+                (note, "In review", {}, True), (field, "In review", {}, True), (note, "In review", held, False),
                 (note + ("--quiet",), "Claimed", {}, False), (note, "Building", held, False), (note, "Waiting", {}, False),
             ):
                 with self.subTest(cmd=cmd[0], status=status, extra=extra):
