@@ -172,7 +172,14 @@ X
 cat >"$D/bin/docker" <<'X'
 #!/bin/bash
 case "$1" in ps) [ -z "${DG_MOUNT:-}" ] || echo c1; exit ;; inspect) echo "$DG_MOUNT"; exit ;; esac
-echo "docker $*" >>"$DG/calls"; case "$*" in "builder prune -af") add=${DG_BUILDER:-0};; "image prune -af --filter until=72h") add=${DG_IMAGE:-0};; *) add=0;; esac
+echo "docker $*" >>"$DG/calls"
+case "$*" in
+  "volume ls -qf dangling=true -f label=com.docker.volume.anonymous") printf '%s\n' ${DG_VOLS:-}; exit ;;
+  "volume inspect -f {{.CreatedAt}} old"*) date -d '-25 hours' +%Y-%m-%dT%H:%M:%SZ -u; exit ;;
+  "volume inspect -f {{.CreatedAt}} new"*) date -d '-23 hours' +%Y-%m-%dT%H:%M:%SZ -u; exit ;;
+  "volume inspect -f {{.CreatedAt}} bad"*) exit 1 ;;
+esac
+case "$*" in "builder prune -af") add=${DG_BUILDER:-0};; "image prune -af --filter until=72h") add=${DG_IMAGE:-0};; *) add=0;; esac
 echo $(( $(cat "$DG/free") + add )) >"$DG/free"
 X
 cat >"$D/bin/sudo" <<'X'
@@ -254,7 +261,12 @@ printf '#!/bin/bash\n[ "$2" = 49 ] && echo 51 || [ -n "${RU_BUSY:-}" ]\n' >"$U/b
 [ "$(rurun CLAUDE_LOGIN_STATE="$U/st" RU_SINCE='Thu 2026-01-01 00:00:00 UTC')" = "restart claude-remote@alt:work.service" ] && ok "remote-update: an idle server older than the sign-in is restarted" || bad "remote-update sign-in: $(cat "$U/out")"
 [ -z "$(rurun CLAUDE_LOGIN_STATE="$U/st" RU_BUSY=1 RU_SINCE='Thu 2026-01-01 00:00:00 UTC')" ] && grep -q 'busy, next night' "$U/out" && ok "remote-update: the same server with a session is left alone" || bad "remote-update sign-in busy: $(cat "$U/out")"
 [ -z "$(rurun CLAUDE_LOGIN_STATE="$U/st" RU_SINCE='Sat 2026-01-03 00:00:00 UTC')" ] && [ -z "$(rurun CLAUDE_LOGIN_STATE="$U/none" RU_SINCE='Thu 2026-01-01 00:00:00 UTC')" ] && ok "remote-update: a newer server, or no sign-in mark, is left alone" || bad "remote-update restarted a current server: $(cat "$U/out")"
-! grep -v '^#' "$dg" | grep -q 'volume' && ok "disk-guard never prunes docker volumes" || bad "disk-guard touches volumes"
+# T-385: old unused unnamed volumes go, and only under disk pressure; the ls filters keep named and in-use ones out
+dgrun 1000 DG_HELD=1 DG_VOLS="old1 new1 bad1 old2" >/dev/null
+[ "$(grep '^docker volume rm' "$D/calls" | tr '\n' ,)" = "docker volume rm old1,docker volume rm old2," ] && grep -q 'removed unnamed volume old1' "$D/out" && ok "disk-guard: removes unused unnamed volumes over 24h old, keeps newer and unreadable ones" || bad "disk-guard volumes: $(cat "$D/calls" "$D/out")"
+dgrun 1000 DG_HELD=1 DRY_RUN=1 DG_VOLS=old1 >/dev/null; ! grep -q 'volume rm' "$D/calls" && grep -q 'would run: unnamed volumes' "$D/out" && ok "disk-guard: dry run keeps volumes" || bad "disk-guard dry run volumes: $(cat "$D/calls" "$D/out")"
+dgrun 20000 DG_VOLS=old1 >/dev/null; [ ! -s "$D/calls" ] && ok "disk-guard: keeps volumes while there is space" || bad "disk-guard removed volumes with space free"
+! grep -v '^#' "$dg" | grep -q 'volume prune' && ok "disk-guard never bulk-prunes volumes" || bad "disk-guard bulk prunes volumes"
 # T-159: agent-bot and decision-bridge.timer run only with AGENT_BOT=1 in routines.env; without it both are turned off
 grep -q 'systemctl disable --now agent-bot.service decision-bridge.timer' "$T/calls-first.log" && ! grep -q 'systemctl start agent-bot' "$T/calls-first.log" \
   && ok "agent-bot: off without AGENT_BOT=1" || bad "agent-bot without AGENT_BOT: $(grep agent-bot "$T/calls-first.log")"

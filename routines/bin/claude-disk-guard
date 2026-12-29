@@ -8,13 +8,15 @@
 # uses, leftover review-pr folders, finished build worktrees
 # (2026-12-14: 27 client worktrees at 0.7-1.2G each left 2.6G free; the daily sweep waits 2 days). A worktree goes only
 # when `worktree-holds --clean` says everything in it is on GitHub, its ignored files are only build output (a .env keeps
-# it), no process runs in it and nothing in it changed for WT_IDLE_MIN minutes (default 180). It never touches volumes, or running or stopped containers' images.
+# it), no process runs in it and nothing in it changed for WT_IDLE_MIN minutes (default 180). It never touches running or stopped containers' images.
 # 2026-12-22: at 4.8G free build-dispatch starts nothing, while a 2.5G image from the night before and idle test folders in /tmp
 # stayed. So it also removes the agent user's pytest folders and Python venvs in /tmp once idle that long (never a file beside
 # them), and last images no container uses that are older than 6h.
 # T-317 (2026-12-24): 1.9G free while 9.7G of node_modules and .next sat in worktrees kept for their unsaved files. So in every
 # idle worktree, unsaved work or not, it removes the ignored node_modules, .next and .turbo folders (nothing else:
 # source and .env stay) and prunes the pnpm store.
+# T-385 (founder yes 2026-12-29): last, unnamed volumes no container refers to, created over 24h ago (CI and test leftovers).
+# Named volumes (dev and prod databases) are never touched.
 # --dry-run (or DRY_RUN=1): print free space and what would run, change nothing.
 set -uo pipefail
 e=${DISK_GUARD_ENV:-/etc/claude-routines/routines.env}; [ -r "$e" ] && . "$e"   # optional: DISK_MIN_FREE_GB
@@ -119,6 +121,17 @@ idle_scratch() {
 step "idle test folders in /tmp" idle_scratch
 if command -v docker >/dev/null 2>&1; then
   step "unused docker images older than 6h" docker image prune -af --filter until=6h
+fi
+old_volumes() {
+  local v c
+  for v in $(docker volume ls -qf dangling=true -f label=com.docker.volume.anonymous); do
+    c=$(docker volume inspect -f '{{.CreatedAt}}' "$v") && [ -n "$c" ] && c=$(date -d "$c" +%s) || continue   # date -d '' is midnight
+    [ $(( $(date +%s) - c )) -gt 86400 ] || continue
+    docker volume rm "$v" >/dev/null && echo "disk-guard: removed unnamed volume $v" >&3
+  done
+}
+if command -v docker >/dev/null 2>&1; then
+  step "unnamed volumes unused and over 24h old" old_volumes
 fi
 end=$(free_mb)
 [ $dry = 1 ] && { echo "disk-guard: dry run, nothing removed"; exit 0; }
