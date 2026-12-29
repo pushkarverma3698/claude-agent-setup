@@ -47,6 +47,7 @@ for p in "probe|2026-12-01T01:00:00+0000 vps claude-routine[1]: main skipped: pr
          "ci-billing|2026-12-19T03:19:00 bh-client blocked:billing: bh-client org billing blocks CI; needs access" \
          "ignored|2026-12-16T09:26:39 founderos-jobs blocked:access: Apify prod token rejected since 15 Dec; no work shipped" \
          "ignored|2026-12-19T03:20:29 founderos-jobs blocked:access: Apify job-search token rejected; needs new token and restart" \
+         "ignored|2026-12-23T10:36:20 oplify-admin blocked:waiting: waits on T-4: add the production server secrets" \
          "apify-token|2026-12-19T03:20:29 founderos-jobs failed:unknown: Apify job-search token rejected" \
          "access|2026-12-19T03:21:00 supervisor blocked:access: needs sudo to restart founderos" \
          "access|2026-12-15T14:50:12 supervisor blocked:access: T-651 needs AWS credentials; none found in config files" \
@@ -168,4 +169,33 @@ check_lead_card "unmapped run failure" \
 check_lead_card "guard-deny:token-guard maps to its hook" \
   $'2026-12-01T01:00:00 BLOCKED by token-guard: foreground CI watch (a)\n2026-12-02T01:00:00 BLOCKED by token-guard: foreground CI watch (b)' \
   "- \`claude-remote-hooks/token-guard.py\`"
+# T-141: a second identical blocked:access ask (or another line for the same open card) adds no card and no repeat note
+cat >"$T/tracker" <<'X'
+#!/bin/bash
+echo "$*" >>"$CALLS"; [ "$1" = add ] && echo "added T-902"; exit 0
+X
+chmod +x "$T/tracker"
+: >"$CALLS"; rm -f "$T/st.json"
+printf '%s\n' \
+  '2026-12-01T08:35:59 oplify-admin blocked:access: add PROD_EC2_HOST, PROD_EC2_KEY and PROD_EC2_HOST_KEY secrets' \
+  '2026-12-02T17:02:00 oplify-admin blocked:access: add PROD_EC2_HOST, PROD_EC2_KEY and PROD_EC2_HOST_KEY secrets' \
+  | python3 "$FC" >/dev/null
+[ ! -s "$CALLS" ] && ok "T-141: second identical access ask files no card" || no "T-141 dup identical: $(cat "$CALLS")"
+printf '%s\n' \
+  '2026-12-03T10:00:00 bh-client blocked:access: add Vercel team access' \
+  | python3 "$FC" >/dev/null
+[ "$(grep -c '^add' "$CALLS")" = 1 ] && ok "T-141: second distinct access ask files one card" || no "T-141 distinct: $(cat "$CALLS")"
+printf '%s\n' \
+  '2026-12-04T10:00:00 oplify-admin blocked:access: add PROD_EC2_HOST, PROD_EC2_KEY and PROD_EC2_HOST_KEY secrets' \
+  | python3 "$FC" >/dev/null
+[ "$(grep -c '^note' "$CALLS")" = 0 ] && ok "T-141: repeat of first identical access ask adds no note" || no "T-141 repeat note: $(cat "$CALLS")"
+printf '%s\n' \
+  '2026-12-05T10:00:00 founderos-app blocked:access: provide server sudo access (T-12) so install passes' \
+  '2026-12-06T10:00:00 founderos-app blocked:access: public test install still stuck on T-12 sudo grant' \
+  | python3 "$FC" >/dev/null
+[ "$(grep -c '^note' "$CALLS")" = 1 ] && ok "T-141: same card ID (T-12) adds at most one note" || no "T-141 same card: $(cat "$CALLS")"
+printf '%s\n' \
+  '2026-12-07T09:00:00 oplify-admin blocked:waiting: waits on T-4: add production server secrets' \
+  | python3 "$FC" >/dev/null
+[ "$(grep -c '^note' "$CALLS")" = 1 ] && ok "T-141: blocked:waiting adds no repeat note" || no "T-141 waiting note: $(cat "$CALLS")"
 exit $fail

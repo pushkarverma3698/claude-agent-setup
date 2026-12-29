@@ -17,6 +17,7 @@ Expected events are not failures and are dropped: an account at its usage limit 
 a run skipped because GitHub refuses pushes (blocked:github, gh-push-canary; claude-auth-check reports it daily),
 a run skipped because the project's merge path is blocked (blocked:merge-path, merge-path-check),
 a run that ends blocked:access on a rejected Apify token (claude-auth-check reads the ledger daily and tells the founder, T-173),
+a run recorded as waiting on an already-open Blocked founder access card (blocked:waiting, T-141),
 and a run that ends on a question for the founder (blocked:needs-you|approval; the digest carries it, T-113), unless its
 text is an expired login (T-142). A question is free text, so the other classes are not tried on it.
 An organization that turned off subscription access is 'org-disabled' even on a blocked:login or failed:auth row:
@@ -30,7 +31,8 @@ Written by setup-claude-routines on the founder's laptop; edit it there.
 import hashlib, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
-IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) (\w+ )?limit\b(?! of)|blocked:(github|merge-path)|blocked:access:[^\n]*apify", re.I)
+IGNORE = re.compile(r"(failed|blocked):limit|usage limit|out of (extra )?usage|hit (your|the) (\w+ )?limit\b(?! of)|blocked:(github|merge-path|waiting)|blocked:access:[^\n]*apify", re.I)
+ACCESS_LINE = re.compile(r"^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\S*\s+)?(\S+)\s+blocked:access:\s*(.*)$", re.I)
 ORG_OFF = re.compile(r"organization has disabled|disabled Claude subscription access|org disabled (?:oauth|claude subscription)", re.I)  # a re-login cannot fix it: org-disabled
 LOGIN = re.compile(r"blocked:login|failed:auth|\brun /login\b|login (?:has )?reached its time limit", re.I)  # CLI wording only; before QUESTION
 QUESTION = re.compile(r"blocked:(needs-you|approval)\b", re.I)  # free text, so no class below applies
@@ -58,6 +60,20 @@ WEEK, KEEP = 7 * 86400, 14 * 86400
 
 def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:40]
+
+
+def access_ask_key(line):
+    """Canonical key for one access ask: same routine + card id(s), or same routine + normalized ask text (T-141)."""
+    m = ACCESS_LINE.match(line)
+    if not m:
+        body = re.sub(r"^\d{4}-\d\d-\d\dT\S+\s+", "", line)
+        return "access:" + hashlib.sha1(re.sub(r"\s+", " ", body).strip().lower().encode()).hexdigest()[:16]
+    routine, body = m.group(1).lower(), m.group(2)
+    ids = sorted(set(re.findall(r"\bT-\d+\b", body)))
+    if ids:
+        return f"access:{routine}:{','.join(ids)}"
+    norm = re.sub(r"[^a-z0-9_]+", " ", re.sub(r"#\d+", "", body.lower())).strip()
+    return f"access:{routine}:" + hashlib.sha1(norm.encode()).hexdigest()[:16]
 
 
 def classify(line):
@@ -131,6 +147,10 @@ def main(argv):
     for h, t in list(st["seen"].items()):
         if now - t > KEEP:
             del st["seen"][h]
+    asks = st.setdefault("asks", {})
+    for k, t in list(asks.items()):
+        if now - t > KEEP:
+            del asks[k]
     rc = 0
 
     def run(*args):
@@ -157,6 +177,10 @@ def main(argv):
         if h in st["seen"]:
             continue
         t = when(line, now)
+        ask_key = access_ask_key(line) if cls == "access" else None
+        if ask_key and ask_key in asks and abs(t - asks[ask_key]) <= WEEK:
+            st["seen"][h] = t
+            continue
         fm = FRICTION.match(line)
         key = f"{cls}@{fm.group(1)}" if fm else cls   # friction counts per project
         c = st["classes"].setdefault(key, {"task": None, "p0": False, "events": []})
@@ -202,6 +226,8 @@ def main(argv):
             print(f"failure-classes: {e}", file=sys.stderr)
             rc = 1
             continue
+        if ask_key:
+            asks[ask_key] = t
         st["seen"][h] = t
     if not dry:
         os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)

@@ -667,6 +667,77 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(starts, ["b main"], out)
         self.assertIn("a: skipped, runner is build-task", out)
 
+    def test_open_blocked_access_card_with_no_ready_rows_starts_nothing(self):
+        """T-141: a project whose only open work waits on a founder access ask gets no lead or plan run and no ledger row."""
+        self.plan_setup_conf()
+        self.routine("oplify-admin")
+        card = {"task": "T-4", "title": "Add production server secrets", "status": "Blocked",
+                "blocker": "needs founder: add PROD_EC2_HOST, PROD_EC2_KEY and PROD_EC2_HOST_KEY secrets",
+                "class": "access", "asked": iso(120), "answered": "", "updated": iso(60)}
+        (self.t / "next" / "oplify-admin.json").write_text(json.dumps(
+            {"next": {"kind": "NONE"}, "new": [], "leftover": [], "blocked": [card],
+             "notready": [{"task": "T-5", "status": "Not started", "reason": "blocked by T-4"}]}))
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        self.assertIn("oplify-admin: only open work waits on founder access ask T-4: no lead needed", out)
+        self.assertFalse((self.t / "runs.jsonl").exists())
+
+        # No class field on an older card: access keywords still match; answered ask or non-access ask still starts.
+        legacy = {**card, "class": ""}
+        (self.t / "next" / "oplify-admin.json").write_text(json.dumps(
+            {"next": {"kind": "NONE"}, "new": [], "leftover": [], "blocked": [legacy], "notready": []}))
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        self.assertIn("T-4", out)
+
+        # Ready work on the same project is not suppressed by the open access card.
+        (self.t / "next" / "oplify-admin.json").write_text(json.dumps(
+            {"next": {"kind": "NEW", "task": "T-9"},
+             "new": [{"task": "T-9", "priority": "P1", "updated": iso(10)}],
+             "leftover": [], "blocked": [card], "notready": []}))
+        self.assertEqual(self.run_dispatch()[0], ["oplify-admin main", "project-plan alt oplify-admin"])
+
+        # An answered access card lets the lead run again.
+        (self.t / "starts").unlink()
+        answered = {**card, "answered": iso(10)}
+        (self.t / "next" / "oplify-admin.json").write_text(json.dumps(
+            {"next": {"kind": "NONE"}, "new": [], "leftover": [], "blocked": [answered], "notready": []}))
+        self.assertEqual(self.run_dispatch()[0], ["project-plan main oplify-admin"])
+
+        # An unanswered non-access ask still starts the lead when no lead has seen it yet.
+        (self.t / "starts").unlink()
+        money = {**card, "task": "T-6", "blocker": "needs founder: buy the plan?", "class": "money"}
+        (self.t / "next" / "oplify-admin.json").write_text(json.dumps(
+            {"next": {"kind": "NONE"}, "new": [], "leftover": [], "blocked": [money], "notready": []}))
+        self.assertEqual(self.run_dispatch()[0], ["project-plan main oplify-admin"])
+
+    def test_leftover_waiting_on_open_access_card_skips_after_cooldown(self):
+        """T-141: after the 12 h cooldown expires, a leftover waiting on an open founder access ask still skips in dispatch and --cooling."""
+        self.leftover("oplify-admin", task="T-88", pr="#71")
+        card = {"task": "T-4", "title": "Add production deploy secrets", "status": "Blocked",
+                "blocker": "needs founder: add PROD_EC2_HOST, PROD_EC2_KEY and PROD_EC2_HOST_KEY secrets",
+                "class": "access", "asked": iso(48 * 60), "answered": "", "updated": iso(48 * 60)}
+        nxt = {"next": {"kind": "LEFTOVER", "task": "T-88"}, "new": [], "blocked": [card],
+               "leftover": [{"task": "T-88", "priority": "P1", "updated": "", "answered": "", "pr": "#71", "status": "Building"}]}
+        (self.t / "next" / "oplify-admin.json").write_text(json.dumps(nxt))
+        # Last run ended 24 h ago (past COOL_HOURS=12) on the same PROD_EC2_* ask.
+        self.ledger({"run": "r1", "routine": "oplify-admin", "tasks": ["T-88"],
+                     "start": iso(25 * 60), "end": iso(24 * 60), "account": "alt",
+                     "result": "blocked:access", "why": "PR #85 merged; promotion #71 waits on prod secrets"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, [], out)
+        self.assertIn("oplify-admin: only open work waits on founder access ask T-4: no lead needed", out)
+        # --cooling (routine-sweep) skips the leftover for the same reason.
+        p = subprocess.run([str(DISPATCH), "--cooling", "oplify-admin", str(self.t / "conf" / "oplify-admin.conf")],
+                           input=json.dumps(nxt), env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("only open work waits on founder access ask T-4: no lead needed", p.stdout)
+        # A different access ask on the same leftover is NOT suppressed.
+        self.ledger({"run": "r2", "routine": "oplify-admin", "tasks": ["T-88"],
+                     "start": iso(25 * 60), "end": iso(24 * 60), "account": "alt",
+                     "result": "blocked:access", "why": "needs Vercel team access"})
+        self.assertEqual(self.run_dispatch()[0], ["oplify-admin main"])
+
 
 if __name__ == "__main__":
     unittest.main()

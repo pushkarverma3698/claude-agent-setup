@@ -248,6 +248,48 @@ class Ledger(unittest.TestCase):
         self.assertIsNone(row["end"], "a non-ISO timestamp string must not make a live run look stalled")
         self.assertIsNone(row["result"])
 
+    def test_blocked_access_for_open_card_records_waiting(self):
+        """T-141: a run that ends blocked:access for an ask already on an open Blocked card is recorded as blocked:waiting."""
+        tr = self.t / "bin" / "tracker"
+        tr.write_text('#!/bin/bash\n[ "$1" = list ] && cat "$FAKE_CARDS"\n')
+        tr.chmod(0o755)
+        cards = self.t / "cards.json"
+        self.env["RUNS_TRACKER"] = str(tr)
+        self.env["FAKE_CARDS"] = str(cards)
+        cards.write_text(json.dumps([
+            {"task": "T-4", "title": "Add production server secrets", "status": "Blocked",
+             "blocker": "needs founder: add PROD_EC2_HOST, PROD_EC2_KEY and PROD_EC2_HOST_KEY secrets",
+             "class": "access", "asked": iso(120), "answered": ""},
+            {"task": "T-9", "title": "Old answered ask", "status": "Blocked",
+             "blocker": "needs founder: add STAGING_SSH_KEY secret",
+             "class": "access", "asked": iso(120), "answered": iso(10)},
+        ]))
+        row = self.result_of("w1", routine="oplify-admin", state="blocked",
+                             needs="provide production deploy secrets for oplify-admin (T-4) so PR #63 can ship")
+        self.assertEqual(row["result"], "blocked:waiting")
+        self.assertEqual(row.get("waits_on"), "T-4")
+        self.assertIn("waits on T-4:", row["why"])
+        # Matching by shared access terms (no card ID in why) also records waiting.
+        row2 = self.result_of("w2", routine="oplify-admin", state="blocked",
+                              needs="add PROD_EC2_HOST, PROD_EC2_KEY and PROD_EC2_HOST_KEY secrets")
+        self.assertEqual(row2["result"], "blocked:waiting")
+        self.assertEqual(row2.get("waits_on"), "T-4")
+        # A different ask not on an open card stays blocked:access.
+        row3 = self.result_of("w3", routine="oplify-admin", state="blocked",
+                              needs="needs Vercel team access")
+        self.assertEqual(row3["result"], "blocked:access")
+        self.assertNotIn("waits_on", row3)
+        # An already-answered card does not hide a fresh blocked:access run.
+        row4 = self.result_of("w4", routine="oplify-admin", state="blocked",
+                              needs="add STAGING_SSH_KEY secret")
+        self.assertEqual(row4["result"], "blocked:access")
+        # A previously recorded blocked:waiting row stays blocked:waiting even after the card closes.
+        cards.write_text("[]")
+        self.runs("close")
+        kept = [r for r in self.rows() if r["run"] == "w1"][0]
+        self.assertEqual(kept["result"], "blocked:waiting")
+        self.assertEqual(kept.get("waits_on"), "T-4")
+
     def test_working_run_ending_on_api_error_is_not_classified_as_stalled(self):
         for i, (msg, want) in enumerate([
             ("You've hit your session limit · resets 5pm", "failed:limit"),

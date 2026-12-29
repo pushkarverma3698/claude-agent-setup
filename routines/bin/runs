@@ -31,11 +31,12 @@ Line fields (readers must ignore ones they do not know):
              The result keeps its own class (a capped run can still have merged a PR).
   result     null while open, else merged | pr-open | done | idle | blocked:<class> | failed:<class>
              done = no PR, but a commit, push or tracker change; idle = none of those
-             blocked: login | limit | approval | billing | apify | access | needs-you
+             blocked: login | limit | approval | billing | apify | access | waiting | needs-you
              failed:  oom | auth | limit | error | stalled | unknown | no-account | start | lock | daemon |
                       dirty-clone | worktree | print
              blocked:github = not started, GitHub refuses pushes (gh-push-canary); idle also = PRECHECK found no work
              blocked:merge-path = not started, project PRs cannot merge (merge-path-check)
+             blocked:waiting = ended blocked:access for an ask already on an open Blocked founder card (waits_on names it)
   prs        PR urls        why  the run's own short reason        unit  only with failed:oom
   state_file, oom_kills     internal, for `close`
 
@@ -61,7 +62,7 @@ Optional step/fault line fields (a line with step or found_after set is not a ro
 
 A closed line is re-read for 48 h while its state.json exists (a blocked run can resume), and a pr-open one is
 re-checked on GitHub for 7 days (pr-automerge merges after the run ended).
-Env (tests): RUNS_FILE, RUNS_CGROUP, RUNS_PRICES, RUNS_NOW.
+Env (tests): RUNS_FILE, RUNS_CGROUP, RUNS_PRICES, RUNS_NOW, RUNS_TRACKER.
 """
 import argparse
 import contextlib
@@ -79,6 +80,7 @@ from pathlib import Path
 
 LEDGER = Path(os.environ.get("RUNS_FILE") or "/var/lib/claude-routines/runs.jsonl")
 CGROUP = Path(os.environ.get("RUNS_CGROUP") or "/sys/fs/cgroup/claude.slice")
+TRACKER = os.environ.get("RUNS_TRACKER") or "tracker"
 PRICES = Path(os.environ.get("RUNS_PRICES") or next(
     (p for p in (Path(__file__).resolve().parent.parent.parent / "lib" / "prices.json",   # this clone
                  Path("/usr/local/lib/claude-routines/prices.json")) if p.is_file()), "/usr/local/lib/claude-routines/prices.json"))
@@ -109,6 +111,14 @@ BLOCKED = (("login", r"/login|sign.?in|oauth|" + LOGIN_ENDED + "|" + ORG_OFF),
            ("apify", r"\bapify\b.*(?:token|key|auth|reject\w*|invalid|expired|401|403)|(?:token|key).*\bapify\b"),
            ("access", r"sudo|permission|access|token|secret|credential|api key|\.env"))
 FAILED = (("auth", r"/login|oauth|authenticat|invalid api key|" + LOGIN_ENDED + "|" + ORG_OFF), ("limit", r"usage limit|session limit|hit your"))
+NEEDS_FOUNDER = re.compile(r"(?i)^needs\s+founder\s*:")
+ACCESS_ASK = re.compile(r"(?:\b(?:sudo|permissions?|access|tokens?|secrets?|credentials?|api[\s_-]?keys?)\b|(?<!\w)\.env\b)", re.I)
+BILLING_OR_APIFY = re.compile(r"(?:org|ci|github(?:\s+actions)?|account)\s+billing|\bapify\b", re.I)
+ORG_OFF_RE = re.compile(ORG_OFF, re.I)
+ASK_STOP = {"needs", "founder", "the", "and", "for", "with", "that", "this", "from", "into", "add", "set", "put",
+            "give", "have", "are", "was", "been", "not", "can", "cant", "cannot", "open", "wait", "waits", "waiting",
+            "block", "blocks", "blocked", "still", "only", "card", "run", "runs", "lead", "nothing", "built",
+            "merged", "merge", "ship", "pass", "repo", "please", "your", "you"}
 
 
 def now():
@@ -295,6 +305,54 @@ def classify(classes, text, default):
     return next((name for name, rx in classes if re.search(rx, text, re.I)), default)
 
 
+def is_open_access_card(c):
+    if not isinstance(c, dict) or (c.get("status") or "").lower() != "blocked":
+        return False
+    blocker = (c.get("blocker") or "").strip()
+    if not NEEDS_FOUNDER.match(blocker):
+        return False
+    if c.get("answered"):
+        ans, ask = parse_iso(c.get("answered")), parse_iso(c.get("asked"))
+        if not ask or (ans is not None and ans >= ask):
+            return False
+    cls = str(c.get("class") or "").strip().lower()
+    if cls:
+        return cls == "access"
+    return bool(ACCESS_ASK.search(blocker)) and not ORG_OFF_RE.search(blocker) and not BILLING_OR_APIFY.search(blocker)
+
+
+def ask_matches_card(text, card):
+    task = card.get("task") or ""
+    if task and re.search(rf"\b{re.escape(task)}\b", text):
+        return True
+    tok = lambda s: {w for w in re.findall(r"[a-z0-9]{3,}", s.lower()) if w not in ASK_STOP}
+    card_text = f"{card.get('blocker') or ''} {card.get('title') or ''} {card.get('cause') or ''}"
+    return len(tok(text) & tok(card_text)) >= 2
+
+
+def open_access_cards(routine, cache):
+    if routine in cache:
+        return cache[routine]
+    cards = []
+    try:
+        p = subprocess.run([TRACKER, "list", "--json", "--open", "--project", routine],
+                           capture_output=True, text=True, timeout=30)
+        data = json.loads(p.stdout) if p.returncode == 0 else []
+        if isinstance(data, list):
+            cards = [c for c in data if is_open_access_card(c)]
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        cards = []
+    cache[routine] = cards
+    return cards
+
+
+def find_open_access_card(row, text, cache):
+    routine = row.get("routine") or ""
+    if not routine:
+        return None
+    return next((c.get("task") for c in open_access_cards(routine, cache) if c.get("task") and ask_matches_card(text, c)), None)
+
+
 def oom(row):
     """The account's daemon unit counted a new OOM kill since this run started (a sibling run's counts too)."""
     unit = unit_of(row.get("account"))
@@ -324,7 +382,7 @@ def own_result(row):
     return None
 
 
-def evaluate(row, final):
+def evaluate(row, final, cards_cache=None):
     """The fields to change on this row, or None."""
     sf = row.get("state_file")
     closed = row.get("end") is not None
@@ -378,12 +436,23 @@ def evaluate(row, final):
     why = str(st.get("needs") or st.get("detail") or "")
     text = f"{st.get('needs') or ''} {st.get('detail') or ''}"
     unit = None
+    waits_on = None
     if "MERGED" in states or row.get("result") == "merged":   # a merge stays one when gh cannot be asked
         result = "merged"
     elif st.get("run") and st.get("result") and state in ("done", "failed"):   # a build names its own result
         result = st["result"]
     elif state == "blocked":
         result = "blocked:" + classify(BLOCKED, text, "needs-you")
+        if result == "blocked:access":
+            if closed and row.get("result") == "blocked:waiting" and row.get("waits_on"):
+                waits_on = row["waits_on"]
+            else:
+                waits_on = find_open_access_card(row, text, {} if cards_cache is None else cards_cache)
+            if waits_on:
+                result = "blocked:waiting"
+                why_clean = " ".join(why.split())
+                if not re.search(rf"\bwaits?\s+on\s+{re.escape(waits_on)}\b", why_clean, re.I):
+                    why = f"waits on {waits_on}: {why_clean}" if why_clean else f"waits on {waits_on}"
     elif state == "done":
         # an unreadable PR counts as open; it is re-checked later
         result = "pr-open" if any(s in ("OPEN", None) for s in states) else ("done" if facts.get("changed") or prs else "idle")
@@ -406,18 +475,21 @@ def evaluate(row, final):
             out[k] = facts[k]
     if unit:
         out["unit"] = unit
+    if waits_on:
+        out["waits_on"] = waits_on
     return out
 
 
 def close(a):
     changes = {}
+    cards_cache = {}
     for row in rows():   # outside the lock: gh and transcripts are slow
         if not is_routine(row):
             continue
         if a.routine and row.get("routine") != a.routine:
             continue
         try:
-            new = evaluate(row, a.final)
+            new = evaluate(row, a.final, cards_cache)
         except Exception as e:   # one odd run must not leave every other one open
             print(f"runs: could not close {row.get('run')}: {e!r}", file=sys.stderr)
             continue

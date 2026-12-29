@@ -8,7 +8,9 @@ Each tick:
      A LEFTOVER row cools for 12 h (cooling()): its newest run in the ledger ended blocked:* on the task (not on the
      account: login, limit, github), or its PR is open with every check green (a draft waiting for a merge). A change
      to the card ends the cool-down early. routine-sweep asks the same (--cooling), and there a lane whose leftovers
-     all wait on running checks in pr-watch is skipped too (ci_wait()).
+     all wait on running checks in pr-watch is skipped too (ci_wait()). A project whose only open work waits on an
+     unanswered founder access ask already on an open Blocked card (needs founder) is skipped too, logging one line
+     and writing no ledger row (access_wait(), T-141).
   2. accounts: CLAUDE_PROFILES (via agent-accounts --harness claude, default main, alt, alt2), minus any with a live routine run (ledger line with no end, under 6 h old), a limit
      result in the last DISPATCH_LIMIT_HOURS (5, the usage window), an auth or billing failure in the last hour, an
      unusable account in the last 24 h (an "organization has disabled" answer, or an account-check failed:auth or
@@ -97,6 +99,13 @@ LIVE_MAX = 6 * 3600
 INTERACTIVE_MIN = 30 * 60
 DEAD_HOURS = 24      # an unusable account (organization turned subscription access off) does not come back within the hour
 ORG_OFF = re.compile(r"organization has disabled|org disabled (?:oauth|claude subscription)", re.I)
+NEEDS_FOUNDER = re.compile(r"(?i)^needs\s+founder\s*:")
+ACCESS_ASK = re.compile(r"(?:\b(?:sudo|permissions?|access|tokens?|secrets?|credentials?|api[\s_-]?keys?)\b|(?<!\w)\.env\b)", re.I)
+BILLING_OR_APIFY = re.compile(r"(?:org|ci|github(?:\s+actions)?|account)\s+billing|\bapify\b", re.I)
+ASK_STOP = {"needs", "founder", "the", "and", "for", "with", "that", "this", "from", "into", "add", "set", "put",
+            "give", "have", "are", "was", "been", "not", "can", "cant", "cannot", "open", "wait", "waits", "waiting",
+            "block", "blocks", "blocked", "still", "only", "card", "run", "runs", "lead", "nothing", "built",
+            "merged", "merge", "ship", "pass", "repo", "please", "your", "you"}
 COOL_HOURS = 12      # a leftover whose last run ended blocked waits this long, or until its card changes
 ACCOUNT_SIDE = ("blocked:login", "blocked:limit", "blocked:github", "blocked:merge-path")   # blocked on the account, GitHub or merge path, not on the task
 PLAN_DAYS = 3
@@ -278,6 +287,11 @@ def ready(name, rows, code_repo):
     STUCK_ROWS[name] = d
     nxt = d.get("next") or {}
     NEXT_KIND[name] = nxt.get("kind")
+    aw = access_wait(name, d, rows)
+    if aw:
+        ACCESS_WAITED.add(name)
+        print(f"{name}: {aw}")
+        return None
     if nxt.get("kind") not in ("LEFTOVER", "NEW"):
         return None
     row = next((r for k in ("leftover", "new") for r in d.get(k) or [] if r.get("task") == nxt.get("task")), {})
@@ -360,6 +374,82 @@ def ci_wait(d, code_repo):
             return ""
         prs.append(f"#{pr}")
     return f"every leftover waits on CI and pr-watch merges it ({', '.join(prs)}): no lead needed" if prs else ""
+
+
+def is_open_access_card(r):
+    """True when r is an open Blocked card waiting on an unanswered founder access ask."""
+    if not isinstance(r, dict) or (r.get("status") or "Blocked").lower() != "blocked":
+        return False
+    blocker = (r.get("blocker") or "").strip()
+    if not NEEDS_FOUNDER.match(blocker):
+        return False
+    if r.get("answered"):
+        ans, ask = stamp(r.get("answered")) or 0, stamp(r.get("asked")) or 0
+        if not r.get("asked") or ans >= ask:
+            return False
+    cls = str(r.get("class") or "").strip().lower()
+    if cls:
+        return cls == "access"
+    return bool(ACCESS_ASK.search(blocker)) and not ORG_OFF.search(blocker) and not BILLING_OR_APIFY.search(blocker)
+
+
+def _ask_matches_card(text, card):
+    """True when run or row text points to the same open access card (by card id or shared access terms)."""
+    task = card.get("task") or ""
+    if task and re.search(rf"\b{re.escape(task)}\b", text):
+        return True
+    tok = lambda s: {w for w in re.findall(r"[a-z0-9]{3,}", s.lower()) if w not in ASK_STOP}
+    card_text = f"{card.get('blocker') or ''} {card.get('title') or ''} {card.get('cause') or ''}"
+    return len(tok(text) & tok(card_text)) >= 2
+
+
+def access_wait(name, d, rows=()):
+    """Why dispatch and the sweep start no lead: the project's only open work waits on an unanswered founder access ask
+    already on an open Blocked card (needs founder). Writes no ledger row (T-141)."""
+    if not isinstance(d, dict):
+        return ""
+    cards = [r for r in d.get("blocked") or [] if is_open_access_card(r)]
+    if not cards:
+        return ""
+    if any(isinstance(r, dict) for r in d.get("new") or ()) or any(isinstance(r, dict) for r in d.get("held") or ()):
+        return ""
+    for r in d.get("blocked") or []:
+        if not isinstance(r, dict) or (r.get("status") or "Blocked").lower() != "blocked" or is_open_access_card(r):
+            continue
+        blocker = (r.get("blocker") or "").strip()
+        if not NEEDS_FOUNDER.match(blocker):
+            return ""
+        if r.get("answered") and (not r.get("asked") or (stamp(r.get("answered")) or 0) >= (stamp(r.get("asked")) or 0)):
+            return ""
+    card_ids = {c.get("task") for c in cards if c.get("task")}
+    for r in d.get("notready") or []:
+        if not isinstance(r, dict):
+            continue
+        reason = str(r.get("reason") or "")
+        if r.get("answered") and reason.startswith("waits on a decision"):
+            return ""
+        if not (set(re.findall(r"\bT-\d+\b", reason)) & card_ids):
+            return ""
+    matched = []
+    for r in d.get("leftover") or []:
+        if not isinstance(r, dict):
+            continue
+        task = r.get("task") or ""
+        row_text = f"{r.get('blocker') or ''} {r.get('next_step') or ''} {r.get('title') or ''}"
+        last = next((x for x in reversed(rows) if x.get("routine") == name and task in (x.get("tasks") or []) and x.get("result")), None)
+        last_res = (last or {}).get("result") or ""
+        last_why = (last or {}).get("why") or ""
+        last_waits = (last or {}).get("waits_on") or ""
+        hit = next((c for c in cards if (c.get("task") and re.search(rf"\b{re.escape(c['task'])}\b", row_text))
+                    or (last_waits and last_waits == c.get("task"))
+                    or (last_res in ("blocked:access", "blocked:waiting") and _ask_matches_card(last_why, c))), None)
+        if not hit:
+            return ""
+        if hit.get("task") and hit["task"] not in matched:
+            matched.append(hit["task"])
+    if not matched:
+        matched = [c.get("task") or "?" for c in cards]
+    return f"only open work waits on founder access ask {', '.join(matched)}: no lead needed"
 
 
 def cooling(name, d, rows, code_repo):
@@ -453,6 +543,7 @@ READY_ROWS = {}
 STUCK_ROWS = {}     # the whole `tracker next` answer, for stuck()
 FINGERPRINT = {}
 NEXT_KIND = {}
+ACCESS_WAITED = set()
 PLAN = "project-plan"   # conf in the overlay; its skill files at most 3 cards aimed at the project's outcome metric (T-94)
 PLAN_BELOW = 3
 
@@ -506,6 +597,12 @@ def plan_cands(names, rows):
         return []
     out = []
     for name in names:
+        if name in ACCESS_WAITED:
+            continue
+        aw = access_wait(name, STUCK_ROWS.get(name), rows)
+        if aw:
+            print(f"{name}: {aw}")
+            continue
         n = READY_COUNT.get(name)
         last = next((r for r in reversed(rows) if r.get("routine") == PLAN and r.get("arg") == name
                      and (r.get("tokens_in") or not r.get("result"))), None)
@@ -551,7 +648,8 @@ def main():
         try:
             cf = Path(sys.argv[3]) if len(sys.argv) == 4 else CONF_DIR / f"{sys.argv[2]}.conf"
             d, repo = json.load(sys.stdin), conf(cf).get("CODE_REPO") if cf.exists() else None
-            why = cooling(sys.argv[2], d, ledger(), repo) or ci_wait(d, repo)
+            rows = ledger()
+            why = cooling(sys.argv[2], d, rows, repo) or ci_wait(d, repo) or access_wait(sys.argv[2], d, rows)
         except Exception as e:   # allow-failopen: a check that cannot answer must not hold the leftover back
             print(f"cooling check failed: {e!r}")
             return 2
@@ -600,7 +698,7 @@ def main():
         if r:
             allowed = [a for a in (v.get("PROFILE") or ",".join(ACCOUNTS)).split(",") if a]
             cands.append((r[0], name != "agent-setup", r[1], name, r[2], allowed, "", v.get("REPO")))
-        else:
+        elif name not in ACCESS_WAITED:
             print(f"{name}: no ready row")
     cands.sort()
     plans = plan_cands(sorted(READY_COUNT), rows)   # every tick: it also records the tracker state after a plan run ends
