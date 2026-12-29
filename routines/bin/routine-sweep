@@ -164,8 +164,13 @@ lane_watchdog() {
       lane_card "$title" "Problem: lane $n has a ready card and finished nothing in 24 h.
 Last results:
 ${notes:-  (no ledger rows)}
+Objective: find why lane $n stalled and remove that cause, so its ready cards are built again.
+Output format: one PR with the fix, or a note on this card that names the cause and what cleared it.
+Tools and sources: runs --since 24h, tracker next --project $n, journalctl -u build-dispatch and -u claude-routine@$n.
+Boundaries: no other lane, and no hand-made pass, merge or deploy to make the lane look alive.
+Evidence: the last results above.
 Done when: the lane merges, opens a PR or finishes a card, or is switched off on purpose.
-Source: routine-sweep lane watchdog (T-240), $day." || { say "lane watchdog: card for $n failed" >&2; rc=1; continue; }
+Found by: routine-sweep lane watchdog (T-240), $day." || { say "lane watchdog: card for $n failed" >&2; rc=1; continue; }
     fi
     : >"$S/lane-stalled-$n-$day"; [ -z "$card" ] && card="card filed" || card="noted $card"; say "lane watchdog: $n finished nothing in 24 h, $card"
   done
@@ -189,8 +194,13 @@ main_ci() {
       notes="Problem: the CI run of workflow \"$wf\" on $br of $r failed at ${sha:0:12}: $url
 Failing lines:
 ${log:-  (no failing lines could be read; open the run)}
+Objective: \"$wf\" is green on $br again, because its cause is fixed.
+Output format: one PR with the fix, or a note on this card that names the cause when it is outside the repo.
+Tools and sources: gh run view $id -R $r --log-failed, and the PRs merged into $br since the last green run.
+Boundaries: do not skip, delete or weaken a check or a test, and do not deploy by hand.
+Evidence: $url at ${sha:0:12}.
 Done when: \"$wf\" on $br is green again, and the cause (two PRs green alone, red together, or a flaky test) is fixed.
-Source: routine-sweep CI watch (T-263), one card per sha of $br."
+Found by: routine-sweep CI watch (T-263), one card per sha of $br."
       # a still-open card for the same branch takes a note instead of a second P0 card
       err=$(tracker add --project "$prj" --type bug --priority P0 --notes "$notes" "CI red on $br of ${r##*/}: $wf at ${sha:0:7}" 2>&1 >/dev/null); crc=$?
       if [ $crc = 5 ] && dup=$(grep -oE 'possible duplicate of [A-Za-z]+-[0-9]+' <<<"$err" | head -1 | grep -oE '[A-Za-z]+-[0-9]+$') && [ -n "$dup" ]; then
