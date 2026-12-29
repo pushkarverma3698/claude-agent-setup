@@ -2085,6 +2085,14 @@ def ids(cfg, text):
     return [m.group(0) for m in re.finditer(cfg["ID_RE"], text)]
 
 
+def requeued_since(t, rec, pr, merged_at):
+    """This row went back in the queue after that PR merged and is not on its branch: new work, so the old PR must not take it again.
+    2026-12-29: T-101 was requeued and the next sync gave it back its PR of 2026-12-14; a reopened Done card was closed again."""
+    ts = parse_ts(t.get(rec, "Answered"))
+    return (ts is not None and ts >= merged_at.replace(second=0, microsecond=0) + dt.timedelta(minutes=1)
+            and t.get(rec, "Branch") != pr.get("headRefName"))
+
+
 def foreign_merged(t):
     """Merged PRs of open rows whose build went to another repo (the card's `Repo:` line, PR column `owner/repo#n`). merged_prs reads
     CODE_REPO only. 2026-12-29: T-118's merged scripts PR kept agent-setup's one builder slot for the whole lease."""
@@ -2113,7 +2121,7 @@ def apply_sync(t, prs):
             closes, part = ([x for x in ids_ if x == pr["row"]] for ids_ in (closes, part))
         for task in closes:
             rec = t.find(task)
-            if rec is not None and t.status(rec) != "Done":
+            if rec is not None and t.status(rec) != "Done" and not requeued_since(t, rec, pr, at):
                 if t.status(rec) == "Waiting":
                     # T-200: a row put on Waiting after the PR merged stays Waiting (same cutoff as Part of).
                     ts = parse_ts(t.get(rec, "Updated"))
@@ -2155,7 +2163,7 @@ def apply_sync(t, prs):
                 # the row's own branch does. Taking side fix #182 hid the task's open PR #181 from the next builder.
                 if t.get(rec, "Branch") and pr.get("headRefName") and pr["headRefName"] != t.get(rec, "Branch"):
                     continue
-            elif st != "Not started":
+            elif st != "Not started" or requeued_since(t, rec, pr, at):
                 continue
             tid = t.get(rec, t.cfg["ID_COL"])
             key = (raw_at or epoch, pr["number"])
