@@ -1200,6 +1200,167 @@ class BuildDispatchTests(unittest.TestCase):
         self.assertEqual(json.loads((builds_dir / "alpha.json").read_text())["status"], "done")
         self.assertEqual(self.builds(), ["T-10 --project alpha --user g1"])
 
+    def test_close_path_sets_merged_prs_and_tokens_from_state_file(self):
+        self.add_lane("alpha", repo="alpha", code_repo="org/alpha", runner="build-task", task=None)
+        builds_dir = self.t / "state" / "builds"
+        builds_dir.mkdir(parents=True, exist_ok=True)
+        run_id = "merge001"
+        pr_url = "https://github.com/org/alpha/pull/42"
+        (self.t / "runs.jsonl").write_text(json.dumps({
+            "run": run_id, "start": "2026-12-20T09:00:00Z", "end": None,
+            "routine": "alpha", "project": "alpha", "tasks": ["T-10"],
+            "account": "g1", "harness": "agy", "model": None,
+            "tokens_in": None, "tokens_out": None, "result": None,
+            "prs": [], "why": None,
+            "state_file": str(builds_dir / "alpha.json"),
+        }) + "\n")
+        (builds_dir / "alpha.json").write_text(json.dumps({
+            "lane": "alpha", "project": "alpha", "repo": "org/alpha",
+            "task": "T-10", "user": "g1", "run": run_id,
+            "status": "done", "state": "done", "result": "done",
+            "step": "handover", "pr": 42, "prs": [pr_url],
+            "tokens_in": 12000, "tokens_out": 850, "model": "gemini-2.5-pro",
+            "ended_at": "2026-12-20T09:20:00Z",
+        }))
+        (self.t / "gh.json").write_text(json.dumps({"state": "MERGED", "mergedAt": "2026-12-20T09:25:00Z"}))
+        self.run_build()
+        rows = [r for r in self.ledger_rows() if r.get("run") == run_id]
+        self.assertEqual(len(rows), 1, rows)
+        row = rows[0]
+        self.assertEqual(row["result"], "merged")
+        self.assertEqual(row["prs"], [pr_url])
+        self.assertEqual(row["tokens_in"], 12000)
+        self.assertEqual(row["tokens_out"], 850)
+        self.assertEqual(row["model"], "gemini-2.5-pro")
+
+    def test_close_path_sums_step_row_tokens_and_handles_open_pr_and_empty_agy(self):
+        self.add_lane("alpha", repo="alpha", code_repo="org/alpha", runner="build-task", task=None)
+        self.add_lane("beta", repo="beta", code_repo="org/beta", runner="build-task", task=None)
+        builds_dir = self.t / "state" / "builds"
+        builds_dir.mkdir(parents=True, exist_ok=True)
+        seed = [
+            # alpha: claude run whose tokens live in step rows (build + review), PR open
+            {"run": "step001", "start": "2026-12-20T09:00:00Z", "end": None,
+             "routine": "alpha", "project": "repo-a", "tasks": ["T-11"],
+             "account": "alt", "harness": "claude", "model": None,
+             "tokens_in": None, "tokens_out": None, "result": None,
+             "prs": [], "why": None, "state_file": str(builds_dir / "alpha.json")},
+            {"run": "sb1", "start": "2026-12-20T09:05:00Z", "end": "2026-12-20T09:05:00Z",
+             "project": "alpha", "task": "T-11", "step": "build", "harness": "claude",
+             "model": "claude-sonnet-4-5", "tokens_in": 10000, "tokens_out": 500, "tokens_cached": 4000,
+             "tokens_cache_write": 2000, "tokens_cache_write_5m": 500},
+            {"run": "sr1", "start": "2026-12-20T09:12:00Z", "end": "2026-12-20T09:12:00Z",
+             "project": "alpha", "task": "T-11", "step": "review", "harness": "agy",
+             "model": "gemini-2.5-pro", "tokens_in": 3000, "tokens_out": 200, "tokens_cached": 1000},
+            # beta: agy run with no usage data and a PR -> tokens_in stays null, result pr-open
+            {"run": "agy001", "start": "2026-12-20T09:00:00Z", "end": None,
+             "routine": "beta", "project": "repo-b", "tasks": ["T-12"],
+             "account": "g1", "harness": "agy", "model": None,
+             "tokens_in": None, "tokens_out": None, "result": None,
+             "prs": [], "why": None, "state_file": str(builds_dir / "beta.json")},
+            # unrelated earlier step row on alpha T-11 must NOT be summed
+            {"run": "old1", "start": "2026-12-20T07:00:00Z", "end": "2026-12-20T07:00:00Z",
+             "project": "alpha", "task": "T-11", "step": "build", "harness": "claude",
+             "model": "old-model", "tokens_in": 99999, "tokens_out": 9999},
+        ]
+        (self.t / "runs.jsonl").write_text("\n".join(json.dumps(r) for r in seed) + "\n")
+        log_a = self.t / "logs" / "alpha-T-11.log"
+        log_a.write_text(json.dumps({"task": "T-11", "status": "pass", "step": "handover", "pr": 55, "reason": "handed to pr-watch #55"}) + "\n")
+        (builds_dir / "alpha.json").write_text(json.dumps({
+            "lane": "alpha", "project": "alpha", "repo": "org/alpha",
+            "task": "T-11", "user": "alt", "run": "step001", "log": str(log_a),
+            "status": "done", "state": "done", "result": "done",
+            "ended_at": "2026-12-20T09:20:00Z",
+        }))
+        (builds_dir / "beta.json").write_text(json.dumps({
+            "lane": "beta", "project": "beta", "repo": "org/beta",
+            "task": "T-12", "user": "g1", "run": "agy001",
+            "status": "done", "state": "done", "result": "done",
+            "pr": 56, "ended_at": "2026-12-20T09:10:00Z",
+        }))
+        (self.t / "gh.json").write_text(json.dumps({"state": "OPEN"}))
+        self.run_build()
+        by_run = {r["run"]: r for r in self.ledger_rows()}
+        a = by_run["step001"]
+        self.assertEqual(a["result"], "pr-open")
+        self.assertEqual(a["prs"], ["https://github.com/org/alpha/pull/55"])
+        self.assertEqual(a["tokens_in"], 13000)
+        self.assertEqual(a["tokens_out"], 700)
+        self.assertEqual(a["tokens_cached"], 5000)
+        self.assertEqual(a["tokens_cache_write"], 2000)
+        self.assertEqual(a["tokens_cache_write_5m"], 500)
+        self.assertEqual(a["model"], "claude-sonnet-4-5")
+        b = by_run["agy001"]
+        self.assertEqual(b["result"], "pr-open")
+        self.assertEqual(b["prs"], ["https://github.com/org/beta/pull/56"])
+        self.assertIsNone(b["tokens_in"])
+        # PR #55 merges on the next tick -> pr-open upgrades to merged
+        (self.t / "gh.json").write_text(json.dumps({"state": "MERGED", "mergedAt": "2026-12-20T10:05:00Z"}))
+        self.run_build(now="2026-12-20T10:10:00Z")
+        by_run = {r["run"]: r for r in self.ledger_rows()}
+        self.assertEqual(by_run["step001"]["result"], "merged")
+        self.assertEqual(by_run["agy001"]["result"], "merged")
+
+    def test_already_handed_over_redispatch_leaves_single_ledger_row(self):
+        self.set_quota("g1", 80, 80)
+        self.add_lane("alpha", repo="alpha", code_repo="org/alpha", runner="build-task", task="T-28")
+        self.fake_build(0, task="T-28", status="pass", step="handover", pr=28, model="gemini-2.5-pro", reason="already handed over")
+        (self.t / "gh.json").write_text(json.dumps({"state": "OPEN"}))
+        self.run_build(now="2026-12-20T10:00:00Z")
+        self.run_build(now="2026-12-20T10:10:00Z")
+        self.run_build(now="2026-12-20T10:20:00Z")
+        rows = [r for r in self.ledger_rows() if not r.get("step") and r.get("routine") == "alpha"]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["result"], "pr-open")
+        self.assertEqual(rows[0]["prs"], ["https://github.com/org/alpha/pull/28"])
+        self.assertEqual(rows[0]["tasks"], ["T-28"])
+
+    def test_handover_followed_by_real_rebuild_still_records_new_build_attempt(self):
+        self.set_quota("g1", 80, 80)
+        self.add_lane("alpha", repo="alpha", code_repo="org/alpha", runner="build-task", task="T-29")
+        self.fake_build(0, task="T-29", status="pass", step="handover", pr=29, model="gemini-2.5-pro", reason="handed to pr-watch #29")
+        (self.t / "gh.json").write_text(json.dumps({"state": "OPEN"}))
+        self.run_build(now="2026-12-20T10:00:00Z")
+        # Next tick: real rebuild opened a new PR (#30)
+        self.fake_build(0, task="T-29", status="pass", step="handover", pr=30, model="gemini-2.5-pro", reason="handed to pr-watch #30")
+        self.run_build(now="2026-12-20T10:10:00Z")
+        self.run_build(now="2026-12-20T10:20:00Z")
+        rows = [r for r in self.ledger_rows() if not r.get("step") and r.get("routine") == "alpha"]
+        self.assertEqual(len(rows), 2, rows)
+        self.assertEqual([r["prs"] for r in rows], [
+            ["https://github.com/org/alpha/pull/29"],
+            ["https://github.com/org/alpha/pull/30"],
+        ])
+
+    def test_already_handed_over_preseeded_state_leaves_single_ledger_row(self):
+        self.set_quota("g1", 80, 80)
+        self.add_lane("alpha", repo="alpha", code_repo="org/alpha", runner="build-task", task="T-31")
+        builds_dir = self.t / "state" / "builds"
+        builds_dir.mkdir(parents=True, exist_ok=True)
+        (self.t / "runs.jsonl").write_text(json.dumps({
+            "run": "pre31", "start": "2026-12-20T09:50:00Z", "end": None,
+            "routine": "alpha", "project": "alpha", "tasks": ["T-31"],
+            "account": "g1", "harness": "agy", "model": None,
+            "tokens_in": None, "tokens_out": None, "result": None,
+            "prs": [], "why": None, "state_file": str(builds_dir / "alpha.json"),
+        }) + "\n")
+        (builds_dir / "alpha.json").write_text(json.dumps({
+            "lane": "alpha", "project": "alpha", "repo": "org/alpha",
+            "task": "T-31", "user": "g1", "run": "pre31",
+            "status": "done", "state": "done", "result": "done",
+            "step": "handover", "pr": 31, "reason": "already handed over",
+            "already_handed_over": True, "ended_at": "2026-12-20T09:55:00Z",
+        }))
+        self.fake_build(0, task="T-31", status="pass", step="handover", pr=31, reason="already handed over")
+        (self.t / "gh.json").write_text(json.dumps({"state": "OPEN"}))
+        self.run_build(now="2026-12-20T10:00:00Z")
+        self.run_build(now="2026-12-20T10:10:00Z")
+        rows = [r for r in self.ledger_rows() if not r.get("step") and r.get("routine") == "alpha"]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["run"], "pre31")
+        self.assertEqual(rows[0]["result"], "pr-open")
+        self.assertEqual(rows[0]["prs"], ["https://github.com/org/alpha/pull/31"])
+
 
 if __name__ == "__main__":
     unittest.main()

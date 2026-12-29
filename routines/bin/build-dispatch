@@ -118,37 +118,78 @@ try:
 except Exception:
     pass
 why = last.get("status")
+reason = str(last.get("reason") or "")
+step = last.get("step")
+model = last.get("model")
+pr = last.get("pr")
+already_handed_over = (rc == 0 and reason.strip().lower() == "already handed over")
+try:
+    with open(sf, encoding="utf-8") as f:
+        cur = json.load(f)
+except Exception:
+    cur = {}
+repo = cur.get("repo") or ""
+prs = []
+if pr:
+    ps = str(pr).strip()
+    if ps.startswith("https://"):
+        prs = [ps]
+    elif ps.lstrip("#").isdigit() and repo:
+        prs = [f"https://github.com/{repo}/pull/{ps.lstrip('#')}"]
 if rc in (0, 3, 4, 5):
-    status, result = "done", {0: "done", 5: "failed:planner"}.get(rc, "skipped:held")
+    if rc == 0:
+        status, result = "done", ("pr-open" if prs else "done")
+    elif rc == 5:
+        status, result = "done", "failed:planner"
+    else:
+        status, result = "done", "skipped:held"
 elif rc == 6 and why in ("limit", "auth", "ci_running"):
     status, result = "waiting", why
-elif rc == 6 and last.get("step") == "claim":
+elif rc == 6 and step == "claim":
     status, result = "done", "skipped:cap"
 else:
     status, result = "dead", "failed:died"
 # The lane state file is shared: the next build overwrites it. The build's own result goes where nothing overwrites it.
 try:
     os.makedirs(os.path.join(os.path.dirname(sf), "results"), exist_ok=True)
-    with open(sf, encoding="utf-8") as f:
-        cur = json.load(f)
-    pr = last.get("pr")
     run = cur.get("run")
     if run and cur.get("pid") is not None:
         res_path = os.path.join(os.path.dirname(sf), "results", f"{run}.json")
+        rec = {
+            "run": run,
+            "result": result,
+            "status": status,
+            "ended_at": now_s,
+            "prs": prs,
+            "step": step,
+            "reason": reason[:200] or None,
+            "already_handed_over": already_handed_over,
+        }
+        if model:
+            rec["model"] = model
         with open(res_path + ".tmp", "w", encoding="utf-8") as f:
-            json.dump({"run": run, "result": result, "status": status, "ended_at": now_s,
-                       "prs": [f"https://github.com/{cur['repo']}/pull/{pr}"] if pr and cur.get("repo") else []}, f)
+            json.dump(rec, f)
         os.replace(res_path + ".tmp", res_path)
 except Exception:
     pass
-update({
+patch = {
     "status": status,
     "state": "done" if status == "done" and rc != 5 else "failed",   # 5 = no PR and no work: `runs close` would call a done state with no PR idle
     "result": result,
     "exit_code": rc,
     "ended_at": now_s,
-    "detail": None if rc == 0 else f"build-task exited {rc}: {last.get('reason') or ''}"[:200],
-})
+    "step": step,
+    "prs": prs,
+    "already_handed_over": already_handed_over,
+    "detail": (reason[:200] or None) if rc == 0 else f"build-task exited {rc}: {reason}"[:200],
+}
+if pr is not None:
+    patch["pr"] = pr
+if model:
+    patch["model"] = model
+if reason:
+    patch["reason"] = reason[:200]
+update(patch)
 sys.exit(rc)
 """
 
@@ -336,8 +377,301 @@ def append_ledger_row(row):
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def close_ledger_run(run_id, ended_at, result, why=None):
+def read_own_result(state_path, run_id):
+    if not state_path or not run_id:
+        return None
+    rp = Path(state_path).parent / "results" / f"{run_id}.json"
+    try:
+        d = json.loads(rp.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) and d.get("run") == run_id else None
+    except (OSError, ValueError):
+        return None
+
+
+def is_already_handover(d, own=None):
+    for src in (d, own):
+        if not isinstance(src, dict):
+            continue
+        if src.get("already_handed_over") is True:
+            return True
+        if str(src.get("reason") or src.get("detail") or "").strip().lower() == "already handed over":
+            return True
+    return False
+
+
+def _normalize_pr_url(val, repo=""):
+    if isinstance(val, bool) or val in (None, ""):
+        return None
+    s = str(val).strip()
+    if s.startswith("https://") and "/pull/" in s:
+        return s
+    num = s.lstrip("#")
+    if num.isdigit() and int(num) > 0 and repo:
+        return f"https://github.com/{repo}/pull/{int(num)}"
+    return None
+
+
+def build_prs(d, own=None):
+    out = []
+    seen = set()
+    repo = ((d or {}).get("repo") or (own or {}).get("repo") or "").strip()
+
+    def add(val):
+        u = _normalize_pr_url(val, repo)
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+
+    for src in (d, own):
+        if not isinstance(src, dict):
+            continue
+        for u in src.get("prs") or []:
+            add(u)
+        add(src.get("pr"))
+
+    log = (d or {}).get("log")
+    if log:
+        last = {}
+        try:
+            with open(log, encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    if ln.startswith("{"):
+                        try:
+                            last = json.loads(ln)
+                        except ValueError:
+                            pass
+        except OSError:
+            last = {}
+        if isinstance(last, dict):
+            add(last.get("pr"))
+    return out
+
+
+def build_pr_state(url, cache=None):
+    if cache is not None and url in cache:
+        return cache[url]
+    state = None
+    try:
+        p = subprocess.run(
+            cmd_argv(GH, "pr", "view", url, "--json", "state,mergedAt"),
+            capture_output=True, text=True, timeout=60,
+        )
+        info = json.loads(p.stdout) if p.returncode == 0 else {}
+        if isinstance(info, dict):
+            if info.get("state") == "MERGED" or info.get("mergedAt"):
+                state = "MERGED"
+            elif info.get("state"):
+                state = str(info["state"]).upper()
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        state = None
+    if cache is not None:
+        cache[url] = state
+    return state
+
+
+def resolve_build_result(base_result, prs, pr_states, existing_result=None):
+    if "MERGED" in pr_states or existing_result == "merged":
+        return "merged"
+    if base_result in (None, "", "done", "pr-open") and prs:
+        return "pr-open"
+    if base_result in ("unknown", "failed:unknown"):
+        return "failed:died"
+    return base_result or "done"
+
+
+def step_row_tokens(row, d, ended_at, all_rows):
+    projects = {p for p in (row.get("routine"), row.get("project"), (d or {}).get("project"), (d or {}).get("lane")) if p}
+    tasks = {t for t in (row.get("tasks") or []) if t}
+    if (d or {}).get("task"):
+        tasks.add(d["task"])
+    if not projects or not tasks:
+        return {}
+    start_dt = parse_iso(row.get("start") or (d or {}).get("started_at"))
+    end_dt = parse_iso(ended_at or (d or {}).get("ended_at"))
+    if start_dt is None or end_dt is None:
+        return {}
+    lo = start_dt - datetime.timedelta(seconds=5)
+    hi = end_dt + datetime.timedelta(seconds=60)
+    matched = []
+    for r in all_rows:
+        if r.get("step") not in ("build", "review"):
+            continue
+        if r.get("project") not in projects or r.get("task") not in tasks:
+            continue
+        if r.get("tokens_in") is None and r.get("tokens_out") is None:
+            continue
+        rt = parse_iso(r.get("start"))
+        if rt is None or not (lo <= rt <= hi):
+            continue
+        matched.append(r)
+    if not matched:
+        return {}
+    out = {}
+    ti = sum(int(r.get("tokens_in") or 0) for r in matched)
+    to = sum(int(r.get("tokens_out") or 0) for r in matched)
+    harness = row.get("harness") or (d or {}).get("harness")
+    if ti > 0 or to > 0 or harness != "agy":
+        out["tokens_in"] = ti
+        out["tokens_out"] = to
+        for k in ("tokens_cached", "tokens_cache_write", "tokens_cache_write_5m"):
+            if any(r.get(k) is not None for r in matched):
+                out[k] = sum(int(r.get(k) or 0) for r in matched)
+    build_models = [r["model"] for r in matched if r.get("step") == "build" and r.get("model")]
+    any_models = [r["model"] for r in matched if r.get("model")]
+    if build_models:
+        out["model"] = build_models[-1]
+    elif any_models:
+        out["model"] = any_models[-1]
+    return out
+
+
+def build_tokens(row, d, own, ended_at, all_rows):
+    out = {}
+    for src in (d, own):
+        if not isinstance(src, dict):
+            continue
+        tok = src.get("tokens")
+        if isinstance(tok, dict):
+            if "tokens_in" not in out and tok.get("in") is not None:
+                out["tokens_in"] = int(tok["in"])
+            if "tokens_out" not in out and tok.get("out") is not None:
+                out["tokens_out"] = int(tok["out"])
+            for sk, dk in (("cached", "tokens_cached"), ("cache_write", "tokens_cache_write"), ("cache_write_5m", "tokens_cache_write_5m")):
+                if dk not in out and tok.get(sk) is not None:
+                    out[dk] = int(tok[sk])
+        for k in ("tokens_in", "tokens_out", "tokens_cached", "tokens_cache_write", "tokens_cache_write_5m"):
+            if k not in out and src.get(k) is not None:
+                out[k] = int(src[k])
+        if "model" not in out and src.get("model"):
+            out["model"] = src["model"]
+    if out.get("tokens_in") is None:
+        step_tok = step_row_tokens(row, d, ended_at, all_rows)
+        for k, v in step_tok.items():
+            if k not in out or out[k] is None:
+                out[k] = v
+    return out
+
+
+def find_card_ledger_row(lane, task, rows):
+    open_row = None
+    handover_row = None
+    for r in reversed(rows):
+        if r.get("step") or r.get("found_after"):
+            continue
+        if r.get("routine") != lane:
+            continue
+        if task not in (r.get("tasks") or []):
+            continue
+        if r.get("end") is None and r.get("result") is None:
+            open_row = open_row or r
+        elif (r.get("result") in ("pr-open", "merged")
+              or r.get("prs")
+              or str(r.get("why") or "").strip().lower() == "already handed over"):
+            handover_row = handover_row or r
+    return open_row, handover_row
+
+
+def close_ledger_run(run_id, ended_at, result, why=None, *, state_data=None, own=None, pr_cache=None):
     if not run_id or not LEDGER.exists():
+        return
+    # Read outside lock so any gh pr view check never holds LEDGER.lock.
+    pre_rows = ledger_rows()
+    target = next((r for r in pre_rows if r.get("run") == run_id), None)
+    if target is None:
+        return
+    is_open = target.get("end") is None and target.get("result") is None
+    can_upgrade = target.get("result") == "pr-open"
+    if not is_open and not can_upgrade:
+        return
+    prs = build_prs(state_data, own) if (state_data or own) else []
+    if not prs and target.get("prs"):
+        prs = list(target["prs"])
+    pr_states = [build_pr_state(u, pr_cache) for u in prs] if prs else []
+    final_result = resolve_build_result(result, prs, pr_states, target.get("result"))
+    if not is_open and not (can_upgrade and final_result == "merged"):
+        return
+
+    lock_path = f"{LEDGER}.lock"
+    with open(lock_path, "a", encoding="utf-8") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        lines = ledger_lines()
+        all_rows = [r for _, r in lines if r is not None]
+        changed = False
+        out_lines = []
+        for raw, row in lines:
+            if row and row.get("run") == run_id and row.get("end") is None and row.get("result") is None:
+                updated = {**row, "end": ended_at, "result": final_result}
+                if why:
+                    updated["why"] = why[:200]
+                if prs:
+                    updated["prs"] = prs
+                tok = build_tokens(row, state_data, own, ended_at, all_rows)
+                for k, v in tok.items():
+                    if v is not None:
+                        updated[k] = v
+                out_lines.append(json.dumps(updated, ensure_ascii=False))
+                changed = True
+            elif row and row.get("run") == run_id and row.get("result") == "pr-open" and final_result == "merged":
+                updated = {**row, "result": "merged"}
+                if prs:
+                    updated["prs"] = prs
+                tok = build_tokens(row, state_data, own, ended_at, all_rows)
+                for k, v in tok.items():
+                    if v is not None and updated.get(k) is None:
+                        updated[k] = v
+                out_lines.append(json.dumps(updated, ensure_ascii=False))
+                changed = True
+            else:
+                out_lines.append(raw)
+        if changed:
+            tmp = Path(f"{LEDGER}.new-{os.getpid()}")
+            tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, LEDGER)
+
+
+def append_deferred_build_run(state_path, d, own, ended_at, result, why=None, pr_cache=None):
+    prs = build_prs(d, own)
+    pr_states = [build_pr_state(u, pr_cache) for u in prs] if prs else []
+    final_result = resolve_build_result(result, prs, pr_states)
+    lane = d.get("lane") or Path(state_path).stem
+    task = d.get("task")
+    base_row = {
+        "run": d.get("run") or uuid.uuid4().hex[:8],
+        "start": d.get("started_at") or ended_at,
+        "end": ended_at,
+        "routine": lane,
+        "project": d.get("ledger_project") or d.get("project") or lane,
+        "tasks": [task] if task else [],
+        "account": d.get("user"),
+        "harness": d.get("harness") or "agy",
+        "model": d.get("model"),
+        "tokens_in": None,
+        "tokens_out": None,
+        "result": final_result,
+        "prs": prs,
+        "why": why[:200] if why else None,
+        "state_file": str(state_path),
+    }
+    LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = f"{LEDGER}.lock"
+    with open(lock_path, "a", encoding="utf-8") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        lines = ledger_lines()
+        all_rows = [r for _, r in lines if r is not None]
+        if any(r.get("run") == base_row["run"] for r in all_rows):
+            return
+        tok = build_tokens(base_row, d, own, ended_at, all_rows)
+        for k, v in tok.items():
+            if v is not None:
+                base_row[k] = v
+        with open(LEDGER, "a", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o644)
+            f.write(json.dumps(base_row, ensure_ascii=False) + "\n")
+
+
+def mark_pr_open_rows_merged(proj, pr_num):
+    if not LEDGER.exists():
         return
     lock_path = f"{LEDGER}.lock"
     with open(lock_path, "a", encoding="utf-8") as lf:
@@ -346,14 +680,13 @@ def close_ledger_run(run_id, ended_at, result, why=None):
         changed = False
         out_lines = []
         for raw, row in lines:
-            if row and row.get("run") == run_id and row.get("end") is None and row.get("result") is None:
-                updated = {**row, "end": ended_at, "result": result}
-                if why:
-                    updated["why"] = why[:200]
-                out_lines.append(json.dumps(updated, ensure_ascii=False))
-                changed = True
-            else:
-                out_lines.append(raw)
+            if row and not row.get("step") and not row.get("found_after") and row.get("result") == "pr-open":
+                rproj = row.get("project") or row.get("routine") or ""
+                if rproj == proj and any(extract_pr_info(u)[0] == pr_num for u in row.get("prs") or []):
+                    out_lines.append(json.dumps({**row, "result": "merged"}, ensure_ascii=False))
+                    changed = True
+                    continue
+            out_lines.append(raw)
         if changed:
             tmp = Path(f"{LEDGER}.new-{os.getpid()}")
             tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
@@ -488,6 +821,7 @@ def reconcile_builds(now, dry):
     live = []
     dead = {}
     stopped = {}
+    pr_cache = {}
     if not builds_dir.is_dir():
         return live, dead, stopped
     for sf in sorted(builds_dir.glob("*.json")):
@@ -498,6 +832,7 @@ def reconcile_builds(now, dry):
         status = d.get("status")
         pid = d.get("pid")
         run_id = d.get("run")
+        own = read_own_result(sf, run_id)
         if status == "running":
             if pid_alive(pid):
                 live.append(d)
@@ -508,11 +843,23 @@ def reconcile_builds(now, dry):
                 d["detail"] = d.get("detail") or f"process died: {died_reason(d)}"
                 if not dry:
                     write_state_locked(sf, d)
-                    close_ledger_run(run_id, d["ended_at"], "failed:died", d["detail"])
+                    if d.get("ledger_deferred"):
+                        append_deferred_build_run(sf, d, own, d["ended_at"], "failed:died", d["detail"], pr_cache)
+                    else:
+                        close_ledger_run(run_id, d["ended_at"], "failed:died", d["detail"], state_data=d, own=own, pr_cache=pr_cache)
                 dead[lane] = (sf, d)
         elif status == "done":
             if not dry:
-                close_ledger_run(run_id, d.get("ended_at") or iso(now), d.get("result") or "done", d.get("detail"))
+                ended_at = d.get("ended_at") or iso(now)
+                res = d.get("result") or "done"
+                if d.get("ledger_deferred"):
+                    if is_already_handover(d, own):
+                        if d.get("existing_run"):
+                            close_ledger_run(d["existing_run"], ended_at, res, d.get("detail"), state_data=d, own=own, pr_cache=pr_cache)
+                    else:
+                        append_deferred_build_run(sf, d, own, ended_at, res, d.get("detail"), pr_cache)
+                else:
+                    close_ledger_run(run_id, ended_at, res, d.get("detail"), state_data=d, own=own, pr_cache=pr_cache)
                 try:
                     sf.unlink()
                 except OSError:
@@ -523,11 +870,21 @@ def reconcile_builds(now, dry):
                     pass
         elif status == "waiting":   # account out, or an overlay PR with its checks still running: the same task goes on later, and it costs no resume
             if not dry:
-                close_ledger_run(run_id, d.get("ended_at") or iso(now), d.get("result") or "limit", d.get("detail"))
+                ended_at = d.get("ended_at") or iso(now)
+                res = d.get("result") or "limit"
+                if d.get("ledger_deferred"):
+                    if not is_already_handover(d, own):
+                        append_deferred_build_run(sf, d, own, ended_at, res, d.get("detail"), pr_cache)
+                else:
+                    close_ledger_run(run_id, ended_at, res, d.get("detail"), state_data=d, own=own, pr_cache=pr_cache)
             dead[lane] = (sf, d)
         elif status == "dead":
             if not dry:
-                close_ledger_run(run_id, d.get("ended_at") or iso(now), "failed:died", d.get("detail"))
+                ended_at = d.get("ended_at") or iso(now)
+                if d.get("ledger_deferred"):
+                    append_deferred_build_run(sf, d, own, ended_at, "failed:died", d.get("detail"), pr_cache)
+                else:
+                    close_ledger_run(run_id, ended_at, "failed:died", d.get("detail"), state_data=d, own=own, pr_cache=pr_cache)
             dead[lane] = (sf, d)
         elif status == "stopped":
             stopped[lane] = d.get("task")
@@ -611,6 +968,7 @@ def record_merged_prs(rows, conf_map, dry):
         if dry:
             print(f"{proj}: would record release for merged PR #{pr_num}")
             continue
+        mark_pr_open_rows_merged(proj, pr_num)
         cmd = [
             "add", "--step", "release", "--verdict", "pass",
             "--pr", str(pr_num), "--project", proj, "--harness", "agy",
@@ -977,9 +1335,21 @@ def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now, 
     state_path = builds_dir / f"{lane}.json"
     lock_path = f"{state_path}.lock"
 
+    open_row, handover_row = find_card_ledger_row(lane, task, ledger_rows())
+    ledger_deferred = False
+    existing_run = None
+    if open_row is not None:
+        run_id = open_row["run"]
+        existing_run = run_id
+    elif handover_row is not None:
+        ledger_deferred = True
+        existing_run = handover_row["run"]
+
     state_data = {
         "lane": lane,
         "project": lane,
+        "ledger_project": repo or lane,
+        "harness": harness,
         "repo": canonical_repo,
         "task": task,
         "user": acct,
@@ -993,6 +1363,8 @@ def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now, 
         "state": "working",
         "exit_code": None,
         "pid": None,
+        "ledger_deferred": ledger_deferred,
+        "existing_run": existing_run,
     }
 
     # Hold state lock across Popen + state write so a fast-exiting child never races the initial write.
@@ -1017,24 +1389,25 @@ def start_build(lane, repo, canonical_repo, task, acct, attempts, resumes, now, 
     finally:
         os.close(lfd)
 
-    ledger_row = {
-        "run": run_id,
-        "start": iso(now),
-        "end": None,
-        "routine": lane,
-        "project": repo or lane,
-        "tasks": [task],
-        "account": acct,
-        "harness": harness,
-        "model": None,
-        "tokens_in": None,
-        "tokens_out": None,
-        "result": None,
-        "prs": [],
-        "why": None,
-        "state_file": str(state_path),
-    }
-    append_ledger_row(ledger_row)
+    if open_row is None and not ledger_deferred:
+        ledger_row = {
+            "run": run_id,
+            "start": iso(now),
+            "end": None,
+            "routine": lane,
+            "project": repo or lane,
+            "tasks": [task],
+            "account": acct,
+            "harness": harness,
+            "model": None,
+            "tokens_in": None,
+            "tokens_out": None,
+            "result": None,
+            "prs": [],
+            "why": None,
+            "state_file": str(state_path),
+        }
+        append_ledger_row(ledger_row)
     return run_id, state_data
 
 

@@ -383,6 +383,110 @@ def own_result(row):
     return None
 
 
+def is_build_task_row(row):
+    return bool(row.get("harness")) or "/builds/" in str(row.get("state_file") or "")
+
+
+def build_tokens_from(row, src, end, all_rows):
+    """Token counts and model for a build-task row from its state/result file, else matching step rows."""
+    out = {}
+    if isinstance(src, dict):
+        tok = src.get("tokens")
+        if isinstance(tok, dict):
+            if tok.get("in") is not None:
+                out["tokens_in"] = int(tok["in"])
+            if tok.get("out") is not None:
+                out["tokens_out"] = int(tok["out"])
+            for sk, dk in (("cached", "tokens_cached"), ("cache_write", "tokens_cache_write"), ("cache_write_5m", "tokens_cache_write_5m")):
+                if tok.get(sk) is not None:
+                    out[dk] = int(tok[sk])
+        for k in ("tokens_in", "tokens_out", "tokens_cached", "tokens_cache_write", "tokens_cache_write_5m"):
+            if k not in out and src.get(k) is not None:
+                out[k] = int(src[k])
+        if src.get("model"):
+            out["model"] = src["model"]
+    if out.get("tokens_in") is None and all_rows:
+        projects = {p for p in (row.get("routine"), row.get("project"), (src or {}).get("project"), (src or {}).get("lane")) if p}
+        tasks = {t for t in (row.get("tasks") or []) if t}
+        if (src or {}).get("task"):
+            tasks.add(src["task"])
+        start_dt = parse_iso(row.get("start") or (src or {}).get("started_at"))
+        end_dt = parse_iso(end or (src or {}).get("ended_at"))
+        if projects and tasks and start_dt is not None and end_dt is not None:
+            lo = start_dt - datetime.timedelta(seconds=5)
+            hi = end_dt + datetime.timedelta(seconds=60)
+            matched = []
+            for r in all_rows:
+                if r.get("step") not in ("build", "review"):
+                    continue
+                if r.get("project") not in projects or r.get("task") not in tasks:
+                    continue
+                if r.get("tokens_in") is None and r.get("tokens_out") is None:
+                    continue
+                rt = parse_iso(r.get("start"))
+                if rt is not None and lo <= rt <= hi:
+                    matched.append(r)
+            if matched:
+                ti = sum(int(r.get("tokens_in") or 0) for r in matched)
+                to = sum(int(r.get("tokens_out") or 0) for r in matched)
+                if ti > 0 or to > 0 or row.get("harness") != "agy":
+                    out["tokens_in"] = ti
+                    out["tokens_out"] = to
+                    for k in ("tokens_cached", "tokens_cache_write", "tokens_cache_write_5m"):
+                        if any(r.get(k) is not None for r in matched):
+                            out[k] = sum(int(r.get(k) or 0) for r in matched)
+                if "model" not in out:
+                    bmodels = [r["model"] for r in matched if r.get("step") == "build" and r.get("model")]
+                    amodels = [r["model"] for r in matched if r.get("model")]
+                    if bmodels:
+                        out["model"] = bmodels[-1]
+                    elif amodels:
+                        out["model"] = amodels[-1]
+    return out
+
+
+def state_prs(st):
+    out = [c["href"] for c in st.get("children") or [] if isinstance(c, dict) and c.get("kind") == "pr" and c.get("href")]
+    if st.get("run"):
+        repo = str(st.get("repo") or "").strip()
+        seen = set(out)
+        for val in [*(st.get("prs") or []), st.get("pr")]:
+            if isinstance(val, bool) or val in (None, ""):
+                continue
+            s = str(val).strip()
+            url = s if (s.startswith("https://") and "/pull/" in s) else (
+                f"https://github.com/{repo}/pull/{int(s.lstrip('#'))}" if s.lstrip("#").isdigit() and int(s.lstrip("#")) > 0 and repo else None
+            )
+            if url and url not in seen:
+                seen.add(url)
+                out.append(url)
+    return out
+
+
+def evaluate_own_result(row, own, closed, all_rows):
+    prs = own.get("prs") or row.get("prs") or []
+    states = [pr_state(u) for u in prs]
+    if "MERGED" in states or row.get("result") == "merged":
+        result = "merged"
+    elif own.get("result") in (None, "", "done", "pr-open") and prs:
+        result = "pr-open"
+    else:
+        result = own.get("result") or "done"
+    if is_build_task_row(row) and result in ("unknown", "failed:unknown"):
+        result = "failed:died"
+    end = row["end"] if closed else (own.get("ended_at") or iso(now()))
+    tok = build_tokens_from(row, own, end, all_rows) if is_build_task_row(row) else {}
+    if closed:
+        if row.get("result") == "pr-open" and result == "merged":
+            return {"result": "merged", **tok}
+        if is_build_task_row(row) and row.get("result") == "done" and result in ("pr-open", "merged"):
+            return {"result": result, "prs": prs, **tok}
+        if is_build_task_row(row) and row.get("tokens_in") is None and tok.get("tokens_in") is not None:
+            return tok
+        return None
+    return {"end": end, "result": result, "prs": prs, **tok}
+
+
 def account_check_state(account, row_start, ledger_rows):
     """Newest account-check result for this account within 24 h before row_start to 1 min after."""
     if not account:
@@ -416,6 +520,7 @@ def evaluate(row, final, cards_cache=None, ledger_rows=None):
     """The fields to change on this row, or None."""
     sf = row.get("state_file")
     closed = row.get("end") is not None
+    all_rows = ledger_rows if ledger_rows is not None else []
     st = None
     if sf and (not closed or age(row.get("start")) < REREAD):
         with contextlib.suppress(OSError, ValueError):
@@ -425,21 +530,20 @@ def evaluate(row, final, cards_cache=None, ledger_rows=None):
     if isinstance(st, dict) and st.get("run") and st["run"] != row.get("run"):
         own = own_result(row)
         if own:   # 2026-12-23: 23 merged builds read as failed:unknown here; the build wrote its own result file
-            prs = own.get("prs") or []
-            states = [pr_state(u) for u in prs]
-            if "MERGED" in states or row.get("result") == "merged":
-                result = "merged"
-            elif prs:
-                result = "pr-open"
-            else:
-                result = own.get("result") or "done"
-            if closed:
-                return {"result": result} if row.get("result") == "pr-open" and result == "merged" else None
-            return {"end": own.get("ended_at") or iso(now()), "result": result, "prs": prs}
-        return None if closed else {"end": st.get("started_at") or iso(now()), "result": "failed:unknown",
-                                    "why": "ended unrecorded; a newer build holds its state file"}
+            return evaluate_own_result(row, own, closed, all_rows)
+        if closed:
+            return None
+        if is_build_task_row(row):
+            end = st.get("started_at") or iso(now())
+            tok = build_tokens_from(row, {}, end, all_rows)
+            return {"end": end, "result": "failed:died", "why": "ended unrecorded; a newer build holds its state file", **tok}
+        return {"end": st.get("started_at") or iso(now()), "result": "failed:unknown",
+                "why": "ended unrecorded; a newer build holds its state file"}
 
     if not isinstance(st, dict):
+        own = own_result(row)
+        if own:
+            return evaluate_own_result(row, own, closed, all_rows)
         if closed:
             if row.get("result") == "pr-open" and age(row.get("start")) < RECHECK_PR:
                 if any(pr_state(u) == "MERGED" for u in row.get("prs") or []):
@@ -448,6 +552,10 @@ def evaluate(row, final, cards_cache=None, ledger_rows=None):
         if not final and age(row.get("start")) < START_GRACE:
             return None
         unit = oom(row)
+        if is_build_task_row(row) and not unit:
+            end = iso(now())
+            tok = build_tokens_from(row, {}, end, all_rows)
+            return {"end": end, "result": "failed:died", "why": "state file missing", **tok}
         return {"end": iso(now()), "result": "failed:oom" if unit else "failed:unknown", **({"unit": unit} if unit else {})}
 
     facts = transcript_facts(st.get("linkScanPath"))
@@ -461,7 +569,7 @@ def evaluate(row, final, cards_cache=None, ledger_rows=None):
     if not ended:
         return {"end": None, "result": None} if closed else None
 
-    prs = [c["href"] for c in st.get("children") or [] if isinstance(c, dict) and c.get("kind") == "pr" and c.get("href")]
+    prs = state_prs(st)
     states = [pr_state(u) for u in prs]
     why = str(st.get("needs") or st.get("detail") or "")
     text = f"{st.get('needs') or ''} {st.get('detail') or ''}"
@@ -469,6 +577,8 @@ def evaluate(row, final, cards_cache=None, ledger_rows=None):
     waits_on = None
     if "MERGED" in states or row.get("result") == "merged":   # a merge stays one when gh cannot be asked
         result = "merged"
+    elif st.get("run") and st.get("result") in (None, "", "done") and prs and state in ("done", "failed"):
+        result = "pr-open"
     elif st.get("run") and st.get("result") and state in ("done", "failed"):   # a build names its own result
         result = st["result"]
     elif state == "blocked":
@@ -503,6 +613,8 @@ def evaluate(row, final, cards_cache=None, ledger_rows=None):
                                          rows() if ledger_rows is None else ledger_rows)
                 if ac:
                     why = f"{why}; {ac}" if why else ac
+    if is_build_task_row(row) and result in ("unknown", "failed:unknown"):
+        result = "failed:died"
 
     end = row["end"] if closed else (last or iso(now()))
     if not closed or result == "failed:not-started":
@@ -515,6 +627,11 @@ def evaluate(row, final, cards_cache=None, ledger_rows=None):
               "model", "tasks"):
         if facts.get(k):
             out[k] = facts[k]
+    if st.get("run") and out.get("tokens_in") is None:
+        bt = build_tokens_from(row, st, end, all_rows)
+        for k, v in bt.items():
+            if v is not None and k not in out:
+                out[k] = v
     if unit:
         out["unit"] = unit
     if waits_on:
