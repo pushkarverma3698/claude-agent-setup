@@ -4328,6 +4328,8 @@ def audit_git_commits(cfg):
                 if recs and subject.startswith("tracker:"):
                     seen_json = True
                     continue
+                if subject.startswith("tracker: "):
+                    continue
                 if not seen_json and (LEGACY_TOOL_SUBJECT_RE.match(subject) or SEED_SUBJECT_RE.match(subject)):
                     continue
                 findings.append({
@@ -4345,6 +4347,30 @@ def audit_git_commits(cfg):
     return findings, files
 
 
+def in_review_merged_guard(cfg, t, rec, pr_obj):
+    """Return '' when an In review row with a merged PR can safely close to Done,
+    else the reason apply_sync/cmd_done keeps it open."""
+    tid = t.get(rec, cfg["ID_COL"])
+    at = parse_ts(pr_obj.get("mergedAt") or "") or now()
+    if requeued_since(t, rec, pr_obj, at):
+        return "requeued after merge"
+    if t.get(rec, "Next step").strip().lower().startswith(VERIFY_NEXT.strip()):
+        return "verify after deploy check pending"
+    closes, part, _left = pr_refs(cfg, pr_obj.get("body"))
+    if tid in part and tid not in closes:
+        return "Part of PR leaves work open"
+    check = pr_check_text(cfg, pr_obj.get("body"))
+    if check:
+        try:
+            proofs = fetch_proofs(cfg, tid)[2]
+        except Fail:
+            return "written check pending (proofs unreadable)"
+        usable = any(proof_usable_for_pr(cfg, p, pr_obj, branch=t.get(rec, "Branch"))[0] for p in proofs)
+        if not usable:
+            return "written check has no usable proof"
+    return ""
+
+
 def audit_project(cfg, live_runs, pr_cache, branch_cache, do_repair=False):
     """Audit one project in batches; return (findings, repaired_actions)."""
     t = fetch(cfg)[1]
@@ -4356,6 +4382,7 @@ def audit_project(cfg, live_runs, pr_cache, branch_cache, do_repair=False):
     commit_findings, tracker_files = audit_git_commits(cfg)
     findings = []
     repair_tasks = []
+    repair_merged_tasks = []
 
     for rec in t.rows():
         tid = t.get(rec, cfg["ID_COL"])
@@ -4384,9 +4411,11 @@ def audit_project(cfg, live_runs, pr_cache, branch_cache, do_repair=False):
         # 2. In review with a closed or merged PR
         if st == "In review" and pr_num and pr_obj is not None:
             if is_pr_merged(pr_obj):
-                findings.append({"project": proj, "kind": "in-review-merged-pr", "task": tid,
-                                 "detail": f"In review with merged PR #{pr_num}",
-                                 "repairable": False, "repaired": False, "historical": hist})
+                if not in_review_merged_guard(cfg, t, rec, pr_obj):
+                    findings.append({"project": proj, "kind": "in-review-merged-pr", "task": tid,
+                                     "detail": f"In review with merged PR #{pr_num}",
+                                     "repairable": True, "repaired": False, "historical": hist})
+                    repair_merged_tasks.append((tid, pr_repo, pr_num, pr_obj))
             elif (pr_obj.get("state") or "").upper() == "CLOSED":
                 findings.append({"project": proj, "kind": "in-review-closed-pr", "task": tid,
                                  "detail": f"In review with closed PR #{pr_num}",
@@ -4423,10 +4452,23 @@ def audit_project(cfg, live_runs, pr_cache, branch_cache, do_repair=False):
 
     findings.extend(commit_findings)
     repaired = []
-    if do_repair and repair_tasks:
-        # Repair ONLY what has one right answer: clear expired dead holders; NEVER mark Done; NEVER touch a live run or active lease.
+    if do_repair and (repair_tasks or repair_merged_tasks):
+        # Repair only unambiguous drift: move In review rows with a merged PR to Done, and clear expired dead holders; never touch a live run or active lease.
         def fn(t2):
             done_here = []
+            for tid, pr_repo, pr_num, pr_obj in repair_merged_tasks:
+                r2 = t2.find(tid)
+                if r2 is None or t2.status(r2) != "In review":
+                    continue
+                cur_repo, cur_num = parse_pr_cell(cfg, t2.get(r2, "PR"))
+                if (cur_repo, cur_num) != (pr_repo, pr_num):
+                    continue
+                if in_review_merged_guard(cfg, t2, r2, pr_obj):
+                    continue
+                old_holder = t2.get(r2, "Holder")
+                t2.setmany(r2, Status="Done", Holder="", Environment="", Run="", Updated=stamp(), **{"Next step": "", "Blocker": ""})
+                act = f"moved In review -> Done (PR #{pr_num} merged)" + (f", cleared holder {old_holder}" if old_holder else "")
+                done_here.append({"project": proj, "kind": "in-review-merged-pr", "task": tid, "action": act})
             for tid in repair_tasks:
                 r2 = t2.find(tid)
                 if r2 is None:
@@ -4446,9 +4488,10 @@ def audit_project(cfg, live_runs, pr_cache, branch_cache, do_repair=False):
             return bool(done_here), done_here
 
         done_here, _ = mutate(cfg, f"tracker: audit repair ({identity(cfg)[2]})", fn)
-        repaired_ids = {x["task"] for x in done_here}
+        repaired_keys = {(x["kind"], x["task"]) for x in done_here}
+        repaired_merged_ids = {x["task"] for x in done_here if x["kind"] == "in-review-merged-pr"}
         for f in findings:
-            if f["kind"] == "held-no-live-run" and f["task"] in repaired_ids:
+            if (f["kind"], f["task"]) in repaired_keys or (f["kind"] == "held-no-live-run" and f["task"] in repaired_merged_ids):
                 f["repaired"] = True
         repaired.extend(done_here)
 
@@ -4546,7 +4589,7 @@ def file_audit_card(remaining, conf_map, card_project, state_path):
 
 
 def cmd_audit(a):
-    """Compare tracker rows and git history against GitHub in batches. 0 model tokens; never marks Done; never touches live runs."""
+    """Compare tracker rows and git history against GitHub in batches. 0 model tokens; --repair clears expired dead holders and moves In review rows with a merged PR to Done; never touches live runs."""
     if getattr(a, "nightly", False):
         a.all = a.repair = a.file_cards = a.notify = True
     confs = project_confs(argparse.Namespace(conf=None, project=None)) if a.all else project_confs(a)
@@ -4554,13 +4597,20 @@ def cmd_audit(a):
     live_runs = read_live_runs()
     pr_cache, branch_cache = {}, {}
     all_findings, all_repaired, audited, notify_cfg = [], [], [], None
+    seen_findings = set()
     rc = 0
     for name, path in confs:
         try:
             cfg = load_conf(argparse.Namespace(conf=path, project=name))
             notify_cfg = notify_cfg or cfg
             findings, repaired = audit_project(cfg, live_runs, pr_cache, branch_cache, do_repair=a.repair)
-            all_findings.extend(findings)
+            csv_key = (cfg["TRACKER_REPO"].lower(), cfg["TRACKER_BRANCH"], os.path.normpath(cfg["TRACKER_PATH"]))
+            for f in findings:
+                fkey = (*csv_key, f["kind"], f.get("task", ""), f.get("sha", ""), f.get("detail", ""))
+                if fkey in seen_findings:
+                    continue
+                seen_findings.add(fkey)
+                all_findings.append(f)
             all_repaired.extend(repaired)
             audited.append(name)
         except Fail as e:
@@ -4712,7 +4762,7 @@ def main(argv=None):
     rc_p.add_argument("--since", default="36h", help="window such as 90m, 36h, 3d or an ISO time (default 36h)")
     au = add("audit")
     au.add_argument("--all", action="store_true", help="audit every project conf")
-    au.add_argument("--repair", action="store_true", help="repair unambiguous drift (never Done, never live runs)")
+    au.add_argument("--repair", action="store_true", help="repair unambiguous drift (expired dead holders, In review with merged PR -> Done)")
     au.add_argument("--file-cards", action="store_true", help="file at most one card for remaining findings")
     au.add_argument("--notify", action="store_true", help="send Telegram alert when findings remain (silent when clean)")
     au.add_argument("--nightly", action="store_true", help="shorthand for --all --repair --file-cards --notify")

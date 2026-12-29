@@ -657,8 +657,9 @@ class TestTrackerAudit(AuditSandbox):
         d1 = json.loads(r1.stdout)
         after = self.read_rows()
 
-        # T-203 must NEVER be marked Done
-        self.assertEqual(after["T-203"]["Status"], "In review")
+        # T-203 (In review with merged PR #12) is moved to Done by --repair (T-273)
+        self.assertEqual(after["T-203"]["Status"], "Done")
+        self.assertEqual([f for f in d1["remaining"] if f["kind"] == "in-review-merged-pr"], [])
         # T-207 (dead holder) was repaired: Holder/Environment/Run/Updated cleared, Status still Building
         self.assertEqual(after["T-207"]["Status"], "Building")
         self.assertEqual(after["T-207"]["Holder"], "")
@@ -718,11 +719,15 @@ class TestTrackerAudit(AuditSandbox):
             row("T-501", "Claimed no branch dead", status="Claimed", Holder="vps:dead501:abcdef", Environment="vps", Run="dead501", Updated=ago(7)),
             row("T-502", "Done missing PR", status="Done", PR="#999"),
         ]
-        # Commit 1: valid JSON commit; Commit 2: forged commit mimicking legacy subject WITHOUT JSON body
+        # Commit 1: valid JSON commit; Commit 2: 'tracker: ' commit without JSON body (hidden by T-273 prefix rule);
+        # Commit 3: hand commit without 'tracker: ' prefix (caught as untracked-commit)
         j1 = json.dumps({"task": "T-501", "actor": "claude/opus@vps", "run": "r1", "fields": {"Status": {"from": "", "to": "Claimed"}}})
         self.commit_tracker(rows_b[:1], f"tracker: claim T-501 (vps:r1:a1b2c3)\n\n{j1}", "2026-12-19T10:00:00Z", git_dir=git_b)
         self.commit_tracker(rows_b, "tracker: beat T-502 (vps:r2:112233)", "2026-12-20T08:00:00Z", git_dir=git_b)
-        self.put_csv(rows_b, tracker_repo="acme/tracker-b")
+        rows_b_hand = [dict(r) for r in rows_b]
+        rows_b_hand[1]["Notes"] = "manual edit"
+        self.commit_tracker(rows_b_hand, "manual backlog tweak", "2026-12-20T09:00:00Z", git_dir=git_b, author="human")
+        self.put_csv(rows_b_hand, tracker_repo="acme/tracker-b")
         writef(os.path.join(self.fake, "prs__acme__app-b.json"), "[]")
         writef(os.path.join(self.fake, "refs__acme__app-b.json"), "[]")
 
@@ -736,8 +741,10 @@ class TestTrackerAudit(AuditSandbox):
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
         self.assertEqual(set(data["projects"]), {"agent-setup", "proj-a", "proj-b"})
-        # Forged post-JSON commit caught as untracked-commit
-        self.assertTrue(any(f["project"] == "proj-b" and f["kind"] == "untracked-commit" for f in data["findings"]), data["findings"])
+        # 'tracker: ' commit is never untracked-commit; non-'tracker: ' hand commit is caught
+        untracked_b = [f for f in data["findings"] if f["project"] == "proj-b" and f["kind"] == "untracked-commit"]
+        self.assertEqual(len(untracked_b), 1, data["findings"])
+        self.assertIn("manual backlog tweak", untracked_b[0]["detail"])
         # T-501 repaired from Claimed (no branch/PR) -> Not started
         after_b = self.read_rows("acme/tracker-b")
         self.assertEqual((after_b["T-501"]["Status"], after_b["T-501"]["Holder"]), ("Not started", ""))
@@ -797,6 +804,205 @@ class TestTrackerAudit(AuditSandbox):
         d = json.loads(r.stdout)
         doc_findings = [f["task"] for f in d["findings"] if f["kind"] == "missing-doc"]
         self.assertEqual(doc_findings, ["T-701"], d["findings"])
+
+    def test_09_tracker_prefix_commits_never_untracked_and_hand_commits_still_found(self):
+        rows = [row("T-901", "Prefix test", status="Not started", Priority="P2")]
+        j = json.dumps({"task": "T-901", "actor": "claude/opus@vps", "run": "r1", "fields": {"Priority": {"from": "P2", "to": "P1"}}})
+        self.commit_tracker(rows, "tracker: new project proj-a (lane)", "2026-12-18T10:00:00Z", author="Pushkar Verma")
+        rows[0]["Priority"] = "P1"
+        self.commit_tracker(rows, f"tracker: set T-901 Priority (vps:r1:a1b2c3)\n\n{j}", "2026-12-19T10:00:00Z", author="tracker")
+        # Post-JSON commits starting with "tracker: " (no JSON body, arbitrary author) must NOT be untracked-commit
+        rows.append(row("T-902", "Something new", status="Not started"))
+        self.commit_tracker(rows, "tracker: add 'Something new' (MacBook:session1)", "2026-12-20T08:00:00Z", author="Pushkar Verma")
+        rows[0]["Notes"] = "Note 2026-12-20: added"
+        self.commit_tracker(rows, "tracker: note T-901 (MacBook:session1)", "2026-12-20T08:05:00Z", author="Pushkar Verma")
+        rows[0]["Priority"] = "P0"
+        self.commit_tracker(rows, "tracker: set T-901 Priority (MacBook:session1)", "2026-12-20T08:10:00Z", author="Pushkar Verma")
+        # Commits without "tracker: " prefix (even if author is "tracker") MUST still be reported
+        rows[0]["Notes"] = "Note 2026-12-20: manual"
+        self.commit_tracker(rows, "manual csv fix", "2026-12-20T09:00:00Z", author="tracker")
+        rows[0]["Notes"] = "Note 2026-12-20: no-space"
+        self.commit_tracker(rows, "tracker:no-space commit", "2026-12-20T09:05:00Z", author="tracker")
+        self.put_csv(rows)
+        writef(os.path.join(self.fake, "prs__acme__app.json"), "[]")
+        writef(os.path.join(self.fake, "refs__acme__app.json"), "[]")
+
+        r = self.run_tracker("audit", "--all", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        untracked = [f for f in d["findings"] if f["kind"] == "untracked-commit"]
+        details = [f["detail"] for f in untracked]
+        self.assertEqual(len(untracked), 2, details)
+        self.assertTrue(any("manual csv fix" in x for x in details), details)
+        self.assertTrue(any("tracker:no-space commit" in x for x in details), details)
+        for hidden in ("new project", "tracker: add", "tracker: note", "tracker: set"):
+            self.assertFalse(any(hidden in x for x in details), details)
+
+    def test_10_shared_csv_across_two_projects_lists_each_finding_once(self):
+        # Two projects mirroring real bh-client / bh-morning: same shared CSV, ROW_FILTER by Owner, different CODE_REPOs
+        self.write_conf("bh-client", tracker_repo="acme/shared-tracker", code_repo="acme/bh-client", extra="ROW_FILTER=Owner=FE\n")
+        self.write_conf("bh-morning", tracker_repo="acme/shared-tracker", code_repo="acme/bh-morning", extra="ROW_FILTER=Owner=BE\n")
+        # Remove default proj-a conf so only shared + distinct CSV projects are audited
+        os.rename(os.path.join(self.conf_dir, "proj-a.conf"), os.path.join(self.d, "proj-a.conf.bak"))
+        # Add a third project with a distinct TRACKER_REPO to ensure distinct CSVs are NOT collapsed
+        git_other = os.path.join(self.d, "tracker-git-other")
+        sh("git", "init", "-q", "-b", "main", git_other)
+        sh("git", "config", "user.email", "t@example.invalid", cwd=git_other)
+        sh("git", "config", "user.name", "t", cwd=git_other)
+        self.write_conf("other-proj", tracker_repo="acme/other-tracker", code_repo="acme/other-app", git_url=git_other)
+
+        shared_rows = [
+            row("T-1001", "FE merged PR", status="In review", Owner="FE", PR="#42", Branch="feat/t1001"),
+            row("T-1002", "BE missing doc", status="Not started", Owner="BE", Doc="docs/tasks/missing.md"),
+        ]
+        self.commit_tracker(shared_rows[:1], "chore: seed the task tracker (routine-new)", "2026-12-19T10:00:00Z")
+        self.commit_tracker(shared_rows, "hand edit on shared csv", "2026-12-20T08:00:00Z", author="human")
+        self.put_csv(shared_rows, tracker_repo="acme/shared-tracker")
+        writef(os.path.join(self.fake, "prs__acme__bh-client.json"), json.dumps([
+            {"number": 42, "state": "MERGED", "mergedAt": "2026-12-20T07:00:00Z", "headRefName": "feat/t1001",
+             "headRefOid": "4242424000000000000000000000000000000000", "body": "Closes T-1001"},
+        ]))
+        writef(os.path.join(self.fake, "refs__acme__bh-client.json"), "[]")
+        writef(os.path.join(self.fake, "prs__acme__bh-morning.json"), "[]")
+        writef(os.path.join(self.fake, "refs__acme__bh-morning.json"), "[]")
+
+        other_rows = [row("T-1002", "Other missing doc", status="Not started", Doc="docs/tasks/missing.md")]
+        self.commit_tracker(other_rows[:1], "chore: seed the task tracker (routine-new)", "2026-12-19T10:00:00Z", git_dir=git_other)
+        other_rows[0]["Notes"] = "hand edit"
+        self.commit_tracker(other_rows, "hand edit on other csv", "2026-12-20T08:30:00Z", git_dir=git_other, author="human")
+        self.put_csv(other_rows, tracker_repo="acme/other-tracker")
+        writef(os.path.join(self.fake, "prs__acme__other-app.json"), "[]")
+        writef(os.path.join(self.fake, "refs__acme__other-app.json"), "[]")
+
+        r = self.run_tracker("audit", "--all", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        findings = d["findings"]
+        # Hand commit on the shared CSV must appear ONCE (not once for bh-client and once for bh-morning);
+        # hand commit on other-tracker stays distinct.
+        shared_commits = [f for f in findings if f["kind"] == "untracked-commit" and "hand edit on shared csv" in f["detail"]]
+        other_commits = [f for f in findings if f["kind"] == "untracked-commit" and "hand edit on other csv" in f["detail"]]
+        self.assertEqual(len(shared_commits), 1, findings)
+        self.assertEqual(len(other_commits), 1, findings)
+        # Disjoint ROW_FILTER rows stay owned by their respective projects
+        self.assertEqual([f["project"] for f in findings if f["kind"] == "in-review-merged-pr" and f["task"] == "T-1001"], ["bh-client"])
+        self.assertEqual(sorted(f["project"] for f in findings if f["kind"] == "missing-doc" and f["task"] == "T-1002"), ["bh-morning", "other-proj"])
+
+        # With --repair, bh-client T-1001 moves to Done and leaves 0 in-review-merged-pr findings
+        rr = self.run_tracker("audit", "--all", "--repair", "--json")
+        self.assertEqual(rr.returncode, 0, rr.stderr)
+        dr = json.loads(rr.stdout)
+        self.assertEqual([f for f in dr["remaining"] if f["kind"] == "in-review-merged-pr"], [], dr)
+        self.assertEqual(self.read_rows("acme/shared-tracker")["T-1001"]["Status"], "Done")
+
+    def test_11_repair_moves_in_review_merged_pr_to_done_and_read_only_without_repair(self):
+        rows = [
+            row("T-1101", "Merged unheld", status="In review", PR="#101", Branch="feat/t1101"),
+            row("T-1102", "Merged with dead holder", status="In review", PR="#102", Branch="feat/t1102",
+                Holder="vps:dead1102:abc123", Environment="vps", Run="dead1102", Updated=ago(8)),
+            row("T-1103", "Closed not merged", status="In review", PR="#103", Branch="feat/t1103"),
+            row("T-1104", "Done unmerged", status="Done", PR="#104"),
+        ]
+        self.commit_tracker(rows, "chore: seed the task tracker (routine-new)", "2026-12-19T10:00:00Z")
+        self.put_csv(rows)
+        writef(os.path.join(self.fake, "prs__acme__app.json"), json.dumps([
+            {"number": 101, "state": "MERGED", "mergedAt": "2026-12-20T07:00:00Z", "headRefName": "feat/t1101",
+             "headRefOid": "1010101000000000000000000000000000000000", "body": "Closes T-1101"},
+            {"number": 102, "state": "MERGED", "mergedAt": "2026-12-20T07:05:00Z", "headRefName": "feat/t1102",
+             "headRefOid": "1020102000000000000000000000000000000000", "body": "Closes T-1102"},
+            {"number": 103, "state": "CLOSED", "mergedAt": None, "headRefName": "feat/t1103",
+             "headRefOid": "1030103000000000000000000000000000000000", "body": "Closes T-1103"},
+            {"number": 104, "state": "OPEN", "mergedAt": None, "headRefName": "feat/t1104",
+             "headRefOid": "1040104000000000000000000000000000000000", "body": "Closes T-1104"},
+        ]))
+        writef(os.path.join(self.fake, "refs__acme__app.json"), json.dumps([
+            {"ref": "refs/heads/feat/t1103", "object": {"sha": "1030103000000000000000000000000000000000"}},
+        ]))
+
+        # Read-only by default: no writes without --repair
+        r0 = self.run_tracker("audit", "--all", "--json")
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        d0 = json.loads(r0.stdout)
+        self.assertEqual(self.written_commits(), [])
+        self.assertEqual(sorted(f["task"] for f in d0["remaining"] if f["kind"] == "in-review-merged-pr"), ["T-1101", "T-1102"])
+        self.assertTrue(all(f["repairable"] for f in d0["remaining"] if f["kind"] == "in-review-merged-pr"))
+
+        # With --repair: moves T-1101 and T-1102 to Done, clears holder on T-1102, leaves T-1103 and T-1104 alone
+        r1 = self.run_tracker("audit", "--all", "--repair", "--json")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        d1 = json.loads(r1.stdout)
+        after = self.read_rows()
+        self.assertEqual(after["T-1101"]["Status"], "Done")
+        self.assertEqual((after["T-1102"]["Status"], after["T-1102"]["Holder"], after["T-1102"]["Run"]), ("Done", "", ""))
+        self.assertEqual(after["T-1103"]["Status"], "In review")
+        self.assertEqual(after["T-1104"]["Status"], "Done")
+        self.assertEqual([f for f in d1["remaining"] if f["kind"] == "in-review-merged-pr"], [], d1)
+        self.assertEqual([f for f in d1["remaining"] if f["kind"] == "held-no-live-run"], [], d1)
+
+        # Follow-up audit confirms 0 in-review-merged-pr findings remain
+        r2 = self.run_tracker("audit", "--all", "--json")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        d2 = json.loads(r2.stdout)
+        self.assertEqual([f for f in d2["remaining"] if f["kind"] == "in-review-merged-pr"], [], d2)
+        self.assertEqual(sorted(f["kind"] for f in d2["remaining"]), ["done-unmerged-pr", "in-review-closed-pr"])
+
+    def test_12_repair_respects_sync_guards_for_verify_part_of_check_and_requeued(self):
+        hdr = HEADER + ["Answered"]
+        verify_step = "verify after deploy: on prod, 7 days after deploy, check NL share under 40%"
+        part_step = "add the export button"
+        rows = [
+            # Live founderos-jobs T-101 pattern: Next step already holds a verify-after-deploy check
+            row("T-1201", "Verify pending in Next step", status="In review", PR="#201", Branch="feat/t1201",
+                **{"Next step": verify_step}),
+            # PR body says Part of + Left work to build: must stay In review with Left preserved
+            row("T-1202", "Part of with work left", status="In review", PR="#202", Branch="feat/t1202",
+                **{"Next step": part_step}),
+            # Closes with written Verify after deploy check and no proof: must NOT be closed to Done
+            row("T-1203", "Check without proof", status="In review", PR="#203", Branch="feat/t1203"),
+            # Closes with written Verify after deploy check AND a valid passing proof: CAN close to Done
+            row("T-1204", "Check with passing proof", status="In review", PR="#204", Branch="feat/t1204"),
+            # Requeued after PR merged on a different branch: new work, must NOT be closed
+            row("T-1205", "Requeued after merge", status="In review", PR="#205", Branch="feat/t1205-new",
+                Answered="2026-12-20T09:00Z", **{"Next step": "fresh rebuild"}),
+            # Plain Closes merged PR with no check, not Part of, not requeued: IS drift, closed to Done
+            row("T-1206", "Plain merged closes", status="In review", PR="#206", Branch="feat/t1206"),
+        ]
+        self.commit_tracker(rows, "chore: seed the task tracker (routine-new)", "2026-12-19T10:00:00Z", header=hdr)
+        self.put_csv(rows, header=hdr)
+        writef(os.path.join(self.fake, "proofs", "proj-a", "T-1204.jsonl"), json.dumps({
+            "id": "p-aabbccdd", "at": "2026-12-20T08:00:00Z", "exit": 0, "dirty": False, "commit": None,
+        }) + "\n")
+        writef(os.path.join(self.fake, "prs__acme__app.json"), json.dumps([
+            {"number": 201, "state": "MERGED", "mergedAt": "2026-12-20T07:00:00Z", "headRefName": "feat/t1201",
+             "headRefOid": "2010000000000000000000000000000000000000", "body": "Closes T-1201"},
+            {"number": 202, "state": "MERGED", "mergedAt": "2026-12-20T07:05:00Z", "headRefName": "feat/t1202",
+             "headRefOid": "2020000000000000000000000000000000000000", "body": "Part of T-1202\nLeft: add the export button"},
+            {"number": 203, "state": "MERGED", "mergedAt": "2026-12-20T07:10:00Z", "headRefName": "feat/t1203",
+             "headRefOid": "2030000000000000000000000000000000000000", "body": "Closes T-1203\n\nVerify after deploy: check /health returns 200."},
+            {"number": 204, "state": "MERGED", "mergedAt": "2026-12-20T07:15:00Z", "headRefName": "feat/t1204",
+             "headRefOid": "2040000000000000000000000000000000000000", "body": "Closes T-1204\n\nVerify after deploy: check /health returns 200."},
+            {"number": 205, "state": "MERGED", "mergedAt": "2026-12-20T07:20:00Z", "headRefName": "feat/t1205-old",
+             "headRefOid": "2050000000000000000000000000000000000000", "body": "Closes T-1205"},
+            {"number": 206, "state": "MERGED", "mergedAt": "2026-12-20T07:25:00Z", "headRefName": "feat/t1206",
+             "headRefOid": "2060000000000000000000000000000000000000", "body": "Closes T-1206"},
+        ]))
+        writef(os.path.join(self.fake, "refs__acme__app.json"), json.dumps([
+            {"ref": "refs/heads/feat/t1205-new", "object": {"sha": "2052052000000000000000000000000000000000"}},
+        ]))
+
+        r = self.run_tracker("audit", "--all", "--repair", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        # Only T-1204 (usable proof) and T-1206 (plain Closes) are drift and repaired
+        self.assertEqual(sorted(f["task"] for f in d["findings"] if f["kind"] == "in-review-merged-pr"), ["T-1204", "T-1206"])
+        self.assertEqual([f for f in d["remaining"] if f["kind"] == "in-review-merged-pr"], [])
+        after = self.read_rows()
+        self.assertEqual((after["T-1201"]["Status"], after["T-1201"]["Next step"]), ("In review", verify_step))
+        self.assertEqual((after["T-1202"]["Status"], after["T-1202"]["Next step"]), ("In review", part_step))
+        self.assertEqual(after["T-1203"]["Status"], "In review")
+        self.assertEqual(after["T-1204"]["Status"], "Done")
+        self.assertEqual((after["T-1205"]["Status"], after["T-1205"]["Next step"]), ("In review", "fresh rebuild"))
+        self.assertEqual(after["T-1206"]["Status"], "Done")
 
     def test_08_old_done_and_cancelled_findings_summarized_and_not_filed(self):
         old_ts = ago(24 * 20)
