@@ -102,6 +102,51 @@ class Dispatch(unittest.TestCase):
         starts, _ = self.run_dispatch()
         self.assertEqual(starts, ["a main"])   # main's limit is past the 5 h window, alt's is not
 
+    def test_limit_row_uses_real_reset_at(self):
+        self.routine("a", "P1", profile="main,alt")
+        # 1. Early reset: hit 1 hour ago, reset_at 1 min ago -> picked again (not held for 5 h).
+        self.ledger({"run": "e1", "start": iso(70), "end": iso(60), "account": "main",
+                     "result": "failed:limit", "reset_at": iso(1)})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main"], out)
+
+        # 2. Weekly limit: hit 6 hours ago, reset_at in 3 days -> still blocked (picks alt).
+        (self.t / "starts").unlink()
+        weekly = {"run": "w1", "start": iso(370), "end": iso(360), "account": "main",
+                  "result": "failed:limit", "reset_at": iso(-3 * 24 * 60)}
+        self.ledger(weekly)
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a alt"], out)
+        # Also matches bare result="limit" written by build-dispatch.
+        (self.t / "starts").unlink()
+        self.ledger({**weekly, "result": "limit"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a alt"], out)
+
+        # 3. Inconclusive account-check does not clear weekly limit.
+        (self.t / "starts").unlink()
+        self.ledger(weekly, {"run": "u1", "start": iso(10), "end": iso(10), "account": "main",
+                             "result": "failed:unknown", "routine": "account-check"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a alt"], out)
+
+        # 4. Later passing account-check ends the weekly block early.
+        (self.t / "starts").unlink()
+        self.ledger(weekly, {"run": "ok1", "start": iso(5), "end": iso(5), "account": "main",
+                             "result": "done", "routine": "account-check"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main"], out)
+
+        # 5. Limit row without reset_at still blocks for 5 h (+4h59m blocked, +5h01m free).
+        (self.t / "starts").unlink()
+        self.ledger({"run": "n1", "start": iso(300), "end": iso(299), "account": "main", "result": "failed:limit"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a alt"], out)
+        (self.t / "starts").unlink()
+        self.ledger({"run": "n2", "start": iso(310), "end": iso(301), "account": "main", "result": "failed:limit"})
+        starts, out = self.run_dispatch()
+        self.assertEqual(starts, ["a main"], out)
+
     def test_dead_login_benches_the_account_a_question_does_not(self):
         # T-142: the dead login used to be recorded needs-you, so main got a new run every 40 min
         self.routine("a", "P1")

@@ -149,6 +149,21 @@ def parse_iso(stamp):
         return None
 
 
+def _extract_reset_at(text, at=None):
+    cands = ([Path(os.environ["AGENT_LIB_DIR"])] if os.environ.get("AGENT_LIB_DIR") else []) + [
+        Path(__file__).resolve().parent.parent.parent / "lib",
+        Path(__file__).resolve().parent.parent / "lib" / "claude-routines",
+        Path("/usr/local/lib/claude-routines"),
+    ]
+    lib_dir = next((p for p in cands if (p / "adapters" / "__init__.py").is_file()), None)
+    if lib_dir is None:
+        return None
+    if str(lib_dir) not in sys.path:
+        sys.path.insert(0, str(lib_dir))
+    from adapters import extract_reset_at
+    return extract_reset_at(text, now=at)
+
+
 def age(stamp):
     """Seconds since an ISO time; very old when missing or unreadable."""
     t = parse_iso(stamp)
@@ -484,7 +499,10 @@ def evaluate_own_result(row, own, closed, all_rows):
         if is_build_task_row(row) and row.get("tokens_in") is None and tok.get("tokens_in") is not None:
             return tok
         return None
-    return {"end": end, "result": result, "prs": prs, **tok}
+    out = {"end": end, "result": result, "prs": prs, **tok}
+    if own.get("reset_at") and (result == "limit" or result.endswith(":limit")):
+        out["reset_at"] = own["reset_at"]
+    return out
 
 
 def account_check_state(account, row_start, ledger_rows):
@@ -623,6 +641,10 @@ def evaluate(row, final, cards_cache=None, ledger_rows=None):
             end = row["start"]
     out = {"end": end, "result": result, "prs": prs,
            "why": " ".join(why.split())[:200] or None}
+    if result == "limit" or result.endswith(":limit"):
+        ra = st.get("reset_at") or row.get("reset_at") or _extract_reset_at(f"{text} {facts.get('api_error') or ''}", parse_iso(end))
+        if ra:
+            out["reset_at"] = ra
     for k in ("tokens_in", "tokens_out", "tokens_uncached", "tokens_cache_write", "tokens_cache_read", "requests", "capped",
               "model", "tasks"):
         if facts.get(k):
@@ -1017,6 +1039,7 @@ def main():
         else:
             s.add_argument("--result")
             s.add_argument("--why")
+            s.add_argument("--reset-at")
             s.add_argument("--task", type=parse_regex(TASK_ID_RE, "task must look like T-123"))
             s.add_argument("--harness", type=parse_regex(HARNESS_RE, "harness must be lowercase letters, digits, - or _"))
             s.add_argument("--step", choices=STEPS)
@@ -1075,6 +1098,11 @@ def main():
         if a.tokens_out is not None:
             row["tokens_out"] = a.tokens_out
         row["end"] = row["start"]
+        ra = a.reset_at
+        if not ra and a.result and (a.result == "limit" or a.result.endswith(":limit")):
+            ra = _extract_reset_at(why or "", parse_iso(row["start"]))
+        if ra:
+            row["reset_at"] = ra
         append(row)
     elif a.cmd == "fault":
         fault(a)

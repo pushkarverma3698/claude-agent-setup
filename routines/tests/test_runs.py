@@ -616,6 +616,48 @@ class Ledger(unittest.TestCase):
         self.assertIn("survived", p.stdout)
         self.assertIn("run ledger not written", p.stdout)
 
+    def test_limit_rows_record_reset_at_from_close_add_and_claude_routine(self):
+        env = dict(self.env, RUNS_NOW="2026-12-28T15:12:00Z")
+        # 1. runs close on a Claude session that ended on a limit records reset_at in UTC.
+        sf = self.t / "lim1.json"
+        sf.write_text(json.dumps({
+            "state": "blocked",
+            "detail": "You've hit your 5-hour limit · resets 4pm (UTC)",
+            "updatedAt": "2026-12-28T15:12:00Z",
+        }))
+        subprocess.run([str(RUNS), "start", "--routine", "proj", "--project", "repo", "--account", "alt",
+                        "--model", "opus", "--job", "lim1", "--state-file", str(sf)], env=env, check=True)
+        subprocess.run([str(RUNS), "close", "--final"], env=env, check=True, capture_output=True)
+        r1 = next(r for r in self.rows() if r["run"] == "lim1")
+        self.assertEqual(r1["result"], "blocked:limit")
+        self.assertEqual(r1.get("reset_at"), "2026-12-28T16:00:00Z")
+
+        # 2. runs close on a build-task state file with reset_at preserves reset_at.
+        sf2 = self.t / "builds" / "alpha.json"
+        sf2.parent.mkdir(parents=True, exist_ok=True)
+        sf2.write_text(json.dumps({
+            "run": "lim2", "status": "waiting", "state": "failed", "result": "limit",
+            "ended_at": "2026-12-28T15:12:00Z", "reset_at": "2026-12-28T16:00:00Z",
+            "detail": "limit reset_at=2026-12-28T16:00:00Z",
+        }))
+        subprocess.run([str(RUNS), "start", "--routine", "alpha", "--project", "alpha", "--account", "g1",
+                        "--model", "m", "--job", "lim2", "--state-file", str(sf2)], env=env, check=True)
+        subprocess.run([str(RUNS), "close", "--final"], env=env, check=True, capture_output=True)
+        r2 = next(r for r in self.rows() if r["run"] == "lim2")
+        self.assertEqual(r2["result"], "limit")
+        self.assertEqual(r2.get("reset_at"), "2026-12-28T16:00:00Z")
+
+        # 3. claude-routine ledger_add extracts reset_at for a limit row.
+        src = (RUNS.parent / "claude-routine").read_text()
+        block = src[src.index("# >>> ledger"):src.index("# <<< ledger")]
+        script = ("set -euo pipefail\nname=proj repo=repo profile=alt model=opus\n" + block +
+                  '\nledger_add failed:limit "You\'ve hit your 5-hour limit · resets 4pm (UTC)"\n')
+        cr_env = dict(env, PATH=f"{RUNS.parent}:{env['PATH']}")
+        p = subprocess.run(["bash", "-c", script], env=cr_env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        r3 = [r for r in self.rows() if r["result"] == "failed:limit"][-1]
+        self.assertEqual(r3.get("reset_at"), "2026-12-28T16:00:00Z")
+
     def test_friction_step_kind_and_why_cap(self):
         self.runs("add", "--step", "friction", "--project", "repo-a", "--task", "T-9", "--harness", "agy", "--model", "m",
                   "--kind", "guard", "--why", "x" * 400, "--tokens-in", "0", "--tokens-out", "0")
