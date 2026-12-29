@@ -348,6 +348,7 @@ class BuildTaskTest(unittest.TestCase):
         env["TRACKER_BIN"] = str(tracker or self.make_fake_tracker())
         env["GH_BIN"] = str(gh or self.make_fake_gh())
         env["PR_WATCH_BIN"] = str(pr_watch or self.make_fake_pr_watch())
+        env["BRAIN_CONTEXT_DISABLE"] = "1"  # tests never hit the host's real brain MCP unless opted in
         # Inject fake secrets to prove gate strips them
         env["GH_TOKEN"] = "fake" + "_token_should_not_leak"
         env["MY_API_KEY"] = "fake" + "_key_should_not_leak"
@@ -429,6 +430,110 @@ class BuildTaskTest(unittest.TestCase):
         self.assertNotIn("IPAddress", off)
         for keep in ("MemoryMax=", "NoNewPrivileges=yes", "ProtectSystem=strict", "InaccessiblePaths="):
             self.assertIn(keep, on); self.assertIn(keep, off)
+
+    def test_sandbox_run_keeps_private_hub_network_denied_without_mcp_filter(self):
+        """Per Decided 2026-12-28: agy cannot filter MCP tools client-side, so agy gets brain reads via
+        build-task's brain-context pre-fetch and sandbox-run keeps the private hub network unreachable."""
+        import ipaddress
+        fake = write_exe(self.bin / "fake-systemd-run", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+        me = write_exe(self.bin / "id", "#!/bin/sh\nexit 0\n").parent
+        p = subprocess.run(["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", "--", "true"],
+                           capture_output=True, text=True,
+                           env={**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "PATH": f"{me}:{os.environ['PATH']}"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = p.stdout.splitlines()
+        deny_line = next((l.split("=", 1)[1] for l in lines if l.startswith("IPAddressDeny=")), "")
+        allow_line = next((l.split("=", 1)[1] for l in lines if l.startswith("IPAddressAllow=")), "")
+        deny_nets = [ipaddress.ip_network(tok, strict=False) for tok in deny_line.split()]
+        allow_nets = [ipaddress.ip_network(tok, strict=False) for tok in allow_line.split()]
+        def allowed(ip_str: str) -> bool:
+            ip = ipaddress.ip_address(ip_str)
+            return any(ip in n for n in allow_nets) or not any(ip in n for n in deny_nets)
+        for addr in ("172.21.0.1", "172.21.0.2", "172.21.0.254", "172.21.1.1"):
+            self.assertFalse(allowed(addr), f"{addr} must stay unreachable (allow={allow_line!r}, deny={deny_line!r})")
+
+    def _write_fake_brain_mcp(self) -> Path:
+        return write_exe(self.bin / "fake-brain-mcp", textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, os, sys, time
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                req = json.loads(line)
+                if req.get("method") == "initialize":
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2024-11-05"}}) + "\\n")
+                    sys.stdout.flush()
+                elif req.get("method") == "tools/call":
+                    sleep_s = float(os.environ.get("FAKE_MCP_SLEEP") or 0)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
+                    args = req["params"]["arguments"]
+                    if os.environ.get("FAKE_MCP_ERROR"):
+                        res = {"isError": True, "content": [{"type": "text", "text": "boom"}]}
+                    else:
+                        n = int(os.environ.get("FAKE_MCP_COUNT") or 5)
+                        res = {"content": [{"type": "text", "text": f"Brain memory {i} for {args['project']}"} for i in range(1, n + 1)]}
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}) + "\\n")
+                    sys.stdout.flush()
+        """))
+
+    def test_build_task_injects_at_most_5_brain_memories_into_brief(self):
+        fake_mcp = self._write_fake_brain_mcp()
+        p = self.run_build(
+            "T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path),
+            agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+            extra_env={
+                "BRAIN_CONTEXT_DISABLE": "",
+                "BRAIN_CONTEXT_BIN": str(BUILD_TASK.parent / "brain-context"),
+                "BRAIN_MCP_CMD": f"{sys.executable} {fake_mcp}",
+                "FAKE_MCP_COUNT": "8",
+            },
+        )
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        brief = (Path(git(self.worktrees / "t42", "rev-parse", "--absolute-git-dir")) / "build-brief.md").read_text(encoding="utf-8")
+        self.assertIn("## Brain context", brief)
+        for i in range(1, 6):
+            self.assertIn(f"Brain memory {i} for demo", brief)
+        for i in range(6, 9):
+            self.assertNotIn(f"Brain memory {i} for demo", brief)
+
+    def test_build_task_fail_open_on_dead_or_slow_brain(self):
+        def brief_for(mode: str) -> str:
+            self.setUp()
+            env_override = {"BRAIN_CONTEXT_DISABLE": "", "BRAIN_CONTEXT_BIN": str(BUILD_TASK.parent / "brain-context")}
+            if mode == "disabled":
+                env_override = {"BRAIN_CONTEXT_DISABLE": "1"}
+            elif mode == "missing-mcp":
+                env_override["BRAIN_MCP_CMD"] = "/nonexistent/founderos-brain-mcp"
+            else:
+                fake_mcp = self._write_fake_brain_mcp()
+                env_override["BRAIN_MCP_CMD"] = f"{sys.executable} {fake_mcp}"
+                if mode == "error-mcp":
+                    env_override["FAKE_MCP_ERROR"] = "1"
+                elif mode == "slow-mcp":
+                    env_override["FAKE_MCP_SLEEP"] = "5"
+                    env_override["BRAIN_CONTEXT_TIMEOUT"] = "0.5"
+            t0 = time.monotonic()
+            p = self.run_build(
+                "T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path),
+                agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                extra_env=env_override,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(p.returncode, 0, f"mode={mode} stdout={p.stdout}\nstderr={p.stderr}")
+            if mode == "slow-mcp":
+                self.assertLess(elapsed, 4.5, f"slow brain stalled build for {elapsed:.2f}s")
+            return (Path(git(self.worktrees / "t42", "rev-parse", "--absolute-git-dir")) / "build-brief.md").read_text(encoding="utf-8")
+
+        base_brief = brief_for("disabled")
+        self.assertNotIn("Brain context", base_brief)
+
+        for mode in ("missing-mcp", "error-mcp", "slow-mcp"):
+            with self.subTest(mode=mode):
+                got = brief_for(mode)
+                self.assertEqual(re.sub(r"base: \w+", "base: X", got), re.sub(r"base: \w+", "base: X", base_brief))
+                self.assertNotIn("Brain context", got)
 
     def test_sandbox_refusal_means_the_build_does_not_start(self):
         sb = self.make_fake_sandbox(refuse=True)
