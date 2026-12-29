@@ -32,7 +32,7 @@ Line fields (readers must ignore ones they do not know):
   result     null while open, else merged | pr-open | done | idle | blocked:<class> | failed:<class>
              done = no PR, but a commit, push or tracker change; idle = none of those
              blocked: login | limit | approval | billing | apify | access | waiting | needs-you
-             failed:  oom | auth | limit | error | stalled | unknown | no-account | start | lock | daemon |
+             failed:  oom | auth | limit | error | stalled | not-started | unknown | no-account | start | lock | daemon |
                       dirty-clone | worktree | print
              blocked:github = not started, GitHub refuses pushes (gh-push-canary); idle also = PRECHECK found no work
              blocked:merge-path = not started, project PRs cannot merge (merge-path-check)
@@ -115,6 +115,7 @@ NEEDS_FOUNDER = re.compile(r"(?i)^needs\s+founder\s*:")
 ACCESS_ASK = re.compile(r"(?:\b(?:sudo|permissions?|access|tokens?|secrets?|credentials?|api[\s_-]?keys?)\b|(?<!\w)\.env\b)", re.I)
 BILLING_OR_APIFY = re.compile(r"(?:org|ci|github(?:\s+actions)?|account)\s+billing|\bapify\b", re.I)
 ORG_OFF_RE = re.compile(ORG_OFF, re.I)
+STARTING = re.compile(r"^starting(?:\s*(?:…|\.{3}))?$", re.I)
 ASK_STOP = {"needs", "founder", "the", "and", "for", "with", "that", "this", "from", "into", "add", "set", "put",
             "give", "have", "are", "was", "been", "not", "can", "cant", "cannot", "open", "wait", "waits", "waiting",
             "block", "blocks", "blocked", "still", "only", "card", "run", "runs", "lead", "nothing", "built",
@@ -382,7 +383,36 @@ def own_result(row):
     return None
 
 
-def evaluate(row, final, cards_cache=None):
+def account_check_state(account, row_start, ledger_rows):
+    """Newest account-check result for this account within 24 h before row_start to 1 min after."""
+    if not account:
+        return ""
+    start_dt = parse_iso(row_start)
+    best = best_dt = None
+    for r in ledger_rows:
+        if r.get("routine") != "account-check" or r.get("account") != account or not r.get("result"):
+            continue
+        t = parse_iso(r.get("end") or r.get("start"))
+        if t is None:
+            continue
+        if start_dt is not None:
+            delta = (start_dt - t).total_seconds()
+            if delta < -60 or delta > 24 * 3600:
+                continue
+        if best_dt is None or t >= best_dt:
+            best, best_dt = r, t
+    if best is None:
+        return f"account-check {account}: none"
+    res = str(best["result"])
+    if res == "done":
+        return f"account-check {account}: ok"
+    ac_why = " ".join(str(best.get("why") or "").split())[:100]
+    if res == "failed:auth" and ORG_OFF_RE.search(ac_why):
+        return f"account-check {account}: org-disabled" + (f" ({ac_why})" if ac_why else "")
+    return f"account-check {account}: {res}" + (f" ({ac_why})" if ac_why else "")
+
+
+def evaluate(row, final, cards_cache=None, ledger_rows=None):
     """The fields to change on this row, or None."""
     sf = row.get("state_file")
     closed = row.get("end") is not None
@@ -464,10 +494,22 @@ def evaluate(row, final, cards_cache=None):
             if state == "working" or not why:
                 why = api_err
         else:
-            default = "error" if state == "failed" else "stalled" if state == "working" else "unknown"
+            not_started = (state == "working" and not facts.get("requests")
+                           and bool(STARTING.match(str(st.get("detail") or "").strip())))
+            default = "error" if state == "failed" else "not-started" if not_started else "stalled" if state == "working" else "unknown"
             result = "failed:oom" if unit else "failed:" + classify(FAILED, text, default)
+            if result == "failed:not-started":
+                ac = account_check_state(row.get("account"), row.get("start"),
+                                         rows() if ledger_rows is None else ledger_rows)
+                if ac:
+                    why = f"{why}; {ac}" if why else ac
 
-    out = {"end": row["end"] if closed else (last or iso(now())), "result": result, "prs": prs,
+    end = row["end"] if closed else (last or iso(now()))
+    if not closed or result == "failed:not-started":
+        start_dt, end_dt = parse_iso(row.get("start")), parse_iso(end)
+        if start_dt is not None and end_dt is not None and end_dt < start_dt:
+            end = row["start"]
+    out = {"end": end, "result": result, "prs": prs,
            "why": " ".join(why.split())[:200] or None}
     for k in ("tokens_in", "tokens_out", "tokens_uncached", "tokens_cache_write", "tokens_cache_read", "requests", "capped",
               "model", "tasks"):
@@ -483,13 +525,14 @@ def evaluate(row, final, cards_cache=None):
 def close(a):
     changes = {}
     cards_cache = {}
-    for row in rows():   # outside the lock: gh and transcripts are slow
+    all_rows = rows()
+    for row in all_rows:   # outside the lock: gh and transcripts are slow
         if not is_routine(row):
             continue
         if a.routine and row.get("routine") != a.routine:
             continue
         try:
-            new = evaluate(row, a.final, cards_cache)
+            new = evaluate(row, a.final, cards_cache, all_rows)
         except Exception as e:   # one odd run must not leave every other one open
             print(f"runs: could not close {row.get('run')}: {e!r}", file=sys.stderr)
             continue
