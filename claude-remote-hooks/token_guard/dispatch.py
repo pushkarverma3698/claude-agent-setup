@@ -20,12 +20,27 @@ def builder_task(prompt):
     return None
 
 
+def example_branch(repo, tid):
+    """The one branch name to claim for task tid, from the repo's branch regex: `^feat/t(\\d+)-` gives feat/t205-<slug>.
+    A pattern with optional groups (`^(?:feat/t)?(?:task/issue-)?(\\d+)-`) keeps the first optional group, drops the
+    rest and takes the first alternative of any other group, so no regex syntax reaches the message."""
+    rx = CLAIMED[repo].lstrip("^").replace("(\\d+)", str(int(tid)))
+    seen = []
+
+    def opt(m):
+        seen.append(1)
+        return m.group(1).split("|")[0] if len(seen) == 1 else ""
+    rx = re.sub(r"\(\?:([^()]*)\)\?", opt, rx)
+    rx = re.sub(r"\(\?:([^()]*)\)", lambda m: m.group(1).split("|")[0], rx)
+    return re.sub(r"\\(.)", r"\1", rx).rstrip("-") + "-<slug>"
+
+
 def check_dispatch(prompt):
     hit = builder_task(prompt or "")
     if not hit:
         return
     repo, tid = hit
-    eg = re.sub(r"\(\\d\+\)", tid, CLAIMED[repo]).lstrip("^") + "<slug>"   # ^feat/t(\d+)- -> feat/t205-<slug>
+    eg = example_branch(repo, tid)   # ^feat/t(\d+)- -> feat/t205-<slug>
     how = (f"Claim it first: new `{claim_cmd(repo, eg)}`, leftover `claim-branch --resume {repo} <branch>`. Exit 0 "
            "prints the claim sha: put `branch <branch> claim <sha>` in the prompt. Exit 3: another session holds the "
            "task, do not start a builder for it.")

@@ -29,6 +29,10 @@ bash "$W/run/test-token-guard.sh" >"$W/suite.out" 2>&1; rc=$?
 S="$W/run/token-guard.py"; F="$W/direct"; mkdir -p "$F"; seq 1 2000 >"$F/big.txt"
 export TOKEN_GUARD_DEFAULTS="$W/run/none.json" TOKEN_GUARD_POLICY="$W/run/none.json"
 printf '{"repos": {"acme/task-api": {"bases": ["chore/integration"], "task": "T-NNN", "format": "task-contract.md step 7"}}}' >"$W/run/none.json"
+# T-346: a branch pattern with optional groups still names one plain branch in the refusal
+cat >"$W/run/opt.json" <<'JSON'
+{"repos": {"opt-co/opt-api": {"bases": ["beta"], "branch": "^(?:feat/t)?(?:task/issue-)?(\\d+)-"}}}
+JSON
 call() { printf '%s' "$1" | python3 "$S" "${@:2}" >/dev/null 2>&1; }
 call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$F\",\"tool_input\":{\"file_path\":\"$F/big.txt\",\"limit\":1601}}"
 call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"cwd\":\"$F\",\"tool_input\":{\"file_path\":\"$F/big.txt\",\"limit\":1600}}"
@@ -41,6 +45,7 @@ call "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"cwd\":\"$F\",
 call '{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/x","content":"y"}}'
 call '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{}}'
 call '{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{}}'
+(export TOKEN_GUARD_DEFAULTS="$W/run/opt.json"; call '{"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"prompt":"task opt-co/opt-api#205, new"}}' --pr-only)
 call 'Closes T-1
 ## What changed
 ## Criteria
