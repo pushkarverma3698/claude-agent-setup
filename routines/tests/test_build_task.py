@@ -1339,6 +1339,16 @@ class BuildTaskTest(unittest.TestCase):
             gd = (wt / gd).resolve()
         self.assertTrue((gd / "build-task.json").is_file())
 
+    def test_missing_runner_binary_exits_6_config_with_no_retry(self):
+        # T-271: status config is a config block: no "trying once more", no failed round, state kept
+        agent = self.make_fake_agent_run('status = "config"\nerr = "claude binary not found"\n')
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
+        self.assertEqual(p.returncode, 6, f"{p.stdout} {p.stderr}")
+        self.assertNotIn("trying once more", p.stderr)
+        out = self.parse_last_json(p)
+        self.assertEqual((out["status"], out["rounds"]), ("config", 0))
+        self.assertIn("claude binary not found", out["reason"])
+
     def test_risky_pass_by_opus_goes_to_pr_watch(self):
         # T-290: Opus passed the pushed head, so pr-watch merges it on green instead of waiting for the hourly pr-automerge
         self.doc_path.write_text(make_doc(self.base_sha, risk="risky"), encoding="utf-8")

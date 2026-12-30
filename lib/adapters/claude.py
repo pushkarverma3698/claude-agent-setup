@@ -1,4 +1,5 @@
 """Claude Code CLI adapter (passes brief on stdin, cleans env, isolates pgrp)."""
+import os
 from pathlib import Path
 
 from adapters import (
@@ -8,6 +9,7 @@ from adapters import (
     is_denied_text,
     make_result,
     parse_json_output,
+    resolve_binary,
     run_in_pgrp,
 )
 
@@ -33,10 +35,17 @@ def run(
 ) -> dict:
     """Run claude -p with the brief on stdin and return canonical result dict. With `account`, sign in as that account
     the way every routine does: claude-profile-env picks its config dir and token."""
-    cmd = ["claude", "-p", "--model", model]
+    exe = resolve_binary("claude", env)
+    conf_bin = (os.environ if env is None else env).get("CLAUDE_BIN") or ""
+    config_err = "claude binary not found (PATH, CLAUDE_BIN, ~/.local/bin, /usr/local/bin)"
+    if not exe and not account:   # T-271: a missing runner is a config block, not a failed build round
+        return make_result("config", session_id=resume, model=model, error=config_err)
+    cmd = [exe, "-p", "--model", model]
     if account:
-        login = 'f=$1 a=$2; shift 2; source "$f" "$a" || exit 64; exec "$claude" "$@"'
-        cmd = ["bash", "-c", login, "claude-login", str(profile_env), account, *cmd[1:]]
+        # the profile file hardcodes $claude; an explicit CLAUDE_BIN wins over it. Neither runnable: exit 78 = config.
+        login = ('f=$1 a=$2 x=$3; shift 3; source "$f" "$a" || exit 64; [ -n "$x" ] && [ -x "$x" ] && claude=$x; '
+                 '[ -x "$claude" ] || exit 78; exec "$claude" "$@"')
+        cmd = ["bash", "-c", login, "claude-login", str(profile_env), account, conf_bin, *cmd[1:]]
     if effort:
         cmd += ["--effort", effort]
     cmd += ["--output-format", "json"]
@@ -52,6 +61,8 @@ def run(
     rc, stdout, stderr, timed_out, elapsed = run_in_pgrp(
         cmd, cwd=work_dir, env=child_env, timeout=timeout, stdin_text=brief_text, on_pgid=on_pgid
     )
+    if account and rc == 78:
+        return make_result("config", session_id=resume, model=model, seconds=elapsed, error=config_err)
     if rc is None:
         return make_result("error", session_id=resume, model=model, seconds=elapsed, error=stderr)
     if timed_out:

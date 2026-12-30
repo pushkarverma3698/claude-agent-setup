@@ -81,7 +81,8 @@ if id claude-agent >/dev/null 2>&1; then out PASS "user claude-agent" "exists"
 else out FAIL "user claude-agent" "missing" "sudo useradd -m -s /bin/bash claude-agent (see docs/GETTING-STARTED.md)"; fi
 id -nG claude-agent 2>/dev/null | grep -qw users && out PASS "claude-agent in group users" "yes" \
   || out FAIL "claude-agent in group users" "no: the bot cannot reach the sign-in socket" "sudo usermod -aG users claude-agent"
-{ sudo -n test -x "$A/.local/bin/claude" 2>/dev/null || test -x "$A/.local/bin/claude"; } && out PASS "claude for claude-agent" "$A/.local/bin/claude" \
+have_claude=0; { sudo -n test -x "$A/.local/bin/claude" 2>/dev/null || test -x "$A/.local/bin/claude"; } && have_claude=1
+[ "$have_claude" = 1 ] && out PASS "claude for claude-agent" "$A/.local/bin/claude" \
   || out FAIL "claude for claude-agent" "not installed" "sudo -iu claude-agent bash -c 'curl -fsSL https://claude.ai/install.sh | bash'"
 n=$(ls "$R"/*.conf 2>/dev/null | wc -l | tr -d ' ')
 [ "$n" -gt 0 ] && out PASS "routine confs" "$n in $R" || out FAIL "routine confs" "none in $R" "write one (examples/claude-routines/), then setup-claude-routines; or routine-new"
@@ -129,6 +130,9 @@ PY
 if [ -z "$acc" ] || [ "$acc" = NOANSWER ]; then out FAIL "accounts" "the sign-in helper did not answer" "setup-claude-routines; journalctl -u 'claude-login@*'"
 else while read -r p st exp; do
   [ "$st" = ok ] && out PASS "account $p" "signed in${exp:+ until $exp}" || out FAIL "account $p" "sign-in ended" "send /login $p to your bot in Telegram"
+  # T-271: every account runs the one claude of claude-agent; builds died with "claude not found on PATH" without it
+  [ "$have_claude" = 1 ] && out PASS "claude for account $p" "resolves to $A/.local/bin/claude" \
+    || out FAIL "claude for account $p" "claude cannot be resolved: builds on it die with 'claude not found on PATH'" "sudo -iu claude-agent bash -c 'curl -fsSL https://claude.ai/install.sh | bash'"
 done <<<"$acc"; fi
 ab=$(bash -c '[ ! -r "$1" ] || . "$1"; echo "${AGENT_BOT:-0}"' _ "$R/routines.env" 2>/dev/null)
 if [ "$ab" = 1 ]; then

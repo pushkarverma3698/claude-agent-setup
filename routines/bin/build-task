@@ -709,6 +709,7 @@ def main() -> None:
                     finish(task, "error", "build", state, "sandbox refused: " + ar.stderr.strip()[:200], 1)
                 ares = {"status": "ok"} if only_review else json.loads([l for l in ar.stdout.splitlines() if l.strip()][-1]) if ar.stdout.strip() else {"status": "error", "error": ar.stderr.strip()}
                 # no session means the model never started (not signed in, guard missing): as useless as one out of quota
+                if ares.get("status") == "config": finish(task, "config", "build", state, f"config: {ares.get('error')}", 6)  # T-271: runner binary missing, no retry or failed round
                 unstarted = ares.get("status") in ("limit", "auth") or (ares.get("status") == "error" and not ares.get("session_id"))
                 if unstarted and ares["status"] == "error" and not start_retried:  # one failed start is often a passing fault
                     start_retried = True

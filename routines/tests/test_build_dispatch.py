@@ -259,6 +259,8 @@ class BuildDispatchTests(unittest.TestCase):
         (t / "bin" / "agent-accounts").write_text(
             f'#!/bin/bash\nexec "{BIN / "agent-accounts"}" "$@"\n'
         )
+        for n in ("claude", "agy"):   # T-271: dispatch checks the runner binaries; CI has neither
+            (t / "bin" / f"fake-{n}").write_text("#!/bin/bash\nexit 0\n")
         for f in (t / "bin").iterdir():
             f.chmod(0o755)
 
@@ -279,6 +281,8 @@ class BuildDispatchTests(unittest.TestCase):
             {k: v for k, v in os.environ.items() if k not in strip_env},  # a host/builder pin must not change a fixture
             HOME=str(t / "home"),
             FAKE=str(t),
+            CLAUDE_BIN=str(t / "bin" / "fake-claude"),
+            AGY_BIN=str(t / "bin" / "fake-agy"),
             BUILD_TASK_STATE_DIR=str(t / "bt-state"),
             AGENT_ACCOUNTS_BIN=str(t / "bin" / "agent-accounts"),
             BUILD_DISPATCH_CONF_DIR=str(t / "conf"),
@@ -612,6 +616,23 @@ class BuildDispatchTests(unittest.TestCase):
         # once the conf has a GATE= the lane starts
         self.add_lane("nogate", runner="build-task", task="T-7")
         self.run_build()
+        self.assertEqual(len(self.builds()), 1, self.builds())
+
+    def test_missing_runner_binary_starts_nothing_and_writes_one_blocked_config_row(self):
+        # T-271: agy resolves, claude does not (the agy-1 case): no build, one row naming it, and a GATE= block earlier in
+        # the day does not hide it
+        self.add_lane("norun", runner="build-task", task="T-8", gate="")
+        self.run_build()
+        self.add_lane("norun", runner="build-task", task="T-8")
+        gone = {"CLAUDE_BIN": str(self.t / "bin" / "gone")}
+        for _ in range(2):
+            out = self.run_build(env_extra=gone)
+            self.assertIn("runner missing", out)
+        self.assertEqual(self.builds(), [])
+        rows = [r for r in self.ledger_rows() if r.get("routine") == "norun" and "claude" in str(r.get("why"))]
+        self.assertEqual([r.get("result") for r in rows], ["blocked:config"], rows)
+        self.assertEqual(rows[0].get("tokens_in"), 0)
+        self.run_build()   # binary back: it starts
         self.assertEqual(len(self.builds()), 1, self.builds())
 
     def test_failed_checks_write_one_zero_token_blocked_row_per_lane_reason_day(self):

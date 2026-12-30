@@ -3,12 +3,13 @@ import datetime
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import time
 from pathlib import Path
 
-STATUSES = ("ok", "limit", "auth", "denied", "empty", "timeout", "error")
+STATUSES = ("ok", "limit", "auth", "denied", "empty", "timeout", "error", "config")
 
 SAFE_ENV_KEYS = (
     "PATH",
@@ -92,6 +93,24 @@ def clean_env(harness: str, base_env=None) -> dict:
         if k in src and not SECRET_KEY_RE.search(k):
             out[k] = src[k]
     return out
+
+
+def resolve_binary(name: str, env=None):
+    """Absolute path of a runner binary, or None. Order: $<NAME>_BIN (lane/account conf), PATH, then the usual
+    install dirs, so an account whose login PATH lacks ~/.local/bin (agy-1, alt) still finds it (T-271)."""
+    src = os.environ if env is None else env
+    conf = src.get(f"{name.upper()}_BIN")
+    if conf:
+        return conf if os.path.isfile(conf) and os.access(conf, os.X_OK) else None
+    found = shutil.which(name, path=src.get("PATH") or "")
+    if found:
+        return os.path.abspath(found)
+    homes = [src.get("HOME") or "", os.environ.get("HOME") or "", "/home/claude-agent"]
+    for d in [os.path.join(h, ".local", "bin") for h in homes if h] + ["/usr/local/bin", "/usr/bin"]:
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 
 def _utc_ref(now=None) -> datetime.datetime:
