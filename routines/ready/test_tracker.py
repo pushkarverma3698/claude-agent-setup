@@ -562,6 +562,39 @@ class Behaviour(Sandbox):
                 self.assertIn("blocked T-101, notified", r.stdout)
                 self.assertEqual(self.log("notify.log").count("BLOCKED proj-a T-101"), i)
 
+    def test_10d_founder_block_checks_bot_alive_heartbeat(self):
+        """T-206: a stale bot-alive (>15 min) sends the text even with a fresh feed; a missing or fresh one counts as alive."""
+        alive_path = os.path.join(os.path.dirname(self.feed_path), "bot-alive")
+        cases = (
+            (None, False, False),   # missing -> alive (FounderOS jobs bot does not write it yet)
+            (60, False, False),     # fresh -> alive
+            (960, False, True),     # stale (16 min) without clock -> text sent
+            (960, True, True),      # stale (16 min) with clock -> text sent
+            (60, True, False),      # fresh with clock -> no text sent
+        )
+        sent = 0
+        for age, clock, texted in cases:
+            with self.subTest(age=age, clock=clock):
+                self.put([row("T-101", "Alpha")])
+                self.feed()
+                if age is None:
+                    if os.path.exists(alive_path):
+                        os.remove(alive_path)
+                else:
+                    writef(alive_path, "")
+                    t = time.time() - age
+                    os.utime(alive_path, (t, t))
+                args = ("May we sort the list by date?", "--needs", "founder", "--class", "personal", "--default", "keep the old order",
+                        *(("--reversible",) if clock else ("--why", "personal")))
+                r = self.tracker("block", "T-101", *args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                if texted:
+                    sent += 1
+                    self.assertIn("blocked T-101, notified", r.stdout)
+                else:
+                    self.assertIn("no text sent", r.stdout)
+                self.assertEqual(self.log("notify.log").count("BLOCKED proj-a T-101"), sent)
+
     def test_10c_an_ask_with_a_clock_is_texted_while_every_card_slot_is_taken(self):
         """T-177 review, 2026-12-19: 5 cards open and 21 in the feed, so a new card waits unseen while its 72h default runs out."""
         args = ("May we sort the list by date?", "--needs", "founder", "--class", "personal", "--default", "keep the old order")

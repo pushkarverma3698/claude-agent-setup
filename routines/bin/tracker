@@ -69,6 +69,7 @@ SET_OWNED = {DOC_COL.lower(): "tracker doc", PLANNED_BY_COL.lower(): "tracker do
              REVIEWED_BY_COL.lower(): "tracker reviewed"}
 AGENT_PART_RE = re.compile(r"^[A-Za-z0-9._\-\[\]]+$")
 FEED_STALE = 1800  # s; decision-bridge rewrites its feed every 10 min
+BOT_STALE = 900  # s; agent-bot touches bot-alive on every poll (~20 s), at least every 5 min
 CARD_SLOTS = 5  # MAX_OPEN in agent-bot: it sends no further card while this many are open
 ASK_COLS = ["Asked", "Default", "Reversible", "Class", "Cause"]  # set by `block` (which adds them to a file without them), cleared when the row is requeued or stopped
 STATUSES = ["Not started", "Claimed", "Building", "In review", "Waiting", "Blocked", "Parked", "Cancelled", "Done"]
@@ -3134,15 +3135,21 @@ VERIFY_NEXT = "verify after deploy: "
 
 
 def card_comes(project, clock):
-    """decision-bridge is alive here and reads this project, so its Blocked row becomes a card. No feed (a laptop, a server without
-    the bot), an old one or one without the project: False, and the ask goes out as a text. So does an ask whose default is taken
-    after 72h (clock) while every card slot is taken: its card could come after the default. One without a clock waits for a slot."""
+    """decision-bridge and the bot are alive here and read this project, so its Blocked row becomes a card. No feed (a laptop, a
+    server without the bot), an old one or one without the project: False, and the ask goes out as a text. A stale bot-alive
+    (older than 15 min) also returns False; a missing one counts as alive (FounderOS jobs bot). So does an ask whose default is
+    taken after 72h (clock) while every card slot is taken: its card could come after the default. One without a clock waits for a slot."""
     d = os.environ.get("DECISIONS_DIR", "/var/log/telegram/decisions")
     try:
         with open(os.path.join(d, "feed.json")) as fh:
             feed = json.load(fh)
         if time.time() - feed["generatedAt"] / 1000 >= FEED_STALE or project not in feed["readProjects"]:
             return False
+        try:
+            if time.time() - os.stat(os.path.join(d, "bot-alive")).st_mtime >= BOT_STALE:
+                return False
+        except FileNotFoundError:
+            pass  # e.g. FounderOS jobs bot, which does not write bot-alive yet
         if not clock or not os.path.exists(os.path.join(d, "cards.json")):  # no file: the bot has not sent a card yet
             return True
         with open(os.path.join(d, "cards.json")) as fh:

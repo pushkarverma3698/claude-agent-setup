@@ -305,6 +305,23 @@ class Cards(Base):
         self.bot.handle(cb("dq:abcdef0123:yes"))
         self.assertEqual(self.tg.calls[-1][1]["text"], "That button is out of date.")
 
+    def test_heartbeat_touched_on_loop_pass(self):
+        """T-206: every loop pass touches DECISIONS_DIR/bot-alive (at least every 5 min), even with no feed or no cards."""
+        self.assertLessEqual(ab.POLL_S, 300)
+        alive = os.path.join(ab.DECISIONS, "bot-alive")
+        self.assertFalse(os.path.exists(alive))
+        os.remove(os.path.join(ab.DECISIONS, "feed.json"))
+        orig_call = self.tg.call
+        self.tg.call = lambda method, _http_timeout=30, **p: [] if method == "getUpdates" else orig_call(method, _http_timeout, **p)
+        self.assertEqual(self.bot.run(once=True), 0)
+        self.assertTrue(os.path.exists(alive))
+        old = time.time() - 600
+        os.utime(alive, (old, old))
+        self.feed({}, cards=[])
+        self.assertEqual(self.bot.run(once=True), 0)
+        self.assertGreater(os.path.getmtime(alive), old + 500)
+        self.assertEqual(self.tg.methods(), [])
+
     def test_agy_login_helpers(self):
         self.assertTrue(ab.is_trusted_url("https://accounts.google.com/o/oauth2/auth?client_id=1"))
         self.assertFalse(ab.is_trusted_url("https://accounts.google.com/ServiceLogin"))

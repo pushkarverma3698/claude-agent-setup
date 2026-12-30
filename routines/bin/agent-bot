@@ -304,6 +304,14 @@ def append_tap(d, tap):
         fh.write(json.dumps(tap) + "\n")
 
 
+def touch_alive(d, now=None):
+    """Heartbeat for tracker's card_comes(): updated on every loop pass even when no card changes or feed.json is missing."""
+    p = os.path.join(d, "bot-alive")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT, 0o640)
+    os.close(fd)
+    os.utime(p, None if now is None else (now, now))
+
+
 def tg_log(rec):
     """One line in TELEGRAM_LOG_DIR/agent-bot.jsonl (read by telegram-log). No folder, no log."""
     if not os.path.isdir(LOG_DIR):
@@ -737,6 +745,10 @@ class Bot:
         if not d:
             return
         with self.lock:
+            try:
+                touch_alive(d, now)
+            except OSError as e:  # allow-failopen: logged; a heartbeat failure must not stop cards
+                note("alive_failed", err=type(e).__name__)
             feed = read_feed(d)
             if not feed:
                 return
