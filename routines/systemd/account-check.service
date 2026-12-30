@@ -10,4 +10,5 @@ Slice=claude.slice
 User=claude-agent
 Environment=HOME=/home/claude-agent
 ExecStart=/usr/local/bin/account-check
-TimeoutStartSec=10min
+# T-394: 3 accounts x (120 s + 30 s + 120 s) = 810 s worst case, plus the box checks.
+TimeoutStartSec=30min

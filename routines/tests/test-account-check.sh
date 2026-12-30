@@ -5,6 +5,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 T=$(mktemp -d); trap 'rm -r -- "$T"' EXIT
 fails=0
+export ACCOUNT_CHECK_RETRY_SLEEP=0
 mkdir -p "$T/bin"
 # fake profile env: the fake claude prints the answer stored for the profile
 printf '%s\n' 'claude="$FAKE/bin/claude"; export FAKE_PROFILE=$1' >"$T/env"
@@ -56,6 +57,24 @@ grep -qF -- '--account empty --model haiku --result failed:limit --why empty pro
   && grep -qF -- '--account timedout --model haiku --result failed:unknown --why timed out (exit 124)' "$T/ledger" \
   && grep -qF -- '--account killed --model haiku --result failed:unknown --why killed (exit 137)' "$T/ledger" \
   && echo "ok   T-354 ledger why" || { echo "FAIL T-354 ledger why: $(cat "$T/ledger")"; fails=$((fails+1)); }
+# T-394: a first probe that times out and a second that answers ok is done, not failed:unknown; two timeouts stay failed:unknown.
+: >"$T/ledger"
+mkdir -p "$T/emptyhome/.claude-flaky" "$T/emptyhome/.claude-dead"
+printf '%s\n' 'claude="$FAKE/bin/claude2"; export FAKE_PROFILE=$1' >"$T/env2"
+printf '%s\n' '#!/bin/bash' 'n=$(cat "$FAKE/n-$FAKE_PROFILE" 2>/dev/null || echo 0); echo $((n+1)) >"$FAKE/n-$FAKE_PROFILE"' \
+  '[ "$FAKE_PROFILE" = flaky ] && [ "$n" = 0 ] && exit 124' '[ "$FAKE_PROFILE" = dead ] && exit 124' 'echo ok' >"$T/bin/claude2"
+chmod +x "$T/bin/claude2"
+out=$(FAKE=$T PATH="$T/bin:$PATH" ACCOUNT_CHECK_ENV="$T/env2" ACCOUNT_CHECK_ROUTINE="$HERE/../bin/claude-routine" \
+      ACCOUNT_CHECK_PROFILES="flaky dead" bash "$HERE/../bin/account-check" 2>&1)
+want="flaky: signed-in yes, usage yes, billing ok
+dead: no usable answer (overloaded, timeout or killed)"
+[ "$out" = "$want" ] && [ "$(cat "$T/n-flaky")" = 2 ] && [ "$(cat "$T/n-dead")" = 2 ] \
+  && grep -qF -- '--account flaky --model haiku --result done' "$T/ledger" \
+  && grep -qF -- '--account dead --model haiku --result failed:unknown --why timed out (exit 124)' "$T/ledger" \
+  && echo "ok   T-394 one timeout is retried" || { echo "FAIL T-394: $out"; fails=$((fails+1)); }
+# T-394: the unit must outlive three accounts that each time out twice (3 x 270 s = 810 s).
+tmo=$(sed -n 's/^TimeoutStartSec=\([0-9]*\)min$/\1/p' "$HERE/../systemd/account-check.service")
+[ -n "$tmo" ] && [ $((tmo * 60)) -ge 900 ] && echo "ok   T-394 unit timeout covers the retries" || { echo "FAIL T-394 TimeoutStartSec=${tmo:-?}min"; fails=$((fails+1)); }
 : >"$T/ledger"
 FAKE=$T PATH="$T/bin:$PATH" ACCOUNT_CHECK_ENV="$T/env" ACCOUNT_CHECK_ROUTINE="$HERE/../bin/claude-routine" ACCOUNT_CHECK_PROFILES=main \
   bash "$HERE/../bin/account-check" --no-ledger >/dev/null

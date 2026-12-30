@@ -27,9 +27,15 @@ else
 fi
 for p in $profiles; do
   ( source "${ACCOUNT_CHECK_ENV:-/usr/local/bin/claude-profile-env}" "$p"
-    rc=0
-    ans=$(cd /tmp && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1) || rc=$?
-    v=$(probe_verdict "$ans")
+    # T-394: one timed-out or overloaded haiku call wrote failed:unknown (2026-12-30 "timed out (exit 124)"). claude-routine's
+    # probe_ok asks twice, 30 s apart; so does this, and only a second retry verdict is recorded as failed:unknown.
+    for try in 1 2; do
+      rc=0
+      ans=$(cd /tmp && timeout 120 "$claude" -p --no-session-persistence --model haiku "Reply with the single word ok" </dev/null 2>&1) || rc=$?
+      v=$(probe_verdict "$ans")
+      [ "$v" = retry ] && [ $try = 1 ] || break
+      sleep "${ACCOUNT_CHECK_RETRY_SLEEP:-30}"
+    done
     why=$(printf '%s' "$ans" | tr '\n' ' ' | cut -c1-120)
     empty_note=""
     # T-354: a fast empty account-check probe (no text, not a timeout/exec/signal failure) on a usage-limited account
