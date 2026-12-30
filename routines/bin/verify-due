@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""verify-due [--dry-run] — T-245: close Waiting rows whose check is a command, with no model and no Telegram.
+
+Each due Waiting row of every project that has a `Check cmd` is run by `tracker run-check` (no shell, read programs only). On
+exit 0 it is run again under `tracker prove`, which stores the proof `tracker done --proof` needs. A failing check stores
+nothing: the row stays Waiting and gets at most NOTES notes per command, a week apart, so a check that never passes cannot
+grow the tracker. A row whose merge has not reached the branch that deploys (VERIFY_BRANCH, else PROD_BRANCH or main for a
+beta-based lane) is left alone. Rows with no command are only counted: they are verify-after-deploy's. Runs as claude-agent from verify-due.timer.
+Env (tests): VERIFY_DUE_TRACKER, VERIFY_DUE_STATE, TRACKER_CONF_DIR."""
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+TRACKER = os.environ.get("VERIFY_DUE_TRACKER", "tracker")
+STATE = os.environ.get("VERIFY_DUE_STATE", os.path.expanduser("~/.cache/claude-routine/verify-due.json"))
+CONF_DIR = os.environ.get("TRACKER_CONF_DIR", "/etc/claude-routines")
+NOTE_EVERY = 7  # days between notes on a row that keeps failing
+NOTES = 3  # per command; the journal has every run
+
+
+def run(*args, timeout=900, cwd=None):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout, cwd=cwd)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(args, 127, "", str(e))
+
+
+def conf(project, key):
+    try:
+        with open(os.path.join(CONF_DIR, project + ".conf")) as fh:
+            hit = re.findall(rf"^{key}=([^\s#]*)", fh.read(), re.M)
+    except OSError:
+        return ""
+    return hit[-1].strip("\"'") if hit else ""
+
+
+def deployed(project, pr):
+    """(True, "") when the PR's merge is on the branch that deploys, or the project names none; else (False, why)."""
+    branch = conf(project, "VERIFY_BRANCH") or (conf(project, "PROD_BRANCH") or "main" if conf(project, "WORK_BASE") == "beta" else "")
+    if not branch:
+        return True, ""
+    m = re.fullmatch(r"(?:([\w.-]+/[\w.-]+))?#?(\d+)", pr)
+    repo = (m and m[1]) or conf(project, "CODE_REPO")
+    if not m or not repo:
+        return False, f"cannot read the PR {pr!r}"
+    r = run("gh", "pr", "view", m[2], "-R", repo, "--json", "mergeCommit", "-q", ".mergeCommit.oid")
+    sha = r.stdout.strip()
+    if r.returncode or not sha:
+        return False, f"no merge commit for {repo}#{m[2]}"
+    r = run("gh", "api", f"repos/{repo}/compare/{sha}...{branch}", "-q", ".status")
+    if r.stdout.strip() in ("ahead", "identical"):
+        return True, ""
+    return False, f"{repo}#{m[2]} is not on {branch} yet"
+
+
+def main(argv):
+    dry = argv == ["--dry-run"]
+    if argv and not dry:
+        print("usage: verify-due [--dry-run]", file=sys.stderr)
+        return 64
+    r = run(TRACKER, "waiting", "--json")
+    if r.returncode:
+        print(f"verify-due: tracker waiting failed: {r.stderr.strip()[:300]}", file=sys.stderr)
+        return 1
+    rows = json.loads(r.stdout or "[]")
+    try:
+        with open(STATE) as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        state = {}
+    today = dt.date.today()
+    prose, tally, unread = {}, {"closed": 0, "failed": 0, "not deployed": 0}, 0
+    for x in rows:
+        if x.get("error"):
+            unread += 1
+            print(f"verify-due: {x['project']}: tracker not read: {x['error'][:200]}", file=sys.stderr)
+            continue
+        if x["kind"] != "waiting":
+            continue
+        p, task, pr, cmd = x["project"], x["task"], x["pr"], x.get("cmd", "")
+        if not cmd:
+            prose[p] = prose.get(p, 0) + 1
+            continue
+        if not x["due"]:
+            continue
+        ok, why = deployed(p, pr)
+        if not ok:
+            tally["not deployed"] += 1
+            print(f"verify-due: {p} {task}: skipped, {why}")
+            continue
+        if dry:
+            print(f"verify-due: {p} {task}: would run {cmd}")
+            continue
+        key = f"{p}/{task}"
+        # not the repo clone: its HEAD can be behind the merge, and `done` then refuses the proof. A check reads the live system.
+        with tempfile.TemporaryDirectory() as empty:
+            os.environ["GIT_CEILING_DIRECTORIES"] = os.path.dirname(os.path.realpath(empty))  # nor a repo around TMPDIR
+            check = run(TRACKER, "run-check", cmd, cwd=empty)
+            proof = run(TRACKER, "prove", "--project", p, task, "--cwd", empty, "--timeout", "600", "--", TRACKER, "run-check",
+                        cmd) if check.returncode == 0 else None
+        if proof is not None:
+            pid = (re.findall(r"\bp-[0-9a-f]{8}\b", proof.stdout) or [""])[-1]
+            done = run(TRACKER, "done", "--project", p, task, "--pr", pr, "--proof", pid) if proof.returncode == 0 and pid else proof
+            if done.returncode == 0 and done.stdout.startswith("done "):
+                tally["closed"] += 1
+                state.pop(key, None)
+                print(f"verify-due: {p} {task}: closed ({pid})")
+                continue
+            why = f"passed but not closed: {(done.stderr or done.stdout).strip()[-200:]}"
+        else:  # run-check's last line names the stage that failed; its output is not copied into the tracker
+            why = ((check.stdout + check.stderr).strip().splitlines() or [f"exit {check.returncode}"])[-1][:200]
+        tally["failed"] += 1
+        print(f"verify-due: {p} {task}: not passing ({why})")
+        seen = state.get(key, {})
+        if seen.get("cmd") != cmd:
+            seen = {"cmd": cmd, "notes": 0}
+        if seen["notes"] < NOTES and (not seen["notes"] or (today - dt.date.fromisoformat(seen["noted"])).days >= NOTE_EVERY):
+            if run(TRACKER, "note", "--project", p, task, f"the check command does not pass yet: {why}", "--label", "verify-due", "--quiet").returncode == 0:
+                state[key] = {"cmd": cmd, "notes": seen["notes"] + 1, "noted": today.isoformat()}
+    for p, n in sorted(prose.items()):
+        print(f"verify-due: {p}: {n} prose checks need a command")
+    print("verify-due: " + ", ".join(f"{n} {k}" for k, n in tally.items()))
+    if not dry:
+        os.makedirs(os.path.dirname(STATE) or ".", exist_ok=True)
+        with open(STATE + ".tmp", "w") as fh:
+            json.dump(state, fh)
+        os.replace(STATE + ".tmp", STATE)
+    return 1 if unread else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
