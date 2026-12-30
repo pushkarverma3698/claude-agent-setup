@@ -5885,6 +5885,19 @@
 }
 {
  "args": [
+  "--pr-only"
+ ],
+ "env": {
+  "TOKEN_GUARD_DEFAULTS": "<W>/run/opt.json",
+  "TOKEN_GUARD_POLICY": "<W>/run/none.json"
+ },
+ "rc": 2,
+ "stderr": "BLOCKED by token-guard: a builder for opt-co/opt-api task 205 needs `branch feat/t205-<slug> claim <sha>` in its prompt. Claim it first: new `claim-branch opt-co/opt-api feat/t205-<slug> beta`, leftover `claim-branch --resume opt-co/opt-api <branch>`. Exit 0 prints the claim sha: put `branch <branch> claim <sha>` in the prompt. Exit 3: another session holds the task, do not start a builder for it.\n",
+ "stdin": "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Agent\",\"tool_input\":{\"prompt\":\"task opt-co/opt-api#205, new\"}}",
+ "stdout": ""
+}
+{
+ "args": [
   "--check-body",
   "acme/task-api",
   "77"
