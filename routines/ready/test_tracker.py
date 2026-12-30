@@ -1908,7 +1908,8 @@ class CheckCmd(Sandbox):
         self.put([row("T-101", status="Building", PR="#13")])
         for cmd in ("sudo -n systemctl restart x", "rm -rf /tmp/y", "cat a > b", "cat a; cat b", "cat a || cat b",
                     "bash -c ls", "cat ~/.config/gh/hosts.yml", "cat /srv/app/.env", "grep -r key /home", "gh api -X POST /x",
-                    "gh pr merge 3", "tracker done T-1", "tracker list --conf x.conf", "tracker list --co=x.conf", "journalctl --vacuum-size=1M"):
+                    "gh pr merge 3", "tracker done T-1", "tracker list --conf x.conf", "tracker list --co=x.conf", "journalctl --vacuum-size=1M",
+                    "journalctl -fu x", "journalctl -ef"):
             r = self.tracker("wait", "T-101", "--pr", "13", "--check", "x", "--cmd", cmd)
             self.assertEqual((r.returncode, "--cmd refused" in r.stderr), (2, True), cmd + " " + r.stderr)
         self.assertEqual(self.rows()["T-101"]["Status"], "Building")

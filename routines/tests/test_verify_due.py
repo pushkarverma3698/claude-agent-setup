@@ -21,6 +21,7 @@ if a[0] == "waiting":
 elif a[0] == "run-check":
     if "fail" in a[1]:
         print("secret output\nfailed: grep -q x exited 1")
+        print("stage stderr text", file=sys.stderr)
         sys.exit(1)
 elif a[0] == "prove":
     print(a[3] + " proof p-aaaaaaaa: exit 0")

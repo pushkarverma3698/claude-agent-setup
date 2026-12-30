@@ -111,8 +111,10 @@ def main(argv):
                 print(f"verify-due: {p} {task}: closed ({pid})")
                 continue
             why = f"passed but not closed: {(done.stderr or done.stdout).strip()[-200:]}"
-        else:  # run-check's last line names the stage that failed; its output is not copied into the tracker
-            why = ((check.stdout + check.stderr).strip().splitlines() or [f"exit {check.returncode}"])[-1][:200]
+        else:  # only run-check's own line (the failed stage, or why it refused) goes into the tracker, never a stage's output
+            own = ([x for x in check.stdout.splitlines() if x.startswith("failed: ")]
+                   or [x for x in check.stderr.splitlines() if x.startswith("tracker: ")])
+            why = (own or [f"exit {check.returncode}"])[-1][:200]
         tally["failed"] += 1
         print(f"verify-due: {p} {task}: not passing ({why})")
         seen = state.get(key, {})
