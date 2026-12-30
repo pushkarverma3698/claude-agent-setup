@@ -2301,7 +2301,7 @@ def summary(t, rec):
     g = lambda c: t.get(rec, c)
     return {"task": g(t.cfg["ID_COL"]), "title": g(t.cfg["TITLE_COL"]), "status": t.status(rec), "holder": g("Holder"),
             "environment": g("Environment"), "run": g("Run"), "branch": g("Branch"), "pr": g("PR"), "next_step": g("Next step"),
-            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "doc": g(DOC_COL), "planned_by": g(PLANNED_BY_COL), "agent": g(AGENT_COL), "reviewed_by": g(REVIEWED_BY_COL), "rounds": g(ROUNDS_COL), "updated": g("Updated"), "answered": g("Answered"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible"), "class": g("Class"), "cause": g("Cause")}
+            "blocker": g("Blocker"), "type": g(TYPE_COL).lower(), "priority": priority_of(t, rec), "doc": g(DOC_COL), "planned_by": g(PLANNED_BY_COL), "agent": g(AGENT_COL), "reviewed_by": g(REVIEWED_BY_COL), "rounds": g(ROUNDS_COL), "updated": g("Updated"), "answered": g("Answered"), "asked": g("Asked"), "default": g("Default"), "reversible": g("Reversible"), "class": g("Class"), "cause": g("Cause"), "risk": row_risk(t, rec)}
 
 
 def new_rec(t):

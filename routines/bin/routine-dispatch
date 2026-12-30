@@ -290,13 +290,35 @@ def all_out_notice(free, waiting):
     print(f"all accounts out; notified, earliest reset ~{first}")
 
 
+def build_task_holds(name):
+    """The task build-dispatch's build-task run holds on this lane (T-251: it also builds a lead lane's small rows), else ""."""
+    try:
+        d = json.loads((STATE / "builds" / f"{name}.json").read_text())
+    except (OSError, ValueError):   # allow-failopen: no state file = nothing held
+        return ""
+    return str(d.get("task") or "") if isinstance(d, dict) and d.get("status") != "stopped" else ""
+
+
+def without_build_task_rows(name, d):
+    """tracker next's rows without the one build-task holds; `next` moves to the first row left (leftover first)."""
+    held = build_task_holds(name)
+    if not held:
+        return d
+    keep = {k: [r for r in d.get(k) or [] if not (isinstance(r, dict) and r.get("task") == held)] for k in ("leftover", "new")}
+    nxt = d.get("next") or {}
+    if nxt.get("task") == held:
+        first = next(((kind, r) for kind, k in (("LEFTOVER", "leftover"), ("NEW", "new")) for r in keep[k]), None)
+        nxt = {"kind": first[0], "task": first[1].get("task"), "type": first[1].get("type")} if first else {"kind": "NONE"}
+    return dict(d, next=nxt, **keep)
+
+
 def ready(name, rows, code_repo):
     """(priority, updated, task) of the routine's next row, or None."""
     p = subprocess.run([TRACKER, "next", "--json", "--project", name], capture_output=True, text=True, timeout=300)
     if p.returncode:
         print(f"{name}: tracker next failed (exit {p.returncode}): {p.stderr.strip()[:160]}")
         return None
-    d = json.loads(p.stdout)
+    d = without_build_task_rows(name, json.loads(p.stdout))
     READY_ROWS[name] = [r for k in ("new", "leftover") for r in d.get(k) or [] if isinstance(r, dict)]
     READY_COUNT[name] = len(READY_ROWS[name])
     FINGERPRINT[name] = fingerprint(d)

@@ -534,6 +534,46 @@ class BuildDispatchTests(unittest.TestCase):
         self.run_claude_dispatch()
         self.assertEqual(self.claude_starts(), ["alpha main"])
 
+    def add_rows(self, name, rows, kind="NEW"):
+        """Rows are (task, risk); tracker next's own pick is the first one, as for a lead."""
+        body = [{"task": t, "priority": "P1", "type": "feature", "updated": "2026-12-19T00:00Z", "doc": "", "risk": r} for t, r in rows]
+        key = "leftover" if kind == "LEFTOVER" else "new"
+        (self.t / "next" / f"{name}.json").write_text(json.dumps({
+            "next": {"kind": kind, "task": rows[0][0], "type": "feature"},
+            "new": body if key == "new" else [], "leftover": body if key == "leftover" else [],
+        }))
+
+    def test_lead_run_project_small_row_goes_to_build_task_normal_and_risky_stay(self):
+        self.add_lane("lead", task="T-1")   # runner is claude: an Opus lead
+        self.add_rows("lead", [("T-1", "normal"), ("T-2", "small"), ("T-3", "risky")])
+        out = self.run_build("--dry-run")
+        self.assertIn("would start lead (T-2) on g1", out)   # T-251 done-when 4: the dry run names the card and its project
+        self.assertEqual(self.builds(), [])
+        self.run_build()
+        self.assertEqual(self.builds(), ["T-2 --project lead --user g1"])
+        self.add_rows("lead", [("T-1", "normal"), ("T-3", "risky")])
+        (self.t / "builds.log").unlink()
+        self.run_build()
+        self.assertEqual(self.builds(), [])
+
+    def test_lead_skips_a_row_build_task_holds(self):
+        self.add_lane("lead", task="T-2")
+        self.add_rows("lead", [("T-2", "small")])
+        (self.t / "state" / "builds").mkdir()
+        (self.t / "state" / "builds" / "lead.json").write_text(json.dumps(
+            {"lane": "lead", "task": "T-2", "status": "running", "pid": 999999, "run": "r1"}))
+        out = self.run_claude_dispatch()
+        self.assertEqual(self.claude_starts(), [], out)
+        self.add_rows("lead", [("T-4", "normal")])   # another card is the lead's
+        self.run_claude_dispatch()
+        self.assertEqual(self.claude_starts(), ["lead main"])
+
+    def test_build_task_project_is_unchanged_by_small_rows(self):
+        self.add_lane("alpha", runner="build-task", task="T-1")
+        self.add_rows("alpha", [("T-1", "normal"), ("T-2", "small")])
+        self.run_build()
+        self.assertEqual(self.builds(), ["T-1 --project alpha --user g1"])
+
     def test_switch_off_blocks_both_runners(self):
         self.add_lane("alpha", runner="build-task", task="T-1")
         self.add_lane("beta", task="T-2")

@@ -1022,6 +1022,15 @@ def runner_of(name):
     return v if p.returncode == 0 and v in ("claude", "build-task") else "claude"
 
 
+def small_rows_only(td):
+    """T-251: tracker next's rows cut to the ones tagged Risk: small, with `next` the first of them (leftover first)."""
+    keep = {k: [r for r in td.get(k) or [] if isinstance(r, dict) and str(r.get("risk") or "").strip().lower() == "small"]
+            for k in ("leftover", "new")}
+    first = next(((kind, r) for kind, k in (("LEFTOVER", "leftover"), ("NEW", "new")) for r in keep[k]), None)
+    nxt = {"kind": first[0], "task": first[1].get("task"), "type": first[1].get("type")} if first else {"kind": "NONE"}
+    return dict(td, next=nxt, **keep)
+
+
 def waits_for_planner(project, row):
     """build-task sent it back and nobody changed the card since (marker written by build-task)."""
     d = os.environ.get("BUILD_TASK_STATE_DIR") or str(Path.home() / ".local" / "state" / "build-task")
@@ -1493,7 +1502,8 @@ def main(argv):
         for name, v in sorted(conf_map.items()):
             if name in NEVER or not v.get("TRACKER_REPO") or v.get("DISPATCH") == "arg":
                 continue
-            if runner_of(name) != "build-task":
+            lead_run = runner_of(name) != "build-task"
+            if lead_run and v.get("DISPATCH") != "1":
                 continue
             if v.get("PAUSED") == "1":
                 print(f"{name}: paused (PAUSED=1)")
@@ -1565,6 +1575,8 @@ def main(argv):
             except ValueError as e:
                 print(f"{name}: tracker next unreadable ({e})")
                 continue
+            if lead_run:   # T-251: a lead-run project gives build-task only its small rows
+                td = small_rows_only(td)
             nxt = td.get("next") or {}
             if nxt.get("kind") in ("LEFTOVER", "NEW"):
                 nxt = first_buildable(td, nxt, name, stopped_tasks.get(name), rows, now) or {"kind": "NONE"}
