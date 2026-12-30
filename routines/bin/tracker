@@ -64,7 +64,8 @@ DEFAULT_PRIORITY = "P2"
 AGENT_COL = "Agent"  # who built it: <tool>[/<model>]@<host>, written by claim and kept after done/release so the history stays (2026-12-04)
 DOC_COL, PLANNED_BY_COL, REVIEWED_BY_COL, ROUNDS_COL = "Doc", "Planned by", "Reviewed by", "Rounds"
 PROVENANCE_COLS = [DOC_COL, PLANNED_BY_COL, AGENT_COL, REVIEWED_BY_COL, ROUNDS_COL]  # added when doc/built/reviewed first writes
-SET_OWNED = {DOC_COL.lower(): "tracker doc", PLANNED_BY_COL.lower(): "tracker doc",
+CHECK_CMD_COL = "Check cmd"  # T-245: what verify-due runs to prove a Waiting row; written by `wait --cmd` or a PR's `Verify cmd:` line
+SET_OWNED = {CHECK_CMD_COL.lower(): "tracker wait --cmd", DOC_COL.lower(): "tracker doc", PLANNED_BY_COL.lower(): "tracker doc",
              AGENT_COL.lower(): "tracker built (or claim)", ROUNDS_COL.lower(): "tracker built",
              REVIEWED_BY_COL.lower(): "tracker reviewed"}
 AGENT_PART_RE = re.compile(r"^[A-Za-z0-9._\-\[\]]+$")
@@ -446,6 +447,156 @@ def verify_check_of(body):
             if parts:
                 return clean_check(" ".join(parts))
     return ""
+
+
+# T-245: a Check cmd runs unattended, so there is no shell: the tracker splits it itself and runs only these read programs.
+CHECK_PROGRAMS = {"prod-peek", "grep", "jq", "wc", "head", "tail", "cat", "ls", "stat", "test", "[", "journalctl", "gh", "tracker"}
+CHECK_CMD_MAX = 600
+CHECK_TIMEOUT = 300  # s per stage, so a `tail -f` ends
+# names no check may open: the proof keeps the output's tail in the tracker repo
+CHECK_SECRET = re.compile(r"(?:^|/)(?:\.env|\.ssh|\.config|\.claude|\.codex|\.gemini|\.aws|\.netrc|\.git/|\.git-credentials|secrets?(?:[./]|$)|\.\.(?:/|$))"
+                          r"|credential|\.pem\b|\.key$|id_(?:rsa|ed25519)|^/+proc/", re.I)
+CHECK_FILE_PROGRAMS = {"grep", "jq", "wc", "head", "tail", "cat", "ls", "stat", "test", "[", "journalctl"}
+# the only places a file argument may resolve to (symlinks followed); not under $HOME at large, which holds the logins
+CHECK_ROOTS = "/var/lib/claude-routines:/var/log:/home/claude-agent/work:/home/claude-agent/agent-jobs:/opt/agent-rules:/usr/local:/etc/systemd/system"
+
+
+def parse_check_cmd(cmd):
+    """[[argv of each pipe stage] for each `&&` part] of a Check cmd; raises ValueError with why it is refused."""
+    if not cmd or "\n" in cmd or len(cmd) > CHECK_CMD_MAX:
+        raise ValueError(f"it is one line of at most {CHECK_CMD_MAX} characters")
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split, lex.commenters = True, ""
+    parts, argv = [[]], []
+    for tok in lex:
+        if tok and all(c in "();<>|&" for c in tok):
+            if tok not in ("|", "&&") or not argv:
+                raise ValueError(f"'{tok}' is not allowed: only `|` and `&&` join commands (no redirect, `;`, `||` or subshell)")
+            parts[-1].append(argv)
+            argv = []
+            if tok == "&&":
+                parts.append([])
+        else:
+            argv.append(tok)
+    if not argv:
+        raise ValueError("it ends with an operator")
+    parts[-1].append(argv)
+    for stage in (x for part in parts for x in part):
+        prog, args = stage[0], stage[1:]
+        if prog not in CHECK_PROGRAMS:
+            raise ValueError(f"'{prog}' is not an allowed program ({', '.join(sorted(CHECK_PROGRAMS))})")
+        bad = next((a for a in args if CHECK_SECRET.search(a)), None)
+        if bad is not None:
+            raise ValueError(f"'{bad}' may hold a secret")
+        if prog == "prod-peek" and args[:1] not in (["sql"], ["logs"], ["health"]):
+            raise ValueError("prod-peek takes sql, logs or health")
+        if prog == "gh" and args[:2] not in (["run", "list"], ["run", "view"], ["pr", "list"], ["pr", "view"]):
+            raise ValueError("gh takes only run list|view and pr list|view")
+        if prog == "tracker" and args[:1] not in (["list"], ["show"], ["waiting"], ["log"]):
+            raise ValueError("tracker takes only list, show, waiting or log")
+        if prog == "tracker" and any(a.startswith("--c") for a in args):
+            raise ValueError("tracker takes no --conf here: a conf is a shell file")  # argparse takes --co for --conf too
+        if prog == "grep" and any(a.startswith(("--r", "--d")) or re.match(r"^-[A-Za-z]*[rRd]", a) for a in args):
+            raise ValueError("grep may not recurse: name the files")
+        if prog == "wc" and any(a.startswith("--f") for a in args):
+            raise ValueError("wc takes its files as arguments")
+        if prog == "jq" and any(re.search(r"\b(import|include)\b", a) for a in args):
+            raise ValueError("jq may not load modules")
+        # getopt takes any unambiguous prefix of a long option, so match prefixes
+        if prog == "journalctl" and any(a == "-f" or (a.startswith("--") and len(a) > 2 and any(o.startswith(a.split("=")[0]) or a.startswith(o) for o in
+                                        ("--rotate", "--vacuum-size", "--vacuum-time", "--vacuum-files", "--flush", "--sync", "--relinquish-var",
+                                         "--smart-relinquish-var", "--setup-keys", "--update-catalog", "--cursor-file", "--follow"))) for a in args):
+            raise ValueError("journalctl may only read, and not follow")
+    return parts
+
+
+def check_cmd_problem(cmd):
+    try:
+        parse_check_cmd(cmd)
+    except ValueError as e:
+        return str(e)
+    return ""
+
+
+def check_path_problem(args):
+    """Why a stage's arguments may not be opened, or ''. Only paths (with a `/` or `~`, also after `=` or a short option) count:
+    run-check's cwd is empty, and `.` is a regex or a jq filter far more often than a file."""
+    roots = [os.path.realpath(r) for r in (os.environ.get("TRACKER_CHECK_ROOTS") or CHECK_ROOTS).split(":") if r]
+    for a in args:
+        if a.startswith("-"):
+            m = re.search(r"[/~].*", a)
+            a = m[0] if m else ""
+        if not a or not ("/" in a or a.startswith("~")) or not os.path.exists(os.path.expanduser(a)):
+            continue
+        real = os.path.realpath(os.path.expanduser(a))
+        if CHECK_SECRET.search(real) or not any(real == r or real.startswith(r + os.sep) for r in roots):
+            return f"'{a}' is outside what a check may read"
+    return ""
+
+
+def cmd_run_check(a):
+    """Exit 0 when every `&&` part of the Check cmd passes. A part passes when its last stage exits 0 and no earlier stage failed
+    (grep's exit 1, no match, is not a failure), so a source that could not be read never looks like "0 errors"."""
+    try:
+        parts = parse_check_cmd(a.check_cmd)
+    except ValueError as e:
+        raise Fail(2, f"check cmd refused: {e}")
+    # jq (and gh's --jq) can print the environment, and the proof keeps the output: give the programs none of it
+    bare = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "GH_CONFIG_DIR") if k in os.environ}
+    for part in parts:
+        data = b""
+        for i, argv in enumerate(part):
+            argv = [os.path.expanduser(x) if x.startswith("~") else x for x in argv]
+            bad = argv[0] in CHECK_FILE_PROGRAMS and check_path_problem(argv[1:])
+            if bad:
+                raise Fail(2, f"check cmd refused: {bad}")
+            try:
+                r = subprocess.run(argv, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=None if argv[0] == "tracker" else bare, timeout=CHECK_TIMEOUT)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                print(f"{argv[0]}: {e}")
+                return 1
+            data = r.stdout
+            sys.stderr.write(r.stderr.decode("utf-8", "replace"))
+            last = i == len(part) - 1
+            if r.returncode and (last or not (argv[0] == "grep" and r.returncode == 1)):
+                print(data.decode("utf-8", "replace")[-4000:])
+                print(f"failed: {shlex.join(argv)} exited {r.returncode}")
+                return 1
+        print(data.decode("utf-8", "replace")[-4000:], end="")
+    return 0
+
+
+def verify_cmd_of(body):
+    """(command, days to wait) of a PR body's `Verify cmd:` line and optional `Verify days: N`; ('', 1) without a usable one."""
+    cmd, days = "", 1
+    for line in (body or "").splitlines():
+        m = re.match(r"^\s*(?:[-*+]\s+)?(?:\*\*)?verify (cmd|days)(?:\*\*)?\s*:(?:\*\*)?\s*(.*?)\s*$", line, re.I)
+        if not m:
+            continue
+        v = m.group(2)
+        if m.group(1).lower() == "days":
+            days = max(1, int(v)) if v.isdigit() and len(v) < 3 else days
+        else:
+            v = v[1:-1] if len(v) > 1 and v.startswith("`") and v.endswith("`") else v
+            cmd = "" if check_cmd_problem(v) else v
+    return cmd, days
+
+
+def set_check_cmd(t, rec, cmd):
+    if cmd:
+        t.add_cols([CHECK_CMD_COL])
+    if t.index(CHECK_CMD_COL) >= 0:
+        t.set(rec, CHECK_CMD_COL, cmd)
+
+
+def auto_wait(t, rec, pr_body, merged_at, check):
+    """The Next step of a row a merged PR puts on Waiting, and its Check cmd. With a command the check gets a date, so a merge
+    is never "proved" in the minute it lands."""
+    cmd, days = verify_cmd_of(pr_body)
+    set_check_cmd(t, rec, cmd)
+    day = f"from {stamp(merged_at + dt.timedelta(days=days))[:10]}: " if cmd else ""
+    return f"{VERIFY_NEXT}{day}{check}"
 
 
 def pr_check_text(cfg, body, explicit_check=""):
@@ -2180,7 +2331,7 @@ def apply_sync(t, prs):
                         if t.index(c) >= 0:
                             t.set(rec, c, "")
                     t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=n,
-                              Updated=stamp(at), **{"Next step": f"{VERIFY_NEXT}{check}"})
+                              Updated=stamp(at), **{"Next step": auto_wait(t, rec, pr.get("body"), at, check)})
         for task in part:
             rec = t.find(task)
             st = t.status(rec) if rec is not None else ""
@@ -2203,14 +2354,16 @@ def apply_sync(t, prs):
             key = (raw_at or epoch, pr["number"])
             if tid not in best_part or key > best_part[tid][0]:
                 check = verify_check_of(pr.get("body"))
-                best_part[tid] = (key, n, left, at if check and check == clean_check(left) else None)
-    for task, (_, n, left, live_at) in best_part.items():
+                best_part[tid] = (key, n, left, at if check and check == clean_check(left) else None, pr.get("body"))
+    for task, (_, n, left, live_at, body) in best_part.items():
         rec = t.find(task)
         st = t.status(rec) if rec is not None else ""
         if st == "Waiting" and t.get(rec, "Next step").startswith(VERIFY_NEXT):
             continue
         if live_at and (st in ACTIVE or (st == "Not started" and task in bundled)):   # T-274: only the live check is left; the row kept a one-builder lane's slot with nothing to build
-            step = f"{VERIFY_NEXT}from {stamp(live_at)[:10]}: {left}"
+            cmd, days = verify_cmd_of(body)
+            set_check_cmd(t, rec, cmd)
+            step = f"{VERIFY_NEXT}from {stamp(live_at + dt.timedelta(days=days if cmd else 0))[:10]}: {left}"
             changes.append(f"{task} {st} -> Waiting ({n} Part of, only its live check is left)")
             for c in ASK_COLS:
                 if t.index(c) >= 0:
@@ -3101,7 +3254,7 @@ def cmd_done(cfg, a):
                 if t.index(c) >= 0:
                     t.set(rec, c, "")
             t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=pr,
-                      **{"Next step": f"{VERIFY_NEXT}{check}"})
+                      **{"Next step": auto_wait(t, rec, info.get("body"), parse_ts(info.get("mergedAt") or "") or now(), check)})
         holder_cmd(cfg, a, "done", edit_wait, allow_unheld=unheld)
         print(f"waiting {task} ({pr} merged; {why_not or 'no usable proof'}): {VERIFY_NEXT}{check}")
         print(f"prove it: tracker prove {task} -- <command> && tracker done {task} --pr {pr.lstrip('#')} --proof <id>")
@@ -3762,6 +3915,7 @@ def requeue(t, rec):
     # reads this to tell "answered after the blocked run" from "the same block again" (2026-12-16: T-116 unblocked, still cooling)
     t.add_cols(["Answered"])
     t.set(rec, "Answered", stamp())
+    set_check_cmd(t, rec, "")
     if t.get(rec, "Branch"):
         t.setmany(rec, Status="Building", Holder="", Environment="", Run="", Blocker="", Updated="")
     else:
@@ -3827,6 +3981,7 @@ def cmd_reopen(cfg, a):
             for c in ASK_COLS:
                 if t.index(c) >= 0:
                     t.set(rec, c, "")
+            set_check_cmd(t, rec, "")
             t.setmany(rec, Status="Building", Holder="", Environment="", Run="", Branch="", PR="", Updated=stamp())
             return True, None
         if st == "Done":
@@ -3898,8 +4053,13 @@ def cmd_wait(cfg, a):
     day = a.date or stamp()[:10]
     if not re.fullmatch(r"\d{4}-\d\d-\d\d", day):
         raise Fail(2, f"--from takes YYYY-MM-DD, not {day!r}")
+    cmd = (a.check_cmd or "").strip()
+    bad = cmd and check_cmd_problem(cmd)
+    if bad:
+        raise Fail(2, f"--cmd refused: {bad}")
     pr = f"#{a.pr.lstrip('#')}"
-    if pr not in {f"#{p['number']}" for p in merged_prs(cfg)}:
+    merged = {f"#{p['number']}": p for p in merged_prs(cfg)}
+    if pr not in merged:
         raise Fail(2, f"{pr} is not a merged PR of {cfg['CODE_REPO']}: unmerged work is a leftover to finish, not a wait")
 
     def fn(t):
@@ -3909,6 +4069,10 @@ def cmd_wait(cfg, a):
         for c in ASK_COLS:
             if t.index(c) >= 0:
                 t.set(rec, c, "")
+        # re-dating a check (same row, same PR) keeps its command; anything else starts without the old one
+        if cmd or not (t.status(rec) == "Waiting" and t.get(rec, "PR") == pr):
+            # pr-automerge waits without --cmd: the PR body's `Verify cmd:` still counts
+            set_check_cmd(t, rec, cmd or verify_cmd_of(merged[pr].get("body"))[0])
         t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=pr, Updated=stamp(),
                   **{"Next step": f"{VERIFY_NEXT}from {day}: {check}"})
         return True, None
@@ -3939,7 +4103,8 @@ def cmd_waiting(a):
             day = check_from(nxt)
             check = FROM.sub("", nxt) if day else (nxt[len(VERIFY_NEXT):] if nxt.startswith(VERIFY_NEXT) else (mc[1] if mc else nxt))
             out.append({"project": name, "task": tid, "title": t.get(rec, cfg["TITLE_COL"]), "status": st, "pr": t.get(rec, "PR"),
-                        "kind": "parked" if mc else "waiting", "from": day or "", "due": not day or day <= today, "check": check})
+                        "kind": "parked" if mc else "waiting", "from": day or "", "due": not day or day <= today, "check": check,
+                        "cmd": t.get(rec, CHECK_CMD_COL) if t.index(CHECK_CMD_COL) >= 0 else ""})
     if a.due:
         out = [x for x in out if x.get("error") or x["due"]]
     out.sort(key=lambda x: (not x.get("error"), x.get("from", ""), x.get("project", ""), task_num(x.get("task", "T-0"))))
@@ -4790,6 +4955,9 @@ def main(argv=None):
     wt = add("wait")
     wt.add_argument("task"), wt.add_argument("--pr", required=True), wt.add_argument("--check", required=True)
     wt.add_argument("--from", dest="date", help="YYYY-MM-DD: the first day the check can pass (default today)")
+    wt.add_argument("--cmd", dest="check_cmd", help="a read-only command verify-due runs on the server; exit 0 closes the row")
+    rk = sub.add_parser("run-check", help="run a Check cmd the way verify-due does (no tracker needed)")
+    rk.add_argument("check_cmd"), rk.add_argument("--conf", help=argparse.SUPPRESS), rk.add_argument("--project", help=argparse.SUPPRESS)
     wg = add("waiting")
     wg.add_argument("--json", action="store_true"), wg.add_argument("--due", action="store_true", help="only rows whose date has come")
     rq = add("requeue")
@@ -4821,6 +4989,8 @@ def main(argv=None):
         args = p.parse_args(raw_argv)
         if args.cmd == "prove":
             args.command = prove_cmd
+        if args.cmd == "run-check":
+            return cmd_run_check(args)
         if args.cmd == "check":
             return cmd_check(args)
         if args.cmd == "projects":

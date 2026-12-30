@@ -1,0 +1,20 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# Runs each due Waiting row's `Check cmd` and closes it on a stored proof: no model, no Telegram (routines/bin/verify-due, T-245).
+[Unit]
+Description=Run the command checks of Waiting tracker rows
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+# the commands come from PR bodies and tracker cells: no root from here (no sudo), and the filesystem is read-only but for the caches
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=-/home/claude-agent/.cache
+ExecStart=/usr/local/bin/verify-due
+TimeoutStartSec=60min
