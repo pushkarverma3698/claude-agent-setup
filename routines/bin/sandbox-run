@@ -2,15 +2,17 @@
 # sandbox-run --user agy-N [--dir DIR] [--ro PATH]... [--timeout S] [--offline] -- CMD...   (T-223)
 # Runs one build command (the agent or a test gate) as a builder user inside systemd's own isolation:
 # no /opt, no database backups, no routine config or tokens, no other homes, no Docker, no sudo, no local ports.
-# Internet, git, node, the user's own home and DIR (the build worktree and its git data) work.
-# --offline (T-270, test gates): a private network instead: CMD gets its own localhost, so a test can start a server
-# and call it, and has no route to this machine's ports or the internet.
+# Internet, private localhost, git, node, the user's own home and DIR (the build worktree and its git data) work.
+# Online mode uses an isolated network namespace via pasta (T-269) so 127.0.0.1/::1 work locally while host loopback
+# and private/RFC1918/metadata/CGNAT networks stay unreachable.
+# --offline (T-270, test gates): PrivateNetwork=yes instead: own localhost and no route to host ports or the internet.
 # Installed root-owned in /usr/local/bin; claude-agent may run only this file through sudo (setup-claude-routines).
 # A build that cannot be isolated does not start: every refusal exits 64 before anything runs.
 set -euo pipefail
 die() { echo "sandbox-run: $*" >&2; exit 64; }
 ROOT="${SANDBOX_ROOT:-/home/claude-agent/work}"
 SYSTEMD_RUN="${SANDBOX_SYSTEMD_RUN:-systemd-run}" SETFACL="${SANDBOX_SETFACL:-setfacl}"
+IP_BIN="${SANDBOX_IP:-ip}" PASTA_BIN="${SANDBOX_PASTA:-pasta}" NETNS_DIR="${SANDBOX_NETNS_DIR:-/run/netns}"
 user="" dir="" timeout=3600 offline="" ro=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,11 +53,94 @@ props=(
   -p InaccessiblePaths="-/etc/claude-routines -/etc/claude-tokens -/etc/sudoers.d -/etc/ssh -/var/run/docker.sock"
   -p MemoryMax="${SANDBOX_MEMORY:-3G}" -p TasksMax=512 -p CPUQuota=200%
 )
-# IPAddressDeny also filters a private localhost, so the two never go together.
-if [ -n "$offline" ]; then props+=(-p PrivateNetwork=yes); else props+=(
-  -p IPAddressDeny="127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/10 fd00::/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10"
-  -p IPAddressAllow="127.0.0.53 127.0.0.54"
-); fi
+netns="" pasta_pid="" sbx_tmp=""
+cleanup() {
+  local pid=""
+  if [ -n "$pasta_pid" ] && [ -f "$pasta_pid" ]; then
+    pid="$(cat "$pasta_pid" 2>/dev/null || true)"
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  fi
+  if [ -n "$netns" ]; then "$IP_BIN" netns delete "$netns" 2>/dev/null || true; fi
+  if [ -n "$sbx_tmp" ] && [ -d "$sbx_tmp" ]; then rm -rf "$sbx_tmp" 2>/dev/null || true; fi
+}
+trap cleanup EXIT
+
+# Online mode gets its own private network namespace + pasta (T-269): private 127.0.0.1/::1 works without
+# reaching host loopback, while IPAddressDeny keeps private/RFC1918/metadata/CGNAT ranges unreachable.
+if [ -n "$offline" ]; then
+  props+=(-p PrivateNetwork=yes)
+else
+  command -v "$IP_BIN" >/dev/null 2>&1 || die "ip not found ($IP_BIN)"
+  command -v "$PASTA_BIN" >/dev/null 2>&1 || die "pasta not found ($PASTA_BIN)"
+  # A killed run (build-task's timeout sends SIGKILL) skips the trap: sweep this user's leftovers whose owner is gone.
+  for old in "$NETNS_DIR"/sbx-"$user"-*; do
+    [ -e "$old" ] || continue
+    old="${old##*/}"; opid="${old#sbx-"$user"-}"; opid="${opid%%-*}"
+    [[ "$opid" =~ ^[0-9]+$ ]] || continue
+    kill -0 "$opid" 2>/dev/null && continue
+    otmp="${TMPDIR:-/tmp}/sandbox-run.$old"
+    if [ -f "$otmp/pasta.pid" ]; then kill "$(cat "$otmp/pasta.pid" 2>/dev/null)" 2>/dev/null || true; fi
+    "$IP_BIN" netns delete "$old" 2>/dev/null || true
+    rm -rf "$otmp" 2>/dev/null || true
+  done
+  ns_cand="sbx-${user}-$$-${RANDOM}"
+  "$IP_BIN" netns add "$ns_cand" || die "cannot create network namespace $ns_cand"
+  netns="$ns_cand"
+  "$IP_BIN" -n "$netns" link set lo up || die "cannot bring up loopback in $netns"
+  sbx_tmp="${TMPDIR:-/tmp}/sandbox-run.$netns"
+  mkdir -m 0755 "$sbx_tmp" || die "cannot create $sbx_tmp"
+  chmod 0755 "$sbx_tmp"
+  pasta_pid="$sbx_tmp/pasta.pid"
+  "$PASTA_BIN" --quiet --config-net --no-map-gw --map-host-loopback none --no-splice \
+    -t none -u none -T none -U none --dns-forward 198.18.0.53 \
+    --pid "$pasta_pid" --netns "$NETNS_DIR/$netns" || die "cannot start pasta for $netns"
+  printf 'nameserver 198.18.0.53\n' > "$sbx_tmp/resolv.conf"
+  chmod 0644 "$sbx_tmp/resolv.conf"
+  resolv_target="$(realpath -m /etc/resolv.conf)"
+  props+=(
+    -p NetworkNamespacePath="$NETNS_DIR/$netns"
+    -p BindReadOnlyPaths="$sbx_tmp/resolv.conf:$resolv_target"
+    -p IPAddressDeny="169.254.0.0/16 fe80::/10 fd00::/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10"
+  )
+fi
+# Expose shared Playwright browser revisions read-only inside the user's own writable cache (T-269):
+# each shared revision gets a read+traverse ACL and its own read-only bind, while ~/.cache/ms-playwright
+# stays writable (and PLAYWRIGHT_BROWSERS_PATH unset) so `playwright install` can still install a pinned
+# revision missing from the shared cache.
+pw_cache="${SANDBOX_PLAYWRIGHT_CACHE:-/home/claude-agent/.cache/ms-playwright}"
+user_home="${SANDBOX_USER_HOME:-/home/$user}"
+if [ -d "$pw_cache" ] && [ -d "$user_home" ] && [ -w "$user_home" ]; then
+  pw_cache="$(realpath -e "$pw_cache")"
+  user_pw="$user_home/.cache/ms-playwright"
+  # The home is writable by the builder: never create paths in it as root (a symlink there would be followed).
+  as_user=(); [ "$EUID" = 0 ] && as_user=(runuser -u "$user" --)
+  "${as_user[@]+"${as_user[@]}"}" mkdir -p "$user_pw"
+  for d in "$pw_cache"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    name="$(basename "$d")"
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+    dst="$user_pw/$name"
+    if [ -d "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then continue; fi
+    "${as_user[@]+"${as_user[@]}"}" mkdir -p "$dst"
+    "$SETFACL" -R -m "u:$user:rX" "$d" || die "cannot grant $user read of $d"
+    props+=(-p "BindReadOnlyPaths=$d:/home/$user/.cache/ms-playwright/$name")
+  done
+fi
+chrome_dir="${SANDBOX_CHROME_DIR:-/opt/google/chrome}"
+if [ -d "$chrome_dir" ]; then
+  chrome_dir="$(realpath -e "$chrome_dir")"
+  props+=(-p "BindReadOnlyPaths=$chrome_dir")
+fi
 for b in "${binds[@]+"${binds[@]}"}"; do props+=(-p BindPaths="$b"); done
 for p in "${ro[@]+"${ro[@]}"}"; do props+=(-p BindReadOnlyPaths="$(realpath -e "$p")"); done
-exec "$SYSTEMD_RUN" --quiet --pipe --wait --collect --service-type=exec "${props[@]}" -- "$@"
+if [ -n "$netns" ]; then
+  rc=0
+  "$SYSTEMD_RUN" --quiet --pipe --wait --collect --service-type=exec "${props[@]}" -- "$@" <&0 &
+  child=$!
+  trap 'kill -TERM "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 143' TERM
+  trap 'kill -INT "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 130' INT
+  wait "$child" || rc=$?
+  exit "$rc"
+else
+  exec "$SYSTEMD_RUN" --quiet --pipe --wait --collect --service-type=exec "${props[@]}" -- "$@"
+fi

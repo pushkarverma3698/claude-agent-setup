@@ -149,6 +149,8 @@ class T(unittest.TestCase):
                     "CLAUDE_LOGIN_CLAUDE": os.path.join(r, "claude"), "CLAUDE_LOGIN_HOME": self.home,
                     "CLAUDE_LOGIN_SYSTEMCTL": os.path.join(r, "systemctl"), "CLAUDE_LOGIN_LOCKDIR": os.path.join(r, "locks"),
                     "CLAUDE_LOGIN_STATE": os.path.join(r, "state"),
+                    "AGENT_ACCOUNTS_ENV": os.path.join(r, "no-routines.env"), "AGENT_ACCOUNTS_EXTRA": os.path.join(r, "no-accounts.list"),  # not the host's real agy/deepseek accounts
+                    "CLAUDE_LOGIN_AGY_USERS": "",  # isolate from host /etc/passwd agy-* users when run-changed.sh runs on VPS
                     "CLAUDE_LOGIN_PROC": os.path.join(r, "proc"), "CLAUDE_LOGIN_TIMEOUT": "30"}
         self.conns = []
         self.addCleanup(self.cleanup)

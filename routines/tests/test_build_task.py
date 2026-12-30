@@ -402,6 +402,8 @@ class BuildTaskTest(unittest.TestCase):
                            ("python3 test_app.py", [True]),
                            ("pnpm --dir . i && python3 test_app.py", [False, True]),
                            ("CI=1 pnpm install --frozen-lockfile && python3 test_app.py", [False, True]),  # an env prefix is still the leading install
+                           ("env CI=1 pnpm install --frozen-lockfile && python3 test_app.py", [False, True]),
+                           ("cd . && pnpm install --frozen-lockfile && python3 test_app.py", [False, True]),
                            ("true && pnpm install && python3 test_app.py", [False])):
             with self.subTest(gate=gate):
                 (self.bin / "sandbox.jsonl").unlink(missing_ok=True)
@@ -415,21 +417,220 @@ class BuildTaskTest(unittest.TestCase):
                 gate_calls = [c for c in calls[1:] if c[c.index("--dir") + 1] == calls[0][calls[0].index("--dir") + 1]]
                 self.assertEqual(["--offline" in c for c in gate_calls], want, p.stdout + p.stderr)
 
+    def _fake_sandbox_net_bins(self) -> tuple[Path, Path, Path]:
+        """Fake ip + pasta binaries for unit-testing sandbox-run without root privileges."""
+        log = self.t / "net-calls.jsonl"
+        fake_ip = write_exe(self.bin / "fake-ip", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            open({str(log)!r}, "a").write(json.dumps(["ip", *sys.argv[1:]]) + "\\n")
+            if os.environ.get("FAKE_IP_FAIL"):
+                sys.stderr.write("ip failed\\n")
+                sys.exit(1)
+        """))
+        fake_pasta = write_exe(self.bin / "fake-pasta", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            args = sys.argv[1:]
+            open({str(log)!r}, "a").write(json.dumps(["pasta", *args]) + "\\n")
+            if os.environ.get("FAKE_PASTA_FAIL"):
+                sys.stderr.write("pasta failed\\n")
+                sys.exit(1)
+            if "--pid" in args:
+                p = args[args.index("--pid") + 1]
+                open(p, "w").write("999999\\n")
+        """))
+        return fake_ip, fake_pasta, log
+
     def test_sandbox_run_offline_swaps_the_ip_filter_for_a_private_network(self):
         fake = write_exe(self.bin / "fake-systemd-run", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
         me = write_exe(self.bin / "id", "#!/bin/sh\nexit 0\n").parent
+        fake_ip, fake_pasta, _ = self._fake_sandbox_net_bins()
         def props(*flags):
             p = subprocess.run(["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", *flags, "--", "true"], capture_output=True, text=True,
-                               env={**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "PATH": f"{me}:{os.environ['PATH']}"})
+                               env={**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "SANDBOX_IP": str(fake_ip),
+                                    "SANDBOX_PASTA": str(fake_pasta), "PATH": f"{me}:{os.environ['PATH']}"})
             self.assertEqual(p.returncode, 0, p.stderr)
             return p.stdout
         on, off = props(), props("--offline")
-        self.assertIn("IPAddressDeny=127.0.0.0/8", on)
+        self.assertIn("NetworkNamespacePath=/run/netns/sbx-agy-1-", on)
+        self.assertIn("IPAddressDeny=", on)
+        self.assertNotIn("127.0.0.0/8", on)
+        self.assertNotIn("::1/128", on)
         self.assertNotIn("PrivateNetwork", on)
         self.assertIn("PrivateNetwork=yes", off)
         self.assertNotIn("IPAddress", off)
+        self.assertNotIn("NetworkNamespacePath=", off)
         for keep in ("MemoryMax=", "NoNewPrivileges=yes", "ProtectSystem=strict", "InaccessiblePaths="):
             self.assertIn(keep, on); self.assertIn(keep, off)
+
+    def test_sandbox_run_online_gives_private_loopback_via_pasta_and_cleans_up(self):
+        """T-269 post-PR-#231 raw-line trace (all founderos-jobs friction:env repeats dated >= 2026-12-23):
+        | Raw line (date) | Cause | File changed / Owning repo |
+        |---|---|---|
+        | 2026-12-24 07:54 Workable jobs API throttles IP | External third-party API rate limit (Boundaries: no outbound network beyond loopback) | External / pushkarverma3698/founderos |
+        | 2026-12-25 04:46, 04:53 OPENROUTER_API_KEY absent | Intentional secret stripping in lib/adapters/__init__.py & build-task; live LLM timing is post-deploy | By design (claude-agent-setup); card/live check in pushkarverma3698/founderos; lib/builder-rules.md |
+        | 2026-12-25 04:46, 06:14, 17:22; 2026-12-26 07:55, 08:43, 10:09 localhost/127.0.0.1 timeout (~10s/test) | Online sandbox shared host netns with IPAddressDeny=127.0.0.0/8; gate_parts missed cd/env prefixes; builder-rules told builders to report blocked tests | claude-agent-setup: routines/bin/sandbox-run, routines/bin/build-task, lib/builder-rules.md |
+        | 2026-12-25 06:14; 2026-12-26 08:43 no Chromium / Playwright browser | TemporaryFileSystem=/home /opt hid host browser caches from agy-N | claude-agent-setup: routines/bin/sandbox-run |
+        | 2026-12-25 07:59 Branch HEAD lagged origin/beta | Fixed later on 2026-12-25 by PR #251 (T-322 catch_up in routines/bin/build-task) | Already fixed in claude-agent-setup (routines/bin/build-task) |
+        | 2026-12-25 16:09, 16:14, 16:26; 2026-12-26 09:29 no ssh/curl/prod DB/Telegram log access | Intentional sandbox boundary (agy-settings.json deny, sandbox-run isolation; Boundaries: no prod DB/network) | By design (claude-agent-setup); prod checks in pushkarverma3698/founderos; lib/builder-rules.md |
+        Note: pre-#231 pnpm refusal and node_modules install are covered by lib/adapters/agy-settings.json (PR #211, tested in test_agent_run.py) and gate_parts in routines/bin/build-task.
+        Note: routines/lib/routing.json listed in Files does not exist; routing lives at lib/routing.json and needs no change.
+        Note: routines/tests/test_claude_login.py adds CLAUDE_LOGIN_AGY_USERS='' so the VPS gate (run-changed.sh, triggered by sandbox-run) is isolated from host /etc/passwd agy-* users."""
+        import ipaddress
+        resolv_seen = self.t / "resolv-seen.txt"
+        fake = write_exe(self.bin / "fake-systemd-run", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import os, sys
+            args = sys.argv[1:]
+            for a in args:
+                print(a)
+                if a.startswith("BindReadOnlyPaths=") and "resolv.conf:" in a:
+                    src = a.split("=", 1)[1].split(":", 1)[0]
+                    open({str(resolv_seen)!r}, "w").write(open(src).read())
+            sys.exit(int(os.environ.get("FAKE_SYSTEMD_RC", "0")))
+        """))
+        me = write_exe(self.bin / "id", "#!/bin/sh\nexit 0\n").parent
+        fake_ip, fake_pasta, net_log = self._fake_sandbox_net_bins()
+        base_env = {**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "SANDBOX_IP": str(fake_ip),
+                    "SANDBOX_PASTA": str(fake_pasta), "PATH": f"{me}:{os.environ['PATH']}"}
+        p = subprocess.run(["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", "--", "true"],
+                           capture_output=True, text=True, env=base_env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = p.stdout.splitlines()
+        ns_line = next((l.split("=", 1)[1] for l in lines if l.startswith("NetworkNamespacePath=")), "")
+        self.assertTrue(ns_line.startswith("/run/netns/sbx-agy-1-"), f"missing private netns: {p.stdout}")
+        ns_name = Path(ns_line).name
+        # Verify pasta flags disable host loopback access and port forwarding, and forward DNS via 198.18.0.53
+        calls = self.read_jsonl(net_log)
+        self.assertEqual(calls[0], ["ip", "netns", "add", ns_name])
+        self.assertEqual(calls[1], ["ip", "-n", ns_name, "link", "set", "lo", "up"])
+        pasta_call = calls[2]
+        self.assertEqual(pasta_call[0], "pasta")
+        for flag in ("--config-net", "--no-map-gw", "--no-splice"):
+            self.assertIn(flag, pasta_call)
+        self.assertEqual(pasta_call[pasta_call.index("--map-host-loopback") + 1], "none")
+        for pf in ("-t", "-u", "-T", "-U"):
+            self.assertEqual(pasta_call[pasta_call.index(pf) + 1], "none", f"{pf} must be none")
+        self.assertEqual(pasta_call[pasta_call.index("--dns-forward") + 1], "198.18.0.53")
+        self.assertEqual(pasta_call[pasta_call.index("--netns") + 1], ns_line)
+        # Cleanup deleted the netns and removed temp dir after systemd-run exited
+        self.assertEqual(calls[-1], ["ip", "netns", "delete", ns_name])
+        self.assertEqual(resolv_seen.read_text(encoding="utf-8").strip(), "nameserver 198.18.0.53")
+        resolv_src = next(l.split("=", 1)[1].split(":", 1)[0] for l in lines if l.startswith("BindReadOnlyPaths=") and "resolv.conf:" in l)
+        self.assertFalse(Path(resolv_src).exists(), "temp resolv.conf should be cleaned up on exit")
+        # Private loopback is allowed while host private/RFC1918/metadata/CGNAT ranges remain denied
+        deny_line = next((l.split("=", 1)[1] for l in lines if l.startswith("IPAddressDeny=")), "")
+        deny_nets = [ipaddress.ip_network(tok, strict=False) for tok in deny_line.split()]
+        def denied(ip_str: str) -> bool:
+            ip = ipaddress.ip_address(ip_str)
+            return any(ip in n for n in deny_nets)
+        for lo_addr in ("127.0.0.1", "127.0.0.53", "::1", "198.18.0.53"):
+            self.assertFalse(denied(lo_addr), f"{lo_addr} must work inside private netns")
+        for priv_addr in ("10.0.0.1", "172.16.0.1", "172.21.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "fe80::1", "fd00::1"):
+            self.assertTrue(denied(priv_addr), f"{priv_addr} must stay denied")
+        # Exit code from systemd-run is preserved
+        p_rc = subprocess.run(["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", "--", "false"],
+                              capture_output=True, text=True, env={**base_env, "FAKE_SYSTEMD_RC": "7"})
+        self.assertEqual(p_rc.returncode, 7)
+        # Fail closed (exit 64) when pasta fails to start
+        p_fail = subprocess.run(["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", "--", "true"],
+                                capture_output=True, text=True, env={**base_env, "FAKE_PASTA_FAIL": "1"})
+        self.assertEqual(p_fail.returncode, 64)
+        self.assertIn("sandbox-run:", p_fail.stderr)
+
+    def test_sandbox_run_exposes_shared_playwright_revisions_without_blocking_install(self):
+        fake = write_exe(self.bin / "fake-systemd-run", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+        me = write_exe(self.bin / "id", "#!/bin/sh\nexit 0\n").parent
+        fake_ip, fake_pasta, _ = self._fake_sandbox_net_bins()
+        acl_log = self.t / "setfacl.jsonl"
+        fake_acl = write_exe(self.bin / "fake-setfacl", textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, sys
+            open({str(acl_log)!r}, "a").write(json.dumps(sys.argv[1:]) + "\\n")
+        """))
+        pw = self.t / "ms-playwright"
+        (pw / "chromium-1255").mkdir(parents=True)
+        (pw / "chromium-1260").mkdir(parents=True)
+        user_home = self.t / "agy-1-home"
+        # User already installed chromium-1228 and its own chromium-1260: neither should be shadowed
+        (user_home / ".cache/ms-playwright/chromium-1228").mkdir(parents=True)
+        (user_home / ".cache/ms-playwright/chromium-1228/chrome").write_text("own-1228", encoding="utf-8")
+        (user_home / ".cache/ms-playwright/chromium-1260").mkdir(parents=True)
+        (user_home / ".cache/ms-playwright/chromium-1260/chrome").write_text("own-1260", encoding="utf-8")
+        chrome = self.t / "chrome"
+        chrome.mkdir()
+        def props(extra):
+            p = subprocess.run(["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", "--", "true"],
+                               capture_output=True, text=True,
+                               env={**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "SANDBOX_IP": str(fake_ip),
+                                    "SANDBOX_PASTA": str(fake_pasta), "SANDBOX_SETFACL": str(fake_acl),
+                                    "SANDBOX_USER_HOME": str(user_home), "PATH": f"{me}:{os.environ['PATH']}", **extra})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout
+        with_dirs = props({"SANDBOX_PLAYWRIGHT_CACHE": str(pw), "SANDBOX_CHROME_DIR": str(chrome)})
+        # Never forces PLAYWRIGHT_BROWSERS_PATH to a read-only dir: ~/.cache/ms-playwright stays writable for playwright install
+        self.assertNotIn("PLAYWRIGHT_BROWSERS_PATH=", with_dirs)
+        self.assertIn(f"BindReadOnlyPaths={(pw / 'chromium-1255').resolve()}:/home/agy-1/.cache/ms-playwright/chromium-1255", with_dirs)
+        # User's own non-empty chromium-1260 and chromium-1228 are not shadowed
+        self.assertNotIn("chromium-1260", with_dirs)
+        self.assertNotIn("chromium-1228", with_dirs)
+        # Shared revision got read+traverse ACL so even a mode-700 claude-agent cache is readable by agy-1
+        acl_calls = self.read_jsonl(acl_log)
+        self.assertIn(["-R", "-m", "u:agy-1:rX", str((pw / "chromium-1255").resolve())], acl_calls)
+        self.assertIn(f"BindReadOnlyPaths={chrome.resolve()}", with_dirs)
+        self.assertIn("TemporaryFileSystem=/home /opt", with_dirs)
+        without_dirs = props({"SANDBOX_PLAYWRIGHT_CACHE": str(self.t / "missing-pw"), "SANDBOX_CHROME_DIR": str(self.t / "missing-chrome")})
+        self.assertNotIn("missing-pw", without_dirs)
+        self.assertNotIn("missing-chrome", without_dirs)
+
+    def test_sandbox_run_online_keeps_stdin_never_chowns_home_and_sweeps_killed_runs(self):
+        fake = write_exe(self.bin / "fake-systemd-run", "#!/bin/sh\ncat\n")
+        me = write_exe(self.bin / "id", "#!/bin/sh\nexit 0\n").parent
+        fake_ip, fake_pasta, net_log = self._fake_sandbox_net_bins()
+        netns = self.t / "netns"
+        netns.mkdir()
+        (netns / "sbx-agy-1-999999999-1").write_text("", encoding="utf-8")  # owner pid is gone (SIGKILLed run)
+        (netns / "sbx-agy-2-999999999-1").write_text("", encoding="utf-8")  # another user's: untouched
+        p = subprocess.run(["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", "--", "cat"],
+                           input="login-code\n", capture_output=True, text=True,
+                           env={**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "SANDBOX_IP": str(fake_ip),
+                                "SANDBOX_PASTA": str(fake_pasta), "SANDBOX_NETNS_DIR": str(netns),
+                                "PATH": f"{me}:{os.environ['PATH']}"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("login-code", p.stdout)  # claude-login writes the agy sign-in code to stdin
+        deleted = [c for c in self.read_jsonl(net_log) if c[:2] == ["ip", "netns"] and "delete" in c]
+        self.assertIn("sbx-agy-1-999999999-1", [c[-1] for c in deleted])
+        self.assertNotIn("sbx-agy-2-999999999-1", [c[-1] for c in deleted])
+        src = (BUILD_TASK.parent / "sandbox-run").read_text(encoding="utf-8")
+        self.assertNotIn("chown", src)  # root must not follow a builder-planted symlink in its writable home
+        self.assertIn("runuser -u", src)
+
+    def test_gate_parts_preserves_cd_prefix_and_handles_env_wrapper(self):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("build_task_gate_mod", str(BUILD_TASK))
+        mod = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        with mock.patch.object(mod, "SANDBOX_USER", "agy-1"):
+            self.assertEqual(
+                mod.gate_parts("cd app && env CI=1 pnpm install --frozen-lockfile && pnpm test"),
+                [("cd app && env CI=1 pnpm install --frozen-lockfile", False), ("cd app && pnpm test", True)],
+            )
+            self.assertEqual(
+                mod.gate_parts("cd app && pnpm install --frozen-lockfile && pnpm add foo && pnpm test"),
+                [("cd app && pnpm install --frozen-lockfile && pnpm add foo && pnpm test", False)],
+            )
+            self.assertEqual(
+                mod.gate_parts("true && pnpm install && python3 test_app.py"),
+                [("true && pnpm install && python3 test_app.py", False)],
+            )
+
+    def test_builder_rules_reflects_private_localhost_and_non_friction_prod_boundaries(self):
+        rules = BUILDER_RULES.read_text(encoding="utf-8")
+        self.assertNotIn("blocks localhost", rules.lower())
+        self.assertIn("127.0.0.1", rules)
+        self.assertIn("Friction: env:", rules)
 
     def test_sandbox_run_keeps_private_hub_network_denied_without_mcp_filter(self):
         """Per Decided 2026-12-28: agy cannot filter MCP tools client-side, so agy gets brain reads via
@@ -437,9 +638,11 @@ class BuildTaskTest(unittest.TestCase):
         import ipaddress
         fake = write_exe(self.bin / "fake-systemd-run", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
         me = write_exe(self.bin / "id", "#!/bin/sh\nexit 0\n").parent
+        fake_ip, fake_pasta, _ = self._fake_sandbox_net_bins()
         p = subprocess.run(["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", "--", "true"],
                            capture_output=True, text=True,
-                           env={**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "PATH": f"{me}:{os.environ['PATH']}"})
+                           env={**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "SANDBOX_IP": str(fake_ip),
+                                "SANDBOX_PASTA": str(fake_pasta), "PATH": f"{me}:{os.environ['PATH']}"})
         self.assertEqual(p.returncode, 0, p.stderr)
         lines = p.stdout.splitlines()
         deny_line = next((l.split("=", 1)[1] for l in lines if l.startswith("IPAddressDeny=")), "")
