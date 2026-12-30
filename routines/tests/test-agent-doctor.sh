@@ -62,6 +62,13 @@ printf 'AGENT_BOT=1\n' >"$T/routines/routines.env"
 rc=$(doc); grep -q '^FAIL  agent-bot  *AGENT_BOT=1 but not running' "$T/out" && ok "AGENT_BOT=1 with the bot down fails" || bad "agent-bot on: $(grep agent-bot "$T/out")"
 rm "$T/routines/routines.env"
 
+# T-271: an account whose claude cannot be resolved fails, naming the account.
+mv "$T/agent/.local/bin/claude" "$T/agent/.local/bin/claude.off"
+rc=$(doc); [ "$rc" = 1 ] && grep -q "^FAIL  claude for account main  *claude cannot be resolved" "$T/out" \
+  && ok "an account with no claude fails, naming it" || bad "no claude rc=$rc: $(grep -i 'claude for' "$T/out")"
+mv "$T/agent/.local/bin/claude.off" "$T/agent/.local/bin/claude"
+rc=$(doc); grep -q '^PASS  claude for account main' "$T/out" && ok "an account with claude passes" || bad "claude pass: $(grep -i 'claude for' "$T/out")"
+
 # T-266: a build-task lane with no GATE= fails; one with GATE=, and a claude lane without, pass.
 printf 'RUNNER=build-task\nGATE='"'"'bash t.sh'"'"'\n' >"$T/routines/good.conf"
 printf 'RUNNER=build-task\n' >"$T/routines/nogate.conf"

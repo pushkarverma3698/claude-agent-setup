@@ -146,6 +146,8 @@ if rc in (0, 3, 4, 5):
         status, result = "done", "skipped:held"
 elif rc == 6 and why in ("limit", "auth", "ci_running"):
     status, result = "waiting", why
+elif rc == 6 and why == "config":   # T-271: a runner binary is missing: one blocked:config row, never a waiting loop
+    status, result = "done", "blocked:config"
 elif rc == 6 and step == "claim":
     status, result = "done", "skipped:cap"
 else:
@@ -705,17 +707,17 @@ def mark_pr_open_rows_merged(proj, pr_num):
             os.replace(tmp, LEDGER)
 
 
-def record_blocked(lane, project, reason_key, why, now, dry, existing_rows):
+def record_blocked(lane, project, reason_key, why, now, dry, existing_rows, tag=""):
     """Write one blocked:<why> ledger row with 0 tokens, at most once per lane, reason and UTC day."""
     if dry:
         return
     day = now.date().isoformat()
     result = reason_key if reason_key.startswith("blocked:") else f"blocked:{reason_key}"
-    marker = STATE / f"blocked-{safe_slug(lane)}-{safe_slug(result)}-{day}"
+    marker = STATE / f"blocked-{safe_slug(lane)}-{safe_slug(result)}{'-' + safe_slug(tag) if tag else ''}-{day}"
     if marker.exists():
         return
     # Avoid duplicating a row already written today (e.g. by real gh-push-canary or merge-path-check).
-    for r in existing_rows:
+    for r in existing_rows if not tag else ():   # a tagged block (own cause under a shared result) dedups by its marker alone
         if r.get("routine") == lane and r.get("result") == result and str(r.get("start") or "").startswith(day):
             STATE.mkdir(parents=True, exist_ok=True)
             marker.touch()
@@ -1305,6 +1307,30 @@ def pick_claude(renv, rows, busy_accounts, now):
     return (free[0] if free else None), "; ".join(f"{a}: {cd[2]}" for a, cd in out.items())
 
 
+def runner_missing(harness):
+    """"" when every binary this build can reach resolves (CLAUDE_BIN / AGY_BIN, PATH, the usual install dirs), else a line
+    naming the first missing one (T-271). build-task may hand any step to claude, so claude is always checked."""
+    for name in (("claude",) if harness == "claude" else ("agy", "claude")):
+        line = binary_missing(name)
+        if line:
+            return line
+    return ""
+
+
+def binary_missing(name):
+    for lib in (os.environ.get("AGENT_LIB_DIR") or "", str(HERE.parent.parent / "lib"), str(HERE.parent / "lib" / "claude-routines"), "/usr/local/lib/claude-routines"):
+        if lib and (Path(lib) / "adapters" / "__init__.py").is_file():
+            sys.path.insert(0, lib)
+            try:
+                from adapters import resolve_binary
+            except ImportError:
+                continue
+            finally:
+                sys.path.remove(lib)
+            return "" if resolve_binary(name) else f"{name} binary not found (PATH, {name.upper()}_BIN, ~/.local/bin, /usr/local/bin)"
+    return ""   # allow-failopen: no adapters lib to ask; build-task still answers config if the binary is missing
+
+
 def gate_missing(lane):
     """task-doc's reason when the lane's conf has no GATE= it accepts (every build would end at once), else "".
     Fails open when task-doc cannot run."""
@@ -1657,6 +1683,12 @@ def main(argv):
                 print(f"{name}: {task} {prio} waits, no usable agy account ({detail})")
                 record_blocked(name, repo, block_key, detail, now, dry, rows)
                 waiting_for_account.append(f"{name} {task}")
+                continue
+
+            missing = runner_missing(harness)
+            if missing:   # T-271: one config row naming it, not three dead rounds
+                print(f"{name}: {task} {prio} waits, runner missing on {acct} ({missing})")
+                record_blocked(name, repo, "blocked:config", f"{acct}: {missing}", now, dry, rows, tag="runner")
                 continue
 
             gated = lane_gate_skips(name, dry, harness)   # just before a model starts

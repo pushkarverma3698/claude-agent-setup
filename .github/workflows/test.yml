@@ -46,6 +46,7 @@ jobs:
       - run: python3 routines/tests/test_runs.py
       - run: python3 routines/tests/test_routine_dispatch.py
       - run: python3 routines/tests/test_claude_login.py
+      - run: python3 routines/tests/test_claude_resolve.py
       - run: python3 routines/tests/test_gh_login.py
       - run: python3 routines/tests/test_routine_switch.py
       - run: python3 routines/tests/test_agent_bot.py
