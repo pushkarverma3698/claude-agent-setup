@@ -1231,11 +1231,26 @@ def task_num(task):
     return int(re.sub(r"\D", "", task) or 0)
 
 
+TRACKER_WARN_BYTES = 800 * 1024  # 800 KiB; contents API stops returning content above 1 MiB
+
+
 def fetch(cfg):
     out = json.loads(gh_out("api", f"repos/{cfg['TRACKER_REPO']}/contents/{urllib.parse.quote(cfg['TRACKER_PATH'])}?ref={cfg['TRACKER_BRANCH']}"))
-    if out.get("encoding") != "base64":
-        raise Fail(2, "tracker file too large for the contents API")
-    return out["sha"], Table(base64.b64decode(out["content"]).decode("utf-8"), cfg)
+    sha = out.get("sha")
+    if out.get("encoding") == "base64":
+        content = out["content"]
+    else:
+        if not sha:
+            raise Fail(2, "tracker file too large for the contents API and no sha returned")
+        blob = json.loads(gh_out("api", f"repos/{cfg['TRACKER_REPO']}/git/blobs/{sha}"))
+        if blob.get("encoding") != "base64":
+            raise Fail(2, "tracker blob returned an unexpected encoding from git/blobs")
+        content = blob["content"]
+    raw = base64.b64decode(content)
+    if len(raw) > TRACKER_WARN_BYTES:
+        state = "over" if len(raw) > 1024 * 1024 else "approaching"
+        log(f"warning: {cfg['TRACKER_PATH']} is {len(raw):,} bytes ({len(raw) / 1024:.0f} KB), {state} the 1 MiB contents API read limit")
+    return sha, Table(raw.decode("utf-8"), cfg)
 
 
 def snapshot_rows(table):
