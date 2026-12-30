@@ -600,6 +600,59 @@ class AgentRunTest(unittest.TestCase):
             with self.subTest(doc=needle):
                 self.assertIn(needle, rules_text)
 
+    def test_t268_env_friction_ls_tree_and_unittest_guidance(self):
+        """T-268 trace of agent-setup friction-env lines dated 2026-12-23 or later (earlier lines handled by PR #230):
+        - 2026-12-26T01:08:55 missing global git user.name/user.email, test_routine_promote.py & merge-error misclass:
+          already fixed in 98185aa (PR #255) — routines/tests/test_routine_promote.py sets GIT_AUTHOR_*/GIT_COMMITTER_*
+          and routines/bin/routine-promote checks unmerged/CONFLICT instead of misclassifying non-conflict merge errors;
+          no GIT_CONFIG_* identity added to sandbox-run because test 7 relies on missing identity failing git merge.
+        - 2026-12-26T02:01:55 `python3 -m pytest` missing (No module named pytest):
+          all repo Python tests are stdlib unittest run via `python3 <file>` (.github/workflows/test.yml, run-changed.sh).
+          Updated lib/builder-rules.md:11 to direct builders to `python3 <file>`.
+        - 2026-12-28T03:51:51 `git ls-tree`/`git log` denied by permission guard:
+          `command(git ls-tree)` was missing from lib/adapters/agy-settings.json builder and reviewer allow-lists
+          (`command(git log)` was already allowed; a refused sibling cancels it). Added `command(git ls-tree)` to both.
+        - 2026-12-30T00:09:44Z, 00:12:20Z, 03:31:30Z (T-230 misdispatched into claude-agent-setup instead of pushkarverma3698/scripts):
+          fixed in routines/bin/task-doc (dated/flattened/bold/short-name `Repo:` & `Gate:` notes, `Repo` in CARD_LABEL_RE,
+          extensionless overlay paths in `card_outside`), routines/bin/build-task (discard stale project-repo state when an
+          overlay repo is targeted, hand unguarded repo errors back to planner), and routines/bin/tracker (`claim_places`).
+          Covered by test_task_doc.py, test_build_task.py, and test_tracker_claim_repo.py.
+        - 2026-12-30 T-300 gate-round-3.log (scripts' test_no_news_report.py could not read /home/claude-agent/.../claude-routine):
+          owned by `pushkarverma3698/scripts` (hand-off: read /usr/local/bin/claude-routine instead; sandbox-run:49 keeps /home hidden).
+        - 2026-12-29T21:29:04Z, 21:36:21Z (T-229) and 2026-12-29T23:21:40Z (T-206):
+          raw ledger lines in /var/lib/claude-routines/runs.jsonl are hidden in the build sandbox and not on the T-268 card.
+        """
+        data = json.loads(AGY_SETTINGS.read_text())
+
+        for role in ("builder", "reviewer"):
+            allow = [r[8:-1] for r in data[role]["permissions"]["allow"] if r.startswith("command(")]
+            deny = [r[8:-1] for r in data[role]["permissions"]["deny"] if r.startswith("command(")]
+
+            def allowed(cmd: str) -> bool:
+                if any(cmd == d or cmd.startswith(d + " ") for d in deny):
+                    return False
+                return any(cmd == a or cmd.startswith(a + " ") for a in allow)
+
+            for cmd in (
+                "git ls-tree origin/main routines/bin/routine-daily",
+                "git ls-tree -r --name-only HEAD",
+                "git log -n 5 -- routines/bin/routine-daily",
+            ):
+                with self.subTest(role=role, allow=cmd):
+                    self.assertTrue(allowed(cmd), f"{role} must allow {cmd}")
+
+            for cmd in (
+                "git -c safe.directory=/tmp ls-tree HEAD",
+                "git -C /tmp ls-tree HEAD",
+            ):
+                with self.subTest(role=role, refuse=cmd):
+                    self.assertFalse(allowed(cmd), f"{role} must keep refusing {cmd}")
+
+        rules_text = (REPO / "lib" / "builder-rules.md").read_text(encoding="utf-8")
+        for needle in ("no `pytest`", "unittest", "python3 <file>"):
+            with self.subTest(doc=needle):
+                self.assertIn(needle, rules_text)
+
     def test_reset_time_is_read_from_agys_own_words(self):
         sys.path.insert(0, str(ADAPTERS_DIR.parent))
         import datetime

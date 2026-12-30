@@ -1367,10 +1367,15 @@ def claim_places(cfg, t, rec):
     """cfgs whose clone may hold the row's worktree: the project's own repo, then the one on the card's `Repo:` line, where `claim --repo` cut it."""
     yield cfg
     col = notes_col(t, "", "")
-    m = re.search(r"(?m)^[ \t]*(?:[-*][ \t]+)?Repo:[ \t]*`?([\w.-]+/[\w-]+(?:\.[\w-]+)*)", t.get(rec, col) if col else "")
-    if m and m.group(1) != cfg["CODE_REPO"]:
+    txt = re.sub(r"back to the planner:[^\n]*", "", t.get(rec, col) if col else "")
+    ms = re.findall(
+        r"(?im)(?:^[ \t]*(?:[-*][ \t]+)?|(?:(?<=[.;\])])|\bNote(?:[ \t]+\d{4}-\d\d-\d\d)?:)[ \t]+)"
+        r"(?:\*\*)?Repo(?:[ \t]+\d{4}-\d\d-\d\d)?(?:\*\*)?[ \t]*:[ \t]*`?([\w.-]+/[\w-]+(?:\.[\w-]+)*)",
+        txt,
+    )
+    if ms and ms[-1].lower() != cfg["CODE_REPO"].lower():
         try:
-            yield other_repo(cfg, m.group(1))
+            yield other_repo(cfg, ms[-1])
         except Fail:  # allow-failopen: no clone of it here, so no claim here either
             return
 

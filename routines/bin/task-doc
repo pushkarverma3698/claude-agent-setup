@@ -504,7 +504,7 @@ def cmd_show(args):
 
 
 CARD_LABEL_RE = re.compile(
-    r"(?:^|\n|(?<=[.;\])]))[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(Problem|Files|Repro|Done when|Test loop|Tests|Depends on|Decided|Decisions|Evidence|More evidence|Note|"
+    r"(?:^|\n|(?<=[.;\])]))[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(Problem|Files|Repro|Done when|Test loop|Tests|Depends on|Decided|Decisions|Evidence|More evidence|Note|Repo|"
     r"Objective|Output format|Tools and sources|Boundaries|Bundle|Scope|Out of scope|Alternative|Source|Raw lines|Fix|Why|Must refuse|Must not change|Expected effect|Related|Next step)"
     r"(?:[ \t]+/[ \t]+[^:\n]{1,30}|[ \t]+\([^)\n]{1,60}\)|[ \t]+\d{4}-\d\d-\d\d)?(?:\*\*)?[ \t]*:", re.I)
 CARD_PATH_RE = re.compile(r"[A-Za-z0-9_.@()\[\]-]+(?:/[A-Za-z0-9_.@()\[\]-]+)*/?")
@@ -556,7 +556,7 @@ def card_files(body, repo, base, bare=True):
     return out[:CARD_MAX_FILES]
 
 
-CARD_FENCE_LABELS = {"must not change", "out of scope", "must refuse", "boundaries"}
+CARD_FENCE_LABELS = {"must not change", "out of scope", "must refuse", "boundaries", "repo"}
 CARD_HANDBACK_RE = re.compile(r"back to the planner:[^\n]*")
 
 
@@ -596,9 +596,9 @@ CARD_OUTSIDE_RE = re.compile(r"(?<![\w./:~@()\[\]-])(/?[A-Za-z0-9_.@-]+(?:/[A-Za
 CARD_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,6}$")
 
 
-def card_outside(body, repo, base):
+def card_outside(body, repo, base, overlay_tracked=()):
     """Paths the card's Files names that no worktree of `repo` holds: an absolute path, or one whose first folder is not a top-level folder
-    there. A slash word with no file extension ("and/or") is prose."""
+    there (with an extension, trailing slash, or tracked in a guarded overlay repo). A slash word like "and/or" is prose."""
     r = git_run(repo, "ls-tree", "--name-only", base)
     top = set(r.stdout.splitlines()) if r.returncode == 0 else set()
     out = []
@@ -606,26 +606,70 @@ def card_outside(body, repo, base):
         tok = tok.rstrip(".,;:")
         if tok.startswith("/") and tok != "/":
             bad = True
+        elif tok.split("/")[0] not in top:
+            bad = (bool(CARD_EXT_RE.search(tok)) or tok.endswith("/")
+                   or any(t == tok or t.startswith(tok + "/") for t in overlay_tracked))
         else:
-            bad = tok.split("/")[0] not in top and bool(CARD_EXT_RE.search(tok))
+            bad = False
         if bad and tok not in out:
             out.append(tok)
     return out
 
 
 CARD_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+CARD_REPO_SHORT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+CARD_REPO_FIELD_RE = re.compile(
+    r"(?im)(?:(^[ \t]*(?:[-*][ \t]+)?)|(?:(?<=[.;\])])|\bNote(?:[ \t]+\d{4}-\d\d-\d\d)?:)[ \t]+)"
+    r"(?:\*\*)?Repo(?:[ \t]+\d{4}-\d\d-\d\d)?(?:\*\*)?[ \t]*:[ \t]*([^\n]+)"
+)
 
 
 def card_line(text, label):
-    """The text of a card line that starts with `Label:` (a whole line, so a `gate:` inside a sentence is not one), or ""."""
-    m = re.search(rf"(?m)^[ \t]*(?:[-*][ \t]+)?{label}:[ \t]*(.+?)[ \t]*$", text)
-    return m.group(1) if m else ""
+    """The text of the latest card line that starts with `Label:` or `Label YYYY-MM-DD:` (a whole line, so a `gate:` inside a sentence is not one), or ""."""
+    matches = re.findall(
+        rf"(?im)^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?{label}(?:[ \t]+\d{{4}}-\d\d-\d\d)?(?:\*\*)?[ \t]*:[ \t]*(.+?)[ \t]*$",
+        text,
+    )
+    return matches[-1] if matches else ""
 
 
 def card_repo_line(text):
-    """owner/name of a card's `Repo:` line, or ""."""
-    m = CARD_REPO_RE.search(card_line(text, "Repo").strip("`"))
-    return m.group(0).rstrip(".") if m else ""
+    """Target repo (`owner/name`, or a bare repo name on a dedicated `Repo:` line) from the latest `Repo:` field, or ""."""
+    clean = CARD_HANDBACK_RE.sub("", text)
+    found = ""
+    for m in CARD_REPO_FIELD_RE.finditer(clean):
+        whole_line = m.group(1) is not None
+        val = re.split(r"(?:\.(?:\s|$)|;)", m.group(2), maxsplit=1)[0].strip().strip("`")
+        rm = CARD_REPO_RE.search(val)
+        if rm:
+            found = rm.group(0).rstrip(".")
+        elif whole_line and val:
+            tok = val.split()[0].strip("`.,;:()")
+            if CARD_REPO_SHORT_RE.match(tok):
+                found = tok
+    return found
+
+
+def resolve_repo_name(repo_line, project, own_name):
+    """Resolve a bare short repo name (e.g. `scripts`) against GUARD_REPOS, or keep `owner/name` / unknown name for refusal."""
+    if not repo_line or "/" in repo_line:
+        return repo_line
+    if repo_line == own_name:
+        return ""
+    hits = [r for r, _ in guard_entries(project) if r.split("/")[-1] == repo_line]
+    return hits[0] if len(hits) == 1 else repo_line
+
+
+def guarded_overlay_tracked(project, own_name):
+    """Tracked file paths across all guarded overlay clones (used to flag extensionless overlay paths when `Repo:` is missing)."""
+    out = []
+    for g_repo, g_bases in guard_entries(project):
+        if not g_bases or g_repo.split("/")[-1] == own_name:
+            continue
+        g_dir = clone_of(g_repo.split("/")[-1])
+        if g_dir:
+            out.extend(tracked_files(g_dir, overlay_base(g_dir, g_bases)))
+    return out
 
 
 def lane_conf_text(project):
@@ -956,10 +1000,11 @@ def cmd_card(args):
         missing = missing_lead_labels(c["parts"])
         if args.lead and missing:
             die(f"{c['task']}: the card does not state {', '.join(missing)}: write it under that label", 1)
-    own_name, repo_line, repo_dir = Path(args.repo).resolve().name, card_repo_line(text), args.repo
+    own_name, repo_dir = Path(args.repo).resolve().name, args.repo
+    repo_line = resolve_repo_name(card_repo_line(text), args.project, own_name)
     base = args.base or default_base(args.repo, args.project, own_name)
     for c in cards[1:]:
-        if card_repo_line(c["text"]) != repo_line:
+        if resolve_repo_name(card_repo_line(c["text"]), args.project, own_name) != repo_line:
             die(f"{c['task']} is bundled into {args.task} but names another repo: take it out of the bundle", 1)
     overlay = bool(repo_line) and repo_line.split("/")[-1] != own_name
     if overlay:   # the card names another repo (T-296): its files, base and PR are there, not in the project's repo
@@ -1004,7 +1049,8 @@ def cmd_card(args):
                 if outside:
                     die(f"{c['task']}: card names files outside {repo_line}: {', '.join(outside[:5])}", 1)
         else:
-            outside = [] if args.for_review else card_outside(c_files_body, args.repo, base)
+            ot = guarded_overlay_tracked(args.project, own_name) if (not args.for_review and "/" in c_files_body) else ()
+            outside = [] if args.for_review else card_outside(c_files_body, args.repo, base, overlay_tracked=ot)
             if outside:   # the builder works in this repo only: the planner moves the rest to its own card or a Needs you line
                 die(f"{c['task']}: card names files outside {own_name}: {', '.join(outside[:5])}", 1)
         if c["done"] and not (cfiles and c["parts"].get("files")) and not args.for_review and all(WAIT_ONLY_RE.search(d) and not re.search(r"[`/]", d) for d in c["done"]):

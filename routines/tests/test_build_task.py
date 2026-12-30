@@ -452,6 +452,40 @@ class BuildTaskTest(unittest.TestCase):
         for addr in ("172.21.0.1", "172.21.0.2", "172.21.0.254", "172.21.1.1"):
             self.assertFalse(allowed(addr), f"{addr} must stay unreachable (allow={allow_line!r}, deny={deny_line!r})")
 
+    def test_sandbox_run_keeps_home_isolated_and_usr_local_bin_readable(self):
+        """T-268 (2026-12-30 T-300 gate-round-3.log): scripts' test_no_news_report.py tried to read
+        /home/claude-agent/work/claude-agent-setup/routines/bin/claude-routine inside the gate.
+        That path is in claude-agent's home and stays hidden by TemporaryFileSystem=/home (no sandbox
+        loosening per Boundaries). Owned by the scripts repo: test_no_news_report.py should read
+        /usr/local/bin/claude-routine, which setup-claude-routines installs mode 755 (readable here)."""
+        fake = write_exe(self.bin / "fake-systemd-run", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+        fake_acl = write_exe(self.bin / "fake-setfacl", "#!/bin/sh\nexit 0\n")
+        me = write_exe(self.bin / "id", "#!/bin/sh\nexit 0\n").parent
+        sb_root = self.t / "sb-work"
+        scripts_wt = sb_root / "scripts"
+        scripts_wt.mkdir(parents=True)
+        p = subprocess.run(
+            ["bash", str(BUILD_TASK.parent / "sandbox-run"), "--user", "agy-1", "--dir", str(scripts_wt), "--offline", "--", "true"],
+            capture_output=True, text=True,
+            env={**os.environ, "SANDBOX_ROOT": str(sb_root), "SANDBOX_SYSTEMD_RUN": str(fake),
+                 "SANDBOX_SETFACL": str(fake_acl), "PATH": f"{me}:{os.environ['PATH']}"},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = p.stdout.splitlines()
+        tmpfs = next((l.split("=", 1)[1] for l in lines if l.startswith("TemporaryFileSystem=")), "").split()
+        inacc = next((l.split("=", 1)[1] for l in lines if l.startswith("InaccessiblePaths=")), "").split()
+        binds = [l.split("=", 1)[1] for l in lines if l.startswith(("BindPaths=", "BindReadOnlyPaths="))]
+        self.assertIn("/home", tmpfs)
+        self.assertFalse(any("claude-agent-setup" in b for b in binds), f"must not bind agent-setup checkout: {binds}")
+        self.assertFalse(any("claude-routine" in b for b in binds), f"must not bind checkout claude-routine: {binds}")
+        for masked in (*tmpfs, *(x.lstrip("-") for x in inacc)):
+            masked_path = masked.split(":", 1)[0]
+            self.assertFalse("/usr/local/bin/claude-routine".startswith(masked_path.rstrip("/") + "/") or masked_path == "/usr/local/bin/claude-routine",
+                             f"/usr/local/bin/claude-routine must stay readable (masked by {masked!r})")
+        # setup-claude-routines installs routines/bin/* (including claude-routine) mode 755 in /usr/local/bin
+        setup_text = (REPO / "setup-claude-routines").read_text(encoding="utf-8")
+        self.assertIn('put "$m" "/usr/local/bin/$n" "$f"', setup_text)
+
     def _write_fake_brain_mcp(self) -> Path:
         return write_exe(self.bin / "fake-brain-mcp", textwrap.dedent("""\
             #!/usr/bin/env python3
@@ -1632,6 +1666,36 @@ exec {real} "$@"
                            tracker=self.make_fake_tracker(doc_col="", card=card), extra_env=self.card_env("GATE='python3 -V'\n"))
         self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), p.stderr)
         self.assertIn("card names files outside", self.parse_last_json(p)["reason"])
+        self.assertFalse(self.agent_log.exists())
+
+    def test_t268_overlay_card_with_dated_repo_note_ignores_stale_project_repo_state(self):
+        """T-268: a card whose `Repo 2026-12-30:` note targets an overlay repo must build in that overlay repo even if an
+        earlier misdispatched run left a build-task.json worktree in the project's own repo."""
+        scripts, env = self.overlay_setup()
+        stale_wt = self.worktrees / "t42-stale"
+        git(self.clone, "worktree", "add", "-q", "-b", "feat/t42-stale", str(stale_wt), "HEAD")
+        stale_gd = Path(git(stale_wt, "rev-parse", "--absolute-git-dir"))
+        (stale_gd / "build-task.json").write_text(json.dumps({
+            "task": "T-42", "project": "demo", "step": "build", "round": 1, "repo": "acme/demo",
+            "overlay": False, "worktree": str(stale_wt), "branch": "feat/t42-stale", "shas": {"base": self.base_sha},
+        }), encoding="utf-8")
+        card = self.OVERLAY_CARD.replace("Repo: acme/scripts\n", "") + "\nRepo 2026-12-30: acme/scripts\n"
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, rev),
+                           tracker=self.make_fake_tracker(doc_col="", card=card, overlay_clone=scripts), extra_env=env)
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        claim = next(c for c in self.read_jsonl(self.tracker_log) if c[0] == "claim")
+        self.assertEqual((claim[claim.index("--repo") + 1], claim[claim.index("--base") + 1]), ("acme/scripts", "main"))
+        create = next(c for c in self.read_jsonl(self.gh_log) if c[:2] == ["pr", "create"])
+        self.assertEqual(create[create.index("-R") + 1], "acme/scripts")
+
+    def test_t268_unguarded_repo_card_is_handed_back_to_planner(self):
+        scripts, env = self.overlay_setup()
+        card = self.OVERLAY_CARD.replace("Repo: acme/scripts\n", "Repo: acme/unguarded\n")
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE),
+                           tracker=self.make_fake_tracker(doc_col="", card=card, overlay_clone=scripts), extra_env=env)
+        self.assertEqual((p.returncode, self.parse_last_json(p)["status"]), (5, "planner"), f"stdout={p.stdout}\nstderr={p.stderr}")
+        self.assertIn("not in the lane's GUARD_REPOS", self.parse_last_json(p)["reason"])
         self.assertFalse(self.agent_log.exists())
 
     def load_build_task(self):

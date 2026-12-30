@@ -421,7 +421,7 @@ def card_refused(args, task: str, project: str, cr, st: dict) -> None:
     """Send the card back to its planner when `task-doc card` refused it for something only the card can fix."""
     if cr.returncode == 1 and "no buildable outcome" in cr.stderr:  # a wait is not an outcome: the planner names the file and the test
         back_to_planner(args.shadow or args.dry_run, task, project, f'the card has no buildable outcome, only a wait (add one: tracker note {task} --label "Done when" "(1) ..." --project {project})', Path("none"), st, None)
-    if cr.returncode == 1 and ("card spans two repos" in cr.stderr or "card names files outside" in cr.stderr):
+    if cr.returncode == 1 and ("card spans two repos" in cr.stderr or "card names files outside" in cr.stderr or "not in the lane's GUARD_REPOS" in cr.stderr):
         back_to_planner(args.shadow or args.dry_run, task, project, cr.stderr.strip().splitlines()[-1][:300], Path("none"), st, None)
     lacks = re.search(r"(T-\d+)(?: is bundled into T-\d+ but)?(?:: the card does not state| has no `Done when:`)", cr.stderr) if cr.returncode == 1 else None
     if lacks:  # every builder gets the whole brief, so the planner writes it first
@@ -589,8 +589,8 @@ def main() -> None:
     global SANDBOX_USER; SANDBOX_USER = args.user if not args.user or re.fullmatch(r"agy-[0-9]", args.user) else p.error("--user must be agy-N")
     task, project = args.task, args.project
     repo_dir = Path(args.repo_dir).resolve() if args.repo_dir else (Path(os.environ["REPO_DIR"]).resolve() if os.environ.get("REPO_DIR") else None)
-    state = {"task": task, "project": project, "step": "doc", "round": 0, "model": None, "harness": None, "effort": None, "session_id": None, "shas": {}, "pr": None}
-    state_path, proj_meta = None, {}
+    init_state = {"task": task, "project": project, "step": "doc", "round": 0, "model": None, "harness": None, "effort": None, "session_id": None, "shas": {}, "pr": None}
+    state, state_path, proj_meta = {**init_state, "shas": {}}, None, {}
     if not ((args.shadow or args.dry_run) and args.doc and repo_dir):
         pr_r = run_cmd(find_bin("TRACKER_BIN", "tracker") + ["projects", "--json"])
         proj_meta = next((x for x in json.loads(pr_r.stdout) if x.get("project") == project), {}) if pr_r.returncode == 0 else {}
@@ -599,8 +599,7 @@ def main() -> None:
         repo_dir = next((b for b in (Path.home() / "work" / rn, Path.home() / "Projects" / rn) if b.is_dir()), None)
     if not args.shadow and not args.dry_run:
         found_st, found_sp = find_existing_state(repo_dir, task, project)
-        if found_st:
-            state, state_path = found_st, found_sp
+        if found_st: state, state_path = found_st, found_sp
 
     tmp_doc = tempfile.TemporaryDirectory(prefix="bt-doc-")
     check_repo = repo_dir or (Path(state["worktree"]) if state.get("worktree") else Path.cwd())
@@ -614,17 +613,18 @@ def main() -> None:
     doc_json = json.loads(must(run_cmd(find_bin("TASK_DOC_BIN", "task-doc") + ["show", str(doc_path), "--json"]), task, "doc", state, "doc incomplete").stdout)
     fm = doc_json["front_matter"]
     risk, size, files, gates = fm.get("risk", "normal"), fm.get("size", "normal"), parse_doc_paths(doc_json.get("files") or []), doc_json.get("gate") or []
-    code_repo, base_branch = proj_meta.get("code_repo") or fm.get("repo") or "", proj_meta.get("base") or "main"
-    overlay = ""   # a card's `Repo:` line names another repo (T-296): the worktree, the branch base and the PR are there
-    if doc_ref.startswith(CARD_REF) and "/" in fm.get("repo", "") and fm["repo"] != code_repo:
-        overlay = code_repo = fm["repo"]; base_branch = fm.get("base_branch") or "main"
+    proj_repo = proj_meta.get("code_repo") or ""
+    code_repo, base_branch, overlay = proj_repo or fm.get("repo") or "", proj_meta.get("base") or "main", ""
+    if "/" in fm.get("repo", "") and (fm["repo"].lower() != proj_repo.lower() if proj_repo else fm["repo"].split("/")[-1] != check_repo.name):
+        overlay = code_repo = fm["repo"]; base_branch = fm.get("base_branch") or "main"   # T-296: worktree, base and PR go to the card's Repo:
         rn = overlay.split("/")[-1]
         roots = [Path(x) for x in (os.environ.get("TASK_DOC_CLONES") or "").split(":") if x] + [Path.home() / "work", Path.home() / "Projects"]   # the folders task-doc looks in
         check_repo = next((r / rn for r in roots if (r / rn).is_dir()), check_repo)
+        if state_path and (state.get("repo") or "").lower() != overlay.lower():   # T-268: stale project-repo state must not hijack an overlay card
+            state, state_path = {**init_state, "shas": {}}, None
         if not state_path and not args.shadow and not args.dry_run:   # a killed overlay build left its state in that repo's worktree
             found_st, found_sp = find_existing_state(check_repo, task, project)
-            if found_st:
-                state, state_path = found_st, found_sp
+            if found_st: state, state_path = found_st, found_sp
     # doc_ref, not doc_path: a killed build leaves its temp card file, and the resume checked that as a hand-written doc (T-274)
     state.update({"doc_path": doc_ref, "repo": code_repo, "base_branch": base_branch, "overlay": bool(overlay)}); os.environ["MODEL_FOR_REPO"] = code_repo or "unknown"   # T-230: only the tools that may see this repo's code
     if doc_ref.startswith(CARD_REF) and state["step"] == "doc":  # only a new build: one under way keeps its claim, worktree and PR
