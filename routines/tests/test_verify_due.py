@@ -101,6 +101,12 @@ class VerifyDue(unittest.TestCase):
             _, calls = self.run_due([row("T-1")])
             self.assertEqual(sum(c[0] == "run-check" for c in calls), proved, status)
 
+    def test_the_deploy_branch_is_the_lanes_prod_branch(self):
+        self.write("acme.conf", "CODE_REPO=o/r\nWORK_BASE=beta\nPROD_BRANCH=production\n")
+        self.write("compare", "diverged\n")
+        r, _ = self.run_due([row("T-1")])
+        self.assertIn("o/r#7 is not on production yet", r.stdout)
+
     def test_dry_run_changes_nothing(self):
         r, calls = self.run_due([row("T-1")], "--dry-run")
         self.assertEqual([c[0] for c in calls], ["waiting"])

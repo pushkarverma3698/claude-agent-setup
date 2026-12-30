@@ -542,7 +542,8 @@ def cmd_run_check(a):
     except ValueError as e:
         raise Fail(2, f"check cmd refused: {e}")
     # jq (and gh's --jq) can print the environment, and the proof keeps the output: give the programs none of it
-    bare = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "GH_CONFIG_DIR") if k in os.environ}
+    bare = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "GH_CONFIG_DIR",
+                                      "PROD_PEEK_URLS", "PROD_PEEK_UNITS", "PROD_PEEK_DBS") if k in os.environ}
     for part in parts:
         data = b""
         for i, argv in enumerate(part):
@@ -590,12 +591,16 @@ def set_check_cmd(t, rec, cmd):
         t.set(rec, CHECK_CMD_COL, cmd)
 
 
-def auto_wait(t, rec, pr_body, merged_at, check):
+def auto_wait(t, rec, pr_body, merged_at, check, pr):
     """The Next step of a row a merged PR puts on Waiting, and its Check cmd. With a command the check gets a date, so a merge
     is never "proved" in the minute it lands."""
     cmd, days = verify_cmd_of(pr_body)
-    set_check_cmd(t, rec, cmd)
     day = f"from {stamp(merged_at + dt.timedelta(days=days))[:10]}: " if cmd else ""
+    if not cmd and t.get(rec, "PR") == pr and t.index(CHECK_CMD_COL) >= 0 and t.get(rec, CHECK_CMD_COL):
+        cmd = t.get(rec, CHECK_CMD_COL)   # `wait --cmd` for this same PR: a refused `done` must not wipe it or its date
+        m = re.match(rf"{re.escape(VERIFY_NEXT)}(from [\d-]+: )", t.get(rec, "Next step"))
+        day = m[1] if m else ""
+    set_check_cmd(t, rec, cmd)
     return f"{VERIFY_NEXT}{day}{check}"
 
 
@@ -2331,7 +2336,7 @@ def apply_sync(t, prs):
                         if t.index(c) >= 0:
                             t.set(rec, c, "")
                     t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=n,
-                              Updated=stamp(at), **{"Next step": auto_wait(t, rec, pr.get("body"), at, check)})
+                              Updated=stamp(at), **{"Next step": auto_wait(t, rec, pr.get("body"), at, check, n)})
         for task in part:
             rec = t.find(task)
             st = t.status(rec) if rec is not None else ""
@@ -3254,7 +3259,7 @@ def cmd_done(cfg, a):
                 if t.index(c) >= 0:
                     t.set(rec, c, "")
             t.setmany(rec, Status="Waiting", Holder="", Environment="", Run="", Branch="", Blocker="", PR=pr,
-                      **{"Next step": auto_wait(t, rec, info.get("body"), parse_ts(info.get("mergedAt") or "") or now(), check)})
+                      **{"Next step": auto_wait(t, rec, info.get("body"), parse_ts(info.get("mergedAt") or "") or now(), check, pr)})
         holder_cmd(cfg, a, "done", edit_wait, allow_unheld=unheld)
         print(f"waiting {task} ({pr} merged; {why_not or 'no usable proof'}): {VERIFY_NEXT}{check}")
         print(f"prove it: tracker prove {task} -- <command> && tracker done {task} --pr {pr.lstrip('#')} --proof <id>")

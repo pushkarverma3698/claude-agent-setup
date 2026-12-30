@@ -4,8 +4,8 @@
 Each due Waiting row of every project that has a `Check cmd` is run by `tracker run-check` (no shell, read programs only). On
 exit 0 it is run again under `tracker prove`, which stores the proof `tracker done --proof` needs. A failing check stores
 nothing: the row stays Waiting and gets at most NOTES notes per command, a week apart, so a check that never passes cannot
-grow the tracker. A row whose merge has not reached the branch that deploys (VERIFY_BRANCH, else main for a beta-based repo) is
-left alone. Rows with no command are only counted: they are verify-after-deploy's. Runs as claude-agent from verify-due.timer.
+grow the tracker. A row whose merge has not reached the branch that deploys (VERIFY_BRANCH, else PROD_BRANCH or main for a
+beta-based lane) is left alone. Rows with no command are only counted: they are verify-after-deploy's. Runs as claude-agent from verify-due.timer.
 Env (tests): VERIFY_DUE_TRACKER, VERIFY_DUE_STATE, TRACKER_CONF_DIR."""
 import datetime as dt
 import json
@@ -40,7 +40,7 @@ def conf(project, key):
 
 def deployed(project, pr):
     """(True, "") when the PR's merge is on the branch that deploys, or the project names none; else (False, why)."""
-    branch = conf(project, "VERIFY_BRANCH") or ("main" if conf(project, "WORK_BASE") == "beta" else "")
+    branch = conf(project, "VERIFY_BRANCH") or (conf(project, "PROD_BRANCH") or "main" if conf(project, "WORK_BASE") == "beta" else "")
     if not branch:
         return True, ""
     m = re.fullmatch(r"(?:([\w.-]+/[\w.-]+))?#?(\d+)", pr)
@@ -98,6 +98,7 @@ def main(argv):
         key = f"{p}/{task}"
         # not the repo clone: its HEAD can be behind the merge, and `done` then refuses the proof. A check reads the live system.
         with tempfile.TemporaryDirectory() as empty:
+            os.environ["GIT_CEILING_DIRECTORIES"] = os.path.dirname(os.path.realpath(empty))  # nor a repo around TMPDIR
             check = run(TRACKER, "run-check", cmd, cwd=empty)
             proof = run(TRACKER, "prove", "--project", p, task, "--cwd", empty, "--timeout", "600", "--", TRACKER, "run-check",
                         cmd) if check.returncode == 0 else None

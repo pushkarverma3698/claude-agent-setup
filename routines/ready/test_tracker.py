@@ -1892,6 +1892,17 @@ class CheckCmd(Sandbox):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.rows()["T-101"]["Check cmd"], "")
 
+    def test_done_without_a_usable_proof_keeps_the_command_and_its_date(self):
+        self.merged("Part of T-101\nLeft: proof after deploy\nVerify after deploy: proof after deploy\n")
+        self.put([row("T-101", status="Building", PR="#13")])
+        r = self.tracker("wait", "T-101", "--pr", "13", "--check", "x", "--cmd", "grep -q a /var/log/x", "--from", "2099-01-01")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.tracker("done", "T-101", "--pr", "13")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.rows()["T-101"]
+        self.assertEqual((got["Status"], got["Check cmd"]), ("Waiting", "grep -q a /var/log/x"))
+        self.assertTrue(got["Next step"].startswith("verify after deploy: from 2099-01-01: "), got["Next step"])
+
     def test_wait_refuses_a_command_that_could_write_or_read_a_secret(self):
         self.merged("Part of T-101\nLeft: proof after deploy\n")
         self.put([row("T-101", status="Building", PR="#13")])
@@ -1941,7 +1952,11 @@ class CheckCmd(Sandbox):
         for task, word in (("T-101", "shipped"), ("T-102", "absent")):
             r = self.tracker("wait", task, "--pr", "13", "--check", "x", "--cmd", f"grep -q {word} {data}")
             self.assertEqual(r.returncode, 0, r.stderr)
-        env = {**self.env, "TRACKER_ENV": "vps", "TRACKER_RUN": "runV", "TRACKER_CHECK_ROOTS": self.fake,
+        tmp_in_git = os.path.join(self.d, "repo", "tmp")   # TMPDIR inside a repo: the proof must still record no commit
+        os.makedirs(tmp_in_git)
+        for x in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.run(["git", "-C", os.path.dirname(tmp_in_git), *x], check=True)
+        env = {**self.env, "TRACKER_ENV": "vps", "TRACKER_RUN": "runV", "TRACKER_CHECK_ROOTS": self.fake, "TMPDIR": tmp_in_git,
                "VERIFY_DUE_TRACKER": TRACKER, "VERIFY_DUE_STATE": os.path.join(self.d, "v.json")}
         r = subprocess.run([sys.executable, os.path.join(os.path.dirname(TRACKER), "verify-due")], cwd=os.path.join(self.d, "cwd"),
                            env=env, capture_output=True, text=True)
