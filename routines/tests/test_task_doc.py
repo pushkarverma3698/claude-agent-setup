@@ -229,6 +229,53 @@ class TaskDocTests(unittest.TestCase):
         r = self.overlay_card("Repo: acme/scripts\nFiles: bh-ci\nDone when: (1) ok", "GUARD_REPOS=('acme/other|bases=main|x=1')\n")
         self.assertEqual(r.returncode, 1); self.assertIn("not in the lane's GUARD_REPOS", r.stderr)
 
+    def test_t268_repo_note_formats_short_name_and_extensionless_overlay_files(self):
+        """T-268: dated `Repo YYYY-MM-DD:`, flattened `Note YYYY-MM-DD: Repo:`, bold/inline `Repo:`, short repo names
+        (`Repo: scripts`), later-note override, and extensionless overlay paths must never silently target the project repo."""
+        guard = "GUARD_REPOS=('acme/scripts|bases=main|x=1')\n"
+        for label, card_text in (
+            ("dated_repo_note", "Problem: x.\nFiles: bh-ci\nDone when: (1) ok\nRepo 2026-12-30: acme/scripts"),
+            ("note_with_repo", "Problem: x.\nFiles: bh-ci\nDone when: (1) ok\nNote 2026-12-30: Repo: acme/scripts"),
+            ("inline_sentence_repo", "Objective 2026-12-30: fix X. Repo: acme/scripts. Files: bh-ci. Done when: (1) ok"),
+            ("bold_repo", "**Repo:** `acme/scripts`\nFiles: bh-ci\nDone when: (1) ok"),
+            ("later_dated_repo_wins", "Repo: acme/other\nFiles: bh-ci\nDone when: (1) ok\nRepo 2026-12-30: acme/scripts"),
+            ("short_repo_name", "Repo: scripts\nFiles: bh-ci\nDone when: (1) ok"),
+            ("dated_short_repo_name", "Files: bh-ci\nDone when: (1) ok\nRepo 2026-12-30: scripts"),
+            ("files_before_repo", "Files: bh-ci\nRepo: acme/scripts\nDone when: (1) ok"),
+        ):
+            with self.subTest(case=label):
+                r = self.overlay_card(card_text, guard)
+                self.assertEqual(r.returncode, 0, f"{label}: {r.stderr}")
+                self.assertIn("repo: acme/scripts\n", r.stdout, label)
+                self.assertIn("- `bh-ci`", r.stdout.split("## Files")[1].split("##")[0], label)
+
+        # Dated Gate note overrides earlier Gate line (and still ignores inline `; gate:` in Test loop).
+        r = self.overlay_card(
+            "Repo 2026-12-30: acme/scripts\nGate: `echo old`\nGate 2026-12-30: `python3 new.py`\nFiles: bh-ci\nDone when: (1) ok\n",
+            guard,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("- Gate: `python3 new.py`", r.stdout)
+
+        # Unknown short repo name must be refused, never silently routed to the project's own repo.
+        r = self.overlay_card("Repo: mystery\nFiles: bin/heavy-slot\nDone when: (1) ok", guard)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("not in the lane's GUARD_REPOS", r.stderr)
+
+        # Extensionless overlay paths and trailing-slash overlay dirs without `Repo:` must be refused, not silently accepted.
+        _, r = self.install_env(
+            ["routines/bin/build-task"],
+            ["ai-tools/agent-overlay/sync-agent-rules"],
+            "Files: ai-tools/agent-overlay/sync-agent-rules\nDone when: (1) ok",
+        )
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card names files outside", r.stderr)
+        self.assertIn("ai-tools/agent-overlay/sync-agent-rules", r.stderr)
+
+        r, _ = self.card("Files: src/app.py, ai-tools/agent-overlay/claude-routines/\nDone when: (1) ok")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("card names files outside", r.stderr)
+
     def install_env(self, build_files, overlay_files, text, extra_overlays=(), guard=None, *extra_args):
         """Set up a build repo and an overlay repo in temp dirs (no network) and run `task-doc card`."""
         clones = Path(tempfile.mkdtemp(dir=self.tmp.name))

@@ -104,6 +104,21 @@ class TestClaimRepo(AuditSandbox):
         got = json.loads(self.run_tracker("list", "--json", "--project", "proj-a").stdout)[0]
         self.assertEqual((got["status"], got["pr"]), ("In review", "acme/scripts#7"))
 
+    def test_t268_release_finds_overlay_claim_from_dated_repo_note(self):
+        self.put_csv([row("T-9", status="Not started", Notes="Problem: x.\nRepo 2026-12-30: acme/scripts\nDone when: (1) y.")])
+        r = self.run_tracker("claim", "T-9", "--project", "proj-a", "--repo", "acme/scripts", "--base", "dev")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        wt = r.stdout.split("worktree=")[1].split()[0]
+        branch = r.stdout.split(" branch ")[1].split()[0]
+        writef(self.log, "")
+        r = self.run_tracker("release", "T-9", "--project", "proj-a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(readf(self.log).split()[:3], ["--release", "acme/scripts", branch])
+        got = json.loads(self.run_tracker("list", "--json", "--project", "proj-a").stdout)[0]
+        self.assertEqual(got["holder"], "", got)
+        sh("git", "worktree", "remove", "--force", wt, cwd=self.scripts)
+        sh("git", "branch", "-D", branch, cwd=self.scripts)
+
 
 if __name__ == "__main__":
     unittest.main()
