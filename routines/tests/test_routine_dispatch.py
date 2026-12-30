@@ -411,6 +411,12 @@ class Dispatch(unittest.TestCase):
         self.assertFalse(self.stuck_plan(4, "notready", status="Not started", answered="", updated=iso(60), reason=reason))
         self.assertFalse(self.stuck_plan(4, "notready", status="Not started", answered=iso(60), reason="depends on T-1"))
 
+    def test_a_card_the_builder_would_refuse_starts_the_lead(self):
+        """T-395: with 4 ready rows no repair ran, so thin cards waited for a person to read `tracker next`."""
+        self.plan_setup_conf()
+        self.assertTrue(self.stuck_plan(4, "needs_brief", status="Not started", updated=iso(60), missing=["Boundaries"]))
+        self.assertFalse(self.stuck_plan(2, "needs_brief", status="Not started", updated=iso(60), missing=["Boundaries"]))
+
     def test_plan_only_when_the_tracker_changed(self):
         self.plan_setup()
         self.ledger(self.plan_row(4 * 1440))   # ended 4 days ago: the first tick records the tracker as it is now

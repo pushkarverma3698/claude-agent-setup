@@ -128,6 +128,21 @@ class TaskDocTests(unittest.TestCase):
         p = self.write_doc(brief, "brief.md")
         return self.run_tool("check", str(p), "--repo", str(self.repo), "--card")
 
+    def test_card_reads_a_snapshot_instead_of_running_tracker_show(self):
+        """T-395: the tracker already holds the table, so `next` hands task-doc the cards and no `tracker show` runs."""
+        repo = Path(tempfile.mkdtemp(dir=self.tmp.name if hasattr(self.tmp, "name") else self.tmp))
+        git(repo, "init", "-q"); (repo / "src").mkdir(); (repo / "src" / "app.py").write_text("x\n")
+        git(repo, "add", "."); git(repo, "commit", "-qm", "i")
+        (repo / "p1.conf").write_text("GATE='bash run.sh'\n")
+        tr = repo / "tracker"; tr.write_text("#!/bin/sh\necho tracker show must not run >&2\nexit 3\n"); tr.chmod(0o755)
+        snap = repo / "cards.json"
+        snap.write_text(json.dumps({"T-9": {"task": "T-9", "title": "t", "status": "Not started",
+                                            "columns": [["Acceptance criteria", "Problem: x. Files: src/app.py. Done when: (1) it works"]]}}))
+        env = {**os.environ, "TRACKER_BIN": str(tr), "PR_INTAKE_CONF_DIR": str(repo), "TASK_DOC_CARDS": str(snap)}
+        r = subprocess.run(["python3", str(TOOL), "card", "T-9", "--lead", "--project", "p1", "--repo", str(repo)], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("does not state Objective", r.stderr)
+
     def test_a_card_brief_carries_every_section_and_check_refuses_one_without(self):
         r, doc = self.card("Problem: x. Files: src/app.py. Done when: (1) it works")
         self.assertEqual(r.returncode, 0, r.stderr)

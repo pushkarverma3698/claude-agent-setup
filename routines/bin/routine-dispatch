@@ -607,12 +607,13 @@ def sent_back(name, last):
 
 
 def stuck(name, last):
-    """Rows no builder can move, so the lead must (T-339): every Blocked row, and an answered row the tracker still calls not ready.
+    """Rows no builder can move, so the lead must (T-339): every Blocked row, a Not started card the builder would refuse (needs_brief), and an answered row the tracker still calls not ready.
     One that changed since the last plan run ended (blocked, asked back, answered) counts at once. One that run left as it was
     counts again after PLAN_RETRY_HOURS, but not a question that waits for a person: asking him daily moves nothing."""
     d = STUCK_ROWS.get(name) or {}
     rows = [r for r in d.get("blocked") or [] if isinstance(r, dict)]
     rows += [r for r in d.get("notready") or [] if isinstance(r, dict) and r.get("answered") and str(r.get("reason")).startswith("waits on a decision")]
+    rows += [r for r in d.get("needs_brief") or [] if isinstance(r, dict)]   # T-395: ready cards the builder would refuse; the planner fixes the brief
     seen = (stamp(last.get("end")) or stamp(last.get("start")) or 0) if last else 0
     retry = bool(last) and age(last.get("start")) >= PLAN_RETRY_HOURS * 3600
     out = []
