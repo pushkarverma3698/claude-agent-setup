@@ -4532,6 +4532,7 @@ def latest_review_sha(reviewed_by):
 
 
 AUDIT_CLOSED_DAYS = 14
+AUDIT_UNTRACKED_DAYS = 14  # a hand commit older than this (commit time) is history, not drift
 
 
 def lease_expired(t, rec):
@@ -4599,6 +4600,8 @@ def audit_git_commits(cfg):
                     continue
                 if not seen_json and (LEGACY_TOOL_SUBJECT_RE.match(subject) or SEED_SUBJECT_RE.match(subject)):
                     continue
+                cts = parse_ts(at)
+                old = cts is not None and (now() - cts) > dt.timedelta(days=AUDIT_UNTRACKED_DAYS)
                 findings.append({
                     "project": cfg["PROJECT"],
                     "kind": "untracked-commit",
@@ -4607,7 +4610,7 @@ def audit_git_commits(cfg):
                     "detail": f"commit {sha[:7]} ({at[:16]} by {author}): {subject[:80]}",
                     "repairable": False,
                     "repaired": False,
-                    "historical": False,
+                    "historical": old,
                 })
     except Fail as e:
         log(f"{cfg['PROJECT']}: tracker history not read during audit: {e}")
@@ -4925,7 +4928,7 @@ def cmd_audit(a):
         for f in historical_findings:
             h_by_kind[f["kind"]] = h_by_kind.get(f["kind"], 0) + 1
         h_detail = ", ".join(f"{k}={v}" for k, v in sorted(h_by_kind.items()))
-        print(f"HISTORICAL {len(historical_findings)} finding(s) on Done/Cancelled rows updated >{AUDIT_CLOSED_DAYS}d ago (not filed: {h_detail})")
+        print(f"HISTORICAL {len(historical_findings)} finding(s) on Done/Cancelled rows updated >{AUDIT_CLOSED_DAYS}d ago or untracked commits >{AUDIT_UNTRACKED_DAYS}d old (not filed: {h_detail})")
     if card_info:
         print(f"CARD {card_info['project']} {card_info['task']} ({card_info['action']})")
     if not remaining and not all_repaired:

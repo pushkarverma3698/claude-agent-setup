@@ -166,6 +166,11 @@ def readf(path):
         return f.read()
 
 
+def recent(hours):
+    """A commit date a few hours back, so hand commits stay inside the untracked-commit window."""
+    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def ago(hours):
     return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%MZ")
 
@@ -593,7 +598,7 @@ class TestTrackerAudit(AuditSandbox):
         ]
         # 6. Commit not made by the tool
         self.commit_tracker(rows[:1], "chore: seed the task tracker (routine-new)", "2026-12-19T10:00:00Z")
-        self.commit_tracker(rows, "edited backlog by hand", "2026-12-20T08:00:00Z", author="human")
+        self.commit_tracker(rows, "edited backlog by hand", recent(30), author="human")
         self.put_csv(rows)
 
         writef(os.path.join(self.fake, "prs__acme__app.json"), json.dumps([
@@ -726,7 +731,7 @@ class TestTrackerAudit(AuditSandbox):
         self.commit_tracker(rows_b, "tracker: beat T-502 (vps:r2:112233)", "2026-12-20T08:00:00Z", git_dir=git_b)
         rows_b_hand = [dict(r) for r in rows_b]
         rows_b_hand[1]["Notes"] = "manual edit"
-        self.commit_tracker(rows_b_hand, "manual backlog tweak", "2026-12-20T09:00:00Z", git_dir=git_b, author="human")
+        self.commit_tracker(rows_b_hand, "manual backlog tweak", recent(29), git_dir=git_b, author="human")
         self.put_csv(rows_b_hand, tracker_repo="acme/tracker-b")
         writef(os.path.join(self.fake, "prs__acme__app-b.json"), "[]")
         writef(os.path.join(self.fake, "refs__acme__app-b.json"), "[]")
@@ -820,9 +825,9 @@ class TestTrackerAudit(AuditSandbox):
         self.commit_tracker(rows, "tracker: set T-901 Priority (MacBook:session1)", "2026-12-20T08:10:00Z", author="Pushkar Verma")
         # Commits without "tracker: " prefix (even if author is "tracker") MUST still be reported
         rows[0]["Notes"] = "Note 2026-12-20: manual"
-        self.commit_tracker(rows, "manual csv fix", "2026-12-20T09:00:00Z", author="tracker")
+        self.commit_tracker(rows, "manual csv fix", recent(28), author="tracker")
         rows[0]["Notes"] = "Note 2026-12-20: no-space"
-        self.commit_tracker(rows, "tracker:no-space commit", "2026-12-20T09:05:00Z", author="tracker")
+        self.commit_tracker(rows, "tracker:no-space commit", recent(27), author="tracker")
         self.put_csv(rows)
         writef(os.path.join(self.fake, "prs__acme__app.json"), "[]")
         writef(os.path.join(self.fake, "refs__acme__app.json"), "[]")
@@ -837,6 +842,31 @@ class TestTrackerAudit(AuditSandbox):
         self.assertTrue(any("tracker:no-space commit" in x for x in details), details)
         for hidden in ("new project", "tracker: add", "tracker: note", "tracker: set"):
             self.assertFalse(any(hidden in x for x in details), details)
+
+    def test_09b_old_untracked_commit_is_historical_and_new_one_is_reported(self):
+        def days_ago(n):
+            return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=n)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = [row("T-951", "Age test", status="Not started", Priority="P2")]
+        self.commit_tracker(rows, "chore: seed the task tracker (routine-new)", days_ago(30))
+        rows[0]["Notes"] = "old hand edit"
+        self.commit_tracker(rows, "old hand edit", days_ago(20), author="human")
+        rows[0]["Notes"] = "new hand edit"
+        self.commit_tracker(rows, "new hand edit", days_ago(1), author="human")
+        self.put_csv(rows)
+        writef(os.path.join(self.fake, "prs__acme__app.json"), "[]")
+        writef(os.path.join(self.fake, "refs__acme__app.json"), "[]")
+
+        r = self.run_tracker("audit", "--all", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        details = [f["detail"] for f in d["findings"] if f["kind"] == "untracked-commit"]
+        self.assertEqual(len(details), 1, details)
+        self.assertIn("new hand edit", details[0])
+        self.assertEqual(d["historical_count"], 1, d)
+        old = [f for f in d["historical"] if f["kind"] == "untracked-commit"]
+        self.assertEqual(len(old), 1, d["historical"])
+        self.assertIn("old hand edit", old[0]["detail"])
+        self.assertTrue(old[0]["historical"])
 
     def test_10_shared_csv_across_two_projects_lists_each_finding_once(self):
         # Two projects mirroring real bh-client / bh-morning: same shared CSV, ROW_FILTER by Owner, different CODE_REPOs
@@ -856,7 +886,7 @@ class TestTrackerAudit(AuditSandbox):
             row("T-1002", "BE missing doc", status="Not started", Owner="BE", Doc="docs/tasks/missing.md"),
         ]
         self.commit_tracker(shared_rows[:1], "chore: seed the task tracker (routine-new)", "2026-12-19T10:00:00Z")
-        self.commit_tracker(shared_rows, "hand edit on shared csv", "2026-12-20T08:00:00Z", author="human")
+        self.commit_tracker(shared_rows, "hand edit on shared csv", recent(26), author="human")
         self.put_csv(shared_rows, tracker_repo="acme/shared-tracker")
         writef(os.path.join(self.fake, "prs__acme__bh-client.json"), json.dumps([
             {"number": 42, "state": "MERGED", "mergedAt": "2026-12-20T07:00:00Z", "headRefName": "feat/t1001",
@@ -869,7 +899,7 @@ class TestTrackerAudit(AuditSandbox):
         other_rows = [row("T-1002", "Other missing doc", status="Not started", Doc="docs/tasks/missing.md")]
         self.commit_tracker(other_rows[:1], "chore: seed the task tracker (routine-new)", "2026-12-19T10:00:00Z", git_dir=git_other)
         other_rows[0]["Notes"] = "hand edit"
-        self.commit_tracker(other_rows, "hand edit on other csv", "2026-12-20T08:30:00Z", git_dir=git_other, author="human")
+        self.commit_tracker(other_rows, "hand edit on other csv", recent(25), git_dir=git_other, author="human")
         self.put_csv(other_rows, tracker_repo="acme/other-tracker")
         writef(os.path.join(self.fake, "prs__acme__other-app.json"), "[]")
         writef(os.path.join(self.fake, "refs__acme__other-app.json"), "[]")
