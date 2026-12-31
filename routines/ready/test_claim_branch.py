@@ -11,6 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # the repo's copy, else the installed one (on the VPS the tests sit in ~/work, claim-branch in /usr/local/bin)
 CLAIM = next(p for p in (os.path.join(HERE, "..", "bin", "claim-branch"), shutil.which("claim-branch") or "") if os.path.exists(p))
 FAKE_GH = """#!/usr/bin/env bash
+[ -z "$FAKE_GH_LOG" ] || echo "$*" >> "$FAKE_GH_LOG"
 case "$*" in
   *"git/ref/wip/"*) [ -n "$FAKE_WIP_DATE" ] || exit 1; echo WIPSHA ;;
   *"git/commits/WIPSHA "*) echo "$FAKE_WIP_DATE" ;;
@@ -55,11 +56,68 @@ class ResumeRespectsWorktrees(unittest.TestCase):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd or self.d,
                               check=True, capture_output=True)
 
-    def resume(self, cwd, wip_date="", tip=""):
-        env = dict(os.environ, HOME=self.d, FAKE_WIP_DATE=wip_date, FAKE_TIP=tip, PATH=os.path.join(self.d, "bin") + os.pathsep + os.environ["PATH"])
+    def resume(self, cwd, wip_date="", tip="", mode="--resume", **extra):
+        env = dict(os.environ, HOME=self.d, FAKE_WIP_DATE=wip_date, FAKE_TIP=tip, PATH=os.path.join(self.d, "bin") + os.pathsep + os.environ["PATH"],
+                   FAKE_GH_LOG=os.path.join(self.d, "gh.log"), **extra)
         env.pop("CLAIM_REPO_DIR", None)
-        return subprocess.run([CLAIM, "--resume", "owner/repo", "feat/t1-x"], cwd=cwd, env=env,
+        env.pop("TRACKER_CLAIMING", None) if "TRACKER_CLAIMING" not in extra else None
+        return subprocess.run([CLAIM, mode, "owner/repo", "feat/t1-x"], cwd=cwd, env=env,
                               capture_output=True, text=True)
+
+    def gh_log(self):
+        p = os.path.join(self.d, "gh.log")
+        return open(p).read() if os.path.exists(p) else ""
+
+    def fake_tracker(self, rc=0):
+        p = os.path.join(self.d, "bin", "tracker")
+        write(p, f'#!/usr/bin/env bash\necho "$@" >> {self.d}/tracker.log\nexit {rc}\n')
+        os.chmod(p, 0o755)
+
+    def tracker_log(self):
+        p = os.path.join(self.d, "tracker.log")
+        return open(p).read() if os.path.exists(p) else ""
+
+    def test_check_says_free_without_pushing_anything(self):
+        r = self.resume(self.d, mode="--check")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, ""), r.stderr)
+        log = self.gh_log()
+        self.assertNotIn("git/commits -f", log)
+        self.assertNotIn("PATCH", log)
+
+    def test_check_refuses_where_resume_would_and_pushes_nothing(self):
+        now = subprocess.run(["date", "-u", "+%Y-%m-%dT%H:%M:%SZ"], capture_output=True, text=True).stdout.strip()
+        for kw in ({"tip": f"chore(claim):_reserve {now} -"}, {"tip": f"wip:_work {now} -"}, {"wip_date": now}):
+            with self.subTest(kw=kw):
+                r = self.resume(self.d, mode="--check", **kw)
+                self.assertEqual(r.returncode, 3, r.stderr)
+                self.assertNotIn("PATCH", self.gh_log())
+        write(os.path.join(self.wt, "b.txt"), "2")
+        self.assertEqual(self.resume(self.d, mode="--check").returncode, 3)
+
+    def test_resume_makes_the_session_the_row_holder(self):
+        # T-335: a hand reservation (lead fix on a PR) wrote no row, so the row stayed a holderless leftover
+        self.fake_tracker()
+        r = self.resume(self.d)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "CLAIMSHA"), r.stderr)
+        self.assertEqual(self.tracker_log().strip(), "reserve feat/t1-x --claim CLAIMSHA")
+
+    def test_resume_by_tracker_claim_does_not_reserve_twice(self):
+        self.fake_tracker()
+        r = self.resume(self.d, TRACKER_CLAIMING="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.tracker_log(), "")
+
+    def test_a_failed_reserve_does_not_fail_the_claim(self):
+        self.fake_tracker(rc=3)
+        r = self.resume(self.d)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "CLAIMSHA"), r.stderr)
+        self.assertIn("tracker reserve failed", r.stderr)
+
+    def test_a_refused_resume_reserves_nothing(self):
+        self.fake_tracker()
+        write(os.path.join(self.wt, "b.txt"), "2")
+        self.assertEqual(self.resume(self.d).returncode, 3)
+        self.assertEqual(self.tracker_log(), "")
 
     def test_refused_while_another_worktree_is_dirty(self):
         write(os.path.join(self.wt, "b.txt"), "2")

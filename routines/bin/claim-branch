@@ -13,6 +13,8 @@
 # claim-branch --release <owner/repo> <branch> [<own claim sha>]   (with a sha: only while that claim is the tip) give a claim back: delete the branch, only while its tip is still a claim
 #   commit and no PR (any state) has it as head. 2026-10-30: the T-138 and T-144 builders found their work depends on unbuilt
 #   tasks, pushed nothing, and their claim-only branches kept the ready script SKIPping both for 12 h instead of listing them BLOCKED.
+# claim-branch --check <owner/repo> <branch>        what --resume would decide, without pushing: exit 0 = free to resume, exit 3 = someone holds it (reason on stderr),
+#   so `tracker next` and `tracker claim` can skip a leftover another session reserved (T-335, 2026-12-26: one fresh claim commit stopped a whole lane).
 # Exit 0 = claimed (prints the claim sha), then `git fetch` and work on origin/<branch>; or released (prints "released").
 # Exit 3 = someone holds the task: pick other work; with --release: not released, the branch carries work or a PR.
 set -euo pipefail
@@ -20,11 +22,12 @@ CLAIM_HOURS=${CLAIM_HOURS:-12}   # keep equal to the ready scripts
 LIVE_HOURS=${LIVE_HOURS:-2}
 held() { echo "claim-branch: $*, someone holds the task: pick other work" >&2; exit 3; }
 
-resume=0 release=0
+resume=0 release=0 check=0
+[ "${1:-}" = --check ] && { check=1 resume=1; shift; }
 [ "${1:-}" = --resume ] && { resume=1; shift; }
 [ "${1:-}" = --release ] && { release=1; shift; }
 if [ $release = 1 ]; then [ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: claim-branch --release <owner/repo> <branch> [<own claim sha>]" >&2; exit 2; }
-elif [ $resume = 1 ]; then [ $# -eq 2 ] || { echo "usage: claim-branch --resume <owner/repo> <branch>" >&2; exit 2; }
+elif [ $resume = 1 ]; then [ $# -eq 2 ] || { echo "usage: claim-branch --resume|--check <owner/repo> <branch>" >&2; exit 2; }
 else [ $# -eq 3 ] || { echo "usage: claim-branch <owner/repo> <branch> <base>" >&2; exit 2; }; fi
 repo=$1 branch=$2 base=${3:-}
 api() { gh api "repos/$repo/$1" "${@:2}"; }
@@ -108,10 +111,16 @@ if [ $resume = 1 ]; then
     # a handed-off tip frees only snapshots no newer than itself
     { [ "$handoff" = free ] && [ "$wage" -ge "$age" ]; } || { [ "$wage" -lt "$LIVE_HOURS" ] && held "a WIP snapshot of $branch was pushed ${wage}h ago"; }
   fi
+  [ $check = 0 ] || exit 0
   tree=$(api "git/commits/$tip" --jq .tree.sha)
   claim=$(api git/commits -f "message=$msg" -f "tree=$tree" -f "parents[]=$tip" --jq .sha)
   # Not a force update: GitHub accepts it only while the tip is still $tip, so of two resumers exactly one wins.
   api "git/refs/heads/$branch" -X PATCH -f "sha=$claim" -F force=false >/dev/null 2>&1 || held "$branch moved just now"
+  # The row must name its new holder: a lead fix that reserves a branch by hand left the row Building with no holder, a leftover that
+  # refused every other claim (T-335). `tracker claim` writes the row itself (TRACKER_CLAIMING); here it is best effort and never fails the claim.
+  if [ -z "${TRACKER_CLAIMING:-}" ] && command -v tracker >/dev/null 2>&1; then
+    tracker reserve "$branch" --claim "$claim" >&2 || echo "claim-branch: the tracker row was not updated (tracker reserve failed): run it by hand" >&2
+  fi
   echo "$claim"; exit 0
 fi
 
