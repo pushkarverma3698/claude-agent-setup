@@ -249,7 +249,7 @@ flock -w 200 9 || { class=lock; why="the previous run was still being restarted 
 # that exists only here. wt_clean: true then. wt_remove takes a worktree out of its clone and frees its branch.
 W=/home/claude-agent/work/wt; mkdir -p "$W"
 # worktree-holds --clean also counts a commit in a PR head as on GitHub, so squash-merged builder worktrees are clean (10-29: 12 kept).
-wt_clean() { worktree-holds --clean "$1" >/dev/null 2>&1; }
+wt_clean() { wt_why=$(worktree-holds --clean "$1" 2>/dev/null); }
 wt_remove() { local c; c=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { rm -r -- "$1"; return; }
   git -C "${c%/.git}" worktree remove -f -f "$1" 2>/dev/null || rm -r -- "$1"; git -C "${c%/.git}" worktree prune; }
 
@@ -350,7 +350,7 @@ for w in "$W/$name" "$W/$name"-*; do
   elif [ "$w" = "$W/$name" ]; then
     kept="$W/$name-kept-$(date -u +%Y%m%d-%H%M)"; git -C "$w" worktree move "$w" "$kept" 2>/dev/null || mv "$w" "$kept"
     echo "kept $kept: it has work that is not on GitHub"
-    notify "$(title_of "$name") — you need to: ask a Claude session to recover unsaved work (do not delete it)."$'\n'"The last run left work only on the server, not on GitHub. Folder: $kept"
+    notify "$(title_of "$name") — you need to: ask a Claude session to recover unsaved work (do not delete it)."$'\n'"The last run left work only on the server, not on GitHub (${wt_why:-unknown}). Folder: $kept"
   else echo "kept $w: it has work that is not on GitHub"; fi
 done
 
