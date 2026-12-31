@@ -1,0 +1,15 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# Starts the Oplify Staging E2E inside staging hours and sends one "Staging test: passed|failed" line (routines/bin/staging-e2e, T-329).
+[Unit]
+Description=Run the Oplify Staging E2E inside staging hours (staging-e2e)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=claude.slice
+User=claude-agent
+Environment=HOME=/home/claude-agent
+ExecStart=/usr/local/bin/staging-e2e
+# A failed test exits 1 and a test still running at the end exits 2: both are already reported, so systemd must not retry.
+SuccessExitStatus=1 2
+TimeoutStartSec=65min

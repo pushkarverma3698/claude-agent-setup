@@ -1,0 +1,11 @@
+# Written by setup-claude-routines on the founder's laptop; edit it there.
+# Both slots are inside the staging box hours (Mon-Fri 09:00-18:00 IST); the second is the retry if the first found the box still booting (T-329).
+[Unit]
+Description=Weekdays 10:30 and 14:30 IST: run the Staging E2E on code waiting for promotion
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 10:30:00 Asia/Kolkata
+OnCalendar=Mon..Fri *-*-* 14:30:00 Asia/Kolkata
+
+[Install]
+WantedBy=timers.target
