@@ -2672,6 +2672,38 @@ def check_row_doc(cfg, t, rec):
     return "", []
 
 
+BRIEF_BUDGET = 150   # seconds for all checks in one `next`: routine-dispatch kills the whole call at 300
+BRIEF_BATCH = 5   # cards checked at once: each check is a `task-doc card` run that reads the tracker again
+
+
+def brief_refusal(cfg, t, rec, snap=""):
+    """(missing labels, reason) when `task-doc card --lead` would refuse this Not started card, else None. The labels are read
+    in-process from the column task-doc reads; every other refusal (files outside the repo, two repos, a bundle member without
+    labels, no buildable outcome) is task-doc's own answer. Exit 1 is the card's fault; anything else fails open."""
+    try:
+        td = load_task_doc()
+    except Fail:   # allow-failopen: no task-doc beside tracker means no check, not a failed lane
+        return None
+    col = "Acceptance criteria" if t.index("Acceptance criteria") >= 0 else (t.criteria_col() or notes_col(t, "", ""))
+    missing = td.missing_lead_labels((t.get(rec, col) if col else "").replace("\r", "").strip())
+    if missing:
+        return missing, f"missing: {', '.join(missing)} (add each as `<Label>: <text>` with tracker note --label, or the builder refuses it)"
+    repo, tid = cfg.get("REPO_DIR", ""), t.get(rec, cfg["ID_COL"])
+    exe = os.environ.get("TASK_DOC_BIN") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "task-doc")
+    if not (repo and os.path.isdir(repo) and cfg.get("PROJECT") and os.path.exists(exe)):
+        return None
+    try:
+        p = subprocess.run([sys.executable, exe, "card", tid, "--lead", "--project", cfg["PROJECT"], "--repo", repo],
+                           capture_output=True, text=True, errors="replace", timeout=60,
+                           env=dict(os.environ, TRACKER_BIN=os.path.realpath(__file__), **({"TASK_DOC_CARDS": snap} if snap else {})))
+    except (OSError, subprocess.TimeoutExpired):   # allow-failopen: the check only saves a doomed build slot
+        return None
+    why = " ".join((p.stderr or p.stdout).split())[:240]
+    if p.returncode != 1 or not why or "GATE=" in why:   # a lane-level refusal is not this card's defect
+        return None
+    return [], why
+
+
 def cmd_next(cfg, a):
     prs = merged_prs(cfg)
     heads = {p["headRefName"] for p in prs}
@@ -2701,6 +2733,27 @@ def cmd_next(cfg, a):
     groups["leftover"].sort(key=lambda r: parse_ts(t.get(r, "Updated")) or old)
     groups["held_wt"] = []
     hold_leftovers(t, cfg, groups, worktree_held(cfg.get("REPO_DIR")))
+    needs_brief = []
+    if cfg.get("GATE", "").strip():   # T-395: a card `task-doc card --lead` refuses is not ready; its planner is told why (routine-dispatch reads needs_brief)
+        want = 20 if cfg.get("NEEDS_DOC") == "1" else 10   # only the cards `next` can show are checked, in order, a few at a time
+        kept_new, todo = [], list(groups["new"])
+        skip = {cfg["ID_COL"], cfg["TITLE_COL"], cfg["STATUS_COL"]} | {cfg["cols"][x] for x in AGENT_COLS}
+        cards = {t.get(r, cfg["ID_COL"]): {"task": t.get(r, cfg["ID_COL"]), "title": t.get(r, cfg["TITLE_COL"]), "status": t.status(r),
+                                           "columns": [(h, t.get(r, h)) for h in t.head.cells if h not in skip and t.get(r, h)]} for r in t.rows()}
+        snapf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)   # the table is already here: task-doc must not fetch it again per card
+        json.dump(cards, snapf)
+        snapf.close()
+        deadline = time.monotonic() + BRIEF_BUDGET
+        try:
+            while todo and len(kept_new) < want and time.monotonic() < deadline:
+                batch, todo = todo[:BRIEF_BATCH], todo[BRIEF_BATCH:]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=BRIEF_BATCH) as pool:
+                    bad = list(pool.map(lambda r: brief_refusal(cfg, t, r, snapf.name), batch))
+                for r, b in zip(batch, bad):
+                    (needs_brief.append((r, *b)) if b else kept_new.append(r))
+        finally:
+            os.unlink(snapf.name)
+        groups["new"] = kept_new   # a card past the checked ones is not offered unchecked
     needs_doc_opt = cfg.get("NEEDS_DOC") == "1"
     needs_doc_items = []
     if needs_doc_opt:
@@ -2728,6 +2781,8 @@ def cmd_next(cfg, a):
     for x in d["blocked"]:
         x["digest"] = digest_note(x)
     d["held"] += [dict(summary(t, r), holder="worktree", reason=why) for r, why in wt]
+    if cfg.get("GATE", "").strip():
+        d["needs_brief"] = [dict(summary(t, r), missing=m, reason=why) for r, m, why in needs_brief[:20]]
     if needs_doc_opt:
         d["needs_doc"] = [dict(summary(t, r), risk=row_risk(t, r), reason=why, gaps=gaps) for r, why, gaps in needs_doc_items[:20]]
     if a.json:
@@ -2753,6 +2808,8 @@ def cmd_next(cfg, a):
               + (f" | default: {x['default']}" + (" (taken 72h after it was asked)" if x["reversible"].lower() == "yes" else "") if x["default"] else ""))
     for x in d["new"]:
         print(f"NEW {x['task']} | {x['title']}")
+    for x in d.get("needs_brief", []):
+        print(f"NEEDS BRIEF {x['task']} | {x['title']} | {x['reason']}")
     if needs_doc_opt:
         for x in d["needs_doc"]:
             print(f"NEEDS DOC {x['task']} | {x['title']} | {x['reason']}")

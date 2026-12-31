@@ -948,7 +948,15 @@ RISK_ORDER = ("small", "normal", "risky")
 
 
 def show_card(task, project):
-    """(row, {column: value}) from `tracker show`."""
+    """(row, {column: value}) from `tracker show`, or from TASK_DOC_CARDS (a JSON file of {task: card}) when the caller already holds the table."""
+    snap = os.environ.get("TASK_DOC_CARDS")
+    if snap and Path(snap).is_file():
+        try:
+            card = json.loads(Path(snap).read_text()).get(task)
+        except (OSError, ValueError, AttributeError):
+            card = None
+        if card:
+            return card, {k: v for k, v in (tuple(x) for x in card.get("columns") or [])}
     tracker = os.environ.get("TRACKER_BIN") or "tracker"
     argv = [sys.executable, tracker] if Path(tracker).is_file() and not os.access(tracker, os.X_OK) else [tracker]
     r = subprocess.run(argv + ["show", task, "--project", project, "--json"], capture_output=True, text=True, errors="replace")

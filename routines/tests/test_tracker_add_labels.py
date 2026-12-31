@@ -195,5 +195,88 @@ class TestTrackerAddLabels(Sandbox):
         self.assertEqual(tr.load_task_doc().LEAD_LABELS, td.LEAD_LABELS)
 
 
+class TestNextOffersOnlyBuildableCards(Sandbox):
+    """T-395: a Not started card task-doc --lead would refuse is not offered as NEW; the planner is told which labels it lacks."""
+    AC = HEADER + ["Acceptance criteria"]
+
+    def put_cards(self, gate="bash run.sh"):
+        self.conf_extra = f"GATE='{gate}'\n" if gate else ""
+        self.write_conf()
+        thin = "Problem: x. Done when: (1) y"
+        self.put([row("T-101", "Thin", **{"Acceptance criteria": thin}),
+                  row("T-102", "Full", **{"Acceptance criteria": FULL_NOTES})], header=self.AC)
+
+    def test_incomplete_card_is_not_offered_and_planner_is_told_why(self):
+        self.put_cards()
+        out = self.tracker("next").stdout.splitlines()
+        self.assertEqual(out[0], "NEXT NEW T-102")
+        self.assertNotIn("NEW T-101 | Thin", out)
+        line = next(x for x in out if x.startswith("NEEDS BRIEF T-101"))
+        self.assertIn("Objective, Output format, Tools and sources, Boundaries, Evidence", line)
+
+    def test_json_lists_needs_brief(self):
+        self.put_cards()
+        import json
+        d = json.loads(self.tracker("next", "--json").stdout)
+        self.assertEqual([x["task"] for x in d["new"]], ["T-102"])
+        self.assertEqual([x["task"] for x in d["needs_brief"]], ["T-101"])
+        self.assertIn("Boundaries", d["needs_brief"][0]["missing"])
+
+    def test_lane_without_gate_is_unchanged(self):
+        self.put_cards(gate="")
+        out = self.tracker("next").stdout.splitlines()
+        self.assertEqual(out[0], "NEXT NEW T-101")
+
+    def stub_task_doc(self, code, text):
+        stub = os.path.join(self.d, "task-doc-stub")
+        with open(stub, "w") as f:
+            f.write(f"import sys\nif sys.argv[2] == 'T-101':\n    sys.stderr.write({text!r})\n    sys.exit({code})\n")
+        return {"TASK_DOC_BIN": stub}
+
+    def put_full(self):
+        self.conf_extra = "GATE='bash run.sh'\nPROJECT=proj\n"
+        self.write_conf()
+        self.put([row("T-101", "Outside", **{"Acceptance criteria": FULL_NOTES}),
+                  row("T-102", "Fine", **{"Acceptance criteria": FULL_NOTES})], header=self.AC)
+
+    def test_every_other_task_doc_refusal_also_keeps_the_card_out_of_new(self):
+        self.put_full()
+        env = self.stub_task_doc(1, "T-101: card names files outside app: ../x.ts")
+        out = self.tracker("next", env=env).stdout.splitlines()
+        self.assertEqual(out[0], "NEXT NEW T-102")
+        line = next(x for x in out if x.startswith("NEEDS BRIEF T-101"))
+        self.assertIn("card names files outside app", line)
+
+    def test_refused_cards_do_not_let_unchecked_ones_into_new(self):
+        self.conf_extra = "GATE='bash run.sh'\nPROJECT=proj\n"
+        self.write_conf()
+        self.put([row(f"T-{n}", f"C{n}", **{"Acceptance criteria": FULL_NOTES}) for n in range(101, 131)], header=self.AC)
+        import json
+        stub = os.path.join(self.d, "td2")
+        with open(stub, "w") as f:
+            f.write("import sys\nif int(sys.argv[2][2:]) % 2:\n    sys.stderr.write('refused')\n    sys.exit(1)\n")
+        d = json.loads(self.tracker("next", "--json", env={"TASK_DOC_BIN": stub}).stdout)
+        self.assertEqual(len(d["new"]), 10)
+        self.assertTrue(all(int(x["task"][2:]) % 2 == 0 for x in d["new"]))
+
+    def test_missing_task_doc_fails_open(self):
+        self.put_full()
+        env = {"TASK_DOC_BIN": os.path.join(self.d, "none")}
+        r = self.tracker("next", env=env)
+        self.assertEqual(r.stdout.splitlines()[0], "NEXT NEW T-101")
+
+    def test_task_doc_crash_fails_open(self):
+        self.put_full()
+        out = self.tracker("next", env=self.stub_task_doc(2, "boom")).stdout.splitlines()
+        self.assertEqual(out[0], "NEXT NEW T-101")
+
+    def test_card_is_read_from_the_column_task_doc_reads(self):
+        self.conf_extra = "GATE='bash run.sh'\nCRITERIA_COL=Spec\n"
+        self.write_conf()
+        self.put([row("T-101", "Thin", **{"Acceptance criteria": "Done when: (1) y", "Spec": FULL_NOTES})], header=HEADER + ["Spec", "Acceptance criteria"])
+        out = self.tracker("next").stdout
+        self.assertIn("NEEDS BRIEF T-101", out)
+
+
 if __name__ == "__main__":
     unittest.main()
