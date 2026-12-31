@@ -4010,9 +4010,19 @@ def cmd_unblock(cfg, a):
     print(requeued("unblocked", a.task, *mutate(cfg, f"tracker: unblock {a.task} ({identity(cfg)[2]})", fn)[0]))
 
 
+HANDED_OVER = "handed to pr-watch"  # build-task's last beat (--next "handed to pr-watch #N"): the builder is done, only the claim's lease is left
+
+
+def handed_over(t, rec):
+    """T-402: a row In review whose builder wrote its hand-over beat. Its Holder stays until the lease ends (6 h), so state() says
+    "held", but nobody is building: pr-watch may hand a red PR back at once. A later beat (a builder at work) replaces the text."""
+    return t.status(rec) == "In review" and t.get(rec, "Next step").strip().lower().startswith(HANDED_OVER)
+
+
 def cmd_requeue(cfg, a):
     """T-239: pr-watch hands a red PR back to its builder. No holder can run `release`, so this applies requeue() to a row nobody holds:
-    a leftover on its branch, `next` resumes it first. A held, Blocked, Done, Parked or Cancelled row is refused (exit 2)."""
+    a leftover on its branch, `next` resumes it first. A row whose builder handed it over to pr-watch (T-402) counts as nobody's even
+    inside its lease. A held, Blocked, Done, Parked or Cancelled row is refused (exit 2)."""
     note = " ".join((a.note or "").split())
     if not note:
         raise Fail(2, "tracker requeue needs --note TEXT")
@@ -4020,7 +4030,7 @@ def cmd_requeue(cfg, a):
     def fn(t):
         rec = need_row(t, a.task)
         st, state = t.status(rec), t.state(rec)
-        if st not in ACTIVE or state != "leftover":
+        if st not in ACTIVE or not (state == "leftover" or (state == "held" and handed_over(t, rec))):
             raise Fail(2, f"{a.task} is {st or 'empty'}" + (" and held" if state == "held" else "") + ": only an active row with no live holder can be requeued")
         append_note(t, rec, "Requeued", note)
         return True, requeue(t, rec)

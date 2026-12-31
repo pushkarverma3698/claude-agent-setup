@@ -50,6 +50,20 @@ class TestRequeue(AuditSandbox):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(self.read_rows()["T-239"], before)
 
+    def test_handed_over_row_inside_its_lease_is_requeued_but_a_building_one_is_not(self):
+        # T-402, 2026-12-31: build-task keeps its claim after hand-over, so a red PR sat 6 h behind the lease (T-243, PR 319)
+        self.put_csv([row("T-239", status="In review", Holder="vps:r1:a1b2c3", Branch="feat/t239-x", PR="#7", Updated=ago(1), **{"Next step": "handed to pr-watch #7"})])
+        r = self.requeue()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = self.read_rows()["T-239"]
+        self.assertEqual((got["Status"], got["Holder"], got["Updated"], got["Branch"]), ("Building", "", "", "feat/t239-x"))
+        for status, nxt in (("In review", "waits for the Opus review"), ("Building", "handed to pr-watch #7"), ("Building", "writing tests")):
+            with self.subTest(status=status, nxt=nxt):
+                self.put_csv([row("T-239", status=status, Holder="vps:r1:a1b2c3", Branch="feat/t239-x", Updated=ago(1), **{"Next step": nxt})])
+                before = self.read_rows()["T-239"]
+                self.assertEqual(self.requeue().returncode, 2)
+                self.assertEqual(self.read_rows()["T-239"], before)
+
     def test_04_done_cancelled_parked_blocked_are_refused(self):
         for st in ("Done", "Cancelled", "Parked", "Blocked"):
             with self.subTest(st):
