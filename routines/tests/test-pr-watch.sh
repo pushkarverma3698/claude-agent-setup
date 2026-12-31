@@ -207,6 +207,17 @@ tick; [ "$(lines notify)" = 1 ] && ok "expired: pinged once only" || bad "expiry
 jq -c '.ended_at = 1' "$T/state/acme_app-11.json" >"$T/x" && mv "$T/x" "$T/state/acme_app-11.json"; tick
 [ ! -f "$T/state/acme_app-11.json" ] && ok "finished entries are pruned after 24 h" || bad "no pruning"
 
+# T-258: an expired or closed-unmerged watch requeues its row with the reason; one without a task touches nothing
+rm -f "$FAKE/tracker" "$FAKE/notify"; setpr 12 OPEN $SHA "$pend"; bash "$PW" add 12 -R acme/app --then merge --task T-58 --project proj-x >/dev/null 2>&1
+jq -c '.added_at = 1' "$T/state/acme_app-12.json" >"$T/x" && mv "$T/x" "$T/state/acme_app-12.json"; tick
+grep -q 'requeue --project proj-x T-58 --note pr-watch: acme/app#12 expired' "$FAKE/tracker" && ok "expiry requeues the row with the reason" || bad "expiry requeue: $(cat "$FAKE/tracker" 2>&1)"
+tick; [ "$(grep -c 'requeue' "$FAKE/tracker")" = 1 ] && ok "expiry requeues once" || bad "expiry requeued again"
+rm -f "$FAKE/tracker"; setpr 13 CLOSED $SHA "$pend"; bash "$PW" add 13 -R acme/app --then merge --task T-59 --project proj-x >/dev/null 2>&1; tick
+grep -q 'requeue --project proj-x T-59 --note pr-watch: acme/app#13 closed without merging' "$FAKE/tracker" && ok "closed unmerged PR requeues the row" || bad "closed requeue: $(cat "$FAKE/tracker" 2>&1)"
+rm -f "$FAKE/tracker"; setpr 14 OPEN $SHA "$pend"; bash "$PW" add 14 -R acme/app --then merge >/dev/null 2>&1
+jq -c '.added_at = 1' "$T/state/acme_app-14.json" >"$T/x" && mv "$T/x" "$T/state/acme_app-14.json"; tick
+[ ! -f "$FAKE/tracker" ] && ok "expiry without a task: no tracker call" || bad "taskless expiry called tracker"
+
 # --- concurrent ticks: the second one backs off while the first holds the lock
 if command -v flock >/dev/null 2>&1; then
   ( exec 9>"$T/state/.lock"; flock -n 9 || exit 1; sleep 1 ) & sleep 0.3

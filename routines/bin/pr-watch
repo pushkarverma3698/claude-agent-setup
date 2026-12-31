@@ -312,6 +312,13 @@ hand_back() { # hand_back <f> <repo> <n> <head> <task> <project> <rollup> <has_h
   fi
 }
 
+# T-258: a watch that ends without a merge (expired, PR closed unmerged) must not leave the row In review for ever: requeue it, once,
+# with the reason. A refusal (a live holder, a Done row) is only said: the entry is finished and the row's own lease decides.
+end_requeue() { # end_requeue <task> <project> <repo> <n> <why>
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  tracker requeue --project "$2" "$1" --note "pr-watch: $3#$4 $5" >/dev/null 2>&1 || say "$3#$4: tracker requeue of $1 refused or failed ($5)" >&2
+}
+
 tick_one() {
   local f=$1 repo n then sha st reruns rerun_at ns_period added task project pr pstate head rollup cs now_ s out id
   local ci_hours has_hours=0 ci_on=1 ci_period=off on_secs=0 age
@@ -332,7 +339,8 @@ tick_one() {
   fi
   if [ "$age" -gt "$TTL" ]; then
     notify "pr-watch gave up on $repo#$n after 48 h (state $st). Look at it: gh pr view $n -R $repo"
-    setf "$f" '.state = "expired" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: expired"; return
+    setf "$f" '.state = "expired" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: expired"
+    end_requeue "$task" "$project" "$repo" "$n" "expired after 48 h without a merge"; return
   fi
   local hb_at
   hb_at=$(jq -r '.handback_at // 0' "$f")
@@ -342,7 +350,8 @@ tick_one() {
     head=$(jq -r '.head.sha // ""' <<<"$pr")
     case "$pstate" in
       MERGED) setf "$f" '.state = "merged" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: merged"; return ;;
-      CLOSED) setf "$f" '.state = "closed" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: closed without merging"; return ;;
+      CLOSED) setf "$f" '.state = "closed" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: closed without merging"
+              end_requeue "$task" "$project" "$repo" "$n" "closed without merging"; return ;;
     esac
     if [ "$head" != "$sha" ]; then
       setf "$f" '.sha = $h | .reruns = 0 | .rerun_at = 0 | .ns_period = "" | .state = "pending" | del(.handback_at)' --arg h "$head"
@@ -356,7 +365,8 @@ tick_one() {
   pstate=$(jq -r .state <<<"$pr"); head=$(jq -r .headRefOid <<<"$pr")
   case "$pstate" in
     MERGED) setf "$f" '.state = "merged" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: merged"; return ;;
-    CLOSED) setf "$f" '.state = "closed" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: closed without merging"; return ;;
+    CLOSED) setf "$f" '.state = "closed" | .ended_at = $t' --argjson t "$now_"; say "$repo#$n: closed without merging"
+              end_requeue "$task" "$project" "$repo" "$n" "closed without merging"; return ;;
   esac
   pr=$(jq -c --argjson r "$(drop_replaced_failures "$(jq -c '.statusCheckRollup // []' <<<"$pr")" "$repo" "$n")" '.statusCheckRollup = $r' <<<"$pr")
   # T-227: the release verdict is pr-automerge's gate, not CI: waiting for it or rejected by it is not a red check to rerun
