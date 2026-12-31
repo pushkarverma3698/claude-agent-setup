@@ -214,9 +214,10 @@ def gate_parts(cmd: str) -> list[tuple[str, bool]]:
     parts = [(f"{m[1] or ''}{m[2]}", False), (f"{m[1] or ''}{m[3]}", True)] if m else [(cmd, True)]
     # an install anywhere else cannot be cut out safely: that gate keeps the internet, as before
     return parts if SANDBOX_USER and not re.search(INSTALL_RE, parts[-1][0]) else [(cmd, False)]
-def sandboxed(cmd: list[str], wt: Path, timeout: float, offline: bool = False) -> list[str]:
-    pre = [os.environ["SANDBOX_RUN_BIN"]] if os.environ.get("SANDBOX_RUN_BIN") else ["sudo", "-n", "/usr/local/bin/sandbox-run"]
-    return pre + ["--user", SANDBOX_USER, "--dir", str(wt), "--timeout", str(int(timeout) + 60), *(["--offline"] if offline else []), "--"] + cmd if SANDBOX_USER else cmd
+def sandboxed(cmd: list[str], wt: Path, timeout: float, offline: bool = False, key_env: str = "") -> list[str]:
+    """key_env (oai builds, T-243): the one key variable sandbox-run passes in. sudo drops it unless its sudoers line allows --preserve-env: until it does, sudo refuses and the build moves to the next model."""
+    pre = [os.environ["SANDBOX_RUN_BIN"]] if os.environ.get("SANDBOX_RUN_BIN") else ["sudo", "-n", *([f"--preserve-env={key_env}"] if key_env else []), "/usr/local/bin/sandbox-run"]
+    return pre + ["--user", SANDBOX_USER, "--dir", str(wt), "--timeout", str(int(timeout) + 60), *(["--offline"] if offline else []), *(["--key-env", key_env] if key_env else []), "--"] + cmd if SANDBOX_USER else cmd
 def run_gates(wt: Path, gates: list[str], log_path: Path) -> tuple[bool, list[tuple[str, int]], float]:
     clean_env = {**{k: v for k, v in os.environ.items() if not ENV_SECRET_RE.search(k) and k not in DISPATCH_ENV}, "PYTHONDONTWRITEBYTECODE": "1"}
     timeout, t0, results, all_ok = float(os.environ.get("BUILD_TASK_GATE_TIMEOUT") or 1800), time.monotonic(), [], True
@@ -685,7 +686,7 @@ def main() -> None:
             brief_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8"); state["step"] = "brief"; save_state(state_path, state)
         base_ref, gate_log = state["shas"].get("base") or fm["base"], gd / "gate.log"
         if not step_done(state, "review"):
-            cur = route if not (state.get("harness") and state.get("model") and state["model"] != route["model"]) else {"harness": state["harness"], "model": state["model"], "effort": state.get("effort"), "next": route.get("next")}
+            cur = route if not (state.get("harness") and state.get("model") and state["model"] != route["model"]) or state["harness"] == "oai" else {"harness": state["harness"], "model": state["model"], "effort": state.get("effort"), "next": route.get("next")}
             if os.environ.get("MODEL_FOR_HARNESS", cur["harness"]) != cur["harness"] and not state.get("review_waiting"):
                 cur = route  # the model it stopped on cannot run here
             if cur.get("step") == "doc":
@@ -701,13 +702,14 @@ def main() -> None:
                 if feedback is not None:
                     # without a session the next agent has not seen the task: give it the whole brief again
                     rb.write_text(feedback if state.get("session_id") else brief_path.read_text(encoding="utf-8") + "\n## The work already in this directory failed\n" + feedback, encoding="utf-8")
-                acmd = find_bin("AGENT_RUN_BIN", "agent-run") + ["--role", "builder", "--harness", h, "--model", mn, "--dir", str(wt), "--brief", str(rb), "--timeout", os.environ.get("BUILD_TASK_AGENT_TIMEOUT") or "2400"] + (["--effort", str(eff)] if eff else []) + (["--resume", str(state["session_id"])] if feedback is not None and state.get("session_id") else [])
+                acmd = find_bin("AGENT_RUN_BIN", "agent-run") + ["--role", "builder", "--harness", h, "--model", mn, "--dir", str(wt), "--brief", str(rb), "--timeout", os.environ.get("BUILD_TASK_AGENT_TIMEOUT") or "2400"] + (["--effort", str(eff)] if eff else []) + (["--endpoint", str(cur.get("endpoint")), "--key-env", str(cur.get("key_env"))] if h == "oai" else []) + (["--resume", str(state["session_id"])] if feedback is not None and state.get("session_id") else [])
                 # the sandbox user has only Gemini: a Claude step signs in as a builder account, as on a build without --user
-                full_cmd = sandboxed(acmd, wt, float(os.environ.get("BUILD_TASK_AGENT_TIMEOUT") or 2400)) if h == "agy" else acmd
-                ar = None if only_review else run_cmd(full_cmd)
+                full_cmd = sandboxed(acmd, wt, float(os.environ.get("BUILD_TASK_AGENT_TIMEOUT") or 2400), key_env=str(cur.get("key_env") or "") if h == "oai" else "") if h in ("agy", "oai") else acmd
+                oai_open = h == "oai" and not SANDBOX_USER and not only_review  # a third-party CLI never runs outside sandbox-run
+                ar = None if only_review or oai_open else run_cmd(full_cmd)
                 if ar is not None and SANDBOX_USER and ar.returncode == 64 and "sandbox-run:" in ar.stderr:  # cannot isolate: no build
                     finish(task, "error", "build", state, "sandbox refused: " + ar.stderr.strip()[:200], 1)
-                ares = {"status": "ok"} if only_review else json.loads([l for l in ar.stdout.splitlines() if l.strip()][-1]) if ar.stdout.strip() else {"status": "error", "error": ar.stderr.strip()}
+                ares = {"status": "ok"} if only_review else {"status": "auth", "error": "an oai build runs only inside sandbox-run (needs --user agy-N)"} if oai_open else json.loads([l for l in ar.stdout.splitlines() if l.strip()][-1]) if ar.stdout.strip() else {"status": "error", "error": ar.stderr.strip()}
                 # no session means the model never started (not signed in, guard missing): as useless as one out of quota
                 if ares.get("status") == "config": finish(task, "config", "build", state, f"config: {ares.get('error')}", 6)  # T-271: runner binary missing, no retry or failed round
                 unstarted = ares.get("status") in ("limit", "auth") or (ares.get("status") == "error" and not ares.get("session_id"))

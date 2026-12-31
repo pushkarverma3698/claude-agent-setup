@@ -7,6 +7,8 @@ Exits 2 with one plain stderr line on unknown input or broken routing.json; neve
 Env (override/tests): MODEL_FOR_ROUTING, AGENT_LIB_DIR. MODEL_FOR_HARNESS=claude: only models of that tool (Gemini is out).
 MODEL_FOR_REPO=owner/name: only the tools routing.json `harness_allowed` names for that repo; a repo it does not name gets "*" (T-230:
 client code does not go to Google).
+An "oai" model (OpenAI-compatible endpoint, T-243) needs "endpoint" (https), "key_env" (a variable name) and "enabled": true, and is used only
+when MODEL_FOR_REPO is one of routing.json "explore_projects"; its answer carries endpoint and key_env.
 MODEL_FOR_OUT_GROUPS=gemini,claude: build models whose routing.json "quota" group is listed are skipped (T-315).
 Reviews are never filtered: they run on the reserve build-dispatch keeps.
 Written by setup-claude-routines on the founder's laptop; edit it there.
@@ -106,6 +108,17 @@ def load_routing() -> tuple[dict, list[re.Pattern]]:
             die(f"broken routing.json: model {key!r} missing model")
         if "effort" not in spec or (spec["effort"] is not None and not isinstance(spec["effort"], str)):
             die(f"broken routing.json: model {key!r} has invalid effort")
+        if spec["harness"] == "oai":
+            ep = spec.get("endpoint")
+            if not isinstance(ep, str) or not re.fullmatch(r"https://[^\s/@]+(?:/\S*)?", ep):
+                die(f"broken routing.json: oai model {key!r} needs an https endpoint without credentials")
+            if not isinstance(spec.get("key_env"), str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*_KEY", spec["key_env"]):
+                die(f"broken routing.json: oai model {key!r} needs key_env, the name of an environment variable ending in _KEY")
+            if "enabled" in spec and not isinstance(spec["enabled"], bool):
+                die(f"broken routing.json: oai model {key!r} has invalid enabled")
+    explore = data.get("explore_projects", [])
+    if not isinstance(explore, list) or not all(isinstance(x, str) and x for x in explore):
+        die("broken routing.json: explore_projects must be a string list")
 
     steps = data.get("steps")
     if not isinstance(steps, dict) or not steps:
@@ -236,6 +249,13 @@ def main() -> None:
     allowed = tools_for(data, os.environ.get("MODEL_FOR_REPO", ""))
     fallback = rule.get("fallback_if_excluded") or step_cfg.get("fallback_if_excluded") or []
 
+    explore = {x.lower() for x in data.get("explore_projects", [])}
+    repo = os.environ.get("MODEL_FOR_REPO", "").strip().lower()
+
+    def oai_ok(spec):
+        """Off unless "enabled" is true; never on client code: only the listed explore projects (T-230 until a per-repo allow list exists)."""
+        return spec.get("enabled") is True and repo in explore
+
     def usable(entries):
         """Resolved (spec, label) of `entries`, minus the builder's family (every Gemini model when Gemini built it) and, on a claude-only lane, minus other tools."""
         out = [resolve_entry(e, models, steps) for e in entries]
@@ -243,7 +263,8 @@ def main() -> None:
             out = [r for r in out if not matches_built_by(args.built_by, r[0])]
             if gemini_built(args.built_by, models):
                 out = [r for r in out if not is_gemini(r[0])]
-        return [r for r in out if (not only or r[0]["harness"] == only) and (allowed is None or r[0]["harness"] in allowed)]
+        return [r for r in out if (not only or r[0]["harness"] == only) and (allowed is None or r[0]["harness"] in allowed)
+                and (r[0]["harness"] != "oai" or oai_ok(r[0]))]
 
     resolved = usable(rule["chain"])
     if not resolved and step_cfg.get("exclude_built_by") and args.built_by:
@@ -279,6 +300,7 @@ def main() -> None:
         "model": chosen_spec["model"],
         "effort": chosen_spec["effort"],
         "next": next_val,
+        **({"endpoint": chosen_spec["endpoint"], "key_env": chosen_spec["key_env"]} if chosen_spec["harness"] == "oai" else {}),
         **extra,
     }
     print(json.dumps(out))

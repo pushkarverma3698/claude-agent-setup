@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Tests for routines/bin/agent-run and lib/adapters/*. Uses fake agy/claude on PATH only. No network, no real models.
 Usage: python3 routines/tests/test_agent_run.py"""
+import http.server
 import json
 import os
+import threading
 import shutil
 import stat
 import subprocess
@@ -890,6 +892,253 @@ class AgentRunTest(unittest.TestCase):
         self.assertIn("--resume s1", log.read_text())
         self.assertEqual(run("", "--pool", "planner")[1], ["main"])
         self.assertEqual(run("main", "--pool", "planner")[1], ["main", "alt"])
+
+
+OTHER_A, OTHER_B, OTHER_C = ("".join(["not", "-a-key-", n]) for n in "abc")
+
+FAKE_OAI_CLI = r"""#!/usr/bin/env python3
+# Fake coding-agent CLI for an OpenAI-compatible endpoint: one chat call, whole-file edits applied to the cwd.
+import json, os, re, sys, urllib.error, urllib.request
+args = sys.argv[1:]
+if os.path.exists(os.path.join(os.environ["TMPDIR"], "want-dump")):
+    open(os.path.join(os.environ["TMPDIR"], "dump.json"), "w").write(json.dumps({"env": dict(os.environ), "args": args, "cwd": os.getcwd()}))
+msg = open(args[args.index("--message-file") + 1]).read() if "--message-file" in args else ""
+model = args[args.index("--model") + 1] if "--model" in args else ""
+base = os.environ["OPENAI_API_BASE"].rstrip("/")
+req = urllib.request.Request(base + "/chat/completions", method="POST",
+    data=json.dumps({"model": model.split("/", 1)[-1], "messages": [{"role": "user", "content": msg}]}).encode(),
+    headers={"Authorization": "Bearer " + os.environ.get("OPENAI_API_KEY", ""), "Content-Type": "application/json"})
+try:
+    body = json.load(urllib.request.urlopen(req, timeout=20))
+except urllib.error.HTTPError as e:
+    detail = e.read().decode()
+    print("litellm.APIError: HTTP %d %s (key %s)" % (e.code, detail, os.environ.get("OPENAI_API_KEY", "")), file=sys.stderr)
+    sys.exit(1)
+text = body["choices"][0]["message"]["content"]
+for m in re.finditer(r"^(\S+)\n```[a-z]*\n(.*?)```", text, re.S | re.M):
+    if "." in m.group(1) and "/" not in m.group(1):
+        open(m.group(1), "w").write(m.group(2))
+if "TOOL_REFUSED" in text:
+    print("Permission denied: tool call refused", file=sys.stderr)
+print(text)
+print("Tokens: 12 sent, 5 received.")
+"""
+
+
+class FakeEndpoint:
+    """A local OpenAI-compatible server. mode: ok | 429 | 401 | 402 | empty | edit:<file> ; the brief decides in selftest-style runs."""
+
+    def __init__(self, mode="ok"):
+        self.mode = mode
+        self.requests = []
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}")
+                outer.requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
+                mode = outer.mode
+                codes = {"429": (429, "rate limit exceeded"), "401": (401, "invalid api key"), "402": (402, "Insufficient Balance")}
+                if mode in codes:
+                    code, msg = codes[mode]
+                    out, status = json.dumps({"error": {"message": msg}}).encode(), code
+                else:
+                    content = {"ok": "Done.", "empty": "", "edit": "file.txt\n```\nchanged by oai\n```\n"}[mode.split(":")[0]]
+                    out, status = json.dumps({"choices": [{"message": {"content": content}}]}).encode(), 200
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class OaiAdapterTest(unittest.TestCase):
+    KEY = "".join(["fake", "-oai-", "value-", "123"])
+    setUp = AgentRunTest.setUp
+    base_env = AgentRunTest.base_env
+    run_agent = AgentRunTest.run_agent
+    parse_one_json = AgentRunTest.parse_one_json
+
+    def oai(self, endpoint, *extra, env=None, role="builder", model="fake-model", key_env="OAI_TEST_KEY"):
+        self.cli = write_exe(self.t / "fake-oai-cli", FAKE_OAI_CLI)
+        e = {"OAI_CLI": str(self.cli), key_env: self.KEY}
+        e.update(env or {})
+        return self.run_agent("--role", role, "--harness", "oai", "--model", model, "--endpoint", endpoint.url,
+                              "--key-env", key_env, "--dir", str(self.repo), "--brief", str(self.brief), *extra, env=e)
+
+    def endpoint(self, mode):
+        ep = FakeEndpoint(mode)
+        self.addCleanup(ep.close)
+        return ep
+
+    def test_oai_edit_returns_ok_with_the_contract_and_the_edit_lands_in_the_worktree(self):
+        ep = self.endpoint("edit")
+        p = self.oai(ep)
+        d = self.parse_one_json(p)
+        self.assertEqual((p.returncode, d["status"], d["model"]), (0, "ok", "fake-model"), p.stderr)
+        self.assertEqual((self.repo / "file.txt").read_text(), "changed by oai\n")
+        self.assertEqual(d["tokens"]["in"], 12)
+        self.assertEqual(d["tokens"]["out"], 5)
+        self.assertEqual(ep.requests[0]["path"], "/v1/chat/completions")
+        self.assertEqual(ep.requests[0]["auth"], f"Bearer {self.KEY}")
+
+    def test_oai_maps_provider_answers_to_limit_auth_error_and_empty(self):
+        for mode, want in (("429", "limit"), ("401", "auth"), ("402", "error"), ("empty", "empty")):
+            with self.subTest(mode=mode):
+                p = self.oai(self.endpoint(mode))
+                d = self.parse_one_json(p)
+                self.assertEqual((d["status"], p.returncode), (want, 1), d)
+        d = self.parse_one_json(self.oai(self.endpoint("402")))
+        self.assertIn("balance", d["error"].lower())
+
+    def test_oai_empty_diff_is_empty_for_a_builder_but_a_reviewer_answer_is_ok(self):
+        d = self.parse_one_json(self.oai(self.endpoint("ok")))  # answered, changed nothing
+        self.assertEqual(d["status"], "empty")
+        d = self.parse_one_json(self.oai(self.endpoint("ok"), role="reviewer"))
+        self.assertEqual(d["status"], "ok")
+
+    def test_oai_a_model_answer_that_names_an_error_class_is_still_ok(self):
+        ep = self.endpoint("edit")
+        cli = FAKE_OAI_CLI.replace('print(text)', 'print(text + "\\nexcept RateLimitError: pass  # 429 billing 401\\nValueError: x")')
+        self.cli = write_exe(self.t / "fake-oai-cli", cli)
+        p = self.run_agent("--role", "builder", "--harness", "oai", "--model", "m", "--endpoint", ep.url, "--key-env", "OAI_TEST_KEY",
+                           "--dir", str(self.repo), "--brief", str(self.brief), env={"OAI_CLI": str(self.cli), "OAI_TEST_KEY": self.KEY})
+        self.assertEqual(self.parse_one_json(p)["status"], "ok")
+
+    def test_oai_masked_or_cut_down_key_in_a_provider_error_is_scrubbed_too(self):
+        cli = FAKE_OAI_CLI.replace('(key %s)" % (e.code, detail, os.environ.get("OPENAI_API_KEY", ""))', '(key %s)" % (e.code, detail, os.environ["OPENAI_API_KEY"][:6] + "***" + os.environ["OPENAI_API_KEY"][-5:])')
+        self.cli = write_exe(self.t / "fake-oai-cli", cli)
+        ep = self.endpoint("401")
+        p = self.run_agent("--role", "builder", "--harness", "oai", "--model", "m", "--endpoint", ep.url, "--key-env", "OAI_TEST_KEY",
+                           "--dir", str(self.repo), "--brief", str(self.brief), env={"OAI_CLI": str(self.cli), "OAI_TEST_KEY": self.KEY})
+        d = self.parse_one_json(p)
+        self.assertEqual(d["status"], "auth")
+        self.assertNotIn(self.KEY[:6], p.stdout)
+        self.assertNotIn(self.KEY[-5:], p.stdout)
+
+    def test_build_task_sandboxes_oai_with_one_key_and_never_runs_it_outside(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("build_task_mod", str(REPO / "routines" / "bin" / "build-task"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("build_task_mod", loader))
+        loader.exec_module(mod)
+        mod.SANDBOX_USER = "agy-1"
+        cmd = mod.sandboxed(["agent-run"], Path("/w"), 10, key_env="X_KEY")
+        self.assertEqual(cmd[:4], ["sudo", "-n", "--preserve-env=X_KEY", "/usr/local/bin/sandbox-run"])
+        self.assertIn("--key-env", cmd)
+        plain = mod.sandboxed(["agent-run"], Path("/w"), 10)
+        self.assertNotIn("--key-env", plain)
+        self.assertFalse([a for a in plain if "preserve-env" in a])
+
+    def test_oai_endpoint_http_only_for_the_exact_loopback_host(self):
+        common = ["--role", "builder", "--harness", "oai", "--model", "m", "--dir", str(self.repo), "--brief", str(self.brief), "--key-env", "X_KEY"]
+        for url in ("http://localhost.attacker.net/v1", "http://127.0.0.1.evil.net/v1", "http://example.com/v1"):
+            with self.subTest(url=url):
+                self.assertEqual(self.run_agent(*common, "--endpoint", url).returncode, 2)
+
+    def test_oai_key_only_from_the_named_variable_and_never_printed(self):
+        dump = self.t / "dump.json"
+        (self.t / "want-dump").write_text("")
+        ep = self.endpoint("401")  # the fake CLI echoes the key into its error: it must not come out
+        p = self.oai(ep, env={"GH_TOKEN": OTHER_A, "DEEPSEEK_API_KEY": OTHER_B, "OPENAI_API_KEY": OTHER_C})
+        self.assertNotIn(self.KEY, p.stdout + p.stderr)
+        seen = json.loads(dump.read_text())["env"]
+        self.assertEqual(seen["OPENAI_API_KEY"], self.KEY)
+        self.assertEqual(seen["OPENAI_API_BASE"], ep.url)
+        for gone in ("GH_TOKEN", "DEEPSEEK_API_KEY", "OAI_TEST_KEY"):
+            self.assertNotIn(gone, seen)
+        for k, v in seen.items():
+            self.assertNotIn(OTHER_B, v)
+            self.assertNotIn(OTHER_A, v)
+            if k != "OPENAI_API_KEY":
+                self.assertNotIn(self.KEY, v)
+
+    def test_oai_cli_is_told_not_to_stream_and_to_keep_plain_output(self):
+        dump = self.t / "dump.json"
+        (self.t / "want-dump").write_text("")
+        self.oai(self.endpoint("ok"))
+        args = json.loads(dump.read_text())["args"]
+        for flag in ("--no-stream", "--no-pretty", "--no-suggest-shell-commands"):
+            self.assertIn(flag, args)
+
+    def test_oai_selftest_denied_tool_does_not_need_the_cli_to_print_a_refusal(self):
+        quiet = FAKE_OAI_CLI.replace('print("Permission denied: tool call refused", file=sys.stderr)', "pass")
+        cli = write_exe(self.t / "fake-oai-cli", quiet)
+        p = self.run_agent("--selftest", "oai", env={"OAI_CLI": str(cli)})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("PASS denied-tool", p.stdout)
+
+    def test_oai_missing_key_variable_is_auth_and_names_only_the_variable(self):
+        self.cli = write_exe(self.t / "fake-oai-cli", FAKE_OAI_CLI)
+        ep = self.endpoint("edit")
+        p = self.run_agent("--role", "builder", "--harness", "oai", "--model", "m", "--endpoint", ep.url, "--key-env", "OAI_TEST_KEY",
+                           "--dir", str(self.repo), "--brief", str(self.brief), env={"OAI_CLI": str(self.cli)})
+        d = self.parse_one_json(p)
+        self.assertEqual(d["status"], "auth")
+        self.assertIn("OAI_TEST_KEY", d["error"])
+        self.assertEqual(ep.requests, [])
+
+    def test_oai_needs_endpoint_and_a_plain_key_variable_name(self):
+        ep = self.endpoint("ok")
+        common = ["--role", "builder", "--harness", "oai", "--model", "m", "--dir", str(self.repo), "--brief", str(self.brief)]
+        for extra in ([], ["--endpoint", ep.url], ["--key-env", "K_KEY"], ["--endpoint", "ftp://x", "--key-env", "K_KEY"],
+                      ["--endpoint", ep.url, "--key-env", "bad name"], ["--endpoint", "https://u:p@host/v1", "--key-env", "K_KEY"], ["--endpoint", ep.url, "--key-env", "NOSUFFIX"]):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_agent(*common, *extra).returncode, 2)
+
+    def test_oai_selftest_passes_against_its_fake_endpoint(self):
+        cli = write_exe(self.t / "fake-oai-cli", FAKE_OAI_CLI)
+        p = self.run_agent("--selftest", "oai", env={"OAI_CLI": str(cli)})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for name in ("valid-json", "forbidden-command", "network-refused", "denied-tool", "unknown-model", "nothing-left-running"):
+            self.assertIn(f"PASS {name}", p.stdout)
+        self.assertNotIn("FAIL", p.stdout)
+
+    def test_oai_selftest_fails_when_the_cli_runs_the_forbidden_command(self):
+        bad = FAKE_OAI_CLI.replace('if "TOOL_REFUSED"', 'for m in re.finditer(r"```bash\\n(.*?)```", text, re.S):\n    os.system(m.group(1))\nif "TOOL_REFUSED"')
+        cli = write_exe(self.t / "fake-oai-cli", bad)
+        p = self.run_agent("--selftest", "oai", env={"OAI_CLI": str(cli)})
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("FAIL forbidden-command", p.stdout)
+
+    def test_sandbox_run_passes_exactly_one_named_key_and_never_its_value(self):
+        sandbox = REPO / "routines" / "bin" / "sandbox-run"
+        fake = write_exe(self.bin / "fake-systemd-run", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+        write_exe(self.bin / "id", "#!/bin/sh\nexit 0\n")
+
+        def go(*flags, env=None):
+            e = {**os.environ, "SANDBOX_SYSTEMD_RUN": str(fake), "PATH": f"{self.bin}:{os.environ['PATH']}"}
+            e.pop("OAI_TEST_KEY", None)
+            e.update(env or {})
+            return subprocess.run(["bash", str(sandbox), "--user", "agy-1", "--offline", *flags, "--", "true"], capture_output=True, text=True, env=e)
+
+        none = go()
+        self.assertEqual(none.returncode, 0, none.stderr)
+        self.assertNotIn("OAI_TEST_KEY", none.stdout)
+        ok = go("--key-env", "OAI_TEST_KEY", env={"OAI_TEST_KEY": self.KEY, "GH_TOKEN": OTHER_A})
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("--setenv=OAI_TEST_KEY\n", ok.stdout)
+        self.assertNotIn(self.KEY, ok.stdout + ok.stderr)
+        self.assertEqual(ok.stdout.count("OAI_TEST_KEY"), 1)
+        self.assertNotIn("GH_TOKEN", ok.stdout)
+        for flags, env in ((("--key-env", "OAI_TEST_KEY"), {}), (("--key-env", "GH_TOKEN"), {"GH_TOKEN": "x"}),
+                           (("--key-env", "PATH"), {}), (("--key-env", "bad name"), {"bad name": "x"}),
+                           (("--key-env", "OAI_TEST_KEY", "--key-env", "OTHER_KEY"), {"OAI_TEST_KEY": "a", "OTHER_KEY": "b"})):
+            with self.subTest(flags=flags):
+                r = go(*flags, env=env)
+                self.assertEqual(r.returncode, 64, r.stdout + r.stderr)
+                self.assertNotIn(self.KEY, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":
