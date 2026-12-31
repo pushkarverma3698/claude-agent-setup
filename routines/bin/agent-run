@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """agent-run — one command to run any coding agent (agy or claude) with clean env, pgrp cleanup and JSON output.
 
-  agent-run --role builder|reviewer --harness agy|claude --model M [--effort E]
+  agent-run --role builder|reviewer --harness agy|claude|oai --model M [--effort E]
             --dir D --brief FILE [--resume ID] [--timeout S]
-  agent-run --selftest agy
+            [--endpoint https://... --key-env NAME]   (oai only: NAME is the variable that holds the key)
+  agent-run --selftest agy|oai
 
 Prints exactly one JSON object on stdout:
   {status, session_id, model, tokens: {in, out, cached[, cache_write, cache_write_5m]}, seconds, text, reset_at, error}
@@ -122,6 +123,8 @@ def main() -> None:
     p.add_argument("--brief", default=None)
     p.add_argument("--resume", default=None)
     p.add_argument("--timeout", default=None)
+    p.add_argument("--endpoint", default=None)
+    p.add_argument("--key-env", dest="key_env", default=None)
     args = p.parse_args()
 
     lib_dir = find_lib_dir()
@@ -131,10 +134,11 @@ def main() -> None:
     from adapters import agy as agy_adapter
     from adapters import claude as claude_adapter
     from adapters import deepseek as deepseek_adapter
+    from adapters import oai as oai_adapter
 
     if args.selftest is not None:
-        if args.selftest != "agy":
-            usage_die(f"unknown --selftest harness {args.selftest!r} (expected: agy)")
+        if args.selftest not in ("agy", "oai"):
+            usage_die(f"unknown --selftest harness {args.selftest!r} (expected: agy or oai)")
         timeout_val = 60.0
         if args.timeout is not None:
             try:
@@ -143,12 +147,18 @@ def main() -> None:
                 usage_die(f"invalid --timeout {args.timeout!r}")
             if timeout_val <= 0:
                 usage_die("--timeout must be > 0")
-        sys.exit(agy_adapter.selftest(timeout=timeout_val))
+        sys.exit((oai_adapter if args.selftest == "oai" else agy_adapter).selftest(timeout=timeout_val))
 
     if args.role not in ("builder", "reviewer"):
         usage_die(f"--role must be builder or reviewer (got {args.role!r})")
-    if args.harness not in ("agy", "claude", "deepseek"):
-        usage_die(f"--harness must be agy, claude, or deepseek (got {args.harness!r})")
+    if args.harness not in ("agy", "claude", "deepseek", "oai"):
+        usage_die(f"--harness must be agy, claude, deepseek, or oai (got {args.harness!r})")
+    if args.harness == "oai":
+        for bad in (oai_adapter.validate_endpoint(args.endpoint), oai_adapter.validate_key_env(args.key_env)):
+            if bad:
+                usage_die(f"--harness oai needs --endpoint and --key-env: {bad}")
+    elif args.endpoint or args.key_env:
+        usage_die("--endpoint and --key-env are for --harness oai only")
     if not args.model or not args.model.strip():
         usage_die("--model is required")
     if not args.work_dir:
@@ -189,6 +199,9 @@ def main() -> None:
             resume=args.resume,
             timeout=timeout_val,
         )
+    elif args.harness == "oai":
+        result = oai_adapter.run(args.role, args.model, args.effort, work_dir, brief_text, resume=args.resume,
+                                 timeout=timeout_val, endpoint=args.endpoint, key_env=args.key_env)
     elif args.harness == "deepseek":
         acct_bin = os.environ.get("AGENT_ACCOUNTS_BIN") or str(Path(__file__).resolve().parent / "agent-accounts")
         ds_accounts = []

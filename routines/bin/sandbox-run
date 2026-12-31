@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# sandbox-run --user agy-N [--dir DIR] [--ro PATH]... [--timeout S] [--offline] -- CMD...   (T-223)
+# sandbox-run --user agy-N [--dir DIR] [--ro PATH]... [--timeout S] [--offline] [--key-env NAME] -- CMD...   (T-223)
 # Runs one build command (the agent or a test gate) as a builder user inside systemd's own isolation:
 # no /opt, no database backups, no routine config or tokens, no other homes, no Docker, no sudo, no local ports.
 # Internet, private localhost, git, node, the user's own home and DIR (the build worktree and its git data) work.
 # Online mode uses an isolated network namespace via pasta (T-269) so 127.0.0.1/::1 work locally while host loopback
 # and private/RFC1918/metadata/CGNAT networks stay unreachable.
 # --offline (T-270, test gates): PrivateNetwork=yes instead: own localhost and no route to host ports or the internet.
+# --key-env NAME (T-243, oai builds): the one variable NAME, taken from the caller's environment, goes into the sandbox; its value is
+# never on a command line. Only a name ending in _KEY that is not one of ours (GH_*, CLAUDE*, PATH...) is accepted.
 # Installed root-owned in /usr/local/bin; claude-agent may run only this file through sudo (setup-claude-routines).
 # A build that cannot be isolated does not start: every refusal exits 64 before anything runs.
 set -euo pipefail
@@ -13,7 +15,7 @@ die() { echo "sandbox-run: $*" >&2; exit 64; }
 ROOT="${SANDBOX_ROOT:-/home/claude-agent/work}"
 SYSTEMD_RUN="${SANDBOX_SYSTEMD_RUN:-systemd-run}" SETFACL="${SANDBOX_SETFACL:-setfacl}"
 IP_BIN="${SANDBOX_IP:-ip}" PASTA_BIN="${SANDBOX_PASTA:-pasta}" NETNS_DIR="${SANDBOX_NETNS_DIR:-/run/netns}"
-user="" dir="" timeout=3600 offline="" ro=()
+user="" dir="" timeout=3600 offline="" key_env="" ro=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --user) user="${2:-}"; shift 2 ;;
@@ -21,6 +23,7 @@ while [ $# -gt 0 ]; do
     --ro) ro+=("${2:-}"); shift 2 ;;
     --timeout) timeout="${2:-}"; shift 2 ;;
     --offline) offline=1; shift ;;
+    --key-env) [ -z "$key_env" ] || die "--key-env may be given once"; key_env="${2:-}"; shift 2 ;;
     --) shift; break ;;
     *) die "unknown argument $1" ;;
   esac
@@ -29,6 +32,11 @@ done
 [[ "$user" =~ ^agy-[0-9]+$ ]] || die "user must be agy-N, got '$user'"
 id -u "$user" >/dev/null 2>&1 || die "no such user $user"
 [[ "$timeout" =~ ^[0-9]+$ ]] && [ "$timeout" -ge 1 ] && [ "$timeout" -le 14400 ] || die "timeout must be 1..14400 seconds"
+if [ -n "$key_env" ]; then
+  [[ "$key_env" =~ ^[A-Z][A-Z0-9_]*_KEY$ ]] || die "--key-env must be a variable name ending in _KEY"
+  case "$key_env" in GH_*|GITHUB_*|CLAUDE*|ANTHROPIC*|AGY_*|ANTIGRAVITY*|GIT_*|LD_*|SANDBOX_*|AWS_*|SSH_*) die "--key-env $key_env is not an oai key variable" ;; esac
+  [ -n "${!key_env:-}" ] || die "key variable $key_env is not set"
+fi
 inside() { case "$1" in "$ROOT"/?*) ;; *) return 1 ;; esac; case "$1" in */../*|*/..) return 1 ;; esac; }
 binds=() gitdir=""
 if [ -z "$dir" ]; then dir="/home/$user"; else   # no --dir: a command that needs only the user's home (agy usage)
@@ -131,6 +139,7 @@ if [ -d "$chrome_dir" ]; then
   chrome_dir="$(realpath -e "$chrome_dir")"
   props+=(-p "BindReadOnlyPaths=$chrome_dir")
 fi
+[ -z "$key_env" ] || props+=(--setenv="$key_env")   # no value: systemd-run copies it from this process's environment
 for b in "${binds[@]+"${binds[@]}"}"; do props+=(-p BindPaths="$b"); done
 for p in "${ro[@]+"${ro[@]}"}"; do props+=(-p BindReadOnlyPaths="$(realpath -e "$p")"); done
 if [ -n "$netns" ]; then

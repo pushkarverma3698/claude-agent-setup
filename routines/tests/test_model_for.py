@@ -285,6 +285,50 @@ class ModelForTest(unittest.TestCase):
         got = self.pick("--step", "build", "--risk", "small", "--size", "small", env={"MODEL_FOR_ROUTING": str(changed)})
         self.assertEqual(got["model"], "gemini-helium-v2-high")
 
+    OAI = {"harness": "oai", "model": "ds-coder", "effort": None, "family": "dscoder", "endpoint": "https://api.example.com/v1", "key_env": "EXAMPLE_OAI_KEY"}
+    EXPLORE = "pushkarverma3698/claude-agent-setup"
+
+    def oai_routing(self, **spec):
+        data = json.loads(ROUTING_JSON.read_text())
+        data["models"]["oai-x"] = {**self.OAI, **spec}
+        data["explore_projects"] = [self.EXPLORE]
+        data["steps"]["build"]["chain"] = ["oai-x", *data["steps"]["build"]["chain"]]
+        data["harness_allowed"][self.EXPLORE] = ["agy", "claude", "oai"]
+        path = self.t / "oai-routing.json"
+        path.write_text(json.dumps(data))
+        return {"MODEL_FOR_ROUTING": str(path)}
+
+    def pick_build(self, env, repo=EXPLORE):
+        return self.pick("--step", "build", "--risk", "small", "--size", "small", env={**env, **({"MODEL_FOR_REPO": repo} if repo else {})})
+
+    def test_oai_model_is_skipped_unless_enabled_true(self):
+        for spec in ({"enabled": False}, {}, {"enabled": "yes"}):
+            with self.subTest(spec=spec):
+                if "enabled" in spec and not isinstance(spec["enabled"], bool):
+                    self.assertEqual(self.run_mf("--step", "build", "--risk", "small", "--size", "small", env=self.oai_routing(**spec)).returncode, 2)
+                    continue
+                self.assertEqual(self.pick_build(self.oai_routing(**spec))["harness"], "agy")
+
+    def test_enabled_oai_model_is_picked_only_for_an_explore_project_and_names_its_endpoint_and_key_variable(self):
+        env = self.oai_routing(enabled=True)
+        got = self.pick_build(env)
+        self.assertEqual((got["harness"], got["model"], got["endpoint"], got["key_env"]),
+                         ("oai", "ds-coder", "https://api.example.com/v1", "EXAMPLE_OAI_KEY"))
+        self.assertEqual(self.pick_build(env, repo="pushkarverma3698/oplify-api")["harness"], "claude")
+        self.assertEqual(self.pick_build(env, repo=None)["harness"], "agy")  # no project named: never oai
+
+    def test_oai_entry_needs_an_https_endpoint_and_a_plain_key_variable_name(self):
+        for bad in ({"endpoint": "http://api.example.com"}, {"endpoint": None}, {"key_env": "has space"}, {"key_env": "NOSUFFIX"}, {"key_env": None}):
+            with self.subTest(bad=bad):
+                p = self.run_mf("--step", "build", "--risk", "small", "--size", "small", env=self.oai_routing(enabled=False, **bad))
+                self.assertEqual(p.returncode, 2, p.stdout)
+
+    def test_the_shipped_routing_has_an_oai_example_that_is_off(self):
+        spec = json.loads(ROUTING_JSON.read_text())["models"]["oai-example"]
+        self.assertEqual((spec["harness"], spec["enabled"]), ("oai", False))
+        got = self.pick("--step", "build", "--risk", "small", "--size", "small", env={"MODEL_FOR_REPO": self.EXPLORE})
+        self.assertNotEqual(got["harness"], "oai")
+
     def test_finds_lib_when_installed(self):
         bin_dir = self.t / "usr" / "local" / "bin"
         lib_dir = self.t / "usr" / "local" / "lib" / "claude-routines"

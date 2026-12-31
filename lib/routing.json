@@ -18,6 +18,7 @@
     "sudoers",
     "secrets?"
   ],
+  "explore_projects": [],
   "harness_allowed": {
     "*": ["claude"],
     "pushkarverma3698/claude-agent-setup": ["agy", "claude"],
@@ -37,7 +38,8 @@
     "agy-sonnet": {"harness": "agy", "model": "claude-sonnet-5-5-medium", "effort": null, "family": "sonnet", "quota": "claude"},
     "agy-opus": {"harness": "agy", "model": "claude-opus-5-5-high", "effort": null, "family": "opus", "quota": "claude"},
     "deepseek-chat": {"harness": "deepseek", "model": "deepseek-chat", "effort": null, "family": "deepseek"},
-    "deepseek-reasoner": {"harness": "deepseek", "model": "deepseek-reasoner", "effort": null, "family": "deepseek"}
+    "deepseek-reasoner": {"harness": "deepseek", "model": "deepseek-reasoner", "effort": null, "family": "deepseek"},
+    "oai-example": {"harness": "oai", "model": "deepseek-chat", "endpoint": "https://api.deepseek.com/v1", "key_env": "OAI_EXAMPLE_KEY", "enabled": false, "effort": null, "family": "deepseek"}
   },
   "steps": {
     "plan": {"chain": ["opus"]},
