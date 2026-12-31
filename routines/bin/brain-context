@@ -8,10 +8,13 @@ Test override: BRAIN_MCP_CMD (shell-split command to spawn instead of `sudo -n -
 import argparse
 import json
 import os
+import queue
 import re
 import shlex
 import subprocess
 import sys
+import threading
+import time
 
 DEFAULT_CMD = "sudo -n -u founderos /usr/local/bin/founderos-brain-mcp"
 MAX_CHARS = 4000
@@ -59,38 +62,67 @@ def query_brain(project: str, query: str, limit: int = 5, timeout: float = 15.0)
         },
     ]
     payload = "".join(json.dumps(r) + "\n" for r in reqs)
+    # stdin stays open until the answer arrives: the real hub exits on EOF before its async tool call replies
     try:
-        proc = subprocess.run(
-            cmd,
-            input=payload,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd="/tmp",
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""  # allow-failopen: missing or slow brain never blocks a build
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", cwd="/tmp")
+    except (OSError, ValueError):
+        return ""  # allow-failopen: missing brain never blocks a build
+    lines: queue.Queue = queue.Queue()
 
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    def _read():
         try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(msg, dict) and msg.get("id") == 2 and isinstance(msg.get("result"), dict):
-            if msg["result"].get("isError"):
+            for ln in proc.stdout:
+                lines.put(ln)
+        except (OSError, ValueError):
+            pass
+        lines.put(None)
+
+    threading.Thread(target=_read, daemon=True).start()
+    deadline = time.monotonic() + timeout
+    try:
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            return ""  # allow-failopen
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return ""  # allow-failopen: slow brain never blocks a build
+            try:
+                line = lines.get(timeout=left)
+            except queue.Empty:
+                return ""  # allow-failopen
+            if line is None:
                 return ""
-            content = msg["result"].get("content")
-            if isinstance(content, list):
-                parts = [
-                    c.get("text", "").strip()
-                    for c in content
-                    if isinstance(c, dict) and isinstance(c.get("text"), str) and c.get("text").strip()
-                ]
-                return _cap_text(parts, limit)
-    return ""
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == 2 and isinstance(msg.get("result"), dict):
+                if msg["result"].get("isError"):
+                    return ""
+                content = msg["result"].get("content")
+                if isinstance(content, list):
+                    parts = [
+                        c.get("text", "").strip()
+                        for c in content
+                        if isinstance(c, dict) and isinstance(c.get("text"), str) and c.get("text").strip()
+                    ]
+                    return _cap_text(parts, limit)
+                return ""
+            if isinstance(msg, dict) and msg.get("id") == 2:
+                return ""
+    finally:
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        proc.kill()
+        proc.wait()
 
 
 def main() -> int:

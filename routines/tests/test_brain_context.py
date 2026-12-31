@@ -15,6 +15,11 @@ BIN = ROOT / "routines/bin/brain-context"
 FAKE_MCP = r'''#!/usr/bin/env python3
 import json, os, sys, time
 log = os.environ.get("FAKE_MCP_LOG")
+import threading
+def _late(msg, delay):
+    time.sleep(delay)
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -50,8 +55,13 @@ for line in sys.stdin:
         else:
             text = f"Result for {args['project']}: {args['query']} (limit={args['limit']})"
             msg = {"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": text}]}}
+        if os.environ.get("FAKE_MCP_EXIT_ON_EOF"):
+            threading.Thread(target=_late, args=(msg, 0.5), daemon=True).start()
+            continue
         sys.stdout.write(json.dumps(msg) + "\n")
         sys.stdout.flush()
+if os.environ.get("FAKE_MCP_EXIT_ON_EOF"):
+    os._exit(0)  # like the real hub: stdin EOF ends it before an async reply
 '''
 
 
@@ -76,6 +86,11 @@ class BrainContextTests(unittest.TestCase):
             text=True,
             timeout=timeout,
         )
+
+    def test_waits_for_reply_when_server_exits_on_stdin_eof(self):
+        r = self._run(extra_env={"FAKE_MCP_EXIT_ON_EOF": "1"})
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("Result for agent-setup", r.stdout)
 
     def test_happy_path_and_read_only_tool(self):
         log = self.tmp / "mcp.jsonl"
