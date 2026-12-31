@@ -632,6 +632,18 @@ class BuildTaskTest(unittest.TestCase):
         self.assertIn("127.0.0.1", rules)
         self.assertIn("Friction: env:", rules)
 
+    def test_builder_brief_names_each_refused_command_shape_with_its_plain_form(self):
+        """T-280: builders lost turns to `&&`/`;` chains, `|| true`, `2>/dev/null`, `$HOME` paths and git grep globs.
+        Reads the build-brief.md that build-task writes, so a stale or missing rules file fails here too."""
+        rev = {"lines": [{"id": i, "status": "met", "evidence": "app.py:5"} for i in ("D1", "D2")], "findings": []}
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), agent=self.make_fake_agent_run(self.GOOD_BUILD_CODE, rev),
+                           tracker=self.make_fake_tracker(doc_col="", card=self.CARD), extra_env=self.card_env())
+        self.assertEqual(p.returncode, 0, f"stdout={p.stdout}\nstderr={p.stderr}")
+        brief = (Path(git(self.worktrees / "t42", "rev-parse", "--absolute-git-dir")) / "build-brief.md").read_text(encoding="utf-8")
+        for shape in ("one command per call", "`&&` and `;` chains", "`|| true`", "`2>/dev/null`", "`$HOME`", '`"$VAR"`',
+                      "glob in a `git grep` pathspec", "`git ls-files`"):
+            self.assertIn(shape, brief, f"refused shape {shape!r} is not in the brief build-task writes")
+
     def test_sandbox_run_keeps_private_hub_network_denied_without_mcp_filter(self):
         """Per Decided 2026-12-28: agy cannot filter MCP tools client-side, so agy gets brain reads via
         build-task's brain-context pre-fetch and sandbox-run keeps the private hub network unreachable."""
