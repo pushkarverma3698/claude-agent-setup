@@ -344,6 +344,17 @@ def find_existing_state(repo_dir: Path | None, task: str, project: str):
                     pass
     return None, None
 
+def red_pr_feedback(code_repo: str, pr: int) -> str:
+    """T-402: what is red on an open PR, for the fix round; "" when it is green, pending, closed or GitHub cannot say."""
+    r = run_cmd(find_bin("GH_BIN", "gh") + ["pr", "view", str(pr), "-R", code_repo, "--json", "state,statusCheckRollup"])
+    try: info = json.loads(r.stdout) if r.returncode == 0 else {}
+    except ValueError: info = {}
+    if info.get("state") != "OPEN": return ""
+    bad = [c for c in info.get("statusCheckRollup") or [] if str(c.get("conclusion") or c.get("state") or "").upper() in ("FAILURE", "TIMED_OUT", "ERROR", "STARTUP_FAILURE")]
+    if not bad: return ""
+    lines = [f"- {c.get('name') or c.get('context')}" + (f" ({c['detailsUrl']})" if c.get("detailsUrl") else "") for c in bad]
+    return f"PR #{pr} was handed over and its checks went red. Failing checks:\n" + "\n".join(lines) + "\nRun the gate here, find the cause of each failure, fix it and make the gate pass."
+
 def built_by(state: dict) -> str:
     return ",".join(state.get("builders") or [state["model"]])  # every model with work on the branch, the last one last (T-304)
 
@@ -630,6 +641,11 @@ def main() -> None:
     state.update({"doc_path": doc_ref, "repo": code_repo, "base_branch": base_branch, "overlay": bool(overlay)}); os.environ["MODEL_FOR_REPO"] = code_repo or "unknown"   # T-230: only the tools that may see this repo's code
     if doc_ref.startswith(CARD_REF) and state["step"] == "doc":  # only a new build: one under way keeps its claim, worktree and PR
         card_refused(args, task, project, run_cmd(card_cmd(task, project, brief_repo, base_tip) + ["--lead"]), state)
+    if state.get("pr") and step_done(state, "handover") and not args.shadow and not args.dry_run and (red := red_pr_feedback(code_repo, int(state["pr"]))):
+        # T-402: pr-watch requeued a red PR; going on as "already handed over" left the check red and the slot taken. Claim again and fix it.
+        print(f"build-task: {task} is back with a red PR #{state['pr']}, one fix round", file=sys.stderr)
+        state.update({"step": "doc", "feedback": red, "repair": None, "tries": 0, "recorded": False, "review_posted": False, "review_waiting": False})
+        save_state(state_path, state)
     rc_mf, route, err_mf = call_model_for(risk, size, files)
     if rc_mf != 0:
         finish(task, "fail", "doc", state, f"model-for failed: {err_mf}", 2)

@@ -1421,6 +1421,42 @@ exec {REVIEW_PR} "$@"
         self.assertEqual(b[b.index("--pr") + 1], "10")
         self.assertEqual(b[b.index("--next") + 1], "handed to pr-watch #10")
 
+    def red_gh(self, rollup):
+        """The fake gh, except that `pr view --json state,statusCheckRollup` answers with this rollup."""
+        real = self.make_fake_gh()
+        return write_exe(self.bin / "gh-red", f"""#!/bin/sh
+case " $* " in *statusCheckRollup*) echo '{json.dumps({"state": "OPEN", "statusCheckRollup": rollup})}'; exit 0;; esac
+exec {real} "$@"
+""")
+
+    def test_a_requeued_row_with_a_red_pr_is_a_fix_round_not_already_handed_over(self):
+        # T-402, 2026-12-31: after pr-watch requeued T-243 every dispatch exited "already handed over" and the check stayed red
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        self.assertEqual(self.build42(agent).returncode, 0)
+        self.agent_log.unlink(missing_ok=True); self.tracker_log.unlink(missing_ok=True); self.pr_watch_log.unlink(missing_ok=True)
+        red = [{"name": "test", "conclusion": "FAILURE", "detailsUrl": "https://example.test/run/1"}]
+        fix = self.make_fake_agent_run("(d / 'fix.md').write_text('x\\n')")
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=fix, gh=self.red_gh(red),
+                           extra_env={"BUILD_TASK_STATE_DIR": str(self.t / "bt-state")})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = self.parse_last_json(p)
+        self.assertNotIn("already handed over", out["reason"])
+        self.assertEqual(len([c for c in self.read_jsonl(self.agent_log) if c["role"] == "builder"]), 1, "one builder round on the red PR")
+        self.assertTrue(any(c and c[0] == "claim" for c in self.read_jsonl(self.tracker_log)), "the requeued row is claimed again")
+        self.assertEqual(len(self.read_jsonl(self.pr_watch_log)), 1, "handed to pr-watch again")
+        wt = self.worktrees / "t42"
+        self.assertEqual(git(wt, "rev-parse", "HEAD"), git(self.origin, "rev-parse", "refs/heads/feat/t42-add-multiply"), "the fix is pushed")
+        self.assertIn("fix.md", git(wt, "diff", "--name-only", "origin/main...HEAD").split())
+
+    def test_a_requeued_row_whose_pr_is_not_red_stays_handed_over(self):
+        agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
+        self.assertEqual(self.build42(agent).returncode, 0)
+        self.agent_log.unlink(missing_ok=True)
+        p = self.run_build("T-42", "--project", "demo", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent,
+                           gh=self.red_gh([{"name": "test", "conclusion": "SUCCESS"}]), extra_env={"BUILD_TASK_STATE_DIR": str(self.t / "bt-state")})
+        self.assertEqual((p.returncode, self.parse_last_json(p)["reason"]), (0, "already handed over"), p.stdout + p.stderr)
+        self.assertEqual(self.read_jsonl(self.agent_log), [])
+
     def test_dry_run_and_claim_passthrough(self):
         agent = self.make_fake_agent_run(self.GOOD_BUILD_CODE)
         p = self.run_build("T-42", "--project", "demo", "--dry-run", "--repo-dir", str(self.clone), "--doc", str(self.doc_path), agent=agent)
@@ -2057,7 +2093,7 @@ exec {real} "$@"
     def test_script_and_rules_line_limits(self):
         self.assertLessEqual(len(BUILDER_RULES.read_text(encoding="utf-8").splitlines()), 25)
         self.assertLess(len(REVIEW_PR.read_text(encoding="utf-8").splitlines()), 930)  # T-368: the repo decides the tools (4); T-366: carry a pass over a base merge, no verdict while CI runs (about 28); T-259: one-command mode, sandbox user, probe; T-306: ledger row per model call, the card's cap (about 75); T-310: verdict reuse (about 45); T-324: card_wrong and failed-review why (about 20)
-        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 827)  # T-243 the oai key variable through sandbox-run (2); T-337 restore of saved edits and the no-verdict stop (about 17); T-345 the base-merge conflict round (about 16); T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
+        self.assertLess(len(BUILD_TASK.read_text(encoding="utf-8").splitlines()), 845)  # T-402 the fix round for a requeued red PR (about 16); T-243 the oai key variable through sandbox-run (2); T-337 restore of saved edits and the no-verdict stop (about 17); T-345 the base-merge conflict round (about 16); T-333 the repair round after a base merge (about 25); T-296 overlay repo, T-261 added the base proof (about 50 lines), `Checked first:` about 20, T-306 the review cap, T-322 catch-up to base and the source-only size limit (about 28), T-316 the brief check for new builds only (about 10), T-318 the hand-back saves the worktree (about 20)
 
     def make_rate_limit_gh(self, *, fail_times=1, reset_offset=2) -> Path:
         cnt_file = self.t / "pr_create_attempts.txt"
