@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""task-status --project <p> T-<n>: where one task stands, in one call and under 40 lines (T-250).
+Row status, holder and next step; branch tip and age; refs/wip age; the open PR's head sha and check states.
+Read-only: it runs `tracker list --json`, `tracker projects --json`, `gh pr view --json` and `git for-each-ref`, writes nothing and
+calls no model. Run it from a clone or worktree of the code repo (the branch and wip lookups read that repo's refs, no fetch).
+Env: TASK_STATUS_TRACKER overrides the tracker command (tests)."""
+import argparse, json, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TRACKER = os.environ.get("TASK_STATUS_TRACKER") or os.path.join(HERE, "tracker")
+TIMEOUT = 4  # seconds per call: the whole command stays under 5 s on a healthy network
+
+
+def run(*cmd):
+    """stdout of a command, or "" when it fails, is missing or is slow: a status line must still print."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return p.stdout if p.returncode == 0 else ""
+
+
+def jrun(*cmd):
+    try:
+        return json.loads(run(*cmd) or "null")
+    except ValueError:
+        return None
+
+
+def age(epoch):
+    s = max(0, int(time.time() - epoch))
+    return f"{s // 86400}d" if s >= 172800 else f"{s // 3600}h" if s >= 3600 else f"{s // 60}m"
+
+
+def refs(*patterns):
+    """(ref, short sha, committer epoch) for each ref, newest first."""
+    out = run("git", "for-each-ref", "--sort=-committerdate", "--format=%(refname)|%(objectname:short)|%(committerdate:unix)", *patterns)
+    rows = [l.split("|") for l in out.splitlines() if l.count("|") == 2]
+    return [(r, sha, int(ts)) for r, sha, ts in rows]
+
+
+def check_states(pr):
+    """One word per check: its conclusion once it finished, else its status or legacy state."""
+    out = {}
+    for c in pr.get("statusCheckRollup") or []:
+        s = (c.get("conclusion") or c.get("state") or c.get("status") or "UNKNOWN").upper()
+        out.setdefault(s, []).append(c.get("name") or c.get("context") or "?")
+    return out
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="task-status", description=__doc__.split("\n")[0])
+    ap.add_argument("--project", required=True)
+    ap.add_argument("task")
+    a = ap.parse_args(argv)
+    rows = jrun(TRACKER, "list", "--project", a.project, "--json")
+    row = next((r for r in rows or [] if r.get("task") == a.task), None)
+    if not row:
+        print(f"{a.task}: no row in project {a.project} (or the tracker is unreachable)")
+        return 1
+    out = [f"{row['task']} | {row['title']}",
+           f"row: {row['status']} | holder {row['holder'] or 'none'} | updated {row['updated'] or '?'}" + (f" | by {row['agent']}" if row["agent"] else "")]
+    out.append("next: " + (" ".join(row["next_step"].split())[:200] or "(none)"))
+    if row["blocker"]:
+        out.append("blocker: " + " ".join(row["blocker"].split())[:200])
+    branch = row["branch"]
+    if branch:
+        found = refs(f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
+        out.append(f"branch {branch}: " + (", ".join(f"{r.split('refs/')[1]} tip {sha} {age(ts)} old" for r, sha, ts in found) or "no local or origin ref"))
+    else:
+        out.append("branch: none on the row")
+    wip = refs(f"refs/wip/{a.task}", *([f"refs/wip/{branch}"] if branch else []))
+    out.append(f"wip: {len(wip)} ref(s), newest {wip[0][0]} {age(wip[0][2])} old" if wip else "wip: no refs/wip saved work")
+    n = re.search(r"(\d+)\s*$", row["pr"] or "")
+    if n:
+        repo = next((p["code_repo"] for p in jrun(TRACKER, "projects", "--json") or [] if p["project"] == a.project), "")
+        pr = jrun("gh", "pr", "view", n.group(1), *(["-R", repo] if repo else []), "--json", "number,state,headRefOid,isDraft,statusCheckRollup")
+        if pr:
+            out.append(f"PR #{pr['number']} {pr['state']}{' draft' if pr.get('isDraft') else ''} head {(pr.get('headRefOid') or '')[:7]}")
+            states = check_states(pr)
+            out.append("checks: " + (", ".join(f"{len(v)} {k}" for k, v in sorted(states.items())) or "none reported"))
+            bad = [f"{x} ({k})" for k, v in states.items() if k in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED") for x in v]
+            if bad:
+                out.append("failing: " + ", ".join(bad[:8]))
+        else:
+            out.append(f"PR {row['pr']}: gh gave no answer")
+    else:
+        out.append("PR: none on the row")
+    print("\n".join(out[:40]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
