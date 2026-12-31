@@ -3,9 +3,12 @@
 # decision-worker tap <tapId> <cardId> <key>   one JSON line {"ok":bool,"text":"a full sentence"}; called by decision-bridge
 # The promotion half of the founder's Telegram decision cards. A repo whose conf says PROMOTE=tap has a promotion PR
 # (open into PROD_BRANCH, head chore/promote-*: the only head pr-automerge promotes) that is ready: not a draft, CLEAN, every check green, no hold label.
-# Then ONE card goes to the founder: the repo, the merged PRs it carries, the checks and staging E2E, the NOT VERIFIED lines of
-# the PR body, the PR link, and [Promote to prod] [Hold]. A PROMOTE=auto repo gets one info Telegram and no button.
-#   tick   reads every /etc/claude-routines/*.conf (CODE_REPO BASE PROD_BRANCH PROMOTE), writes $DW_DIR/cards.json (atomic).
+# Then ONE card goes to the founder: the repo, the merged PRs it carries, the checks and staging E2E, how prod deploys,
+# the NOT VERIFIED items with their result: a backticked read-only command (journalctl, systemctl status, curl -s, tracker show|list, jq/grep on a state file) is run first and shows its exit and last 3 lines; no backticks = "not run: no command given"; "runs on <machine>" = after deploy,
+# the PR link, and [Promote to prod] [Hold]. A PROMOTE=auto repo gets one info Telegram and no button.
+#   tick   reads every /etc/claude-routines/*.conf (CODE_REPO BASE PROD_BRANCH PROMOTE DEPLOY_CHECK), writes $DW_DIR/cards.json (atomic).
+#          DEPLOY_CHECK=<workflow regex>|none (default: deploy|release|publish|prod); "none" states the repo has no deploy step
+#          and skips deploy polling and 2-hour "no deploy run was seen" alerts.
 #          decision-bridge merges that file into feed.json, shows the cards and applies the taps (it owns the shared folder, so
 #          two writers never fight over feed.json). Card id = first 10 hex of sha256("repo#n@headsha"): a moved head is a new card.
 #          Also checks the deploys of PRs merged by a tap, and sends one Telegram when each turns live or failed.
@@ -15,17 +18,21 @@
 #          that is not known by then is reported as "deploy not confirmed" and the later outcome arrives as one Telegram.
 #          hold: nothing merged; remembered for that sha, a new commit asks again. A tap id is answered once (done.json).
 # Only the founder's own Telegram user can tap: the bot half (FounderOS src/gateway/decision-loop.ts, isFounderDm) enforces it.
-# State in $DW_DIR (default ~/.local/state/decision-worker): cards.json known.json done.json holds.json deploys.json notified/
+# State in $DW_DIR (default ~/.local/state/decision-worker): cards.json known.json done.json holds.json deploys.json notified/ checks/
 # Overrides for the tests: DW_DIR DW_CONF_DIR DW_AUTOMERGE DW_DEPLOY_WAIT (s, default 60) DW_DEPLOY_POLL (s, default 10)
-# DW_DEPLOY_TTL (s, default 7200: how long an unconfirmed deploy is followed). Written by setup-claude-routines; edit it in the repo.
+# DW_DEPLOY_TTL (s, default 7200: how long an unconfirmed deploy is followed)
+# DW_CHECK_TIMEOUT (s, default 10; a card's checks share a 25 s budget so the tick lock stays short) DW_CHECK_TTL (s, default 1800: cache TTL per card head + body). Written by setup-claude-routines; edit it in the repo.
 set -uo pipefail
 case ":$PATH:" in *:/usr/local/bin:*) ;; *) PATH=$PATH:/usr/local/bin ;; esac   # cron (decision-bridge) has a short PATH
 S=${DW_DIR:-$HOME/.local/state/decision-worker}
 CONF_DIR=${DW_CONF_DIR:-/etc/claude-routines}
 AM=${DW_AUTOMERGE:-pr-automerge}
+CHECK_TIMEOUT=${DW_CHECK_TIMEOUT:-10}
+CHECK_TTL=${DW_CHECK_TTL:-1800}
+DEFAULT_DEPLOY_RE='deploy|release|publish|prod'
 WAIT=${DW_DEPLOY_WAIT:-60}; POLL=${DW_DEPLOY_POLL:-10}; TTL=${DW_DEPLOY_TTL:-7200}
 KEEP=$((60 * 86400))
-mkdir -p "$S/notified"
+mkdir -p "$S/notified" "$S/checks"
 say() { echo "decision-worker: $*"; }
 now() { date +%s; }
 lock() { exec 9>"$S/.lock"; command -v flock >/dev/null 2>&1 || return 0; flock "$@" 9; }
@@ -61,13 +68,223 @@ carried() {   # carried <pr json>: the merged PRs this promotion brings, one tit
           | select(length > 0)] | unique | .[]' <<<"$1"
 }
 
-card_question() {   # card_question <repo> <prod> <pr json>
-  local repo=$1 prod=$2 pr=$3 titles total n e2e nv rollup
+repo_deploy_check() {   # repo_deploy_check <repo>: prints DEPLOY_CHECK regex or "none" (default DEFAULT_DEPLOY_RE)
+  local target=$1 conf repo base prod promote dc fallback=""
+  for conf in "$CONF_DIR"/*.conf; do
+    [ -f "$conf" ] || continue
+    { IFS= read -r repo; IFS= read -r base; IFS= read -r prod; IFS= read -r promote; IFS= read -r dc; } < <(
+      set +u; source "$conf" >/dev/null 2>&1
+      printf '%s\n%s\n%s\n%s\n%s\n' "${CODE_REPO:-}" "${BASE:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}" "${DEPLOY_CHECK:-}")
+    [ "$repo" = "$target" ] || continue
+    [ "${dc,,}" = none ] && dc=none
+    if [ -n "$base" ] && [ -n "$prod" ] && [ "$base" != "$prod" ] && { [ "$promote" = tap ] || [ "$promote" = auto ]; }; then
+      echo "${dc:-$DEFAULT_DEPLOY_RE}"; return
+    fi
+    [ -z "$fallback" ] && [ -n "$dc" ] && fallback=$dc
+  done
+  echo "${fallback:-$DEFAULT_DEPLOY_RE}"
+}
+
+run_nv_checks() {   # run_nv_checks <card id> <pr body>: runs each NOT VERIFIED item's backticked read-only command, prints its result. Prose is never turned into a command.
+  local id=$1 body=$2
+  python3 - "$S/checks/$id.json" "$CHECK_TTL" "$CHECK_TIMEOUT" "$S" 3<<<"$body" <<'PY'
+import hashlib, json, os, re, shlex, subprocess, sys, time
+from pathlib import Path
+
+cache_path, ttl_s, timeout_s, state_dir = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+with os.fdopen(3, "r", encoding="utf-8", errors="replace") as f:
+    body = f.read()
+
+NV_RE = re.compile(r"(?i)\bnot verified\b")
+EMPTY_RE = re.compile(r"(?i)^(?:none|n/?a|nothing|no)\b[.\s]*$")
+STRIP_NV_RE = re.compile(r"(?i)\bnot verified\b\s*[:—–\-]?\s*")
+BACKTICK_RE = re.compile(r"`([^`]+)`")
+RUNS_ON_RE = re.compile(r"(?i)\bruns on (?:the |my )?(laptop|macbook|macos|mac|phone|iphone|android)\b")
+JQ_BAD_RE = re.compile(r"(?i)\benv\b|\$ENV|\$__|\binput_filename\b|\binclude\b|\bimport\b|\bmodulemeta\b|\binputs?\b|\bdebug\b|\bstderr\b")
+PR_PREFIX_RE = re.compile(r"^(#\d+:\s*)")
+UNIT_RE = re.compile(r"^[A-Za-z0-9_.@:-]+$")
+ARG_RE = re.compile(r"^[A-Za-z0-9_.:#/=@,+-]+$")
+BUDGET_S = 25
+started = time.time()
+home = os.environ.get("HOME", "")
+FILE_ROOTS = [r for r in (os.path.realpath(state_dir), os.path.realpath(os.path.join(home, ".local/state")), "/var/log") if r]
+
+def under_root(p):
+    rp = os.path.realpath(p)
+    return os.path.isabs(p) and any(rp == r or rp.startswith(r + os.sep) for r in FILE_ROOTS)
+
+def allowlisted(tokens):
+    """argv if the command is on the read-only allowlist, else None."""
+    if not tokens:
+        return None
+    cmd, args = tokens[0], tokens[1:]
+    if cmd == "journalctl":
+        ok_flags = {"--no-pager", "-q", "--quiet", "-r", "--reverse", "--utc"}
+        val_flags = {"-u", "--unit", "-n", "--lines", "--since", "--until", "-p", "--priority", "-o", "--output", "-g", "--grep"}
+        i = 0
+        while i < len(args):
+            a = args[i]
+            name = a.split("=", 1)[0]
+            if a in ok_flags:
+                i += 1
+            elif name in val_flags:
+                if "=" not in a:
+                    i += 1
+                    if i >= len(args):
+                        return None
+                i += 1
+            else:
+                return None
+        return tokens
+    if cmd == "systemctl":
+        rest = [a for a in args if a not in ("--no-pager", "-l", "--full")]
+        if len(rest) == 2 and rest[0] == "status" and UNIT_RE.match(rest[1]) and not rest[1].startswith("-"):
+            return tokens
+        return None
+    if cmd == "curl":
+        url = None
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-s", "-S", "-sS", "-Ss", "-f", "-sf", "-fs", "-sSf", "-fsS", "--silent", "--show-error", "--fail"):
+                i += 1
+            elif a in ("-m", "--max-time") and i + 1 < len(args) and args[i + 1].isdigit():
+                i += 2
+            elif re.match(r"^https?://[^\s'\"\[\]{}]+$", a) and url is None:
+                url = a
+                i += 1
+            else:
+                return None
+        if url is None or not any(a in ("-s", "-sS", "-Ss", "-sf", "-fs", "-sSf", "-fsS", "--silent") for a in args):
+            return None
+        return [cmd, "-q", *args]   # -q first: ignore ~/.curlrc
+    if cmd == "tracker":
+        if len(args) >= 1 and args[0] in ("show", "list") and all(ARG_RE.match(a) for a in args[1:]):
+            return tokens
+        return None
+    if cmd in ("jq", "grep"):
+        flag_ok = re.compile(r"^-[rcesMSiqvnEFwHh]+$") if cmd == "jq" else re.compile(r"^-[icnvEFwqhH]+$")
+        pos = []
+        for a in args:
+            if a.startswith("-") and len(a) > 1:
+                if not flag_ok.match(a):
+                    return None
+            else:
+                pos.append(a)
+        if cmd == "jq" and pos and JQ_BAD_RE.search(pos[0]):
+            return None
+        files = pos[1:]
+        if len(pos) < 2 or not all(under_root(p) for p in files):
+            return None
+        return tokens
+    return None
+
+def collapse(text, limit=140):
+    out = re.sub(r"\s+", " ", text or "").strip()
+    return out if len(out) <= limit else out[:limit - 3].rstrip() + "..."
+
+def pick_items(text):
+    items = []
+    for raw in text.splitlines():
+        if re.match(r"^\s*#", raw) or not NV_RE.search(raw):
+            continue
+        line = re.sub(r"^\s*[-*]\s*", "", raw).strip()
+        if "nothing was reported as left or not verified" in line.lower():
+            continue
+        cleaned = re.sub(r"\s+", " ", STRIP_NV_RE.sub("", line)).strip(" :—–-")
+        if not cleaned or EMPTY_RE.match(PR_PREFIX_RE.sub("", cleaned)):
+            continue
+        items.append(line)
+        if len(items) >= 5:
+            break
+    return items
+
+items = pick_items(body)
+if not items:
+    sys.exit(0)
+
+body_sha = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:12]
+try:
+    if cache_path.is_file():
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        if cached.get("body_sha") == body_sha and time.time() - cached.get("at", 0) < ttl_s:
+            for ln in cached.get("lines", []):
+                print(ln)
+            sys.exit(0)
+except (OSError, ValueError, TypeError):
+    pass
+
+results = []
+for raw in items:
+    text = re.sub(r"\s+", " ", STRIP_NV_RE.sub("", raw)).strip()
+    m_pref = PR_PREFIX_RE.match(text)
+    prefix = m_pref.group(1) if m_pref else ""
+    rest = text[len(prefix):].strip(" :—–-")
+    ticks = [b.strip() for b in BACKTICK_RE.findall(rest)]
+    desc = collapse(prefix + BACKTICK_RE.sub("", rest).strip(" :—–-").replace("()", "").strip(), 120) or collapse(prefix + rest, 120)
+    m = RUNS_ON_RE.search(rest)
+    machine = m.group(1).lower() if m else None
+    if machine:
+        machine = "Mac" if machine in ("mac", "macos", "macbook") else machine
+
+    if not ticks:
+        tail = f" (runs on {machine} after deploy)" if machine else ""
+        results.append(f"- {desc}: not run: no command given{tail}")
+        continue
+    if machine:
+        results.append(f"- {desc}: runs on {machine} after deploy: `{ticks[0]}`")
+        continue
+    argv = None
+    for cand in ticks:
+        try:
+            argv = allowlisted(shlex.split(cand))
+        except ValueError:
+            argv = None
+        if argv:
+            chosen = cand
+            break
+    if not argv:
+        results.append(f"- {desc}: not run: `{ticks[0]}` is not on the read-only allowlist")
+        continue
+    left_s = BUDGET_S - (time.time() - started)
+    if left_s < 1:
+        results.append(f"- {desc}: not run: the card's {BUDGET_S}s check budget was used up: `{chosen}`")
+        continue
+    try:
+        proc = subprocess.run(argv, capture_output=True, timeout=min(timeout_s, left_s), shell=False, stdin=subprocess.DEVNULL)
+        out = "\n".join(x.decode("utf-8", "replace") for x in (proc.stdout, proc.stderr) if x)
+        last = [collapse(l, 100) for l in out.splitlines() if l.strip()][-3:]
+        results.append(f"- {desc}: `{chosen}` -> exit {proc.returncode}" + ("" if last else ", no output"))
+        results.extend(f"    {l}" for l in last)
+    except subprocess.TimeoutExpired:
+        results.append(f"- {desc}: could not run, timed out after {timeout_s}s: `{chosen}`")
+    except OSError as e:
+        results.append(f"- {desc}: could not run ({e.strerror or e}): `{chosen}`")
+
+try:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps({"body_sha": body_sha, "at": time.time(), "lines": results}), encoding="utf-8")
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, cache_path)
+except OSError:
+    pass
+
+for ln in results:
+    print(ln)
+PY
+}
+
+card_question() {   # card_question <repo> <prod> <pr json> <card id> [deploy_check]
+  local repo=$1 prod=$2 pr=$3 id=$4 dc=${5:-$DEFAULT_DEPLOY_RE} titles total n e2e nv rollup deploy_line
+  [ "${dc,,}" = none ] && dc=none
   n=$(jq -r .number <<<"$pr"); rollup=$(jq -c '.statusCheckRollup // []' <<<"$pr")
   titles=$(carried "$pr"); total=$(grep -c . <<<"$titles")
   e2e=$(jq -r '[.[] | select((.name // .context // "") | test("e2e|staging|smoke"; "i"))
                 | "\(.name // .context): \(if .__typename == "StatusContext" then (.state | ascii_downcase) else (.conclusion | ascii_downcase) end)"] | join(", ")' <<<"$rollup")
-  nv=$(jq -r '.body // ""' <<<"$pr" | grep -i "NOT VERIFIED" | grep -v "^[[:space:]]*#" | sed -E 's/^[[:space:]]*[-*][[:space:]]*//' | head -5)
+  if [ "$dc" = none ]; then deploy_line="this repo has no deploy step."
+  else deploy_line="workflow matching ${dc}."; fi
+  nv=$(run_nv_checks "$id" "$(jq -r '.body // ""' <<<"$pr")")
   {
     echo "Promote $repo to $prod? PR #$n is ready: $(jq -r .headRefName <<<"$pr") into $prod."
     if [ "$total" -gt 0 ]; then
@@ -75,19 +292,23 @@ card_question() {   # card_question <repo> <prod> <pr json>
       [ "$total" -le 8 ] || echo "- and $((total - 8)) more"
     fi
     echo; echo "Checks: $(jq 'length' <<<"$rollup") of $(jq 'length' <<<"$rollup") green. Staging E2E: ${e2e:-no staging or E2E check on this PR}."
-    echo; if [ -n "$nv" ]; then echo "Not checked yet:"; sed 's/^/- /' <<<"$nv"; else echo "The PR body lists nothing as NOT VERIFIED."; fi
+    echo "Deploy: $deploy_line"
+    echo; if [ -n "$nv" ]; then echo "NOT VERIFIED items, checked first:"; printf '%s\n' "$nv"; else echo "The PR body lists nothing as NOT VERIFIED."; fi
     echo; echo "$(jq -r .url <<<"$pr")"
   } | cut -c1-400
 }
 
 # build_cards: reads the confs and GitHub, writes cards.json and known.json, sends the info line for PROMOTE=auto repos.
 build_cards() {
-  local cards='[]' known read=true seen=" " conf repo base prod promote list pr n sha id
+  local cards='[]' known read=true seen=" " conf repo base prod promote dc list pr n sha id msg
   known=$(load known.json '{}')
   for conf in "$CONF_DIR"/*.conf; do
     [ -f "$conf" ] || continue
-    { IFS= read -r repo; IFS= read -r base; IFS= read -r prod; IFS= read -r promote; } < <(
-      set +u; source "$conf" >/dev/null 2>&1; printf '%s\n%s\n%s\n%s\n' "${CODE_REPO:-}" "${BASE:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}")
+    { IFS= read -r repo; IFS= read -r base; IFS= read -r prod; IFS= read -r promote; IFS= read -r dc; } < <(
+      set +u; source "$conf" >/dev/null 2>&1
+      printf '%s\n%s\n%s\n%s\n%s\n' "${CODE_REPO:-}" "${BASE:-}" "${PROD_BRANCH:-}" "${PROMOTE:-}" "${DEPLOY_CHECK:-}")
+    [ "${dc,,}" = none ] && dc=none
+    [ -n "$dc" ] || dc=$DEFAULT_DEPLOY_RE
     [ -n "$repo" ] && [ -n "$base" ] && [ -n "$prod" ] && [ "$base" != "$prod" ] || continue
     [ "$promote" = tap ] || [ "$promote" = auto ] || continue
     case "$seen" in *" $repo "*) continue ;; esac; seen+="$repo "
@@ -111,13 +332,15 @@ build_cards() {
       id=$(card_id "$repo" "$n" "$sha")
       if [ "$promote" = auto ]; then
         if [ ! -e "$S/notified/auto-$id" ]; then
-          notify log "$repo promotion #$n is ready and every check is green. PROMOTE=auto: it merges itself, no tap needed. $(jq -r .url <<<"$pr")"
+          msg="$repo promotion #$n is ready and every check is green. PROMOTE=auto: it merges itself, no tap needed."
+          [ "$dc" = none ] && msg="$msg This repo has no deploy step."
+          notify log "$msg $(jq -r .url <<<"$pr")"
           : >"$S/notified/auto-$id"
         fi
         continue
       fi
       jq -e --arg k "$repo#$n@$sha" 'index($k)' <<<"$(load holds.json '[]')" >/dev/null && continue
-      cards=$(jq -c --arg id "$id" --arg label "Promotion: $repo" --arg q "$(card_question "$repo" "$prod" "$pr")" --arg p "$prod" \
+      cards=$(jq -c --arg id "$id" --arg label "Promotion: $repo" --arg q "$(card_question "$repo" "$prod" "$pr" "$id" "$dc")" --arg p "$prod" \
         '. + [{id:$id, project:"promote", label:$label, question:$q,
                ifNothing:("If you do nothing: it stays unmerged and nothing deploys to " + $p + "."),
                buttons:[{key:"go", label:"Promote to prod"}, {key:"hold", label:"Hold"}]}]' <<<"$cards")
@@ -130,27 +353,30 @@ build_cards() {
   write "$S/cards.json" "$(jq -nc --argjson t "$(now)" --argjson read "$read" --argjson cards "$cards" '{generatedAt: ($t * 1000), read: $read, cards: $cards}')"
 }
 
-deploy_state() {   # deploy_state <repo> <merge sha>: prints "live <names> <url>", "failed <name> <url>" or "pending"
-  local runs
+deploy_state() {   # deploy_state <repo> <merge sha> [deploy_check]: prints "live <names> <url>", "failed <name> <url>", "none" or "pending"
+  local pat=${3:-$DEFAULT_DEPLOY_RE} runs
+  [ "${pat,,}" = none ] && { echo none; return; }
   runs=$(gh run list -R "$1" --commit "$2" --json workflowName,status,conclusion,event,url 2>/dev/null) || { echo pending; return; }
-  jq -r '[.[] | select(.event != "pull_request")] as $r
-    | ([$r[] | select(.workflowName | test("deploy|release|publish|prod"; "i"))]) as $d
+  jq -r --arg pat "$pat" '[.[] | select(.event != "pull_request")] as $r
+    | ([$r[] | select(.workflowName | test($pat; "i"))]) as $d
     | if ($d | length) == 0 then "pending"
       elif any($r[]; .status == "completed" and (.conclusion | IN("failure", "timed_out", "startup_failure", "cancelled"))) then
         ($r | map(select(.status == "completed" and (.conclusion | IN("failure", "timed_out", "startup_failure", "cancelled"))))[0]) as $f
         | "failed \($f.workflowName) \($f.url)"
       elif any($r[]; .status != "completed") then "pending"
-      else "live \([$d[].workflowName] | unique | join(", ")) \($d[0].url)" end' <<<"$runs"
+      else "live \([$d[].workflowName] | unique | join(", ")) \($d[0].url)" end' <<<"$runs" 2>/dev/null || echo pending
 }
 
 check_deploys() {   # tick: one Telegram per tap-merged PR when its deploy is live, failed or never seen
-  local list keep='[]' d repo n sha7 merge at st
+  local list keep='[]' d repo n sha7 merge at dc st
   list=$(load deploys.json '[]')
   while IFS= read -r d; do
     [ -n "$d" ] || continue
     repo=$(jq -r .repo <<<"$d"); n=$(jq -r .n <<<"$d"); sha7=$(jq -r .sha7 <<<"$d"); merge=$(jq -r .merge <<<"$d"); at=$(jq -r .at <<<"$d")
-    st=$(deploy_state "$repo" "$merge")
+    dc=$(repo_deploy_check "$repo")
+    st=$(deploy_state "$repo" "$merge" "$dc")
     case "$st" in
+      none) ;;   # DEPLOY_CHECK=none: drop silently, never alert for a repo with no deploy step
       live\ *) notify log "$repo promotion #$n is live: ${st#live }. Merged $sha7." ;;
       failed\ *) notify alert "Deploy failed for $repo promotion #$n (merged $sha7): ${st#failed }. Look at it before anything else ships." ;;
       *) if [ $(($(now) - at)) -gt "$TTL" ]; then notify alert "$repo promotion #$n merged $sha7 but no deploy run was seen in $((TTL / 3600)) h. Check: gh run list -R $repo"
@@ -168,7 +394,7 @@ remember() { # remember <tapId> <result json>
 }
 
 tap() {
-  local tapId=$1 cardId=$2 key=$3 why prev k repo n sha prod pr pstate head out s r merge sha7 st deadline
+  local tapId=$1 cardId=$2 key=$3 why prev k repo n sha prod pr pstate head out s r merge sha7 dc st deadline
   [[ "$tapId" =~ ^[A-Za-z0-9_-]{1,64}$ && "$cardId" =~ ^[0-9a-f]{10}$ && "$key" =~ ^[a-z0-9]{1,8}$ ]] || { result false "Nothing was done: that answer was not understood."; return; }
   lock -w 60 || { say "could not take the lock" >&2; return 75; }
   prev=$(jq -c --arg t "$tapId" '.[$t] // empty | {ok, text}' <<<"$(load done.json '{}')")
@@ -194,20 +420,26 @@ tap() {
           why=$(tail -n 1 <<<"$out"); why=${why#pr-automerge: }; why=${why#"$repo#$n: "}
           r=$(result false "Nothing was merged: ${why:0:200}")
         else
-          merge=$(jq -r '.mergeCommit.oid // empty' <<<"$(gh pr view "$n" -R "$repo" --json mergeCommit 2>/dev/null)")
-          deadline=$(($(now) + WAIT)); st=pending
-          if [ -n "$merge" ]; then
-            while :; do st=$(deploy_state "$repo" "$merge"); [ "$st" != pending ] && break; [ "$(now)" -ge "$deadline" ] && break; sleep "$POLL"; done
+          dc=$(repo_deploy_check "$repo")
+          if [ "${dc,,}" = none ]; then
+            r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. This repo has no deploy step, so no deploy run is followed.")
+          else
+            merge=$(jq -r '.mergeCommit.oid // empty' <<<"$(gh pr view "$n" -R "$repo" --json mergeCommit 2>/dev/null)")
+            deadline=$(($(now) + WAIT)); st=pending
+            if [ -n "$merge" ]; then
+              while :; do st=$(deploy_state "$repo" "$merge" "$dc"); [ "$st" != pending ] && break; [ "$(now)" -ge "$deadline" ] && break; sleep "$POLL"; done
+            fi
+            case "$st" in
+              none) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. This repo has no deploy step, so no deploy run is followed.") ;;
+              live\ *) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod, and the deploy finished: it is live (${st#live }).") ;;
+              failed\ *) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod, but the deploy failed: ${st#failed }. Look at it now.") ;;
+              *) if [ -z "$merge" ]; then   # no merge commit from GitHub: nothing to follow, so promise no message
+                   r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. GitHub did not give the merge commit, so the deploy is not followed. Check: gh run list -R $repo")
+                 else r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. Deploy not confirmed yet: you get one more message when it is live or fails."); fi
+                 [ -z "$merge" ] || write "$S/deploys.json" "$(jq -c --arg repo "$repo" --argjson n "$n" --arg s7 "$sha7" --arg m "$merge" --argjson t "$(now)" \
+                   '. + [{repo:$repo, n:$n, sha7:$s7, merge:$m, at:$t}]' <<<"$(load deploys.json '[]')")" ;;
+            esac
           fi
-          case "$st" in
-            live\ *) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod, and the deploy finished: it is live (${st#live }).") ;;
-            failed\ *) r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod, but the deploy failed: ${st#failed }. Look at it now.") ;;
-            *) if [ -z "$merge" ]; then   # no merge commit from GitHub: nothing to follow, so promise no message
-                 r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. GitHub did not give the merge commit, so the deploy is not followed. Check: gh run list -R $repo")
-               else r=$(result true "Merged $repo promotion #$n (${sha7}) into $prod. Deploy not confirmed yet: you get one more message when it is live or fails."); fi
-               [ -z "$merge" ] || write "$S/deploys.json" "$(jq -c --arg repo "$repo" --argjson n "$n" --arg s7 "$sha7" --arg m "$merge" --argjson t "$(now)" \
-                 '. + [{repo:$repo, n:$n, sha7:$s7, merge:$m, at:$t}]' <<<"$(load deploys.json '[]')")" ;;
-          esac
         fi
       fi ;;
     *) r=$(result false "Nothing was done: that button is out of date.") ;;
