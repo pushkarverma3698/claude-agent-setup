@@ -8,6 +8,7 @@
   tracker bundle T-lead T-NNN [T-NNN]   the planner: related queued cards are built in the lead's one PR (members wait for it)
   tracker unblock T-NNN [--note TXT | --take-default]   his answer to a Blocked row: back in the queue (a leftover when it has a branch)
   tracker requeue T-NNN --note TXT   a row with no live holder (leftover, or In review past its lease) back in the queue on its branch; exit 2 for Done, Cancelled, Parked, Blocked or held
+  tracker reserve BRANCH [--claim SHA]   the session that reserved BRANCH by hand (claim-branch --resume calls this) becomes its row's holder; a row with a PR moves to In review
   tracker show T-NNN [--json]   the task card: every filled column, Next step, earlier PRs
   tracker log T-NNN [--json]   full change history of a task from the tracker git log: time, actor, change, newest last
   tracker recent [--since 36h] [--project P]   cards moved to In review, Waiting or Done in window and cards held now, newest first (at most 25 lines)
@@ -2711,6 +2712,7 @@ def cmd_next(cfg, a):
 
     def fn(t):
         ch = apply_sync(t, prs) + apply_autorelease(t) + apply_reconcile(t, branches, heads, cfg)
+        ch += apply_reserved(t, cfg, branches)
         taken = apply_defaults(t)
         return bool(ch or taken), (ch + [f"{i} Blocked -> default taken: {d}" for i, _, d in taken], taken)
     (changes, taken), t = mutate(cfg, f"tracker: next ({identity(cfg)[2]})", fn)
@@ -2826,6 +2828,43 @@ def claim_branch_bin():
         if c and os.path.exists(c):
             return c
     raise Fail(2, "claim-branch not found (set TRACKER_CLAIM_BRANCH)")
+
+
+def branch_held(cfg, branch):
+    """The reason claim-branch would refuse to resume `branch` (exit 3: another session reserved it or pushed to it a moment ago), else "".
+    T-335 (2026-12-26): a session's `chore(claim)` commit on T-458's branch, with no row write, made `claim` refuse every new row for 6 h.
+    Any other outcome (no claim-branch, API error) is not held: the row lease still decides."""
+    try:
+        # CLAIM_HOURS is the lease, as in cmd_claim's resume: a check that used claim-branch's 12 h would disagree with the claim itself
+        r = subprocess.run([claim_branch_bin(), "--check", cfg["CODE_REPO"], branch], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "CLAIM_HOURS": str(math.ceil(cfg["lease"].total_seconds() / 3600))})
+    except (Fail, OSError, subprocess.SubprocessError) as e:  # allow-failopen: a broken check must not stop `next`; the row lease still applies
+        log(f"claim-branch --check {branch} failed: {e}")
+        return ""
+    return " ".join(r.stderr.split()) or "held" if r.returncode == 3 else ""
+
+
+def apply_reserved(t, cfg, branches):
+    """T-335: a leftover whose branch another session reserved (claim-branch holds it) gets that session as row holder, stamped with the
+    tip's time, so it is `held` until the lease ends like any claimed row, and neither `next` offers it nor `claim` refuses the rest for it."""
+    changes = []
+    for rec in t.rows():
+        br = t.get(rec, "Branch")
+        if t.state(rec) != "leftover" or not br:
+            continue
+        if br not in branches:  # a row from before a BRANCH_FMT change keeps its own branch name (see cmd_claim)
+            branches.update((b, s) for b, s in remote_branches(cfg, br).items() if b == br)
+        if br not in branches:
+            continue
+        why = branch_held(cfg, br)
+        if why:
+            task = t.get(rec, cfg["ID_COL"])
+            ts = commit_time(cfg, branches[br])
+            if now() - ts >= cfg["lease"]:  # held by a fresh WIP snapshot, not by the tip: an old tip time would leave the row a leftover
+                ts = now()
+            t.setmany(rec, Holder=f"reserved:{br}", Updated=stamp(ts))
+            changes.append(f"{task} leftover -> held (branch {br} is reserved by another session: {why})")
+    return changes
 
 
 def save_worktree_wip(wt, task):
@@ -2948,6 +2987,34 @@ def waits_for_planner(cfg, t, rec):
     return not any(c and c.timestamp() > sent_back for c in changed)
 
 
+def cmd_reserve(cfg, a):
+    """T-335: `claim-branch --resume` calls this after it pushed its claim commit, so a session that reserves a task branch by hand
+    (a lead fix on a PR) is the row's holder at once: the row is not a leftover that blocks every new claim, and the session's own
+    `beat` and `done` pass the holder check. A row with a PR moves to In review. A row someone else holds is left alone (exit 3)."""
+    t0 = fetch(cfg)[1]
+    rec0 = next((r for r in t0.rows() if t0.get(r, "Branch") == a.branch and t0.status(r) in ACTIVE), None)
+    if rec0 is None:
+        raise Fail(2, f"no active row has branch {a.branch}")
+    task = t0.get(rec0, cfg["ID_COL"])
+    env, run, holder = identity(cfg)
+
+    def fn(t):
+        rec = need_row(t, task)
+        if t.state(rec) == "held" and not handed_over(t, rec):
+            raise Fail(3, f"{task} is held by {t.get(rec, 'Holder') or 'unknown'}")
+        t.setmany(rec, Holder=holder, Environment=env, Run=run, Updated=stamp())
+        if t.get(rec, "PR") and t.status(rec) != "In review":
+            t.set(rec, "Status", "In review")
+        return True, None
+    mutate(cfg, f"tracker: reserve {task} ({holder})", fn)
+    gd = git_dir(os.getcwd())
+    if gd:
+        with open(os.path.join(gd, "tracker-claim"), "w") as fh:
+            json.dump({"project": cfg["PROJECT"], "conf": cfg["CONF"], "task": task, "holder": holder, "branch": a.branch,
+                       "repo": cfg["CODE_REPO"], "claim": a.claim or "", "claimed_at": stamp()}, fh)
+    print(f"RESERVED {task} branch {a.branch} holder={holder}")
+
+
 def cmd_claim(cfg, a):
     task, idc = a.task, cfg["ID_COL"]
     own = cfg   # the leftovers are the project's own rows: their PRs and worktrees are in its repo, not in the card's `Repo:` (T-118)
@@ -2975,6 +3042,9 @@ def cmd_claim(cfg, a):
     if st == "new" and leftovers:  # a leftover held by unpushed worktree work is someone's live task, not ours to take
         holds = worktree_held(own.get("REPO_DIR"))
         leftovers = [x for x in leftovers if not any(task_in_branch(x, b) for b in holds)]
+    if st == "new" and leftovers:  # a leftover whose branch another session reserved is held, as claim would say with exit 3 (T-335)
+        branches = {t.get(r, idc): t.get(r, "Branch") for r in t.rows()}
+        leftovers = [x for x in leftovers if not (branches.get(x) and branch_held(own, branches[x]))]
     if st == "new" and leftovers:
         raise Fail(4, f"leftover first: {', '.join(leftovers)}")
     capped = at_cap(t, cfg) if st == "new" else []
@@ -3002,7 +3072,7 @@ def cmd_claim(cfg, a):
         old = worktree_of(cfg["REPO_DIR"], branch)
         here = old if old and (not a.worktree or os.path.abspath(a.worktree) == old) else None
         r = subprocess.run([cb, "--resume", repo, branch], capture_output=True, text=True, cwd=here,
-                           env={**os.environ, "CLAIM_HOURS": hours})
+                           env={**os.environ, "CLAIM_HOURS": hours, "TRACKER_CLAIMING": "1"})
     else:
         branch = base = cfg["BRANCH_FMT"].format(num=task_num(task), slug=a.slug or slugify(g(cfg["TITLE_COL"])))
         # a kept branch of an earlier merged PR (or any live one) owns the plain name: claim-branch would refuse it as held
@@ -5035,6 +5105,8 @@ def main(argv=None):
     rk.add_argument("check_cmd"), rk.add_argument("--conf", help=argparse.SUPPRESS), rk.add_argument("--project", help=argparse.SUPPRESS)
     wg = add("waiting")
     wg.add_argument("--json", action="store_true"), wg.add_argument("--due", action="store_true", help="only rows whose date has come")
+    rs = add("reserve")
+    rs.add_argument("branch"), rs.add_argument("--claim", default="", help="the claim commit sha claim-branch pushed")
     rq = add("requeue")
     rq.add_argument("task"), rq.add_argument("--note", required=True)
     o = add("reopen")
