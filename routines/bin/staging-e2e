@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""staging-e2e — run the Oplify "Staging E2E" test once per staging-up day on code waiting for promotion (T-329), no model.
+
+Why: the test used to be started by the Opus lead of oplify-api, only inside the staging box hours. oplify-api now runs on the
+build-task loop (T-370) with no lead, and its reports arrive outside 09:00-18:00 IST, so for 8 days every report said
+"Staging test: not run". This timer fires inside the window (staging-e2e.timer: Mon-Fri 10:30 and 14:30 IST) instead.
+
+  staging-e2e            run it now if now is inside STAGING_HOURS and beta is ahead of production in any repo
+  staging-e2e --dry-run  say what it would do, start nothing
+
+Steps: outside the window -> "outside staging hours", exit 0. No repo with beta ahead of production -> "nothing waiting", exit 0.
+The newest Staging E2E run on the current beta head of the test repo is reused (finished: reported again; running: waited
+for); none: `gh workflow run`, then wait up to WAIT_MIN for it. Then ONE line `Staging test: passed|failed <url>`
+(or `not finished`) on stdout and through claude-notify, which telegram-log shows. Exit 0 passed, 1 failed, 2 not finished/unreadable.
+Env: STAGING_E2E_HOURS ("Mon-Fri 09:00-18:00 Asia/Kolkata"), STAGING_E2E_TEST_REPO, STAGING_E2E_REPOS (space separated, checked
+for waiting code), STAGING_E2E_WORKFLOW, STAGING_E2E_BASE, STAGING_E2E_PROD, STAGING_E2E_NOW (ISO, tests), GH_BIN,
+STAGING_E2E_NOTIFY, STAGING_E2E_POLL_SEC, STAGING_E2E_WAIT_MIN.
+Written by setup-claude-routines; edit it in the repo.
+"""
+import datetime, json, os, re, shlex, subprocess, sys, time
+from zoneinfo import ZoneInfo
+
+HOURS = os.environ.get("STAGING_E2E_HOURS", "Mon-Fri 09:00-18:00 Asia/Kolkata")
+TEST_REPO = os.environ.get("STAGING_E2E_TEST_REPO", "OplifyMessage/oplify-messaging-app")
+REPOS = os.environ.get("STAGING_E2E_REPOS", "OplifyMessage/oplify-messaging-api OplifyMessage/oplify-messaging-app").split()
+WORKFLOW = os.environ.get("STAGING_E2E_WORKFLOW", "Staging E2E")
+BASE = os.environ.get("STAGING_E2E_BASE", "beta")
+PROD = os.environ.get("STAGING_E2E_PROD", "production")
+GH = shlex.split(os.environ.get("GH_BIN", "gh"))
+NOTIFY = shlex.split(os.environ.get("STAGING_E2E_NOTIFY", "claude-notify"))
+POLL = float(os.environ.get("STAGING_E2E_POLL_SEC", "30"))
+WAIT_MIN = float(os.environ.get("STAGING_E2E_WAIT_MIN", "50"))
+DAYS = {d: i for i, d in enumerate(("mon", "tue", "wed", "thu", "fri", "sat", "sun"))}
+SPEC = re.compile(r"(\w{3})(?:-(\w{3}))? (\d\d):(\d\d)-(\d\d):(\d\d) (\S+)")
+
+
+def inside_hours(spec, at):
+    """True when `at` (aware datetime) is inside "Mon-Fri 09:00-18:00 Asia/Kolkata"; False for a spec it cannot read."""
+    m = SPEC.fullmatch(spec.strip())
+    if not m:
+        return False
+    d1 = DAYS[m.group(1).lower()]
+    d2 = DAYS[m.group(2).lower()] if m.group(2) else d1
+    days = set(range(d1, d2 + 1)) if d1 <= d2 else set(range(d1, 7)) | set(range(0, d2 + 1))
+    local = at.astimezone(ZoneInfo(m.group(7)))
+    return local.weekday() in days and int(m.group(3)) * 60 + int(m.group(4)) <= local.hour * 60 + local.minute < int(m.group(5)) * 60 + int(m.group(6))
+
+
+def gh(*a):
+    r = subprocess.run(GH + list(a), capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        raise RuntimeError(f"gh {' '.join(a[:3])}: {(r.stderr or r.stdout).strip()[-200:]}")
+    return r.stdout
+
+
+def ahead(repo):
+    return int(gh("api", f"repos/{repo}/compare/{PROD}...{BASE}", "--jq", ".ahead_by").strip() or 0)
+
+
+def runs():
+    out = gh("run", "list", "-R", TEST_REPO, "-w", WORKFLOW, "-e", "workflow_dispatch", "-L", "10",
+             "--json", "databaseId,status,conclusion,url,headSha,headBranch")
+    return json.loads(out or "[]")
+
+
+def say(line, notify=True):
+    print(line)
+    if notify:
+        subprocess.run(NOTIFY + [line], capture_output=True, text=True)
+
+
+def main(argv):
+    dry = "--dry-run" in argv
+    now = datetime.datetime.fromisoformat(os.environ["STAGING_E2E_NOW"]) if os.environ.get("STAGING_E2E_NOW") else datetime.datetime.now(datetime.timezone.utc)
+    if not inside_hours(HOURS, now):
+        print(f"staging-e2e: outside staging hours ({HOURS}), nothing started")
+        return 0
+    try:
+        waiting = [r for r in REPOS if ahead(r) > 0]
+        if not waiting:
+            print(f"staging-e2e: nothing waiting ({BASE} is not ahead of {PROD})")
+            return 0
+        head = gh("api", f"repos/{TEST_REPO}/branches/{BASE}", "--jq", ".commit.sha").strip()
+        known = runs()
+        run = next((r for r in known if r.get("headSha") == head and r.get("headBranch") == BASE), None)
+        if run is None:
+            if dry:
+                print(f"staging-e2e: would start {WORKFLOW} on {TEST_REPO}@{BASE} ({', '.join(waiting)} waiting)")
+                return 0
+            seen = {r["databaseId"] for r in known}
+            gh("workflow", "run", WORKFLOW, "-R", TEST_REPO, "--ref", BASE)
+            deadline = time.time() + 120
+            while run is None and time.time() < deadline:
+                time.sleep(POLL)
+                run = next((r for r in runs() if r["databaseId"] not in seen and r.get("headBranch") == BASE), None)
+        deadline = time.time() + WAIT_MIN * 60
+        while run is not None and run.get("status") != "completed" and not dry and time.time() < deadline:
+            time.sleep(POLL)
+            run = next((r for r in runs() if r["databaseId"] == run["databaseId"]), run)
+    except (RuntimeError, ValueError, KeyError, OSError) as e:
+        say(f"Staging test: not finished (staging-e2e could not read or start it: {e})")
+        return 2
+    if run is None or run.get("status") != "completed":
+        say(f"Staging test: not finished {run.get('url', '') if run else '(no run appeared)'}".strip(), notify=not dry)
+        return 2
+    word, code = ("passed", 0) if run.get("conclusion") == "success" else ("failed", 1)
+    say(f"Staging test: {word} {run.get('url', '')}".strip(), notify=not dry)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
