@@ -61,13 +61,15 @@ def worktree_state(path, pr_heads=()):
         i += 1
         if len(tk) < 4:
             continue
-        if not (tk[:2] == "??" and tk[3:].rstrip("/") == "node_modules"):  # builders symlink the shared one
+        # builders symlink the shared node_modules; the agent's own .claude/settings.local.json and .claude/worktrees/
+        # are not work (T-272: 2 false alerts). Any other file under .claude/ may be real: some repos track rules there.
+        if not (tk[:2] == "??" and (tk[3:].rstrip("/") == "node_modules" or tk[3:].startswith(("node_modules/", ".claude/worktrees/"))
+                                    or tk[3:] == ".claude/settings.local.json")):
             files.append(tk[3:])
         if "R" in tk[:2] or "C" in tk[:2]:
             i += 1  # -z puts a rename's source path in the next field
-    ahead = git(path, "rev-list", "--count", "@{u}..HEAD")
-    if ahead is None:  # no upstream: count commits on no remote branch
-        ahead = git(path, "rev-list", "--count", "HEAD", "--not", "--remotes")
+    # T-272: a commit on ANY origin branch is on GitHub, not only on the branch's own upstream
+    ahead = git(path, "rev-list", "--count", "HEAD", "--not", "--remotes")
     ahead = int((ahead or "0").strip() or 0)
     if ahead and any(git(path, "merge-base", "--is-ancestor", "HEAD", oid) is not None for oid in pr_heads):
         ahead = 0
@@ -159,6 +161,12 @@ def on_github(path):
             return False
 
 
+def detached_label(path):
+    """A detached run worktree has no branch name: name its commit instead."""
+    h = (git(path, "log", "-1", "--format=%h %s") or "").strip()
+    return f"detached at {h[:70]}" if h else "detached HEAD"
+
+
 def clean(path):
     """Reasons the worktree holds work that exists only on this disk ([] = safe to remove)."""
     st = worktree_state(path)
@@ -172,7 +180,8 @@ def clean(path):
     if st[1] and on_github(path):   # detached or branch deleted after merge: GitHub may still hold HEAD
         st = (st[0], 0, st[2])
     dirty, ahead, _ = st
-    return [f"{ahead} commit(s) not on GitHub, {dirty} uncommitted file(s)"] if dirty or ahead else []
+    branch = (git(path, "symbolic-ref", "-q", "--short", "HEAD") or "").strip() or detached_label(path)
+    return [f"{branch if branch.startswith('detached') else 'branch ' + branch}: {ahead} commit(s) not on GitHub, {dirty} uncommitted file(s)"] if dirty or ahead else []
 
 
 def main(argv=None):

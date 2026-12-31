@@ -416,6 +416,67 @@ class WorktreeHolds(unittest.TestCase):
         r = self.clean(wt)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
 
+    def test_t272_untracked_claude_dir_alone_is_clean(self):
+        # 2026-12-22: oplify-api's kept folder held only an untracked .claude/ and nothing ahead: a false "recover unsaved work"
+        wt = f"{self.d}/work/wt/x-t272a"
+        self.add_wt(wt, "feat/t272a-x", commit=False)
+        write(f"{wt}/.claude/settings.local.json", "{}")
+        write(f"{wt}/.claude/worktrees/w/f", "x")
+        write(f"{wt}/node_modules/.keep", "")
+        r = self.clean(wt)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_t272_tracked_edit_next_to_claude_dir_still_not_clean(self):
+        wt = f"{self.d}/work/wt/x-t272b"
+        self.add_wt(wt, "feat/t272b-x", commit=False)
+        write(f"{wt}/.claude/settings.local.json", "{}")
+        write(f"{wt}/a.txt", "edited")
+        r = self.clean(wt)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("feat/t272b-x", r.stdout)
+        self.assertIn("1 uncommitted file", r.stdout)
+
+    def test_t272_new_file_under_claude_dir_is_real_work(self):
+        # repos such as FounderOS track .claude/rules and .claude/reviews: a new file there is unsaved work
+        wt = f"{self.d}/work/wt/x-t272e"
+        self.add_wt(wt, "feat/t272e-x", commit=False)
+        write(f"{wt}/.claude/reviews/pr-1-review.md", "x")
+        r = self.clean(wt)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+
+    def test_t272_detached_commit_is_named(self):
+        wt = f"{self.d}/work/wt/x-t272f"
+        self.add_wt(wt, "feat/t272f-x")
+        self.g("checkout", "-q", "--detach", cwd=wt)
+        self.g("branch", "-D", "feat/t272f-x", cwd=self.clone)
+        r = self.clean(wt)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("detached at", r.stdout)
+        self.assertIn("work", r.stdout)  # the commit subject
+
+    def test_t272_head_on_any_origin_branch_is_clean_even_when_upstream_is_another(self):
+        # the branch tracks origin/feat/t272c-x (behind), but its HEAD is already on origin/main: nothing is only here
+        wt = f"{self.d}/work/wt/x-t272c"
+        self.add_wt(wt, "feat/t272c-x", commit=False)
+        self.g("push", "-q", "-u", "origin", "feat/t272c-x", cwd=wt)
+        write(f"{wt}/b.txt", "c")
+        self.g("add", "b.txt", cwd=wt)
+        self.g("commit", "-qm", "later", cwd=wt)
+        self.g("push", "-q", "origin", "HEAD:main", cwd=wt)
+        self.g("fetch", "-q", cwd=wt)
+        self.assertEqual(self.g("rev-list", "--count", "@{u}..HEAD", cwd=wt), "1")  # the old count
+        r = self.clean(wt)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_t272_unpushed_commit_names_branch_and_count(self):
+        wt = f"{self.d}/work/wt/x-t272d"
+        self.add_wt(wt, "feat/t272d-x")
+        write(f"{wt}/c.txt", "c")
+        r = self.clean(wt)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("feat/t272d-x", r.stdout)
+        self.assertIn("1 commit(s) not on GitHub, 1 uncommitted file(s)", r.stdout)
+
     def test_gh_failure_keeps_the_worktree(self):
         wt = f"{self.d}/work/wt/x-t4"
         self.add_wt(wt, "feat/t4-x")
