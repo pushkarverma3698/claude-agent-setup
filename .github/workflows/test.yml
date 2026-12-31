@@ -44,6 +44,7 @@ jobs:
       - run: bash routines/tests/test-routine-sweep.sh
       - run: python3 routines/tests/test_lane_watchdog.py
       - run: python3 routines/tests/test_runs.py
+      - run: python3 routines/tests/test_task_status.py
       - run: python3 routines/tests/test_routine_dispatch.py
       - run: python3 routines/tests/test_claude_login.py
       - run: python3 routines/tests/test_claude_resolve.py
