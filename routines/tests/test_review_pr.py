@@ -1485,5 +1485,16 @@ print(json.dumps({"step": "review", "harness": "agy", "model": "gemini-4-neon-hi
         self.assertIn("quota hit", fails[4]["why"])
 
 
+class ReviewPromptScratchTest(unittest.TestCase):
+    """T-376: reviewers must be told to leave scratch files alone (rm -rf is refused; the folder goes when the review ends)."""
+    SENTENCE = ("Leave scratch files where they are: `rm -rf` on them is refused, "
+                "and the folder is removed when the review ends.")
+
+    def test_both_prompts_say_leave_scratch_files(self):
+        for name in ("review-prompt.md", "review-followup-prompt.md"):
+            text = " ".join((REPO / "lib" / name).read_text(encoding="utf-8").split())
+            self.assertIn(self.SENTENCE, text, name)
+
+
 if __name__ == "__main__":
     unittest.main()
