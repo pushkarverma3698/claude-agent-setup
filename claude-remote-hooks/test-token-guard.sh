@@ -656,6 +656,76 @@ rw pass "gh run watch 123" "interactive: gh run watch untouched" "$T"
 rw pass "gh pr checks 5 --watch" "interactive: gh pr checks --watch untouched" "$T"
 unset TOKEN_GUARD_ROUTINE_ROOT
 # T-154: `tracker block --needs founder` for a key that ~/.config/<project>/*.env already holds is refused
+# T-301: judge the parsed commands, not the raw text. Text that only names a command passes; the command itself, alone
+# or behind sudo/timeout/env/nohup feeding a heredoc or -c script to a shell, is still refused.
+NL=$'\n'
+export TOKEN_GUARD_ROUTINE_ROOT="$T/no-routine-wt"   # a TMPDIR under the real routine root must not turn these into routine-merge refusals
+for m in "" --pr-only; do
+  q allow "$T/tr" "tracker add --project p --notes \"the hook refused gh pr create --title t with no --base\"" "T-301 quoted note naming a PR create passes" $m
+  q allow "$T/tr" "tracker add --project p --notes-file - <<'EOF'${NL}note: gh pr create -R $BH --title t${NL}EOF" "T-301 heredoc note naming a PR create passes" $m
+  q deny  "$T/tr" "gh pr create --title t --body-file $T/good.md" "T-301 a real PR create without --base is refused" $m
+  q deny  "$T/tr" "tracker add --project p --notes 'x' && gh pr create --title t --body-file $T/good.md" "T-301 a real PR create after a tracker add is refused" $m
+  q deny  "$T/tr" "sudo -n bash <<'EOF'${NL}gh pr create --title t --body-file $T/good.md${NL}EOF" "T-301 sudo bash heredoc: PR create without --base refused" $m
+  q deny  "$T/tr" "timeout 60 bash -c 'gh pr create --title t --body-file $T/good.md'" "T-301 timeout bash -c: PR create without --base refused" $m
+  q deny  "$T/tr" "env FOO=1 sh -c \"gh pr create --title t --body-file $T/good.md\"" "T-301 env sh -c: PR create without --base refused" $m
+  q deny  "$T/tr" "nohup bash <<EOF${NL}gh pr create --title t --body-file $T/good.md${NL}EOF" "T-301 nohup bash heredoc: PR create without --base refused" $m
+  q deny  "$T/tr" "sudo -u x env A=1 timeout -k 5 60 bash -lc 'gh pr create --title t --body-file $T/good.md'" "T-301 stacked wrappers: PR create without --base refused" $m
+  q deny  "$T/tr" "bash <<<'gh pr create --title t --body-file $T/good.md'" "T-301 here-string to bash: PR create without --base refused" $m
+  q deny  "$T/tr" "sudo bash <<< \"gh pr create --title t --body-file $T/good.md\"" "T-301 sudo bash here-string: PR create without --base refused" $m
+  q deny  "$T/tr" "ssh h 'gh pr create --title t --body-file $T/good.md'" "T-301 ssh remote command: PR create without --base refused" $m
+  q deny  "$T/tr" "tracker add --project p --notes 'gh pr create --base chore/integration' && gh pr create --title t --body-file $T/good.md" "T-301 a note naming --base does not give the real PR create one" $m
+  q deny  "$T/tr" "sudo -i <<'EOF'${NL}gh pr create --title t --body-file $T/good.md${NL}EOF" "T-301 sudo -i heredoc: PR create without --base refused" $m
+  q deny  "$T/tr" "sudo -s 'gh pr create --title t --body-file $T/good.md'" "T-301 sudo -s string: PR create without --base refused" $m
+  q deny  "$T/tr" "su x <<'EOF'${NL}gh pr create --title t --body-file $T/good.md${NL}EOF" "T-301 su heredoc: PR create without --base refused" $m
+  q deny  "$T/tr" "flock /l bash -c 'gh pr create --title t --body-file $T/good.md'" "T-301 flock bash -c: PR create without --base refused" $m
+  q deny  "$T/tr" "flock -w 5 /l stdbuf -oL bash -c 'gh pr create --title t --body-file $T/good.md'" "T-301 flock stdbuf bash -c: PR create without --base refused" $m
+  q deny  "$T/tr" "tracker add --project p --notes 'see -R someone/scripts' && gh pr create --title t --body-file $T/good.md" "T-301 a -R quoted in a note does not pick the repo" $m
+  q allow "$T/tr" "sudo -n bash -c 'gh pr create --base chore/integration --title t --body-file $T/good.md'" "T-301 wrapped PR create with --base passes" $m
+done
+U2="https://github.com/$SO/pull/9"
+q allow "$T" "tracker add --project p --notes 'saw for f in a b; do cat \$f; done and cat src/*.ts'" "T-301 quoted loop and glob text passes"
+q allow "$T" "for u in a b; do cat small.txt; done" "T-301 fixed-file cat in a loop passes"
+q allow "$T" "for u in a b; do systemctl cat \$u | grep -E '^OnCalendar'; done" "T-301 systemctl cat in a loop passes"
+q allow "$T" "cat > notes.md <<'EOF'${NL}for f in a b; do cat \$f; done${NL}EOF" "T-301 loop text inside a heredoc passes"
+q allow "$T" "tracker add --project p --notes-file - <<'EOF'${NL}for f in a; do cat \"\$f\"; done${NL}EOF" "T-301 loop text in a tracker heredoc passes"
+q allow "$T" "echo 'cat src/*.ts and cat src/app/(admin)/[id]/page.tsx'" "T-301 quoted glob and bracket cat text passes"
+q deny  "$T" "for f in a b; do cat \"\$f\"; done" "T-301 cat over the loop variable refused"
+q deny  "$T" "for f in a b; do echo \$f; cat \${f}; done" "T-301 cat over \${loop variable} refused"
+q deny  "$T" "ls | while read -r f; do cat \"\$f\"; done" "T-301 cat over the piped list refused"
+q deny  "$T" "while IFS= read -r f; do sudo cat \$f; done < list" "T-301 sudo cat over the while-read variable refused"
+q deny  "$T" "sudo -n bash <<'EOF'${NL}for f in a b; do cat \$f; done${NL}EOF" "T-301 sudo bash heredoc: cat over the loop variable refused"
+q deny  "$T" "timeout 5 bash -c 'for f in *.md; do cat \"\$f\"; done'" "T-301 timeout bash -c: cat over the loop variable refused"
+q deny  "$T" "nohup sh -c 'find . | while read f; do cat \$f; done'" "T-301 nohup sh -c: cat over the piped list refused"
+q allow "$T" "sudo -n bash -c 'for f in a b; do cat small.txt; done'" "T-301 wrapped fixed-file cat in a loop passes"
+q deny  "$T" "ls | xargs -n1 sh -c 'cat \"\$0\"'" "T-301 xargs handing cat to a shell still refused"
+q deny  "$T" "nice xargs cat < list" "T-301 nice xargs cat still refused"
+q deny  "$T" "bash <<<'for f in *; do cat \$f; done'" "T-301 here-string loop: cat over the loop variable refused"
+q deny  "$T" "for f in a b; do sudo sh -c \"cat \$f\"; done" "T-301 cat over the loop variable in a sh -c refused"
+q deny  "$T" "for f in a b; do cat < \"\$f\"; done" "T-301 cat < \$f in a loop refused"
+q deny  "$T" "su x -c 'for f in *; do cat \$f; done'" "T-301 su -c: cat over the loop variable refused"
+q deny  "$T" "ssh h <<'EOF'${NL}for f in *; do cat \$f; done${NL}EOF" "T-301 ssh heredoc: cat over the loop variable refused"
+q deny  "$T" "sudo -s <<'EOF'${NL}for f in *; do cat \$f; done${NL}EOF" "T-301 sudo -s heredoc: cat over the loop variable refused"
+q deny  "$T" "flock /l bash -c 'for f in *; do cat \$f; done'" "T-301 flock bash -c: cat over the loop variable refused"
+q deny  "$T" "sudo xargs cat < list" "T-301 sudo xargs cat still refused"
+q deny  "$T" "find . -name '*.ts' -exec cat {} +" "T-301 -exec cat + still refused"
+# T-301 B: a merge is checked against the repo it names (its own -R/--repo or URL), not the cwd remote
+two() { printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":%s}}' "$T/tr" "$(jq -Rn --arg c "$1" '$c')" | python3 "$H"; }
+o=$(two "gh pr merge 2 --squash && gh pr merge 3 -R $SO --squash")
+grep -q -- "view 2 -R $BH --json" <<<"$o" && grep -q -- "view 3 -R $SO --json" <<<"$o" && ! grep -q -- "view 3 -R $BH" <<<"$o" \
+  && echo "ok   T-301 two merges: each checked against its own repo" || { echo "FAIL T-301 two-repo merge wrap: $o"; fail=1; }
+o=$(two "gh pr merge 3 --repo $SO --squash")
+grep -q -- "view 3 -R $SO --json" <<<"$o" && ! grep -q -- "-R $BH" <<<"$o" \
+  && echo "ok   T-301 --repo names the repo checked" || { echo "FAIL T-301 --repo merge wrap: $o"; fail=1; }
+o=$(two "gh pr merge $U2 --squash")
+grep -q -- "view $U2 --json" <<<"$o" && ! grep -q -- "-R $BH" <<<"$o" \
+  && echo "ok   T-301 a PR URL is checked against its own repo, not the cwd remote" || { echo "FAIL T-301 URL merge wrap: $o"; fail=1; }
+out=$(printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":%s}}' "$T/tr" \
+  "$(jq -Rn --arg c "gh pr merge 9 --squash && gh pr merge 3 -R someone/scripts --squash" '$c')" | FAKE_BASE=beta PATH="$T/bin:$PATH" python3 "$H" --pr-only 2>/dev/null); rc=$?
+[ $rc -eq 2 ] && echo "ok   T-301 laptop: a second merge in another repo does not hide the first" || { echo "FAIL T-301 laptop two-repo merge (rc=$rc $out)"; fail=1; }
+out=$(printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":%s}}' "$T/tr" \
+  "$(jq -Rn --arg c "gh pr merge 3 -R someone/scripts --squash && gh pr merge 9 --squash" '$c')" | FAKE_BASE=chore/integration PATH="$T/bin:$PATH" python3 "$H" --pr-only 2>/dev/null); rc=$?
+[ $rc -eq 0 ] && [ -z "$out" ] && echo "ok   T-301 laptop: each merge checked against its own repo (both fine)" || { echo "FAIL T-301 laptop two-repo merge ok (rc=$rc $out)"; fail=1; }
+unset TOKEN_GUARD_ROUTINE_ROOT
 mkdir -p "$T/cfg/bachelorhouse"; : >"$T/cfg/bachelorhouse/razorpay-test.env"
 cb() { printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":%s}}' "$1" "$(jq -Rn --arg c "$2" '$c')"; }
 run deny "$(cb /tmp "tracker block --project bh-morning T-9 'need the Razorpay test keys' --needs founder --why secret")" "tracker block: saved key named by service"

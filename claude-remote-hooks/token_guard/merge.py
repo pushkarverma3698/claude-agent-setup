@@ -5,7 +5,7 @@ integration branch has no GitHub protection, so this hook is the only gate). Age
 when a gh subcommand fails."""
 import json, os, re, shlex, subprocess, sys
 
-from .common import deny, remote_of, repo_of
+from .common import cwd_remote, deny, repo_flag, repo_of
 from .policy import (OPTIONAL, PR_BASES, PROMOTE, RUNNER, STATUS, TASK_LINE_REPOS, body_missing, slug, status_help,
                      status_q, task_format)
 
@@ -89,6 +89,18 @@ def merge_calls(cmd):
         n = m.group(1) or ""
         out.append(("" if n.startswith("-") else n, f"{n} {m.group(2)}"))
     return out
+
+
+URL_RX = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/\d+")
+
+
+def call_target(cmd, cwd, n, args):
+    """(the repo as named, its guarded slug or None) for one `gh pr merge`: its PR URL, else its own -R/--repo (T-301:
+    was the first -R anywhere in cmd, so a second merge in another repo was judged by the first's), else the remote of
+    the dir cmd cds into (or cwd)."""
+    u = URL_RX.search(n)
+    src = u.group(1) if u else (repo_flag(cmd, args) or cwd_remote(cmd, cwd)).strip()
+    return src, slug(src)
 
 
 def merge_targets(cmd):
@@ -200,8 +212,8 @@ def check_merge_now(cmd, cwd):
     if names_merge_only(cmd):
         return
     for n, margs in merge_calls(cmd):
-        u = re.search(r"github\.com/([\w.-]+/[\w.-]+)/pull/\d+", n)
-        repo = slug(u.group(1)) if u else repo_of(cmd, cwd)
+        u = URL_RX.search(n)
+        repo = call_target(cmd, cwd, n, margs)[1]
         if repo not in PR_BASES:
             continue
         args = ["gh", "pr", "view"] + ([n] if n else []) + (["-R", repo] if not u else [])
@@ -265,19 +277,20 @@ def guard_merge(cmd, cwd, hook_file):
     nums = [n for n, _ in calls]
     if not nums or "token-guard: merge refused" in cmd:
         return None
-    src = remote_of(cmd, cwd)
-    repo = slug(src)
-    urls = [u.group(1) for u in (re.search(r"github\.com/([\w.-]+/[\w.-]+)/pull/\d+", n) for n in nums) if u]
-    if src and repo is None and not any(slug(u) for u in urls):
-        return None  # a known repo that is not guarded (the design pack, scripts): nothing to check
-    rflag = f" -R {repo}" if repo else ""
+    targets = [call_target(cmd, cwd, n, a) for n, a in calls]
+    if all(src for src, _ in targets) and not any(repo for _, repo in targets):
+        return None  # known repos, none guarded (the design pack, scripts): nothing to check
+    # each merge is viewed in its own repo: -R <its repo>, or none for a PR URL (which names it)
+    rflags = [f" -R {repo}" if repo and not URL_RX.search(n) else
+              f" -R {src}" if re.fullmatch(r"[\w.-]+/[\w.-]+", src) and not URL_RX.search(n) else ""
+              for (n, _), (src, repo) in zip(calls, targets)]
     me = f"{shlex.quote(sys.executable)} {shlex.quote(hook_file)}"
     ok = "|".join(f'*/{r}/pull/*" {b[0]}"' for r, b in PR_BASES.items())
     guarded = "|".join(f"*/{r}/pull/*" for r in PR_BASES)
     # a later base gets through only for a promotion: --merge pinned to a sha (read here from the command) and a
     # chore/promote-* head (read live); any other merge falls to the refusal below
     later = "|".join(f'*/{r}/pull/*" {b}"' for r, bs in PR_BASES.items() for b in bs[1:])
-    promo = lambda n, a: (
+    promo = lambda n, a, rflag: (
         f'{later}) _p=$(gh pr view {n}{rflag} --json headRefName -q .headRefName); case "$_p" in {PROMOTION_HEAD}*) ;; '
         f'*) _ok=0; echo "token-guard: merge refused: PR {n} targets ${{_b##* }} from ${{_p:-unknown}}; only a '
         f'{PROMOTION_HEAD}* head merges there" >&2 ;; esac; _r=${{_b#https://github.com/}}; '
@@ -285,11 +298,11 @@ def guard_merge(cmd, cwd, hook_file):
     # the body check is the hook's body_missing(), so the wrapper and the laptop apply the same rule
     # a later base skips the body check (a promotion; anything else there is already refused by the base check)
     # and a sync (head = a later base, promotion flags) skips it too
-    chk = lambda n, r: f'gh pr view {n}{rflag} --json body -q .body | {me} --check-body {r} {n} >&2 || _ok=0'
-    synced = lambda n, r: (f'_p=$(gh pr view {n}{rflag} --json headRefName -q .headRefName); case "$_p" in '
-                           f'{"|".join(PR_BASES[r][1:])}) ;; *) {chk(n, r)} ;; esac') if PR_BASES[r][1:] else chk(n, r)
-    body = lambda n, a: (f"{later}) ;; " if later else "") + "".join(
-        f'*/{r}/pull/*) {synced(n, r) if promotion_sha(a) else chk(n, r)} ;; ' for r in TASK_LINE_REPOS)
+    chk = lambda n, r, rflag: f'gh pr view {n}{rflag} --json body -q .body | {me} --check-body {r} {n} >&2 || _ok=0'
+    synced = lambda n, r, rflag: (f'_p=$(gh pr view {n}{rflag} --json headRefName -q .headRefName); case "$_p" in '
+                                  f'{"|".join(PR_BASES[r][1:])}) ;; *) {chk(n, r, rflag)} ;; esac') if PR_BASES[r][1:] else chk(n, r, rflag)
+    body = lambda n, a, rflag: (f"{later}) ;; " if later else "") + "".join(
+        f'*/{r}/pull/*) {synced(n, r, rflag) if promotion_sha(a) else chk(n, r, rflag)} ;; ' for r in TASK_LINE_REPOS)
     status = lambda n: "".join(
         f'*/{r}/pull/*) _r=${{_b#https://github.com/}}; '
         f'_c=$(gh api "repos/${{_r%%/pull/*}}/commits/$_h/status" -q \'{status_q(c)}\'); [ "$_c" = success ] || '
@@ -299,11 +312,11 @@ def guard_merge(cmd, cwd, hook_file):
     checks = "".join(
         f'_v=$(gh pr view {n}{rflag} --json url,baseRefName,headRefOid -q \'.url+" "+.baseRefName+" "+.headRefOid\') '
         f'|| _ok=0; _h=${{_v##* }}; _b=${{_v% *}}; '
-        f'case "$_b" in {ok}) ;; {promo(n, a)}{guarded}|"") _ok=0; echo "token-guard: merge refused: PR {n} targets '
+        f'case "$_b" in {ok}) ;; {promo(n, a, rflag)}{guarded}|"") _ok=0; echo "token-guard: merge refused: PR {n} targets '
         f'${{_b##* }}; merge only into the repo\'s merge base (the first base in routine-policy.json)" >&2 ;; esac; '
         f'case "$_b" in {status(n)}esac; '
-        f'case "$_b" in {body(n, a)}esac; '
-        for n, a in calls)
+        f'case "$_b" in {body(n, a, rflag)}esac; '
+        for (n, a), rflag in zip(calls, rflags))
     return f"_ok=1; {checks}[ \"$_ok\" = 1 ] && {{ {cmd}\n}}"
 
 
