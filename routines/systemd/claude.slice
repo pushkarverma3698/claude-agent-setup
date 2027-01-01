@@ -1,0 +1,12 @@
+# Installed by setup-vps. Every Claude Remote Control server, routine and background session runs in this slice
+# (Slice=claude.slice in their units), so one runaway lint or test run is slowed (MemoryHigh) and then OOM-killed
+# (MemoryMax) inside the slice instead of swapping the whole server. Percent of RAM, so it fits any server size;
+# the rest stays for whatever else the box runs. Half weight on CPU and disk against the system's default 100.
+[Unit]
+Description=Claude sessions and routines (capped so the rest of the server keeps its memory)
+
+[Slice]
+MemoryHigh=75%
+MemoryMax=85%
+CPUWeight=50
+IOWeight=50
