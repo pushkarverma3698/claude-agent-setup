@@ -34,10 +34,10 @@ def count_lines(path, cwd):
         return None
 
 
-def repo_flag(cmd):
-    """The literal owner/repo of `-R`/`--repo`, reading `$R` from an `R=owner/repo` earlier in cmd; None if absent
-    or not a literal (`R=$(git remote get-url origin)`: the caller then reads the cd dir)."""
-    m = re.search(r"(?<![\w-])(?:-R|--repo)[ =]['\"]?(\$\{?(\w+)\}?|[\w.-]+/[\w.-]+)", cmd)
+def repo_flag(cmd, flags=None):
+    """The literal owner/repo of `-R`/`--repo` (in flags, default the whole cmd), reading `$R` from an `R=owner/repo`
+    earlier in cmd; None if absent or not a literal (`R=$(git remote get-url origin)`: the caller then reads the cd dir)."""
+    m = re.search(r"(?<![\w-])(?:-R|--repo)(?:\s+|=)['\"]?(\$\{?(\w+)\}?|[\w.-]+/[\w.-]+)", cmd if flags is None else flags)
     if not m:
         return None
     if not m.group(2):
@@ -46,18 +46,20 @@ def repo_flag(cmd):
     return v[-1] if v else None
 
 
+def cwd_remote(cmd, cwd):
+    """The origin URL of the dir cmd cds into (or cwd); "" if unknown."""
+    c = re.search(r"\bcd\s+(['\"]?)([^\s;&|'\"]+)\1", cmd)
+    d = os.path.join(cwd, os.path.expanduser(c.group(2))) if c else cwd
+    try:
+        return subprocess.run(["git", "-C", d, "remote", "get-url", "origin"],
+                              capture_output=True, text=True, timeout=2).stdout.strip()
+    except Exception:
+        return ""  # allow-failopen: not a git dir means not a guarded repo
+
+
 def remote_of(cmd, cwd):
     """The repo cmd acts on: its `-R` value, else the origin URL of the dir it cds into (or cwd); "" if unknown."""
-    url = repo_flag(cmd)
-    if not url:
-        c = re.search(r"\bcd\s+(['\"]?)([^\s;&|'\"]+)\1", cmd)
-        d = os.path.join(cwd, os.path.expanduser(c.group(2))) if c else cwd
-        try:
-            url = subprocess.run(["git", "-C", d, "remote", "get-url", "origin"],
-                                 capture_output=True, text=True, timeout=2).stdout
-        except Exception:
-            url = ""  # allow-failopen: not a git dir means not a guarded repo
-    return url.strip()
+    return (repo_flag(cmd) or cwd_remote(cmd, cwd)).strip()
 
 
 def repo_of(cmd, cwd):

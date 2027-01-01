@@ -1,8 +1,9 @@
 """gh pr create: the repo's base, the body sections (and task format), and for closes=task repos the head branch."""
 import os, re, shlex
 
-from .common import deny, head_of, repo_of
-from .policy import CLAIMED, CLOSES_TASK, PR_BASES, body_missing, claim_cmd, task_format
+from .cmdparse import commands, find
+from .common import cwd_remote, deny, head_of, repo_flag, repo_of
+from .policy import CLAIMED, CLOSES_TASK, PR_BASES, body_missing, claim_cmd, slug, task_format
 
 
 def pr_create_args(cmd):
@@ -24,13 +25,23 @@ def pr_create_args(cmd):
     return " ".join(out)
 
 
+PR_CREATE = re.compile(r"(?:\S*/)?gh\s+pr\s+create\b")
+
+
 def check_pr_create(cmd, cwd):
     if not re.search(r"\bgh\s+pr\s+create\b", cmd):
         return
-    repo = repo_of(cmd, cwd)
+    cmds = commands(cmd)   # T-301: text that only names the command (a tracker note, a heredoc body) is not a PR create
+    hit = find(cmds, PR_CREATE) if cmds is not None else None
+    if cmds is not None and not hit:
+        return
+    # the repo of the command that runs: its own -R, else the cwd's; a `-R x/y` quoted in a note is text
+    repo = slug((repo_flag(cmd, hit[1]) or cwd_remote(cmd, cwd)).strip()) if hit else repo_of(cmd, cwd)
     if not repo:
         return
-    args = pr_create_args(cmd)
+    # the flags of the command that runs, not of the first text that names it (a note quoted before it)
+    args = (" ".join(shlex.quote(x) for x in hit[0].words[3:]) if hit[0].words[:3] == ["gh", "pr", "create"]
+            else pr_create_args(hit[1])) if hit else pr_create_args(cmd)
     m = re.search(r"(?<![\w-])(?:--base|-B)[ =]['\"]?([^\s'\"]+)", args)
     if not m or m.group(1) not in PR_BASES[repo]:
         deny(f"PRs in {repo} target `{PR_BASES[repo][0]}`: add `--base {PR_BASES[repo][0]}`.")
