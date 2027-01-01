@@ -1830,6 +1830,19 @@ class WaitingAfterMerge(Sandbox):
         d = self.next()  # sync must not put the merged PR back
         self.assertEqual(([x["task"] for x in d["leftover"]], d["waiting"], self.rows()["T-101"]["PR"]), (["T-101"], [], ""))
 
+    def test_355_reopen_of_a_merged_closes_row_survives_two_next_runs(self):
+        # T-306 (PR 241, Closes): reopen set Building/PR empty, then sync re-filed the merged Closes PR as Waiting.
+        writef(os.path.join(self.fake, "prs.json"), json.dumps([{"number": 13, "headRefName": "feat/t101-thing",
+               "mergedAt": "2026-10-30T11:00:00Z", "body": "Closes T-101\nVerify after deploy: check the ledger\n"}]))
+        self.put([row("T-101", status="Waiting", PR="#13", Updated="2026-10-30T11:00Z",
+                      **{"Next step": "verify after deploy: check the ledger"}), row("T-102")])
+        r = self.tracker("reopen", "T-101")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for _ in range(2):
+            self.next()
+            got = self.rows()["T-101"]
+            self.assertEqual((got["Status"], got["PR"]), ("Building", ""))
+
     def test_reopen_still_refuses_an_active_row_that_is_not_waiting(self):
         self.merged(left="wire up the webhook")
         self.assertEqual(self.tracker("reopen", "T-101").returncode, 2)

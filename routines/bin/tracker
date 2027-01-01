@@ -4229,7 +4229,10 @@ def cmd_reopen(cfg, a):
                 if t.index(c) >= 0:
                     t.set(rec, c, "")
             set_check_cmd(t, rec, "")
-            t.setmany(rec, Status="Building", Holder="", Environment="", Run="", Branch="", PR="", Updated=stamp())
+            # T-355: Updated only guards a Waiting row; a Closes PR re-filed this Building row as Waiting. Answered is what
+            # requeued_since reads, so the old merged PR stays off the reopened row (T-306, 2026-12-26 and 12-27).
+            t.add_cols(["Answered"])
+            t.setmany(rec, Status="Building", Holder="", Environment="", Run="", Branch="", PR="", Updated=stamp(), Answered=stamp())
             return True, None
         if st == "Done":
             t.setmany(rec, Branch="", PR="")
