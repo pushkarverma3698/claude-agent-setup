@@ -915,6 +915,14 @@ class BuildTaskTest(unittest.TestCase):
             self.assertEqual(ns["checked_first"](line), "grep x: none", line)
         self.assertEqual(ns["checked_first"]("Checked first: " + "a" * 592 + " ghp_" + "a1B2c3D4e5F6g7H8"), "")
 
+    def test_fixture_and_golden_data_count_as_tests_not_source(self):
+        is_test = runpy.run_path(str(BUILD_TASK), run_name="build_task")["is_test_file"]
+        for rel in ("claude-remote-hooks/testdata/token-guard.golden", "app/fixtures/users.json", "web/__fixtures__/a.json",
+                    "web/__snapshots__/a.txt", "x/golden/out.txt", "web/a.test.js.snap", "cases/out.golden"):
+            self.assertTrue(is_test(rel), rel)
+        for rel in ("lib/data.py", "routines/bin/build-task", "src/data.json"):
+            self.assertFalse(is_test(rel), rel)
+
     def test_part_of_body_when_live_checks_present(self):
         rev_live = {
             "lines": [
