@@ -401,7 +401,10 @@ print_report() { # print_report <final stdout of a MODE=print run>
   printf '%s\n' "$1"
   if [ "$first" = "$NO_NEWS_MARKER" ]; then ledger_add idle "no news: nothing built, nothing needed; no Telegram"; return 0; fi
   ledger_add done
-  printf '%s' "$1" | CLAUDE_NOTIFY_SRC="routine:$name" "${CLAUDE_NOTIFY_BIN:-/usr/local/bin/claude-notify}" --kind log
+  # T-331: a Needs-you line about something he already answered on a card is replaced by one "held by your choice" line. Fails open.
+  local sent; sent=$(printf '%s' "$1" | timeout 60 "${TRACKER_BIN:-tracker}" answered --filter 2>/dev/null) || sent=$1
+  [ -n "${sent//[[:space:]]/}" ] || sent=$1
+  printf '%s' "$sent" | CLAUDE_NOTIFY_SRC="routine:$name" "${CLAUDE_NOTIFY_BIN:-/usr/local/bin/claude-notify}" --kind log
 }
 # <<< print_report
 if [ "$MODE" = print ]; then

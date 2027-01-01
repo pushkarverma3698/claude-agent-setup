@@ -2,6 +2,8 @@
 # Run: ./test_claude_notify.sh   (no network, no tokens). Exit 0 = all cases pass.
 cd "$(dirname "$0")" || exit 1
 CLAUDE_NOTIFY_LIB=1 . ./claude-notify
+# those cases test sending, not the answered filter (test_notify_answered.py does): keep the real tracker out of them
+export CLAUDE_NOTIFY_NO_FILTER=1
 T=$(mktemp -d); trap 'rm -r "$T"' EXIT
 fail=0
 ok() { echo "ok   $1"; }
