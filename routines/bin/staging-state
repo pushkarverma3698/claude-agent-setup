@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""staging-state --health up|down [--conf <file>]   (T-343; the Oplify routine reports, no model)
+
+Says where the staging box stands against its scheduled hours, as the ONE line a report uses:
+  outside the hours   -> "waits for staging (back <Day HH:MM TZ>)", exit 0. Not a Needs-you item: the box is off by design
+                         (T-205, T-255); asking to run it longer is a money card, never a line in every report.
+  inside, health up   -> "staging up", exit 0.
+  inside, health down -> "Needs you: 1 — staging is off during its on-hours (<spec>): start it", exit 1. Still reported.
+  hours unreadable    -> treated as inside (fail open: a broken config must not hide a dead box), exit 1 when health is down.
+The hours are one config value, CI_HOURS ("Mon-Fri 09:00-18:00 Asia/Kolkata", T-205; STAGING_HOURS, which lane-gate reads, also
+works): --hours <spec>, else env STAGING_HOURS, else --conf (a /etc/claude-routines/<name>.conf: its CI_HOURS, then STAGING_HOURS),
+else that default. Env (tests): STAGING_STATE_NOW (ISO).
+"""
+import datetime
+import os
+import re
+import sys
+from zoneinfo import ZoneInfo
+
+DEFAULT = "Mon-Fri 09:00-18:00 Asia/Kolkata"
+DAYS = {d: i for i, d in enumerate(("mon", "tue", "wed", "thu", "fri", "sat", "sun"))}
+SPEC = re.compile(r"(\w{3})(?:-(\w{3}))? (\d\d):(\d\d)-(\d\d):(\d\d) (\S+)")
+
+
+def conf_hours(path):
+    """CI_HOURS of the conf, else its STAGING_HOURS (the value lane-gate reads)."""
+    found = {}
+    try:
+        for line in open(path, errors="replace"):
+            m = re.match(r'\s*(?:export\s+)?(CI_HOURS|STAGING_HOURS)=["\']?([^"\'\n]*)["\']?\s*(?:#.*)?$', line)
+            if m:
+                found[m.group(1)] = m.group(2).strip()
+    except OSError:
+        pass
+    return found.get("CI_HOURS") or found.get("STAGING_HOURS")
+
+
+def parse(spec):
+    m = SPEC.fullmatch(spec.strip())
+    if not m or m.group(1).lower() not in DAYS or (m.group(2) and m.group(2).lower() not in DAYS):
+        return None
+    try:
+        tz = ZoneInfo(m.group(7))
+    except Exception:
+        return None
+    if int(m.group(3)) * 60 + int(m.group(4)) >= int(m.group(5)) * 60 + int(m.group(6)):
+        return None   # an overnight or empty window cannot be read here: fail open
+    d1 = DAYS[m.group(1).lower()]
+    d2 = DAYS[m.group(2).lower()] if m.group(2) else d1
+    days = set(range(d1, d2 + 1)) if d1 <= d2 else set(range(d1, 7)) | set(range(0, d2 + 1))
+    return days, int(m.group(3)) * 60 + int(m.group(4)), int(m.group(5)) * 60 + int(m.group(6)), tz
+
+
+def opt(argv, flag):
+    i = argv.index(flag) if flag in argv else -1
+    return argv[i + 1] if 0 <= i < len(argv) - 1 else None
+
+
+def main(argv):
+    health = opt(argv, "--health") or "down"
+    spec = opt(argv, "--hours") or os.environ.get("STAGING_HOURS") or (conf_hours(opt(argv, "--conf")) if opt(argv, "--conf") else None) or DEFAULT
+    now = datetime.datetime.fromisoformat(os.environ["STAGING_STATE_NOW"]) if os.environ.get("STAGING_STATE_NOW") else datetime.datetime.now(datetime.timezone.utc)
+    p = parse(spec)
+    if p:
+        days, start, end, tz = p
+        local = now.astimezone(tz)
+        minute = local.hour * 60 + local.minute
+        if not (local.weekday() in days and start <= minute < end):
+            for add in range(0, 8):
+                d = local + datetime.timedelta(days=add)
+                if d.weekday() in days and (add or minute < start):
+                    back = d.replace(hour=start // 60, minute=start % 60, second=0, microsecond=0)
+                    print(f"waits for staging (back {back.strftime('%a %H:%M %Z')})")
+                    return 0
+    if health == "up":
+        print("staging up")
+        return 0
+    print(f"Needs you: 1 — staging is off during its on-hours ({spec}): start it")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

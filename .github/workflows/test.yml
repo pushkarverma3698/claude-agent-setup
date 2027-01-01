@@ -64,6 +64,8 @@ jobs:
       - run: bash routines/tests/test-release-review-plan.sh
       - run: python3 routines/tests/test_routine_promote.py
       - run: python3 routines/tests/test_staging_e2e.py
+      - run: python3 routines/tests/test_staging_state.py
+      - run: bash routines/tests/test-staging-note.sh
       - run: bash routines/tests/test-decision-worker.sh
       - run: bash routines/tests/test-vps-scripts.sh
       - run: bash routines/tests/test-heavy-slot.sh
