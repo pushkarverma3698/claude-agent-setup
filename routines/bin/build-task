@@ -18,8 +18,8 @@ HERE = Path(__file__).resolve()
 STEPS = ("doc", "claim", "brief", "build", "gate", "review", "commit", "push", "pr", "handover")
 LOCKS = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Pipfile.lock",
          "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock", "uv.lock", "bun.lockb", "bun.lock"}
-TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
-TEST_NAME_RE = re.compile(r"^(?:test[_-].*|.*_test\.[^.]+|.*\.(?:test|spec)\.[jt]sx?|.*_spec\.rb|.*Test\.java)$")
+TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "testdata", "fixtures", "__fixtures__", "__snapshots__", "golden"}
+TEST_NAME_RE = re.compile(r"^(?:test[_-].*|.*\.(?:golden|snap)|.*_test\.[^.]+|.*\.(?:test|spec)\.[jt]sx?|.*_spec\.rb|.*Test\.java)$")
 TEST_FUNC_RE = re.compile(r"^\s*(?:(?:async\s+)?def\s+test_\w+\s*\(|(?:it|test)\s*\(|func\s+Test\w+\s*\(|test_\w+\s*\(\))", re.M)
 ASSERT_RE = re.compile(r"\b(?:assert|assert[A-Z]\w*|expect)\b|\b(?:ok|bad)\s+\"")
 TEST_SKIP_RE = re.compile(r"@pytest\.mark\.(?:skip|xfail)|@unittest\.skip|pytest\.(?:skip|xfail)\s*\(|\b(?:it|test|describe)\.(?:skip|only)\s*\(|\bx(?:it|test|describe)\s*\(|\.skipTest\s*\(|t\.Skip\s*\(")
