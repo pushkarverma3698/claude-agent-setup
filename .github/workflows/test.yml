@@ -94,6 +94,8 @@ jobs:
       - run: python3 routines/tests/test_tracker_audit.py
       - run: python3 routines/tests/test_verify_due.py
       - run: python3 routines/tests/test_tracker_requeue.py
+      - run: python3 routines/tests/test_tracker_answered.py
+      - run: python3 routines/tests/test_notify_answered.py
       - run: python3 routines/tests/test_tracker_dirty_resume.py
       - run: python3 routines/tests/test_tracker_leftover_held.py
       - run: python3 routines/tests/test_brain_context.py

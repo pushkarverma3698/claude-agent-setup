@@ -648,7 +648,7 @@ class Behaviour(Sandbox):
         r = self.tracker("block", "T-101", "need the DNS login", *args, cwd=wt)
         self.assertEqual(r.returncode, 0, r.stderr)
         sent = self.log("ssh.log")
-        self.assertRegex(sent.splitlines()[0], r"^ARGS: .*founderos-vps claude-notify --kind alert$")
+        self.assertRegex(sent.splitlines()[0], r"^ARGS: .*founderos-vps claude-notify --kind alert --no-filter$")
         self.assertIn("need the DNS login", sent)  # the message travels on stdin, never in the command line
         self.assertNotIn("need the DNS login", sent.splitlines()[0])
         # ssh dead too: row written, reason on stderr, exit 0, and the same command sends again once ssh works

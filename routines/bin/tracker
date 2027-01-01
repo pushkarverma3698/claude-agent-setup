@@ -1185,6 +1185,109 @@ def unready_reason(text):
     return ""
 
 
+# ---------------------------------------------------------------- an answered question is not asked again (T-331)
+# 2026-12-25 22:20 IST he answered "keep oplify-admin on staging"; pr-review and the project run still asked for the production
+# secrets 5 more times in 48 h: their free-text Needs-you lines never looked at the card that holds his answer.
+# Only his word counts. decision-bridge writes a tap as `Answer <date>: founder on Telegram...`, and `Founder answer|tap <date>:` is the
+# label for one given in a session. Any agent can write a plain `Answer` line (triage, tracker unblock --note), and that is not his.
+FOUNDER_ANSWER = re.compile(r"^[ \t]*(?:Answer \d{4}-\d\d-\d\d:[ \t]*founder on telegram\b|Founder (?:answer|tap) \d{4}-\d\d-\d\d:)[ \t]*([^\n]*)", re.M | re.I)
+# what a question is about: a SECRET_NAME, or a repo-qualified PR (a bare #71 means a different PR in every repo)
+ASK_TOKEN = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\b[\w.-]+/[\w.-]+#\d+\b|\b[a-z0-9][a-z0-9.]*(?:-[a-z0-9.]+)+#\d+\b")
+ANSWER_FRESH = dt.timedelta(days=30)   # an answer is about the situation then; a month on, ask again
+ASK_LINE = re.compile(r"^\s*(?:[-*\u2022]\s*)?(?:needs you\b|you need to\b|(?:access|money|send|irreversible|personal fact):)", re.I)
+SEEN_TRACKERS = {}   # project -> table already read in this run
+
+
+def ask_tokens(text):
+    return set(ASK_TOKEN.findall(text or ""))
+
+
+# T-331: an answer counts only while it is his newest dated line; a later `Founder <date>`, `Answer <date>` or `Founder answer|tap <date>` line replaces it
+NEWER_LINE = re.compile(r"^[ \t]*(?:Founder(?: (?:answer|tap))?|Answer) \d{4}-\d\d-\d\d", re.M | re.I)
+PARKED_TAP = re.compile(r"^parked (\d{4}-\d\d-\d\d):[ \t]*(founder on telegram\b[^\n]*)", re.I)   # a tap on a keep/wait/no button parks the row
+
+
+def answered_asks(t, text, now_=None):
+    """[(task, date, answer)] for cards where he answered what `text` asks about. His answer is an Answer line the decision-bridge wrote
+    (FOUNDER_ANSWER), or the Blocker of a row his tap parked (PARKED_TAP), under 30 days old. It must come after (or itself quote, as a
+    tap does with the question) at least two of the secret names and repo#PRs that `text` names, in the card's title or notes.
+    One shared name is not enough: a different question about the same PR is a new question."""
+    want = ask_tokens(text)
+    if len(want) < 2:
+        return []
+    col = next((c for c in ([t.cfg["NOTES_COL"]] if t.cfg.get("NOTES_COL") else NOTES_COLS) if t.index(c) >= 0), None)
+    now_ = now_ or dt.datetime.now(dt.timezone.utc)
+    found = []
+    for rec in t.rows():
+        notes = t.get(rec, col) if col else ""
+        title = t.get(rec, t.cfg["TITLE_COL"])
+        cands = [(m.group(0), m.group(1).strip(), notes[:m.end()], m.start()) for m in FOUNDER_ANSWER.finditer(notes)]
+        pk = PARKED_TAP.match(t.get(rec, "Blocker").strip()) if t.index("Blocker") >= 0 else None
+        if pk:
+            cands.append((pk.group(0), pk.group(2).strip(), notes + "\n" + pk.group(0), len(notes) + 1))
+        for line, said, seen, pos in reversed(cands):   # the latest answer that follows a mention of the same things
+            if any(m.start() > pos for m in NEWER_LINE.finditer(notes)):
+                continue   # a later dated line of his replaces this answer: the ask is sent, not hidden
+            day = re.search(r"\d{4}-\d\d-\d\d", line).group(0)
+            when = parse_ts(day + "T00:00Z")
+            if when is None or now_ - when > ANSWER_FRESH:
+                continue
+            if len(ask_tokens(title + "\n" + seen) & want) >= 2:
+                said = re.sub(r'^[,:\s]*(?:asked "[^"]*"\s*:?\s*)?', "", said) or said   # a tap quotes the question first
+                found.append((t.get(rec, t.cfg["ID_COL"]), day, said))
+                break
+    return found
+
+
+def read_tables(a):
+    """[(project, table)] for every project the tracker can read; one that cannot be read is skipped, not fatal."""
+    out = []
+    for name, path in project_confs(argparse.Namespace(conf=None, project=None)):   # his answer may sit in another project's tracker
+        try:
+            out.append((name, fetch(load_conf(argparse.Namespace(conf=path, project=name)))[1]))
+        except Fail as e:
+            log(f"{name}: {e}")
+    return out
+
+
+def answered_in(tables, text):
+    for name, t in tables:
+        hits = answered_asks(t, text)
+        if hits:
+            return [(f"{name} {hits[0][0]}",) + hits[0][1:]]
+    return []
+
+
+def answered_anywhere(cfg, t, text):
+    """answered_asks over this tracker, then over every other project's (a card in one project cites another's PR and secrets)."""
+    SEEN_TRACKERS[cfg["PROJECT"]] = t
+    hits = answered_asks(t, text)
+    if hits or len(ask_tokens(text)) < 2:
+        return hits
+    try:
+        others = project_confs(argparse.Namespace(conf=None, project=None))
+    except Fail:
+        return []
+    for name, path in others:
+        if name == cfg["PROJECT"]:
+            continue
+        if name not in SEEN_TRACKERS:
+            try:
+                SEEN_TRACKERS[name] = fetch(load_conf(argparse.Namespace(conf=path, project=name)))[1]
+            except Fail as e:   # one unreadable tracker must not hide the others
+                log(f"{name}: {e}")
+                continue
+        hits = answered_asks(SEEN_TRACKERS[name], text)
+        if hits:
+            return [(f"{name} {x[0]}",) + x[1:] for x in hits]
+    return []
+
+
+def answered_line(hits):
+    task, day, said = hits[0]
+    return f"{task} {day}: {said}"
+
+
 XREF = re.compile(r"\b([A-Za-z][\w-]*):([A-Za-z]*-?\d+)\b")  # `oplify-api:T-344`, a dependency in another project's tracker
 XDONE = {}
 
@@ -3416,18 +3519,20 @@ def cmd_done(cfg, a):
 NOTIFY_SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "founderos-vps", "claude-notify"]
 
 
-def run_notify(cfg, text, kind="log"):
+def run_notify(cfg, text, kind="log", unfiltered=False):
     """Send `text`; return "" when delivered (sent, logged or queued), else the reason. Never raises: callers have already written their row.
     A notify command that is not installed (the laptop has no claude-notify) goes through ssh to the VPS, text on
     stdin, so no bot token lives here."""
     cmd = shlex.split(cfg["NOTIFY_CMD"])
-    if not shutil.which(cmd[0]):
+    remote = not shutil.which(cmd[0])
+    if remote:
         cmd = list(NOTIFY_SSH)
     is_cn = os.path.basename(cmd[-1]) == "claude-notify"
     if is_cn:
-        cmd = cmd + ["--kind", kind]
+        cmd = cmd + ["--kind", kind] + (["--no-filter"] if unfiltered and remote else [])   # env does not cross ssh: the flag does
     try:
-        r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=60)
+        env = dict(os.environ, CLAUDE_NOTIFY_NO_FILTER="1") if unfiltered else None   # T-331: the BLOCKED alert is never filtered (local send only)
+        r = subprocess.run(cmd, input=text, capture_output=True, text=True, timeout=60, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         return str(e)[:200]
     # claude-notify always exits 0 and prints "sent", "logged" or "queued" when handled
@@ -3542,7 +3647,7 @@ def cmd_block(cfg, a):
     why = run_notify(cfg, f"BLOCKED {cfg['PROJECT']} {s['task']} - {s['title']}\nneeds {a.needs}\nenvironment: {s['environment'] or '-'}  "
                     f"run: {s['run'] or '-'}\nbranch: {s['branch'] or '-'}  PR: {s['pr'] or '-'}\naction: {a.text}\n"
                + (f"if no answer in 72h: {default}" if a.reversible else f"until you answer: {default}" + (f" (waits for you: {a.why})" if a.why else "")),
-               kind="alert")
+               kind="alert", unfiltered=True)   # T-331: the BLOCKED alert is never filtered
     if why:  # no marker, so the same command sends again; the row is already written, so this is not an error
         print(f"not notified: {why}", file=sys.stderr)
         print(f"blocked {a.task}, not notified")
@@ -4450,6 +4555,76 @@ def cmd_note(cfg, a):
         print(f"noted {a.task}")
 
 
+BULLET = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s")
+
+
+def ask_groups(report):
+    """[(head, children)]: head is the lines of one report line (plus its indented wrapped lines); children are the bullets under a
+    Needs-you label line, each its own list of lines. Every other line is a head with no children and `None` kind."""
+    groups = []   # [head_lines, is_ask, children]
+    for ln in report.splitlines():
+        cont = bool(ln.strip()) and bool(re.match(r"^\s", ln)) and not ASK_LINE.match(ln) and not BULLET.match(ln)
+        if groups and cont:
+            (groups[-1][2][-1] if groups[-1][2] else groups[-1][0]).append(ln)   # a wrapped line of what is above
+        elif groups and groups[-1][1] and BULLET.match(ln) and not ASK_LINE.match(ln):
+            groups[-1][2].append([ln])
+        else:
+            groups.append([[ln], bool(ASK_LINE.match(ln)), []])
+    return groups
+
+
+def cmd_answered(a):
+    """Exit 0 and print the card and his answer when he already answered what TEXT asks about, in any project; exit 1 when no card
+    records one. `--filter` reads a routine report on stdin and prints it with each answered Needs-you block (a needs you / you need to /
+    access: / money: / send: / irreversible: / personal fact: line and the bullets under it) replaced by one `held by your choice` line.
+    `block --needs founder` and `needs` run the same check (T-331)."""
+    if a.filter:
+        groups = ask_groups(sys.stdin.read())
+        tables = read_tables(a) if any(k and len(ask_tokens("\n".join(h + [x for c in ch for x in c]))) >= 2 for h, k, ch in groups) else []
+        held, out = [], []
+
+        def hold(hits):
+            line = f"Held by your choice, not asking again: {answered_line(hits)}"
+            if line not in held:
+                held.append(line)
+
+        for head, is_ask, kids in groups:
+            if not is_ask:
+                out.extend(head)
+                continue
+            head_hits = answered_in(tables, "\n".join(head))
+            kid_hits = [answered_in(tables, "\n".join(c)) for c in kids]
+            keep = []
+            for c, h in zip(kids, kid_hits):
+                if h:   # only a bullet with its own recorded answer goes: any other is a question and is sent word for word
+                    continue
+                keep.append(c)
+            for h in [head_hits] + kid_hits:
+                if h:
+                    hold(h)
+                    break
+            if head_hits:
+                if keep:   # the label stays, minus the answered question
+                    lab = re.match(r"^\s*(?:[-*\u2022]\s*)?(?:needs you\b|you need to\b|\w+(?: \w+)?:)", head[0], re.I).group(0).strip()
+                    out.append(lab if lab.endswith(":") else lab + ":")
+                    out.extend(x for c in keep for x in c)
+                continue
+            if kids and not keep:   # every bullet under it was answered: the label has nothing left to introduce
+                continue
+            out.extend(head)
+            out.extend(x for c in keep for x in c)
+        print("\n".join(out + held))
+        return 0
+    if not a.text:
+        raise Fail(2, "tracker answered needs the text of the question, or --filter")
+    hits = answered_in(read_tables(a), a.text)
+    if hits:
+        print(f"already answered on {answered_line(hits)}")
+        return 0
+    print("no recorded answer")
+    return 1
+
+
 def cmd_check(args):
     gd = git_dir(os.getcwd())
     claim = gd and read_claim(gd)
@@ -4487,7 +4662,7 @@ def project_confs(a):
 
 def cmd_needs(a):
     """Every Blocked row with its age and default, oldest first: the one daily list of what waits on him (read-only; --send messages it)."""
-    out, old, notify, phone = [], dt.datetime.min.replace(tzinfo=dt.timezone.utc), None, []
+    out, old, notify, phone, held = [], dt.datetime.min.replace(tzinfo=dt.timezone.utc), None, [], []
     for name, path in project_confs(a):
         try:
             cfg = load_conf(argparse.Namespace(conf=path, project=name))
@@ -4502,6 +4677,11 @@ def cmd_needs(a):
             if t.status(rec) != "Blocked":
                 continue
             s = summary(t, rec)
+            SEEN_TRACKERS[name] = t
+            hits = answered_anywhere(cfg, t, s["blocker"])
+            if hits:   # T-331: he already answered it on a card: not asked again, listed once as held by his choice
+                held.append(f"{name} {s['task']} | held by your choice, not asking again: {answered_line(hits)}")
+                continue
             note = digest_note(s)
             if note is None and not a.all:
                 continue
@@ -4517,14 +4697,15 @@ def cmd_needs(a):
     if a.json:
         print(json.dumps([x for _, x in out], indent=1))
     else:
-        print("\n".join(x for _, x in out) or "nothing waits")
+        print("\n".join([x for _, x in out] + held) or "nothing waits")
     if a.send and out and notify:
         # T-177: each of these is a card with buttons in the same chat; this list only points at them, oldest first
         phone.sort(key=lambda x: x[0])
         n = len(phone) or len(out)
         head = f"{n} questions wait for you" if n != 1 else "1 question waits for you"
         why = run_notify(notify, f"{head} as cards in this chat. Tap a button on the card, or My own answer.\n\n"
-                         + "\n".join(x for _, x in phone or out), kind="log")
+                         + "\n".join(x for _, x in phone or out)
+                         + ("\n\nHeld by your choice, not asking again:\n" + "\n".join(h.split(" | ", 1)[1].split(": ", 1)[1] for h in held) if held else ""), kind="log")
         if why:
             print(f"not notified: {why}", file=sys.stderr)
 
@@ -5043,6 +5224,9 @@ def main(argv=None):
     k.add_argument("--default"), k.add_argument("--reversible", action="store_true"), k.add_argument("--why", choices=WHY)
     k.add_argument("--class", dest="ask_class", help="founder asks only: " + "|".join(ASK_CLASSES))
     k.add_argument("--cause", help="founder asks only: lowercase key (<=60 chars) to group rows on the same outage into one card")
+    an = add("answered")
+    an.add_argument("text", nargs="?", help="the question or Needs-you line about to be sent")
+    an.add_argument("--filter", action="store_true", help="read a report on stdin, print it without the answered Needs-you lines")
     ne = add("needs")
     ne.add_argument("--send", action="store_true"), ne.add_argument("--json", action="store_true")
     ne.add_argument("--all", action="store_true", help="also rows the digest hides (no class, or not due)")
@@ -5146,6 +5330,8 @@ def main(argv=None):
             return cmd_audit(args)
         if args.cmd == "recent":
             return cmd_recent(args)
+        if args.cmd == "answered":
+            return cmd_answered(args)
         if args.cmd in ("needs", "waiting"):
             globals()["cmd_" + args.cmd](args)
             return 0
