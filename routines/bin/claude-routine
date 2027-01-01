@@ -189,6 +189,21 @@ dir=/home/claude-agent/work/$repo
 [ -d "$dir/.git" ] || { echo "claude-routine: no repo $dir" >&2; exit 64; }
 [ -s "$prompt" ] || { echo "claude-routine: empty or missing prompt $prompt" >&2; exit 64; }
 
+# >>> staging_note
+# T-343: a conf with CI_HOURS (the staging box's scheduled hours, T-205; the one value merge-path-check and pr-automerge read) gets
+# one staging paragraph in its prompt, so the report never asks the founder to start a box that is off by design. Outside the
+# hours: the `waits for staging (back ...)` line to quote, no Needs-you for it. Inside: the command that still reports a box
+# that is off. No CI_HOURS: nothing added. A RUNNER=build-task lane exits above and writes no lead report; merge-path-check holds it.
+STAGING_NOTE=""
+if [ -n "${CI_HOURS:-}" ]; then
+  _sl=$("${STAGING_STATE_BIN:-staging-state}" --hours "$CI_HOURS" --health up 2>/dev/null) || _sl=""
+  case "$_sl" in
+    "waits for staging"*) STAGING_NOTE=$'\n\n'"Staging (scheduled hours: $CI_HOURS): it is off by design right now. In the report write \"$_sl\" and do not count it in Needs you. Never write \"start the staging server\", never ask the founder to start it or to extend its schedule (that is a separate money card). If your facts file calls staging unreachable a blocker or founder action, this paragraph wins during these hours." ;;
+    *) STAGING_NOTE=$'\n\n'"Staging (scheduled hours: $CI_HOURS): it should be up now. If its health check fails, run \`staging-state --hours \"$CI_HOURS\" --health down\` and use its one Needs-you line. If it is up, say nothing about staging." ;;
+  esac
+fi
+# <<< staging_note
+
 # Telegram status for the founder (claude-notify never fails). A run that dies before the session
 # starts says why; the started message goes out once `claude --bg` has taken the job.
 model=default; args=("$@")
@@ -393,7 +408,7 @@ if [ "$MODE" = print ]; then
   # No --bg session: run once, headless, and send the final stdout ourselves. The model only prints.
   started=1; cd "$dir"
   err=$(mktemp); trap 'rm -f "$err"' EXIT
-  rc=0; out=$(timeout 600 "$claude" -p "$@" -- "$(cat "$prompt")" </dev/null 2>"$err") || rc=$?
+  rc=0; out=$(timeout 600 "$claude" -p "$@" -- "$(cat "$prompt")$STAGING_NOTE" </dev/null 2>"$err") || rc=$?
   if [ $rc -eq 0 ] && [ -n "${out//[[:space:]]/}" ] && [[ "${out,,}" != *"hit your"*limit* ]]; then
     print_report "$out"
     exit 0
@@ -426,7 +441,7 @@ fi
 
 label="routine: $name $(TZ=UTC date '+%Y-%m-%d %H:%M') UTC"
 # GOAL in the conf: a separate small model decides when the run is done, instead of the lead stopping to report.
-task=$(cat "$prompt")
+task="$(cat "$prompt")$STAGING_NOTE"
 # DISPATCH_ARG: routine-dispatch names the project a generic routine works on (project-plan, T-94).
 [ -z "${DISPATCH_ARG:-}" ] || { [[ "$DISPATCH_ARG" =~ ^[a-z0-9][a-z0-9-]*$ ]] && task="$task"$'\n\n'"Project: $DISPATCH_ARG"; }
 # >>> budgets
