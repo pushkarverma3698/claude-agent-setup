@@ -171,16 +171,22 @@ def identity(cfg):
     return env, run, f"{env}:{run}:{secrets.token_hex(3)}"
 
 
+def harness_name():
+    """The CLI running this process, read from the env vars each one sets; "manual" when none."""
+    e = os.environ
+    return ("claude" if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") else
+            "codex" if any(k.startswith("CODEX_") for k in e) else
+            "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else
+            "agy" if e.get("AGY_SESSION_ID") or e.get("ANTIGRAVITY_AGENT") else "manual")
+
+
 def agent_name(cfg):
     """<tool>[/<model>]@<host> for the Agent column. $TRACKER_AGENT wins; otherwise the tool is read from the env vars each CLI sets."""
     env = identity(cfg)[0]
     if os.environ.get("TRACKER_AGENT"):
         return f"{os.environ['TRACKER_AGENT']}@{env}"
     e = os.environ
-    tool = ("claude" if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") else
-            "codex" if any(k.startswith("CODEX_") for k in e) else
-            "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else
-            "agy" if e.get("AGY_SESSION_ID") or e.get("ANTIGRAVITY_AGENT") else "manual")
+    tool = harness_name()
     model = e.get("TRACKER_MODEL") or (e.get("ANTHROPIC_MODEL", "") if tool == "claude" else "")
     return f"{tool}{'/' + model if model else ''}@{env}"
 
@@ -197,10 +203,7 @@ def actor_name(cfg):
             harness, model = left, os.environ.get("TRACKER_MODEL") or "unknown"
         return f"{harness}/{model}@{host}"
     e = os.environ
-    harness = ("claude" if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") else
-               "codex" if any(k.startswith("CODEX_") for k in e) else
-               "cursor" if e.get("CURSOR_TRACE_ID") or e.get("CURSOR_AGENT") else
-               "agy" if e.get("AGY_SESSION_ID") or e.get("ANTIGRAVITY_AGENT") else "manual")
+    harness = harness_name()
     model = e.get("TRACKER_MODEL") or (e.get("ANTHROPIC_MODEL", "") if harness == "claude" else "") or "unknown"
     return f"{harness}/{model}@{env}"
 
@@ -1152,7 +1155,7 @@ class Table:
 
 # a criteria text that waits on someone's decision; an `Answer <date>:` line written after it (tracker unblock --note) settles it
 GATE = re.compile(r"(?:needs?|waits? (?:on|for)) (?:the )?(?:founder|pushkar|his|stakeholder)\S*(?: (?:ok|okay|approval|decision|call|answer))?"
-                  r"|founder'?s? (?:ok|okay|approval|decision|call|answer)|if (?:he )?approves?d?\b|spec first|\bTBD\b"
+                  r"|founder'?s? (?:ok|okay|approval|decision|call|answer)s?\b|if (?:he )?approves?d?\b|spec first|\bTBD\b"
                   r"|decide (?:whether|if)|to be decided|open question", re.I)
 # a request aimed at him: the founder as the subject of a decision verb (not negated), or a `Decisions:` line that asks a question
 ASKS = re.compile(r"\b(?:founder|pushkar|stakeholder)\b[^.\n]{0,40}?(?<![/\w])(?:decide|approve|choose|answer)s?\b"
