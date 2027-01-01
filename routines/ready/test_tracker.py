@@ -1202,7 +1202,13 @@ class PriorityAndAgent(Sandbox):
             self.assertEqual(m.agent_name({}), "manual@vps")
             os.environ["AGY_SESSION_ID"] = "s1"
             self.assertEqual(m.agent_name({}), "agy@vps")
+            self.assertEqual(m.actor_name({}), "agy/unknown@vps")
             del os.environ["AGY_SESSION_ID"]
+            os.environ["ANTIGRAVITY_AGENT"] = "1"
+            self.assertEqual(m.agent_name({}), "agy@vps")
+            self.assertEqual(m.actor_name({}), "agy/unknown@vps")
+            del os.environ["ANTIGRAVITY_AGENT"]
+            self.assertEqual(m.harness_name(), "manual")
             os.environ.update(CLAUDECODE="1", ANTHROPIC_MODEL="opus")
             self.assertEqual(m.agent_name({}), "claude/opus@vps")
             os.environ["TRACKER_AGENT"] = "cursor"
@@ -1345,6 +1351,16 @@ class TaskContext(Sandbox):
         for i in range(1, len(ready) + 1):
             self.assertFalse(any(l.startswith(f"NOT READY T-{i} ") for l in out), (i, out))
         for i in range(len(ready) + 1, len(ready) + len(gated) + 1):
+            self.assertTrue(any(l.startswith(f"NOT READY T-{i} | waits on a decision") for l in out), (i, out))
+
+    def test_62b2_a_past_answer_is_ready_and_an_open_one_stays_gated(self):
+        """T-362: GATE had no word boundary, so `founder answered` matched `founder answer`."""
+        ready = ["Problem: x.\nRepair: the founder answered on 2026-12-25, he approved it\nDone when: it works"]
+        gated = ["Problem: x.\nStill open: founder answer on the fee", "Problem: x.\nStill open: two founder decisions"]
+        self.put([row(f"T-{i}", **{"Acceptance criteria": t}) for i, t in enumerate(ready + gated, 1)], header=self.AC)
+        out = self.tracker("next").stdout.splitlines()
+        self.assertFalse(any(l.startswith("NOT READY T-1 ") for l in out), out)
+        for i in (2, 3):
             self.assertTrue(any(l.startswith(f"NOT READY T-{i} | waits on a decision") for l in out), (i, out))
 
     def test_62c_a_dated_record_line_is_not_a_request_but_the_same_words_in_the_problem_are(self):
